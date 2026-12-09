@@ -1,0 +1,476 @@
+[package]
+name = "mahbot-rlx-wgpu"
+version                = "0.3.0"
+edition.workspace      = true
+rust-version.workspace = true
+description = "Cross-platform GPU backend for RLX via wgpu (Metal/Vulkan/DX12)"
+authors.workspace      = true
+license.workspace      = true
+keywords.workspace     = true
+categories.workspace   = true
+repository             = "https://github.com/edezhic/mahbot-rlx"
+documentation          = "https://docs.rs/mahbot-rlx-wgpu"
+
+[lib]
+name = "mahbot_rlx_wgpu"
+
+[features]
+# Targets gated behind this feature are the hand-run circle:
+# `cargo test -p mahbot-rlx-wgpu --features hand-run --tests` runs them, a routine
+# `cargo test` does not build them.
+hand-run = []
+
+[build-dependencies]
+# Generates the standalone unary/activation WGSL switch from the shared
+# scalar-expression manifest (single source across backends).
+mahbot-rlxsl = { workspace = true }
+
+[dependencies]
+mahbot-rlx-ir = { workspace = true }
+# Double-single prelude for `Op::DoubleSingle` (same EFT library as Metal).
+mahbot-rlxsl = { workspace = true }
+# Shape-keyed kernel-variant dispatch table.
+mahbot-rlx-gpu-dispatch = { workspace = true }
+mahbot-rlx-unfuse = { workspace = true }
+mahbot-rlx-compile = { workspace = true }
+mahbot-rlx-fusion = { workspace = true }
+mahbot-rlx-cpu = { workspace = true }
+mahbot-rlx-gpu-host = { workspace = true }
+mahbot-rlx-gguf = { workspace = true }
+
+# wgpu 30: WebGPU-spec dispatch/present renames, `get_mapped_range` → Result,
+# signed `%` fix on Vulkan SPIR-V, Metal bindless storage buffers, etc.
+# Backends picked explicitly so one build covers macOS (Metal), Linux and
+# Windows (Vulkan, plus DX12 on Windows — this crate prefers neither and lets
+# wgpu's own adapter ordering decide). GLES excluded.
+wgpu = { version = "30", default-features = false, features = [
+    "std",
+    "parking_lot",
+    "vulkan",
+    "dx12",
+    "metal",
+    "wgsl",
+] }
+pollster = "0.3"
+bytemuck = { version = "1", features = ["derive"] }
+half = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+# WGSL parsing for the in-lib shader gates that validate a source before a device
+# sees it, e.g. `gguf_gpu.rs`'s `coop_shader_validates_and_pins_the_geometry`.
+# Dev-only.
+naga = { version = "29", features = ["wgsl-in"] }
+mahbot-rlx-runtime = { path = "../mahbot-rlx-runtime", features = ["gpu"] }
+mahbot-rlx-gguf = { workspace = true }
+mahbot-rlx-ir = { workspace = true }
+half = "2"
+pollster = "0.3"
+bytemuck = "1"
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+features       = []
+rustdoc-args   = ["--cfg", "docsrs"]
+all-features   = false
+
+[[test]]
+name = "gguf_gemv_tail_window"
+required-features = ["hand-run"]
+
+[[test]]
+name = "attention_cached_decode_route"
+
+[[test]]
+name = "attention_band_parity"
+required-features = ["hand-run"]
+
+[[test]]
+name = "attention_dense_coop_parity"
+required-features = ["hand-run"]
+
+[[test]]
+name = "matmul_f16_f32acc_parity"
+required-features = ["hand-run"]
+
+[[test]]
+name = "narrow_last_axis_vec4"
+required-features = ["hand-run"]
+
+[[test]]
+name = "attention_decode_digest"
+required-features = ["hand-run"]
+
+[[test]]
+name = "attention_decode_route"
+required-features = ["hand-run"]
+
+[[test]]
+name = "attention_decode_step_cost"
+required-features = ["hand-run"]
+
+[[test]]
+name = "attention_head_dim_parity"
+required-features = ["hand-run"]
+
+[[test]]
+name = "attention_long_seq_precision"
+required-features = ["hand-run"]
+
+[[test]]
+name = "attention_mask_skip"
+required-features = ["hand-run"]
+
+[[test]]
+name = "attention_rows_route"
+required-features = ["hand-run"]
+
+[[test]]
+name = "attention_v_head_dim_parity"
+required-features = ["hand-run"]
+
+[[test]]
+name = "basic"
+
+[[test]]
+name = "binary_parked_param"
+required-features = ["hand-run"]
+
+[[test]]
+name = "bucketed_decode_attn_parity"
+required-features = ["hand-run"]
+
+[[test]]
+name = "buffer_copy_batch_join"
+required-features = ["hand-run"]
+
+[[test]]
+name = "buffer_copy_exact"
+required-features = ["hand-run"]
+
+[[test]]
+name = "buffer_copy_nan_scan"
+required-features = ["hand-run"]
+
+[[test]]
+name = "cast_parity"
+required-features = ["hand-run"]
+
+[[test]]
+name = "ceiling_bind_net"
+required-features = ["hand-run"]
+
+[[test]]
+name = "ceiling_dequant_parked"
+required-features = ["hand-run"]
+
+[[test]]
+name = "ceiling_parked"
+required-features = ["hand-run"]
+
+[[test]]
+name = "ceiling_refusal"
+required-features = ["hand-run"]
+
+[[test]]
+name = "ceiling_route"
+required-features = ["hand-run"]
+
+[[test]]
+name = "ceiling_stageable"
+required-features = ["hand-run"]
+
+[[test]]
+name = "coop16_matmul"
+required-features = ["hand-run"]
+
+[[test]]
+name = "coop_f32_correctness"
+required-features = ["hand-run"]
+
+[[test]]
+name = "coop_self_check"
+required-features = ["hand-run"]
+
+[[test]]
+name = "conv_batched_im2col_parity"
+required-features = ["hand-run"]
+
+[[test]]
+name = "conv_gemm_coop_f32"
+required-features = ["hand-run"]
+
+[[test]]
+name = "conv_im2col_chunk_parity"
+required-features = ["hand-run"]
+
+[[test]]
+name = "conv1d_implicit"
+required-features = ["hand-run"]
+
+[[test]]
+name = "conv_routes_parked_weight"
+required-features = ["hand-run"]
+
+[[test]]
+name = "conv_transpose2d_gather_family"
+required-features = ["hand-run"]
+
+[[test]]
+name = "conv_transpose2d_parked_param"
+required-features = ["hand-run"]
+
+[[test]]
+name = "conv_transpose2d_routes"
+required-features = ["hand-run"]
+
+[[test]]
+name = "conv_transpose2d_stage_refusal"
+required-features = ["hand-run"]
+
+[[test]]
+name = "conv_transpose2d_step_counts"
+required-features = ["hand-run"]
+
+[[test]]
+name = "dequant_plan_relaxed"
+required-features = ["hand-run"]
+
+[[test]]
+name = "device_present"
+
+[[test]]
+name = "elementwise_in_place"
+required-features = ["hand-run"]
+
+[[test]]
+name = "empty_tensor_arena_slot"
+required-features = ["hand-run"]
+
+[[test]]
+name = "f16_matmul"
+required-features = ["hand-run"]
+
+[[test]]
+name = "gguf_batch_join"
+required-features = ["hand-run"]
+
+[[test]]
+name = "gguf_dequant_matmul_prefill_parity"
+required-features = ["hand-run"]
+
+[[test]]
+name = "gguf_dequant_parity"
+required-features = ["hand-run"]
+
+[[test]]
+name = "gguf_gemm_gguf_wgsl"
+required-features = ["hand-run"]
+
+[[test]]
+name = "gguf_gemm_parked_weight"
+required-features = ["hand-run"]
+
+[[test]]
+name = "gguf_kernel_scheme_coverage"
+required-features = ["hand-run"]
+
+[[test]]
+name = "gguf_matmul_route"
+required-features = ["hand-run"]
+
+[[test]]
+name = "gguf_gemv_in_place"
+required-features = ["hand-run"]
+
+[[test]]
+name = "gguf_gemv_wide_arm"
+required-features = ["hand-run"]
+
+[[test]]
+name = "host_route_operand_fit"
+required-features = ["hand-run"]
+
+[[test]]
+name = "host_stage_cache_parity"
+required-features = ["hand-run"]
+
+[[test]]
+name = "hosted_audio_step_placement"
+required-features = ["hand-run"]
+
+[[test]]
+name = "kv_row_readback_step_counts"
+required-features = ["hand-run"]
+
+[[test]]
+name = "kv_append_in_place"
+required-features = ["hand-run"]
+
+[[test]]
+name = "kv_row_residency"
+required-features = ["hand-run"]
+
+[[test]]
+name = "matmul_accum_precision"
+required-features = ["hand-run"]
+
+[[test]]
+name = "matmul_vec4_parity"
+required-features = ["hand-run"]
+
+[[test]]
+name = "norm_rope_fusion"
+required-features = ["hand-run"]
+
+[[test]]
+name = "op_precision_sweep"
+required-features = ["hand-run"]
+
+[[test]]
+name = "rerun_stability"
+required-features = ["hand-run"]
+
+[[test]]
+name = "residual_ln_tee_arena_safety"
+required-features = ["hand-run"]
+
+[[test]]
+name = "residual_norm_tee"
+required-features = ["hand-run"]
+
+[[test]]
+name = "sample_staged_paths"
+required-features = ["hand-run"]
+
+[[test]]
+name = "shard_straddle_guard"
+required-features = ["hand-run"]
+
+[[test]]
+name = "sharded_arena"
+required-features = ["hand-run"]
+
+[[test]]
+name = "snake_beta_fusion"
+required-features = ["hand-run"]
+
+[[test]]
+name = "fusion_standdowns"
+required-features = ["hand-run"]
+
+[[test]]
+name = "gather_index_bias"
+required-features = ["hand-run"]
+
+[[test]]
+name = "gather_packed_parity"
+required-features = ["hand-run"]
+
+[[test]]
+name = "static_weight_pack_rebind"
+required-features = ["hand-run"]
+
+[[test]]
+name = "structure_host_operand_fit"
+required-features = ["hand-run"]
+
+[[test]]
+name = "unattributable_encoding_refused"
+required-features = ["hand-run"]
+
+[[test]]
+name = "vision_norm2d_adapter_agnostic"
+required-features = ["hand-run"]
+
+[[test]]
+name = "vision_norm2d_host_switch"
+required-features = ["hand-run"]
+
+[[test]]
+name = "vision_norm2d_parked_param"
+required-features = ["hand-run"]
+
+[[test]]
+name = "vision_norm2d_reverse_device"
+required-features = ["hand-run"]
+
+[[test]]
+name = "weight_scope_skip"
+required-features = ["hand-run"]
+
+[[test]]
+name = "weight_upload_bound"
+required-features = ["hand-run"]
+
+[[test]]
+name = "wgsl_uniform_control_flow"
+required-features = ["hand-run"]
+
+[[test]]
+name = "coop_f32_edge_parity"
+required-features = ["hand-run"]
+
+[[test]]
+name = "epilogue_exact_math"
+required-features = ["hand-run"]
+
+[[test]]
+name = "fast_math_option"
+required-features = ["hand-run"]
+
+[[test]]
+name = "folds_on_striped_arena"
+required-features = ["hand-run"]
+
+[[test]]
+name = "fused_matmul_bias_parity"
+required-features = ["hand-run"]
+
+[[test]]
+name = "host_buffer_copy_flush"
+required-features = ["hand-run"]
+
+[[test]]
+name = "host_kv_append_host_reader"
+required-features = ["hand-run"]
+
+[[test]]
+name = "host_param_stash"
+required-features = ["hand-run"]
+
+[[test]]
+name = "matmul_gemv_in_order"
+required-features = ["hand-run"]
+
+[[test]]
+name = "numeric_helpers_range"
+required-features = ["hand-run"]
+
+[[test]]
+name = "parked_weight_matmul_over_bind_cap"
+required-features = ["hand-run"]
+
+[[test]]
+name = "qkv_split_sink_alias"
+required-features = ["hand-run"]
+
+[[test]]
+name = "static_pack_skip_rerun"
+required-features = ["hand-run"]
+
+[[test]]
+name = "strided_bmm_parity"
+required-features = ["hand-run"]
+
+[[test]]
+name = "transpose_output"
+required-features = ["hand-run"]
+
+[[test]]
+name = "two_window_striped"
+required-features = ["hand-run"]
+

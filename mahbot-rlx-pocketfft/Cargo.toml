@@ -1,0 +1,43 @@
+[package]
+name = "mahbot-rlx-pocketfft"
+version                = "0.3.0"
+edition.workspace      = true
+rust-version.workspace = true
+description = "scipy.fft (pocketfft) reproduced bit-for-bit in pure Rust, with selectable FMA contraction and twiddle rounding"
+authors.workspace      = true
+license.workspace      = true
+keywords = ["scipy", "fft", "pocketfft", "parity"]
+categories = ["science", "mathematics"]
+repository             = "https://github.com/edezhic/mahbot-rlx"
+documentation          = "https://docs.rs/mahbot-rlx-pocketfft"
+
+[lib]
+name = "mahbot_rlx_pocketfft"
+path = "src/lib.rs"
+
+[features]
+# Targets gated behind this feature are the hand-run circle:
+# `cargo test -p mahbot-rlx-pocketfft --features hand-run --tests` runs them, a routine
+# `cargo test` does not build them.
+hand-run = []
+
+[dependencies]
+# x87 `long double` (pypocketfft's ldbl_t on the Linux x86-64 reference)
+mahbot-rlx-linux-ref = { workspace = true }
+# glibc's sin/cos off Apple (the Linux reference; wasm agrees)
+mahbot-rlx-libm = { workspace = true }
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+rustdoc-args   = ["--cfg", "docsrs"]
+
+# The test fixtures are SciPy on macOS arm64: tests compute with its libm.
+# (Library builds default to the pure-Rust ports; see mahbot-rlx-libm `libm`.)
+[dev-dependencies]
+mahbot-rlx-libm = { workspace = true, features = ["libm"] }
+
+[[test]]
+name = "vectors"
+required-features = ["hand-run"]

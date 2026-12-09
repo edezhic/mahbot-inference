@@ -1,0 +1,22 @@
+[package]
+name = "mahbot-rlx-driver"
+version                = "0.3.0"
+edition.workspace      = true
+rust-version.workspace = true
+description = "RLX driver layer — device handles, arenas, buffers, command streams"
+authors.workspace      = true
+license.workspace      = true
+keywords.workspace     = true
+categories.workspace   = true
+repository             = "https://github.com/edezhic/mahbot-rlx"
+documentation          = "https://docs.rs/mahbot-rlx-driver"
+
+[lib]
+name = "mahbot_rlx_driver"
+
+[dependencies]
+mahbot-rlx-ir = { workspace = true }
+half = "2"
+
+[lints]
+workspace = true

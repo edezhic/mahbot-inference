@@ -1,0 +1,21 @@
+[package]
+name = "libm"
+# Above crates.io's 0.2.16 so `libm = "0.2"` requirements (naga, num-traits)
+# resolve here through the workspace `[patch.crates-io]`. Keep the package name
+# and the 0.2.x version: a rename or a 0.3.0 makes the patch stop applying.
+version = "0.2.17"
+edition.workspace      = true
+rust-version.workspace = true
+description = "The `libm` API for rlx's third-party dependencies (naga, num-traits), answered by mahbot-rlx-libm's Rust ports — no musl copy in the build"
+license.workspace      = true
+publish = false
+
+[lib]
+name = "libm"
+path = "src/lib.rs"
+
+[dependencies]
+mahbot-rlx-libm = { path = "../mahbot-rlx-libm", version = "0.3.0" }
+
+[lints]
+workspace = true

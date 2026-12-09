@@ -1,0 +1,53 @@
+[package]
+name = "mahbot-rlx-compile"
+version                = "0.3.0"
+edition.workspace      = true
+rust-version.workspace = true
+description = "HIR → MIR → LIR compile pipeline for RLX"
+authors.workspace      = true
+license.workspace      = true
+keywords.workspace     = true
+categories.workspace   = true
+repository             = "https://github.com/edezhic/mahbot-rlx"
+documentation          = "https://docs.rs/mahbot-rlx-compile"
+
+[lib]
+name = "mahbot_rlx_compile"
+
+[features]
+# Targets gated behind this feature are the hand-run circle:
+# `cargo test -p mahbot-rlx-compile --features hand-run --tests` runs them, a routine
+# `cargo test` does not build them.
+hand-run = []
+
+[dependencies]
+mahbot-rlx-ir = { workspace = true }
+mahbot-rlx-fusion = { workspace = true }
+
+[lints]
+workspace = true
+
+[[test]]
+name = "elementwise_in_place_plan"
+required-features = ["hand-run"]
+
+[[test]]
+name = "host_indexing_pin"
+required-features = ["hand-run"]
+
+[[test]]
+name = "kv_append_portability"
+required-features = ["hand-run"]
+
+[[test]]
+name = "plan_check_gate"
+required-features = ["hand-run"]
+
+[[test]]
+name = "plan_check_real_graphs"
+required-features = ["hand-run"]
+
+[[test]]
+name = "dequant_input_pin"
+required-features = ["hand-run"]
+

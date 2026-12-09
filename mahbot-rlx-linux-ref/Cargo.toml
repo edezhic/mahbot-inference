@@ -1,0 +1,29 @@
+[package]
+name = "mahbot-rlx-linux-ref"
+version                = "0.3.0"
+edition.workspace      = true
+rust-version.workspace = true
+description = "The Linux x86-64 reference's 64-bit-significand (x87 `long double`) arithmetic, bit for bit"
+authors.workspace      = true
+license.workspace      = true
+keywords = ["x87", "long-double", "float80", "arithmetic", "parity"]
+categories = ["science", "mathematics"]
+repository             = "https://github.com/edezhic/mahbot-rlx"
+documentation          = "https://docs.rs/mahbot-rlx-linux-ref"
+
+[lib]
+name = "mahbot_rlx_linux_ref"
+path = "src/lib.rs"
+
+[features]
+# Targets gated behind this feature are the hand-run circle:
+# `cargo test -p mahbot-rlx-linux-ref --features hand-run --tests` runs them, a routine
+# `cargo test` does not build them.
+hand-run = []
+
+[lints]
+workspace = true
+
+[[test]]
+name = "x87_hw"
+required-features = ["hand-run"]

@@ -1,0 +1,34 @@
+[package]
+name = "mahbot-rlxsl"
+version                = "0.3.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Scalar-expression manifest + WGSL emitters for RLX's warm-tier unary-activation kernels (single source for activation, binary, compare and double-single math)."
+authors.workspace = true
+license.workspace = true
+repository = "https://github.com/edezhic/mahbot-rlx"
+keywords.workspace      = true
+categories.workspace    = true
+documentation = "https://docs.rs/mahbot-rlxsl"
+
+[dependencies]
+mahbot-rlx-ir = { workspace = true }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+# f64 erf truth for the precision guard (glibc 2.43, validated bit-exact)
+mahbot-rlx-libm = { path = "../mahbot-rlx-libm" }
+# Validate that the emitted activation/double-single shaders are real, valid
+# WGSL: parse + validate every generated module through `wgsl-in`.
+naga = { version = "29", features = ["wgsl-in"] }
+
+[package.metadata.docs.rs]
+rustdoc-args   = ["--cfg", "docsrs"]
+all-features   = false
+
+[lib]
+name = "mahbot_rlxsl"
+# No doctests in this crate: the empty stage was pure rustdoc cost.
+doctest = false

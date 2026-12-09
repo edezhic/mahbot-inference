@@ -1,0 +1,91 @@
+[workspace]
+resolver = "2"
+members = [
+    # The product.
+    "mahbot-inference",
+    # The compiler and runtime passes it runs through.
+    "mahbot-rlx-ir",
+    "mahbot-rlx-flow",
+    "mahbot-rlx-fusion",
+    "mahbot-rlx-unfuse",
+    "mahbot-rlx-compile",
+    "mahbot-rlx-driver",
+    "mahbot-rlx-runtime",
+    # The two devices one run picks between, and the GPU support they keep.
+    "mahbot-rlx-cpu",
+    "mahbot-rlx-wgpu",
+    "mahbot-rlx-gpu-dispatch",
+    "mahbot-rlx-gpu-host",
+    # Model-file and weight-format readers.
+    "mahbot-rlx-gguf",
+    "mahbot-rlx-mlx-io",
+    # The numerics the graphs use: exp/log/tanh, libm, the FFT, argmax/top-k.
+    "mahbot-rlx-fastmath",
+    "mahbot-rlx-libm",
+    "mahbot-rlx-linux-ref",
+    "mahbot-rlx-pocketfft",
+    # The warm-tier activation kernels both devices link.
+    "mahbot-rlxsl",
+    # The `libm` that naga and num-traits answer through (`[patch.crates-io]`).
+    "libm-shim",
+]
+
+[workspace.package]
+version       = "0.3.0"
+edition       = "2024"
+rust-version  = "1.99.1"
+license       = "MIT OR Apache-2.0"
+authors       = ["Eugene Hauptmann", "Nataliya Kosmyna"]
+repository    = "https://github.com/edezhic/mahbot-rlx"
+keywords      = ["ml", "tensor", "compiler", "neural-network", "inference"]
+categories    = ["science", "algorithms", "compilers"]
+
+[workspace.dependencies]
+mahbot-rlx-ir = { path = "mahbot-rlx-ir", version = "0.3.0" }
+mahbot-rlx-flow = { path = "mahbot-rlx-flow", version = "0.3.0" }
+mahbot-rlx-fusion = { path = "mahbot-rlx-fusion", version = "0.3.0" }
+mahbot-rlx-unfuse = { path = "mahbot-rlx-unfuse", version = "0.3.0" }
+mahbot-rlx-compile = { path = "mahbot-rlx-compile", version = "0.3.0" }
+mahbot-rlx-driver = { path = "mahbot-rlx-driver", version = "0.3.0" }
+mahbot-rlx-runtime = { path = "mahbot-rlx-runtime", version = "0.3.0" }
+mahbot-rlx-cpu = { path = "mahbot-rlx-cpu", version = "0.3.0" }
+mahbot-rlx-wgpu = { path = "mahbot-rlx-wgpu", version = "0.3.0" }
+mahbot-rlx-gpu-dispatch = { path = "mahbot-rlx-gpu-dispatch", version = "0.3.0" }
+mahbot-rlx-gpu-host = { path = "mahbot-rlx-gpu-host", version = "0.3.0" }
+mahbot-rlx-gguf = { path = "mahbot-rlx-gguf", version = "0.3.0" }
+mahbot-rlx-mlx-io = { path = "mahbot-rlx-mlx-io", version = "0.3.0" }  # shared host dequant
+mahbot-rlx-fastmath = { path = "mahbot-rlx-fastmath", version = "0.3.0" }
+mahbot-rlx-libm = { path = "mahbot-rlx-libm", version = "0.3.0" }
+mahbot-rlx-linux-ref = { path = "mahbot-rlx-linux-ref", version = "0.3.0" }
+mahbot-rlx-pocketfft = { path = "mahbot-rlx-pocketfft", version = "0.3.0" }
+mahbot-rlxsl = { path = "mahbot-rlxsl", version = "0.3.0" }
+
+[workspace.lints.rust]
+unused = { level = "warn" }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+# Common false positives in numeric / SIMD code.
+manual_range_contains = "allow"
+needless_range_loop   = "allow"
+too_many_arguments    = "allow"
+upper_case_acronyms   = "allow"
+# `as_chunks::<N>()` narrows the item from `&[u8]` to `&[u8; N]`, which breaks
+# `try_into()` call sites — `cargo clippy --fix` then reverts the whole crate.
+chunks_exact_to_as_chunks = "allow"
+# Macro / FFI-driven noise we don't want to silence per call-site.
+useless_conversion          = "allow"
+missing_safety_doc          = "allow"
+doc_overindented_list_items = "allow"  # rustfmt-vs-clippy disagreement
+doc_lazy_continuation       = "allow"  # same family — multi-line list continuations
+unnecessary_wraps           = "allow"  # API symmetry > "this could be infallible"
+type_complexity             = "allow"  # IR types are intentionally explicit
+large_enum_variant          = "allow"  # Op enum carries Box<Graph> in CustomFn / Scan
+single_range_in_vec_init    = "allow"  # `vec![0..1]` is fine in tests / scaffolding
+collapsible_if              = "allow"  # nested-if is often more readable in numeric code
+should_implement_trait      = "allow"  # builder methods named like trait methods
+
+# The `libm` naga and num-traits (via half) depend on, answered by
+# mahbot-rlx-libm: no musl copy in the dependency tree.
+[patch.crates-io]
+libm = { path = "libm-shim" }

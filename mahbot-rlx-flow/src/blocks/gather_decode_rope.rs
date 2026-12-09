@@ -1,0 +1,58 @@
+// RLX — versatile ML compiler + runtime.
+// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Gather one RoPE cos/sin row from prefill-style param tables for decode.
+
+use anyhow::Result;
+use mahbot_rlx_ir::HirGraphExt;
+use mahbot_rlx_ir::hir::{HirModule, HirMut, HirNodeId, HirOp};
+
+use crate::context::FlowCtx;
+
+#[derive(Debug, Clone)]
+pub struct GatherDecodeRopeStage {
+    pub position_input: String,
+    pub half_dim: usize,
+}
+
+impl GatherDecodeRopeStage {
+    pub fn new(half_dim: usize) -> Self {
+        Self {
+            position_input: "position".into(),
+            half_dim,
+        }
+    }
+
+    pub fn emit(&self, ctx: &mut FlowCtx<'_>) -> Result<()> {
+        let cos_table = ctx.state.rope_cos.ok_or_else(|| {
+            anyhow::anyhow!("GatherDecodeRope requires RopeTablesStage before bind")
+        })?;
+        let sin_table = ctx.state.rope_sin.ok_or_else(|| {
+            anyhow::anyhow!("GatherDecodeRope requires RopeTablesStage before bind")
+        })?;
+        let position = find_input(ctx.hir(), &self.position_input)?;
+
+        let mut gb = HirMut::new(ctx.hir());
+        let idx = gb.reshape_(position, vec![1, 1]);
+        let cos_row = gb.gather_(cos_table, idx, 0);
+        let sin_row = gb.gather_(sin_table, idx, 0);
+        let cos_row = gb.reshape_(cos_row, vec![1, self.half_dim as i64]);
+        let sin_row = gb.reshape_(sin_row, vec![1, self.half_dim as i64]);
+
+        ctx.state.rope_cos = Some(cos_row);
+        ctx.state.rope_sin = Some(sin_row);
+        Ok(())
+    }
+}
+
+fn find_input(hir: &HirModule, name: &str) -> Result<HirNodeId> {
+    for node in hir.nodes() {
+        if let HirOp::Input { name: n } = &node.op {
+            if n == name {
+                return Ok(node.id);
+            }
+        }
+    }
+    Err(anyhow::anyhow!("decode flow missing input: {name}"))
+}

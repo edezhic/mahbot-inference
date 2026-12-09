@@ -1,0 +1,223 @@
+# MahBot inference — the live model paths, end to end, and nothing else.
+#
+# The stand (`src/stand.rs`, the `mahbot-inference` binary) walks the product
+# shapes — recognition, synthesis and the wake word — and records how the models
+# do now. The same generation/encoding/decision code is exposed as a library
+# (`synth`, `listen`, `transcribe`, `wake`) so the wake-word bench can measure
+# recall, false reactions and false accepts per hour on this crate's own models,
+# and `transcription-corpus` measures the pinned real-audio corpus.
+#
+# Every input lives at one fixed path per operating system (src/paths.rs); there
+# is no crate-relative default, no environment variable and no argument that names
+# a model, corpus or music path.
+
+[package]
+name = "mahbot-inference"
+version                = "0.3.0"
+edition.workspace      = true
+rust-version.workspace = true
+description = "MahBot inference: ear, recognition, synthesis and transcription, end to end, on our own models."
+authors.workspace      = true
+license.workspace      = true
+repository             = "https://github.com/edezhic/mahbot-rlx"
+documentation          = "https://docs.rs/mahbot-inference"
+# Three binaries: without this, a bare `cargo run -p mahbot-inference --features bench`
+# is ambiguous. The stand is the product entry point.
+default-run = "mahbot-inference"
+
+# The stand. `test = false`: its `main` is one delegation with no test in it, and
+# `cargo test` would otherwise link a harness that executes nothing. A test added
+# here drops this line.
+[[bin]]
+name = "mahbot-inference"
+path = "src/main.rs"
+test = false
+
+# The corpus run: the pinned real-audio recordings through the product's
+# transcription call, one row per recording. Deliberate, never automatic.
+[[bin]]
+name = "transcription-corpus"
+path = "src/bin/transcription_corpus.rs"
+required-features = ["bench"]
+
+# The corpus build: the one deliberate operation that renders the wake-word
+# bench's clips. Not a measurement, and never automatic.
+[[bin]]
+name = "wake-word-build"
+path = "src/bin/wake_word_build.rs"
+required-features = ["bench"]
+
+[dependencies]
+# The parser under the model loader: GGUF header, metadata, raw tensor bytes, dequant.
+mahbot-rlx-gguf = { workspace = true }
+# One window of a model file, mapped per tensor and released with the write it feeds.
+memmap2 = "0.9"
+# Graph IR + HIR builder (`HirMut`, `HirGraphExt`) used by the emitted blocks.
+mahbot-rlx-ir = { workspace = true }
+# Block assembly line: `ModelFlow` / `FlowCtx` / `WeightSource` — the graphs are built on it.
+mahbot-rlx-flow = { workspace = true }
+# `gpu` pulls in the wgpu backend; `cpu` is named here rather than inherited from the
+# runtime's default feature set, because it is the path a run continues on when no usable
+# graphics device can be obtained (`src/device.rs`) — a build that lost it would lose the
+# fallback silently.
+mahbot-rlx-runtime = { workspace = true, features = ["gpu", "cpu"] }
+# The processor backend's custom-op registry, for `mahbot.gather_packed`'s kernel
+# (`src/packed.rs`): the model's own op lives with the model code rather than in
+# upstream's crate. Already in the build through `mahbot-rlx-runtime`'s `cpu` feature.
+mahbot-rlx-cpu = { workspace = true }
+# The wgpu backend itself: the device and adapter name, the shared weight pool's
+# scope and release, and the f16 cooperative-matmul admission the loader asks.
+mahbot-rlx-wgpu = { workspace = true }
+anyhow = "1"
+# Report serialisation.
+serde_json = "1"
+# Model and corpus provenance (SHA-256 pins) and the deterministic noise RNG.
+sha2 = "0.10"
+rand = "0.9"
+# The voice-activity detector: the wake gate, the speech-hours denominator and
+# the transcription path's segmentation (`vad`).
+earshot = "1.2"
+# The f16 image of a `Store::F16Linear` weight: one rounding per value, written as
+# little-endian bits for `set_param_typed(..., DType::F16)`; and the vectorized widening
+# `host_width::pieces` reads a file's half-precision bytes through.
+half = { version = "2", features = ["bytemuck"] }
+# The 2-byte view of those bytes: the same `Pod` cast `mahbot-rlx-gguf`'s decode reads them through.
+bytemuck = "1"
+
+# The readahead request `Model::with_mapped` issues before each window's bytes are read:
+# `fcntl(F_RDADVISE)` on macOS, `posix_fadvise(WILLNEED)` on Linux. Neither copies into this
+# process nor is charged to it; a platform without such a request gets none (`loader.rs`).
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true
+
+[features]
+# The wake-word bench, its corpus build and the transcription corpus run are
+# deliberate, never automatic: without this feature none of them is built.
+bench = []
+# Targets gated behind this feature are the hand-run circle: the twenty-seven below, which
+# open the model tree or run a real pass. A routine `cargo test` does not build them;
+# twenty-three are `#[ignore]`d outright, so the round that runs the circle is
+# `cargo test --release -p mahbot-inference --features hand-run --tests -- --include-ignored
+# --test-threads=1`. The thread cap is not optional: nine targets hold the process's one
+# subject, two of them through `support::force_processor`, which refuses a concurrent one.
+# Each file's own doc comment carries the command that runs it.
+hand-run = []
+
+[[bench]]
+name = "wake_word"
+harness = false
+# Kept out of a bare `cargo bench`: the run takes minutes and is started by hand.
+required-features = ["bench"]
+
+# The hand-run targets: `required-features` is what keeps a test target out of the
+# routine run while `cargo test --features hand-run --test <name>` still selects it.
+[[test]]
+name = "attention_arm"
+required-features = ["hand-run"]
+
+[[test]]
+name = "attention_decode_form"
+required-features = ["hand-run"]
+
+[[test]]
+name = "body_qk"
+required-features = ["hand-run"]
+
+[[test]]
+name = "cold_read"
+required-features = ["hand-run"]
+
+[[test]]
+name = "conv_panel_cost"
+required-features = ["hand-run"]
+
+[[test]]
+name = "decode_token_rate"
+required-features = ["hand-run"]
+
+[[test]]
+name = "encoder_qkv"
+required-features = ["hand-run"]
+
+[[test]]
+name = "host_width"
+required-features = ["hand-run"]
+
+[[test]]
+name = "lane_decode"
+required-features = ["hand-run"]
+
+[[test]]
+name = "multiply_census"
+required-features = ["hand-run"]
+
+[[test]]
+name = "open_overlap"
+required-features = ["hand-run"]
+
+[[test]]
+name = "plane_rebuild"
+required-features = ["hand-run"]
+
+[[test]]
+name = "predictor_draft"
+required-features = ["hand-run"]
+
+[[test]]
+name = "processor_checks"
+required-features = ["hand-run"]
+
+[[test]]
+name = "product_checks"
+required-features = ["hand-run"]
+
+[[test]]
+name = "q4k_decode"
+required-features = ["hand-run"]
+
+[[test]]
+name = "sound_decoder_cost"
+required-features = ["hand-run"]
+
+[[test]]
+name = "sound_decoder_scratch"
+required-features = ["hand-run"]
+
+[[test]]
+name = "speak_readback"
+required-features = ["hand-run"]
+
+[[test]]
+name = "synthesis_front_route"
+required-features = ["hand-run"]
+
+[[test]]
+name = "transcript_accuracy"
+required-features = ["hand-run"]
+
+[[test]]
+name = "wake_multiply_share"
+required-features = ["hand-run"]
+
+[[test]]
+name = "wake_pair_cost"
+required-features = ["hand-run"]
+
+[[test]]
+name = "ced_tagger"
+required-features = ["hand-run"]
+
+[[test]]
+name = "loop_shape"
+required-features = ["hand-run"]
+
+[[test]]
+name = "recording_language"
+required-features = ["hand-run"]
+
+[[test]]
+name = "transcribe_build"
+required-features = ["hand-run"]

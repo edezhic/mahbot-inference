@@ -1,0 +1,9 @@
+# The compiler this tree is built with — the choice, in one place. `cargo` below
+# this directory obeys it, and it is also the minimum: `rust-version` in
+# Cargo.toml states the same number, and the two move together.
+#
+# `clippy` and `rustfmt` are what the lint and format gates invoke, and a
+# minimal-profile install ships neither.
+[toolchain]
+channel = "1.99.1"
+components = ["clippy", "rustfmt"]

@@ -1,0 +1,31 @@
+[package]
+name = "mahbot-rlx-mlx-io"
+version                = "0.3.0"
+edition.workspace      = true
+rust-version.workspace = true
+description = "RLX — MLX affine / mxfp dequant kernels."
+authors.workspace      = true
+license.workspace      = true
+keywords.workspace     = true
+categories.workspace   = true
+repository             = "https://github.com/edezhic/mahbot-rlx"
+documentation          = "https://docs.rs/mahbot-rlx-mlx-io"
+
+[dependencies]
+anyhow = "1"
+half = { version = "2", features = ["bytemuck"] }
+rayon = "1.10"
+mahbot-rlx-ir = { workspace = true }
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+rustdoc-args   = ["--cfg", "docsrs"]
+all-features   = false
+
+[lib]
+name = "mahbot_rlx_mlx_io"
+# No doctests in this crate: the empty stage was pure rustdoc cost.
+doctest = false
+

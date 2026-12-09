@@ -1,0 +1,17 @@
+[package]
+name = "mahbot-rlx-fastmath"
+version                = "0.3.0"
+edition.workspace      = true
+rust-version.workspace = true
+description = "Accurate vectorized f32 exp / log / tanh in pure Rust (NEON on aarch64): <= 1.33 ulp over every f32, faster than the platform libm"
+authors.workspace      = true
+license.workspace      = true
+repository             = "https://github.com/edezhic/mahbot-rlx"
+documentation          = "https://docs.rs/mahbot-rlx-fastmath"
+
+[lib]
+name = "mahbot_rlx_fastmath"
+path = "src/lib.rs"
+
+[lints]
+workspace = true

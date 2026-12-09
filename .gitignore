@@ -1,0 +1,6 @@
+/target
+# Sibling target dirs from alternate toolchains are build output too.
+/target*/
+/models
+*.bak
+.DS_Store

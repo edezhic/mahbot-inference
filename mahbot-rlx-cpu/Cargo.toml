@@ -1,0 +1,116 @@
+[package]
+name = "mahbot-rlx-cpu"
+version                = "0.3.0"
+edition.workspace      = true
+rust-version.workspace = true
+description = "CPU backend for RLX — SIMD kernels, BLAS dispatch, thread pool, arena executor"
+authors.workspace      = true
+license.workspace      = true
+keywords.workspace     = true
+categories.workspace   = true
+repository             = "https://github.com/edezhic/mahbot-rlx"
+documentation          = "https://docs.rs/mahbot-rlx-cpu"
+
+[lib]
+name = "mahbot_rlx_cpu"
+
+[features]
+# Targets gated behind this feature are the hand-run circle:
+# `cargo test -p mahbot-rlx-cpu --features hand-run --tests` runs them, a routine
+# `cargo test` does not build them.
+hand-run = []
+
+[dependencies]
+mahbot-rlx-ir = { workspace = true }
+mahbot-rlx-compile = { workspace = true }
+mahbot-rlx-fusion = { workspace = true }
+mahbot-rlx-fastmath = { workspace = true }
+mahbot-rlx-pocketfft = { workspace = true }
+# glibc 2.43's libm in pure Rust: the FFT twiddles' sin/cos and `erf`, so a
+# result does not depend on the host's libm.
+mahbot-rlx-libm = { workspace = true }
+# Double-single (df) host arithmetic — the reference every df kernel matches.
+mahbot-rlxsl = { workspace = true }
+# `simple_broadcast` — the per-operand `(rep, len)` a broadcast reads through.
+# The host route (`thunk::scan::eval_single_op_f32`) needs it to compute the same
+# index a GPU backend's elementwise kernel does; single source for the form.
+mahbot-rlx-unfuse = { workspace = true }
+# GGUF K-quant block decoders — used by Op::DequantMatMul's GGUF
+# schemes so packed weight bytes can stay in the arena until matmul
+# time instead of round-tripping through f32 at load.
+mahbot-rlx-gguf = { workspace = true }
+mahbot-rlx-mlx-io = { workspace = true }  # shared host dequant
+# F16/BF16 conversion for the CastDtype thunk (and any future
+# half-precision kernel work). Already in the workspace via
+# mahbot-rlx-runtime.
+half = "2"
+# Work-stealing parallelism for elementwise kernels, BLAS tiling, and
+# Qwen3.5 `Op::GatedDeltaNet` head scans.
+rayon = "1.10"
+# Derives a zero-alloc `&'static str` variant name for EVERY `Thunk` variant
+# (profiler / tracing labels) so no op can silently fall into an "Other"
+# bucket — the hand-maintained match previously hid slow backward thunks.
+strum_macros = "0.28"
+
+[target.'cfg(unix)'.dependencies]
+# Shared-memory weight pages across executables (`shared_params`).
+libc = "0.2"
+
+[dev-dependencies]
+# Oracle test only: `tests/gpu_indexing_plan_parity.rs` replays the GPU indexing
+# kernels' addressing (planned in mahbot-rlx-gpu-dispatch) against the CPU kernels here.
+# mahbot-rlx-gpu-dispatch is dependency-free, so this adds nothing to the build graph.
+mahbot-rlx-gpu-dispatch = { workspace = true }
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+features       = []
+rustdoc-args   = ["--cfg", "docsrs"]
+all-features   = false
+
+[[test]]
+name = "gguf_single_row_cache_pressure"
+required-features = ["hand-run"]
+
+[[test]]
+name = "gpu_indexing_plan_parity"
+required-features = ["hand-run"]
+
+[[test]]
+name = "rope_style_fusion"
+required-features = ["hand-run"]
+
+[[test]]
+name = "decode_attention_m1"
+required-features = ["hand-run"]
+
+[[test]]
+name = "sgemm_general_strided"
+required-features = ["hand-run"]
+
+[[test]]
+name = "attention_row_blocked"
+required-features = ["hand-run"]
+
+[[test]]
+name = "pool_width_claimed"
+required-features = ["hand-run"]
+
+[[test]]
+name = "pool_width_single"
+required-features = ["hand-run"]
+
+[[test]]
+name = "portable_latch"
+required-features = ["hand-run"]
+
+[[test]]
+name = "reproducible_gemm"
+required-features = ["hand-run"]
+
+[[test]]
+name = "attention_head_major_route"
+required-features = ["hand-run"]
+
