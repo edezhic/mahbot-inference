@@ -5,6 +5,8 @@
 //! The plumbing the two row-walking record runs share — the stand and the corpus
 //! run: one run at a time, the stall stop and memory ceiling, one row measured
 //! in a process of its own, and the one line a row prints for its parent. The
+//! accuracy run reads its material in one process and shares the screening list, the
+//! device settle and the error exits here, but none of the row machinery. The
 //! wake-word bench measures in one process and shares only [`bound_reasons`] with
 //! this module; its report, guards and record are its own.
 //!
@@ -531,16 +533,11 @@ pub(crate) fn record_run(mode: Mode) {
     // are prepared, and only a failure on the one the switch names stops the run.
     let row_child = std::env::var_os(marker).is_some();
     if !row_child {
-        // The switch is read once. A value that is not understood is refused here, before any
-        // work, rather than after the arguments and the lock; a value that is understood names
-        // the record this take may write.
-        let named = match crate::device::asked() {
-            Err(message) => {
-                eprintln!("{label}: {message}");
-                std::process::exit(1);
-            }
-            Ok(crate::device::Asked::Cpu) => processor_record,
-            Ok(crate::device::Asked::Gpu | crate::device::Asked::Auto) => Some(record),
+        // Which record this take may write is the switch's: a forced choice can only produce its
+        // own record, and an unforced run may produce either.
+        let named = match asked_or_exit(label) {
+            crate::device::Asked::Cpu => processor_record,
+            crate::device::Asked::Gpu | crate::device::Asked::Auto => Some(record),
         };
         // Both records this mode owns are prepared — swept, and proved writable — because an
         // unforced take cannot know its device before its first compile. A failure on the record
@@ -579,20 +576,16 @@ pub(crate) fn record_run(mode: Mode) {
     }
 
     let bounds = bounds(label);
-    // The encoder-tail arm is resolved with the run's other inputs, so a value that is mistyped
-    // or above its ceiling stops the run here — by name, before any work — rather than inside
-    // the first recognition row. The cap itself is held by whoever builds the rungs
+    // The route arms are resolved with the run's other inputs, so a value that is mistyped or
+    // above its ceiling stops the run here — by name, before any work — rather than inside the
+    // first recognition row. The cap itself is held by whoever builds the rungs
     // (`Transcriber::open`), which resolves it once and does not read the environment again.
-    let tail_arm = tail_arm(label);
-    // The host-width arm, resolved the same way and for the same reason: a value that is not a
-    // boolean stops the run by name, before any work.
-    let host_arm = host_arm(label);
-    // The decode-lane arm, resolved the same way: a value that is neither `0` nor `1` stops the
-    // run by name, before any work.
-    let lanes_arm = lanes_arm(label);
-    // The recording-language arm, resolved the same way: a value that is not a boolean stops
-    // the run by name, before any work.
-    let language_arm = language_arm(label);
+    //
+    // A run under a raised bound or a route switch is screened: it measures and prints like any
+    // other, and the record is what it does not write. Saying so before the rows run is half of
+    // that; the other half is the device a row actually ran on, which decides which record the
+    // take writes once the rows are in.
+    let screened = screening(label, bounds);
     // Which files this run reads, on stderr: stdout carries the one-JSON-line row
     // protocol and gains nothing.
     eprintln!(
@@ -611,11 +604,6 @@ pub(crate) fn record_run(mode: Mode) {
     // create the device before its bounds are known. (The bench reads the switch itself, before
     // its record, because a forced processor take there writes nothing.)
     settle_device(label);
-    // A run under a raised bound or a route switch is screened: it measures and prints like
-    // any other, and the record is what it does not write. Saying so before the rows run is
-    // half of that; the other half is the device a row actually ran on, which decides which
-    // record the take writes once the rows are in.
-    let screened = screening_reasons(bounds, tail_arm, host_arm, lanes_arm, language_arm);
     // A forced processor take of a mode that has no processor record is knowable here, so it is
     // said before the rows rather than after them: screening decides whether a record is written,
     // never whether the run measures, and an operator should not learn it hours in.
@@ -761,7 +749,7 @@ fn taken<'a>(label: &str, readings: &'a [Reading]) -> Option<Taken<'a>> {
 
 /// The run's device, settled before any work: a switch that cannot be honoured stops the
 /// run by name, before it measures anything.
-fn settle_device(label: &'static str) {
+pub(crate) fn settle_device(label: &'static str) {
     if let Err(message) = crate::device::resolve(&format!("{label}: ")) {
         eprintln!("{label}: {message}");
         std::process::exit(1);
@@ -878,10 +866,25 @@ fn screening_reasons(
     reasons
 }
 
+/// Why a run under these bounds writes no record, the route arms included: [`screening_reasons`]
+/// over the arms this process resolved. The stand, the corpus run and the accuracy mode classify
+/// themselves by this one call, so the list that decides whether their record is written cannot
+/// drift between them. The wake-word bench keeps its own list
+/// (`bench::BenchConfig::screened_reasons`): its arms are its sweep's, not these.
+pub(crate) fn screening(label: &str, bounds: Bounds) -> Vec<&'static str> {
+    screening_reasons(
+        bounds,
+        tail_arm(label),
+        host_arm(label),
+        lanes_arm(label),
+        language_arm(label),
+    )
+}
+
 /// A variable the run reads before any work, or the process stopped there: a value that is
 /// set and unparsable must not let the run pass for the shipped arrangement's, so it is
 /// refused by name rather than defaulted.
-fn resolved_or_exit<T>(label: &str, resolved: Result<T>) -> T {
+pub(crate) fn resolved_or_exit<T>(label: &str, resolved: Result<T>) -> T {
     match resolved {
         Ok(value) => value,
         Err(error) => {
@@ -894,6 +897,19 @@ fn resolved_or_exit<T>(label: &str, resolved: Result<T>) -> T {
 /// The bounds this process runs under.
 pub(crate) fn bounds(label: &str) -> Bounds {
     resolved_or_exit(label, Bounds::from_env())
+}
+
+/// The device switch, read once before any work: a value that is not understood stops the run
+/// here, before a record is prepared or a lock taken, rather than letting the take pass for the
+/// shipped arrangement's.
+pub(crate) fn asked_or_exit(label: &str) -> crate::device::Asked {
+    match crate::device::asked() {
+        Ok(asked) => asked,
+        Err(message) => {
+            eprintln!("{label}: {message}");
+            std::process::exit(1);
+        }
+    }
 }
 
 /// Whether `MAHBOT_TAIL_GROUP` names the encoder-tail A/B arm.

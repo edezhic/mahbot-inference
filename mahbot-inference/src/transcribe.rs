@@ -289,6 +289,27 @@ const MASK_STACK_BYTES: usize = 128 * 1024;
 /// detector's range; whether the clamp is what helps is a guess, not a measurement.
 const DETECTOR_GAIN: f32 = 3.0;
 
+/// The detector's operating point: the level its input is lifted to and the score at or above
+/// which a hop is speech. [`Detector::SHIPPED`] is the product's; the threshold is also the
+/// measurement's to vary (`vad::speech_mask_at`), while no caller today varies the gain — it is
+/// [`DETECTOR_GAIN`], and no switch selects another.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct Detector {
+    /// At or above this `earshot` score a hop is speech.
+    pub threshold: f32,
+    /// The gain the detector's copy of the audio gets on top of the conditioning.
+    pub gain: f32,
+}
+
+impl Detector {
+    /// The product's operating point: [`vad::VAD_THRESHOLD`] and [`DETECTOR_GAIN`].
+    pub const SHIPPED: Self = Self {
+        threshold: vad::VAD_THRESHOLD,
+        gain: DETECTOR_GAIN,
+    };
+}
+
 /// The gain the recogniser's pieces get on top of the conditioning: the level the model reads at.
 /// A gain is a constant offset on the log-mel ([`graphs::MelStage`] describes the front end): the
 /// front end takes the power spectrum, so a gain of `g` shifts every bin by `log10(g)/2` of the
@@ -364,7 +385,8 @@ const DETECTOR_GAIN: f32 = 3.0;
 ///
 /// The measurement changed nothing: a level per piece does not beat the shipped value, and the
 /// tree keeps this one with no switch, arm or variable selecting another.
-const RECOGNISER_GAIN: f32 = 3.0;
+#[doc(hidden)]
+pub const RECOGNISER_GAIN: f32 = 3.0;
 
 /// The gain the conditioning applies to `samples`: the input's own peak brought to full scale,
 /// and nothing for a silent input. One scalar over the samples it is given, so applying it once
@@ -380,8 +402,13 @@ fn gain(samples: &[f32]) -> f32 {
 
 /// One input's per-hop speech mask, on a detector of its own: what the mask thread runs
 /// and what the calling thread runs when there is no thread or no need for one.
-fn mask_of(audio: &[f32]) -> Vec<bool> {
-    vad::speech_mask(audio, &mut earshot::Detector::default(), DETECTOR_GAIN)
+fn mask_of(audio: &[f32], detector: Detector) -> Vec<bool> {
+    vad::speech_mask_at(
+        audio,
+        &mut earshot::Detector::default(),
+        detector.gain,
+        detector.threshold,
+    )
 }
 
 /// Scales `samples` in place by `by`.
@@ -730,7 +757,7 @@ impl CutPlan {
     /// path has no spans to divide (`read_whole`), so its pieces divide the input itself and its
     /// pause is measured against the whole input's own speech level.
     fn whole(audio: &[f32], cut: Cut) -> Self {
-        let mask = mask_of(audio);
+        let mask = mask_of(audio, Detector::SHIPPED);
         let spans = vec![Span {
             start: 0,
             end: audio.len(),
@@ -823,7 +850,7 @@ pub struct Plan {
 pub fn plan(audio: &[f32], cut: Cut) -> Plan {
     let mut conditioned = Cow::Borrowed(audio);
     condition(&mut conditioned);
-    let plan = CutPlan::with_mask(&conditioned, mask_of(&conditioned), cut);
+    let plan = CutPlan::with_mask(&conditioned, mask_of(&conditioned, Detector::SHIPPED), cut);
     Plan {
         spans: plan
             .spans
@@ -932,28 +959,69 @@ fn spoken(text: &str) -> bool {
     text.trim().chars().any(char::is_alphanumeric)
 }
 
-/// What the guards leave of one chunk's transcript: `Some` when it is a reading the call
-/// stands behind, `None` when it is not a reading at all.
+/// The rule that refused a chunk's transcript: the model circling (`WordRun`, `RepeatGram`),
+/// a placeholder over a piece at least the aim long (`Filler`), a reading faster than anyone
+/// speaks (`Density`), or a walk that ran out of its own budget (`Budget`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refusal {
+    Budget,
+    WordRun,
+    RepeatGram,
+    Density,
+    Filler,
+}
+
+impl Refusal {
+    /// The rule's name, as the accuracy measurement states it.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Budget => "budget",
+            Self::WordRun => "word-run",
+            Self::RepeatGram => "repeat-gram",
+            Self::Density => "density",
+            Self::Filler => "filler",
+        }
+    }
+}
+
+/// What the guards left of one chunk's transcript: the reading the call stands behind, the
+/// model's own "no speech" answer, or the rule that refused it.
+///
+/// The text is the walk's own in every case — a refusal does not alter what the model said —
+/// so the reason is the whole of what a measurement needs and a caller never receives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Outcome {
+    /// The call stands behind the walk's text.
+    Read,
+    /// The model answered nothing a language is written with: empty, whitespace, or a lone
+    /// punctuation mark.
+    Silent,
+    /// A rule refused the walk's text.
+    Refused(Refusal),
+}
+
+/// What the guards make of one chunk's transcript: a reading the call stands behind, the
+/// model's own silence, or the rule that refused it.
 ///
 /// A transcript is refused when it
 /// * holds nothing a language is written with — empty, whitespace, or punctuation only,
-///   which is the model's own "no speech" answer;
+///   which is the model's own "no speech" answer ([`Outcome::Silent`], not a rule);
 /// * loops — any [`REPEAT_GRAM`]-word gram more than [`REPEAT_LIMIT`] times, or one word
 ///   run more than [`WORD_REPEAT_LIMIT`] times — the model circling instead of reading;
 /// * is denser than [`DENSITY_CEILING`] characters per second of its own audio, which is
 ///   faster than anyone speaks;
 /// * holds [`FILLER_WORDS`] words or fewer over a piece at least the cut's aim long — the
-///   placeholder rule, whose reason and threshold are stated there;
+///   placeholder rule, whose reason and threshold are stated there.
 ///
-/// A refused transcript is never returned, not even marked: a caller that cannot tell
-/// filler from a reading has no use for either. The region is then speech found and not
-/// read, and carries its label.
-fn guard(cut: Cut, text: &str, seconds: f64) -> Option<String> {
+/// A refused transcript is never returned to a caller, not even marked: a caller that cannot
+/// tell filler from a reading has no use for either. The region is then speech found and not
+/// read, and carries its label. The measurement observes the rule and the refused text.
+fn guard(cut: Cut, text: &str, seconds: f64) -> Outcome {
     // Nothing at all, or nothing a language is written with: the model's own
     // "no speech" answer arrives both ways, and a lone punctuation mark is not a
     // reading of the audio either.
     if !spoken(text) {
-        return None;
+        return Outcome::Silent;
     }
     let trimmed = text.trim();
     let words: Vec<String> = trimmed.split_whitespace().map(str::to_lowercase).collect();
@@ -963,7 +1031,7 @@ fn guard(cut: Cut, text: &str, seconds: f64) -> Option<String> {
         if pair[0] == pair[1] {
             run += 1;
             if run > WORD_REPEAT_LIMIT {
-                return None;
+                return Outcome::Refused(Refusal::WordRun);
             }
         } else {
             run = 1;
@@ -971,19 +1039,19 @@ fn guard(cut: Cut, text: &str, seconds: f64) -> Option<String> {
     }
     // Any short gram that keeps coming back.
     if repeat_count(&words).is_some_and(|count| count > REPEAT_LIMIT) {
-        return None;
+        return Outcome::Refused(Refusal::RepeatGram);
     }
     // A region with no audio and text is infinitely dense; so is one whose
     // duration is not a number. Both are marks, not crashes.
     let density = trimmed.chars().count() as f64 / seconds;
     if seconds <= 0.0 || !density.is_finite() || density > DENSITY_CEILING {
-        return None;
+        return Outcome::Refused(Refusal::Density);
     }
     // The placeholder: two words, or one, over a piece at least the aim long.
     if seconds >= cut.aim_seconds as f64 && words.len() <= FILLER_WORDS {
-        return None;
+        return Outcome::Refused(Refusal::Filler);
     }
-    Some(text.to_string())
+    Outcome::Read
 }
 
 /// How often the most repeated [`REPEAT_GRAM`]-word phrase in `words` occurs — the loop a
@@ -1065,10 +1133,10 @@ pub struct Region {
     pub label: Option<String>,
     /// `true` when the plan sent this region's audio to the recogniser and came back with a
     /// transcript. A region with `read: false` is not silence: it is audio the plan found
-    /// no reading for — speech the model answered nothing on, or speech whose answer the
-    /// guards refused as filler, or audio segmentation never called speech — and its label
-    /// says which. The caller can therefore tell "nothing there" from "we failed to read
-    /// it" without inferring it from an empty string.
+    /// no reading for — speech the model answered nothing on, speech whose answer the
+    /// guards refused, or audio segmentation never called speech. Its label says what the
+    /// audio is, not why no reading came back: the reason is the measurement's
+    /// ([`Measure`]), and a caller receives the same `read: false` either way.
     pub read: bool,
 }
 
@@ -1253,12 +1321,32 @@ impl Transcriber {
     /// (`tests/transcript_accuracy.rs`) reads one recording at several aims, window shapes and
     /// cut rules and compares the wrong-word counts. Nothing in the product chooses a cut per
     /// recording; [`Cut::SHIPPED`] is the product's.
+    ///
+    /// # Errors
+    /// `MAHBOT_LANGUAGE` is set and is not a boolean.
     #[doc(hidden)]
     pub fn transcribe_with_cut(
         &mut self,
         audio: &[f32],
         sample_rate: u32,
         cut: Cut,
+    ) -> Result<Transcription> {
+        self.transcribe_measured(audio, sample_rate, cut, Detector::SHIPPED, None)
+    }
+
+    /// One reading under the parameters the accuracy measurement varies: the cut and the
+    /// detector's operating point. `measure` receives each piece's reading and refusal; the
+    /// product passes `None` and pays nothing for it. Nothing in the product calls this with a
+    /// value other than the shipped ones — [`Transcriber::transcribe`] and
+    /// [`Transcriber::transcribe_with_cut`] are the product's entry points.
+    #[doc(hidden)]
+    pub fn transcribe_measured(
+        &mut self,
+        audio: &[f32],
+        sample_rate: u32,
+        cut: Cut,
+        detector: Detector,
+        measure: Option<&mut Measure>,
     ) -> Result<Transcription> {
         let samples = audio.len();
         // The input validated and refused against the ceiling, brought to [`RATE`], then
@@ -1315,7 +1403,7 @@ impl Transcriber {
                 .then(|| {
                     std::thread::Builder::new()
                         .stack_size(MASK_STACK_BYTES)
-                        .spawn_scoped(scope, || mask_of(audio16))
+                        .spawn_scoped(scope, || mask_of(audio16, detector))
                 })
                 .and_then(std::result::Result::ok);
             let mel = self
@@ -1330,7 +1418,7 @@ impl Transcriber {
                     Ok(mask) => mask,
                     Err(panic) => std::panic::resume_unwind(panic),
                 },
-                None => mask_of(audio16),
+                None => mask_of(audio16, detector),
             };
             Ok((tags, mask))
         })?;
@@ -1378,6 +1466,7 @@ impl Transcriber {
             self.tail_cap,
             split,
             cut,
+            measure,
         )?;
         if split {
             let decode_ms: f64 = walk.decode_times.iter().sum();
@@ -1647,8 +1736,66 @@ pub(crate) fn read_whole(
         cap,
         false,
         Cut::SHIPPED,
+        None,
     )?
     .walk)
+}
+
+/// One piece's guarded reading: the walk and what the guards made of its text.
+type Reading = (listen::Walk, Outcome);
+
+/// One piece as the accuracy measurement sees it: the reading the call stands behind, the
+/// model's own silence, or the rule that refused it — so a refused reading is told from
+/// silence, which leaves neither.
+///
+/// Measurement-only; the product never asks for one.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub enum PieceReading {
+    /// The transcript the call stands behind.
+    Read(String),
+    /// The model answered nothing a language is written with.
+    Silent,
+    /// A rule refused this piece's reading: its own name, and the text it refused.
+    Refused {
+        /// The rule's own name.
+        rule: &'static str,
+        /// The text the rule refused.
+        text: String,
+    },
+}
+
+/// What a measured call saw that a caller does not receive: every piece's reading, silence or
+/// refusal. Filled only when [`Transcriber::transcribe_measured`] is asked for it.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct Measure {
+    /// One entry per speech piece, in the plan's own order.
+    pub pieces: Vec<PieceReading>,
+}
+
+/// The transcript a caller receives for one piece: the walk's own text, and only where the call
+/// stands behind it. [`measured`] builds its reading from this too, so the measurement's view and
+/// the caller's answer cannot disagree about which pieces have text.
+fn kept(walk: &listen::Walk, outcome: Outcome) -> Option<String> {
+    matches!(outcome, Outcome::Read).then(|| walk.text.clone())
+}
+
+/// The measurement's view of a call's readings: each piece's reading, silence, or the rule that
+/// refused it and the text it refused.
+fn measured(readings: &[(usize, Reading)]) -> Vec<PieceReading> {
+    readings
+        .iter()
+        .map(|(_, (walk, outcome))| match *outcome {
+            Outcome::Refused(rule) => PieceReading::Refused {
+                rule: rule.name(),
+                text: walk.text.clone(),
+            },
+            Outcome::Read | Outcome::Silent => {
+                kept(walk, *outcome).map_or(PieceReading::Silent, PieceReading::Read)
+            }
+        })
+        .collect()
 }
 
 /// One call's readings from [`read_pieces`]: the joined walk, each chunk's guarded reading, and
@@ -1698,7 +1845,8 @@ enum Batched {
 /// another are read once more with the recording's language declared ([`read_declared`]), and
 /// only those — a piece that agreed is not read twice. That is the one place in the product
 /// where a recording's language is decided, and it is decided from the recording itself, so
-/// nothing is calibrated per recording, speaker or voice.
+/// nothing is calibrated per recording, speaker or voice. `measure`, when asked for, receives
+/// every piece's guarded reading and refusal.
 fn read_pieces(
     pair: &Arc<Pair>,
     decoder: &Decoder,
@@ -1707,6 +1855,7 @@ fn read_pieces(
     cap: usize,
     census: bool,
     cut: Cut,
+    measure: Option<&mut Measure>,
 ) -> Result<Pieces> {
     let mut shapes: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (index, chunk) in chunks.iter().enumerate() {
@@ -1722,7 +1871,7 @@ fn read_pieces(
     // The language rule's own arm, resolved the same way and before any work: `MAHBOT_LANGUAGE=0`
     // reads every piece on its own verdict, the route the rule replaced, so the two arms can be
     // compared in one process.
-    let (held, _) = resolved()?;
+    let (hold, _) = resolved()?;
     // What the pieces have done about the lanes so far: the arm and the price decide whether a
     // rung may try at all, and a rung that cannot batch says why.
     let mut batched = if !arm {
@@ -1735,8 +1884,7 @@ fn read_pieces(
     // A lane route that failed is not retried by a later rung: it can only fail the same way,
     // and a retry that fails at the feed has already paid that rung's whole front end.
     let mut failed = false;
-    let mut readings: Vec<(usize, (listen::Walk, Option<String>))> =
-        Vec::with_capacity(chunks.len());
+    let mut readings: Vec<(usize, Reading)> = Vec::with_capacity(chunks.len());
     let mut rungs: Vec<String> = Vec::new();
     for (frames, indexes) in &shapes {
         let group = listen::rung_group_size(indexes.len(), cap);
@@ -1790,7 +1938,7 @@ fn read_pieces(
         drop(clip);
     }
     readings.sort_unstable_by_key(|&(index, _)| index);
-    let language = if held {
+    let language = if hold {
         recording_language(&readings)
     } else {
         Language::None("MAHBOT_LANGUAGE=0".to_string())
@@ -1834,8 +1982,16 @@ fn read_pieces(
             }
         }
     }
-    let pieces: Vec<(listen::Walk, Option<String>)> =
-        readings.into_iter().map(|(_, reading)| reading).collect();
+    if let Some(measure) = measure {
+        measure.pieces = measured(&readings);
+    }
+    let pieces: Vec<(listen::Walk, Option<String>)> = readings
+        .into_iter()
+        .map(|(_, (walk, outcome))| {
+            let text = kept(&walk, outcome);
+            (walk, text)
+        })
+        .collect();
     let (walk, answers) = listen::Walk::pieces(frames_of(audio.len()), pieces);
     Ok(Pieces {
         walk,
@@ -1852,7 +2008,7 @@ fn read_pieces(
 /// words. What the guards said about the words is not consulted: a piece that named a language
 /// is not hum, and a re-read the guards refuse again leaves the first reading standing
 /// ([`hold_language`]).
-fn evidence(reading: &(listen::Walk, Option<String>)) -> Option<&listen::Verdict> {
+fn evidence(reading: &Reading) -> Option<&listen::Verdict> {
     reading.0.language.as_ref()
 }
 
@@ -1896,7 +2052,7 @@ fn resolved_of(value: Option<std::ffi::OsString>) -> Result<(bool, bool)> {
 /// one of two tied languages would translate the other half of the recording — and a recording
 /// whose pieces named none has no language, so nothing is declared and it is read exactly as it
 /// was before the rule existed.
-fn recording_language(readings: &[(usize, (listen::Walk, Option<String>))]) -> Language<'_> {
+fn recording_language(readings: &[(usize, Reading)]) -> Language<'_> {
     let mut tally: Vec<(usize, &listen::Verdict)> = Vec::new();
     for verdict in readings.iter().filter_map(|(_, reading)| evidence(reading)) {
         match tally
@@ -1927,10 +2083,7 @@ fn recording_language(readings: &[(usize, (listen::Walk, Option<String>))]) -> L
 /// The pieces whose own verdict named a language other than the recording's: the only pieces
 /// the recording's language is declared to. Compared without case, as the vote is, so a piece
 /// that spelled the recording's language differently is not read again for it.
-fn strays(
-    readings: &[(usize, (listen::Walk, Option<String>))],
-    language: &listen::Verdict,
-) -> Vec<usize> {
+fn strays(readings: &[(usize, Reading)], language: &listen::Verdict) -> Vec<usize> {
     readings
         .iter()
         .filter(|(_, reading)| {
@@ -1952,7 +2105,7 @@ fn read_declared(
     chunks: &[Span],
     indexes: &[usize],
     declaration: &[usize],
-    again: &mut Vec<(usize, (listen::Walk, Option<String>))>,
+    again: &mut Vec<(usize, Reading)>,
     cut: Cut,
 ) -> Result<()> {
     let mut shapes: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
@@ -1981,24 +2134,20 @@ fn read_declared(
 /// Hold the recording's language over the pieces it re-read: a second reading that came back
 /// with words replaces the first, and one that came back with nothing leaves the first pass's
 /// reading standing — a piece the call had read must never end up unread because of this rule.
-fn hold_language(
-    readings: &mut [(usize, (listen::Walk, Option<String>))],
-    again: Vec<(usize, (listen::Walk, Option<String>))>,
-) {
-    for (index, (mut walk, answer)) in again {
+fn hold_language(readings: &mut [(usize, Reading)], again: Vec<(usize, Reading)>) {
+    for (index, (mut walk, outcome)) in again {
         let Some((_, (first, held))) = readings.iter_mut().find(|(at, _)| *at == index) else {
             continue;
         };
         // A re-read with words is the reading, carrying the first pass's cost with its own; one
         // that said nothing leaves the first pass's reading standing, with the second pass's
         // cost joined to it. Either way the sums are the call's whole work.
-        match answer {
-            Some(answer) => {
-                walk.join(first);
-                *first = walk;
-                *held = Some(answer);
-            }
-            None => first.join(&walk),
+        if outcome == Outcome::Read {
+            walk.join(first);
+            *first = walk;
+            *held = Outcome::Read;
+        } else {
+            first.join(&walk);
         }
     }
 }
@@ -2048,7 +2197,7 @@ fn read_groups(
     audio: &[f32],
     chunks: &[Span],
     frames: usize,
-    readings: &mut Vec<(usize, (listen::Walk, Option<String>))>,
+    readings: &mut Vec<(usize, Reading)>,
     cut: Cut,
 ) -> Result<()> {
     for slice in groups {
@@ -2088,18 +2237,18 @@ fn read_groups(
 /// One chunk's reading, guarded: a walk that ran out of its own budget was circling, not reading,
 /// so what it said is not a reading of the chunk either.
 fn push_reading(
-    readings: &mut Vec<(usize, (listen::Walk, Option<String>))>,
+    readings: &mut Vec<(usize, Reading)>,
     index: usize,
     walk: listen::Walk,
     chunk: Span,
     cut: Cut,
 ) {
-    let guarded = if walk.truncated {
-        None
+    let outcome = if walk.truncated {
+        Outcome::Refused(Refusal::Budget)
     } else {
         guard(cut, &walk.text, span_seconds(chunk))
     };
-    readings.push((index, (walk, guarded)));
+    readings.push((index, (walk, outcome)));
 }
 
 /// The tail sizes a rung's `groups` need, in ascending order: one per distinct group length.
@@ -2229,32 +2378,80 @@ mod tests {
         assert_eq!(gain(&[1.0, -0.5]), 1.0);
     }
 
-    /// One piece's reading for the language rules below: the language it named and the words
-    /// the guards kept of it.
-    fn reading(
-        index: usize,
-        language: Option<&str>,
-        words: Option<&str>,
-    ) -> (usize, (listen::Walk, Option<String>)) {
-        let walk = listen::Walk {
+    /// A walk carrying `text` and no language verdict: what the guards judge.
+    fn walk(text: &str) -> listen::Walk {
+        listen::Walk {
             frames: 96,
             prompt_rows: 95,
             capacity: 16,
             generated: Vec::new(),
             next: listen::ASR_EOS,
             truncated: false,
-            text: words.unwrap_or_default().to_string(),
-            language: language.map(|name| listen::Verdict {
-                name: name.to_string(),
-                ids: vec![11528, 8522],
-            }),
+            text: text.to_string(),
+            language: None,
             values: Vec::new(),
             build_ms: 0.0,
             front_ms: 0.0,
             prefill_ms: 0.0,
             decode_times: Vec::new(),
+        }
+    }
+
+    /// One piece's reading for the language rules below: the language it named and the words
+    /// the guards kept of it.
+    fn reading(index: usize, language: Option<&str>, words: Option<&str>) -> (usize, Reading) {
+        let walk = listen::Walk {
+            language: language.map(|name| listen::Verdict {
+                name: name.to_string(),
+                ids: vec![11528, 8522],
+            }),
+            ..walk(words.unwrap_or_default())
         };
-        (index, (walk, words.map(str::to_string)))
+        let outcome = match words {
+            Some(_) => Outcome::Read,
+            None => Outcome::Silent,
+        };
+        (index, (walk, outcome))
+    }
+
+    /// A refused reading keeps the rule that refused it and the text it refused, for the
+    /// measurement alone: a caller receives no text either way, and the model's own silence is
+    /// told from a refusal.
+    #[test]
+    fn a_refused_reading_keeps_its_rule_and_text() {
+        let mut readings = Vec::new();
+        push_reading(
+            &mut readings,
+            0,
+            walk("Okay."),
+            Span {
+                start: 0,
+                end: CUT_SECONDS * RATE as usize,
+            },
+            Cut::SHIPPED,
+        );
+        push_reading(
+            &mut readings,
+            1,
+            walk("..."),
+            Span {
+                start: 0,
+                end: CUT_SECONDS * RATE as usize,
+            },
+            Cut::SHIPPED,
+        );
+        assert_eq!(readings[0].1.1, Outcome::Refused(Refusal::Filler));
+        let pieces = measured(&readings);
+        let PieceReading::Refused { rule, text } = &pieces[0] else {
+            panic!("a refused reading is not returned as a reading");
+        };
+        assert_eq!(*rule, "filler", "the rule is nameable");
+        assert_eq!(text, "Okay.", "the refused text is observable");
+        assert_eq!(readings[1].1.1, Outcome::Silent);
+        assert!(
+            matches!(pieces[1], PieceReading::Silent),
+            "silence is not a refusal"
+        );
     }
 
     /// The recording's language is the one most of its pieces named, and the pieces that named
@@ -2271,7 +2468,7 @@ mod tests {
             reading(3, Some("russian"), Some("третий")),
             // No verdict: not evidence, and never read again.
             reading(4, None, Some("четвёртый")),
-            // A verdict whose words the guards refused still votes, and is read again.
+            // A verdict whose piece kept no words still votes, and is read again.
             reading(5, Some("English"), None),
         ];
         let Language::One(language) = recording_language(&pieces) else {
@@ -2337,9 +2534,13 @@ mod tests {
         silent.1.0.decode_times = vec![4.0];
         hold_language(&mut readings, vec![first, silent]);
         assert_eq!(
-            readings[0].1.1.as_deref(),
-            Some("Уехали, брат."),
+            readings[0].1.1,
+            Outcome::Read,
             "a re-read with words is the reading"
+        );
+        assert_eq!(
+            readings[0].1.0.text, "Уехали, брат.",
+            "the reading is the second pass's text"
         );
         assert_eq!(
             (
@@ -2354,9 +2555,13 @@ mod tests {
         steps.sort_by(f64::total_cmp);
         assert_eq!(steps, [1.0, 2.0, 3.0], "both passes' steps are in the sum");
         assert_eq!(
-            readings[1].1.1.as_deref(),
-            Some("And nowhere to evacuate."),
+            readings[1].1.1,
+            Outcome::Read,
             "a re-read with nothing leaves the first pass's reading standing"
+        );
+        assert_eq!(
+            readings[1].1.0.text, "And nowhere to evacuate.",
+            "the first pass's text stands"
         );
         assert_eq!(
             (
@@ -2369,10 +2574,11 @@ mod tests {
         );
         assert_eq!(readings[1].1.0.decode_times, [1.0, 2.0, 4.0]);
         assert_eq!(
-            readings[2].1.1.as_deref(),
-            Some("не тронуто"),
+            readings[2].1.1,
+            Outcome::Read,
             "a piece that agreed is not read twice"
         );
+        assert_eq!(readings[2].1.0.text, "не тронуто");
     }
 
     /// The rule's own arm: unset is the shipped route and unnamed, a boolean picks an arm and
@@ -3013,9 +3219,8 @@ mod tests {
         // The same answer arrives as punctuation: the model answered nothing, and a
         // lone mark is not a reading of the audio either.
         for text in ["", "   ", "\n\t ", ".", "。", " — ", "..."] {
-            assert_eq!(
-                guard(Cut::SHIPPED, text, 1.0),
-                None,
+            assert!(
+                guard(Cut::SHIPPED, text, 1.0) == Outcome::Silent,
                 "an empty transcript is the model's own no-speech"
             );
         }
@@ -3024,26 +3229,25 @@ mod tests {
     #[test]
     fn an_ordinary_sentence_is_a_reading() {
         assert_eq!(
-            guard(Cut::SHIPPED, "the meeting starts in ten minutes", 2.5).as_deref(),
-            Some("the meeting starts in ten minutes"),
-            "the text is kept as it came"
+            guard(Cut::SHIPPED, "the meeting starts in ten minutes", 2.5),
+            Outcome::Read,
+            "an ordinary sentence is a reading"
         );
     }
 
     #[test]
     fn a_repeated_gram_is_refused() {
-        assert_eq!(
-            guard(Cut::SHIPPED, "la la la la la la la", 2.0),
-            None,
+        assert!(
+            guard(Cut::SHIPPED, "la la la la la la la", 2.0)
+                == Outcome::Refused(Refusal::RepeatGram),
             "a four-word gram four times over is a loop"
         );
     }
 
     #[test]
     fn one_word_written_thirteen_times_is_refused() {
-        assert_eq!(
-            guard(Cut::SHIPPED, &"word ".repeat(13), 5.0),
-            None,
+        assert!(
+            guard(Cut::SHIPPED, &"word ".repeat(13), 5.0) == Outcome::Refused(Refusal::WordRun),
             "a run of 13 words is a loop"
         );
     }
@@ -3051,13 +3255,12 @@ mod tests {
     #[test]
     fn density_refuses_text_that_outruns_its_audio() {
         let text = "the meeting starts in ten minutes tod";
-        assert_eq!(
-            guard(Cut::SHIPPED, text, 0.5),
-            None,
+        assert!(
+            guard(Cut::SHIPPED, text, 0.5) == Outcome::Refused(Refusal::Density),
             "38 characters in 0.5 s is 76 per second"
         );
         assert!(
-            guard(Cut::SHIPPED, text, 3.0).is_some(),
+            guard(Cut::SHIPPED, text, 3.0) == Outcome::Read,
             "the same 38 characters over 3 s are 12.7 per second, and eight words is a sentence"
         );
     }
@@ -3073,9 +3276,8 @@ mod tests {
         let longest_seconds = Cut::SHIPPED.longest_piece_samples() as f64 / f64::from(RATE);
         for seconds in [CUT_SECONDS as f64, longest_seconds] {
             for text in ["Okay.", "Hello.", "Yeah.", "Thank you."] {
-                assert_eq!(
-                    guard(Cut::SHIPPED, text, seconds),
-                    None,
+                assert!(
+                    guard(Cut::SHIPPED, text, seconds) == Outcome::Refused(Refusal::Filler),
                     "`{text}` over {seconds} s of audio is not a reading of it"
                 );
             }
@@ -3083,15 +3285,15 @@ mod tests {
         // A piece shorter than the aim keeps its short reading: a whole span that short is a
         // short utterance, not a placeholder over seconds of audio.
         assert!(
-            guard(Cut::SHIPPED, "Yes.", 1.0).is_some(),
+            guard(Cut::SHIPPED, "Yes.", 1.0) == Outcome::Read,
             "one word in a second is speech"
         );
         assert!(
-            guard(Cut::SHIPPED, "Да нет.", CUT_SECONDS as f64 - 0.5).is_some(),
+            guard(Cut::SHIPPED, "Да нет.", CUT_SECONDS as f64 - 0.5) == Outcome::Read,
             "two words over a piece shorter than the aim is speech"
         );
         assert!(
-            guard(Cut::SHIPPED, "Okay, let us begin.", 2.0).is_some(),
+            guard(Cut::SHIPPED, "Okay, let us begin.", 2.0) == Outcome::Read,
             "four words in two seconds is speech"
         );
     }

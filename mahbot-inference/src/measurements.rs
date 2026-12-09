@@ -2,11 +2,11 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The repository's record: four files at its root, one per measuring surface,
+//! The repository's record: five files at its root, one per measuring surface,
 //! each rewritten whole by the only run that can produce it — `STAND.md` by a
 //! complete main stand run, `STAND-CPU.md` by a complete stand run on the processor,
-//! `TRANSCRIPTION-CORPUS.md` by a complete corpus run, `WAKE-WORD-BENCH.md` by a
-//! complete wake-word bench run.
+//! `TRANSCRIPTION-CORPUS.md` by a complete corpus run, `TRANSCRIPTION-ACCURACY.md` by
+//! a complete accuracy run, `WAKE-WORD-BENCH.md` by a complete wake-word bench run.
 //!
 //! A run writes no other mode's file, and a partial, subset or screened run writes
 //! nothing at all. The files are a record, not a log: history is what version
@@ -18,7 +18,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
 use crate::source::rust_code;
 
@@ -28,18 +28,29 @@ pub enum Record {
     Stand,
     StandProcessor,
     TranscriptionCorpus,
+    TranscriptionAccuracy,
     WakeWordBench,
 }
 
 impl Record {
     /// Every record, so a test that must speak of all of them names each one and cannot be
     /// written against a set that has since grown.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Stand,
         Self::StandProcessor,
         Self::TranscriptionCorpus,
+        Self::TranscriptionAccuracy,
         Self::WakeWordBench,
     ];
+
+    /// Whether a checkout need not carry this record: the accuracy record is written by its own
+    /// deliberate run, so a tree without it is still complete. When it is there it is held to the
+    /// same shape as the rest. This predicate is the one place that says which records a checkout
+    /// must carry.
+    #[must_use]
+    pub const fn optional(self) -> bool {
+        matches!(self, Self::TranscriptionAccuracy)
+    }
 
     /// The file's name at the workspace root.
     #[must_use]
@@ -48,6 +59,7 @@ impl Record {
             Self::Stand => "STAND.md",
             Self::StandProcessor => "STAND-CPU.md",
             Self::TranscriptionCorpus => "TRANSCRIPTION-CORPUS.md",
+            Self::TranscriptionAccuracy => "TRANSCRIPTION-ACCURACY.md",
             Self::WakeWordBench => "WAKE-WORD-BENCH.md",
         }
     }
@@ -59,6 +71,7 @@ impl Record {
             Self::Stand => "# Stand",
             Self::StandProcessor => "# Stand (processor)",
             Self::TranscriptionCorpus => "# Transcription corpus",
+            Self::TranscriptionAccuracy => "# Transcription accuracy",
             Self::WakeWordBench => "# Wake-word bench",
         }
     }
@@ -66,8 +79,8 @@ impl Record {
     /// The directory the record goes into: `MAHBOT_MEASUREMENTS` when it names a
     /// directory, otherwise the root of the tree that **compiled** this binary
     /// (`CARGO_MANIFEST_DIR`'s parent, this crate being one level under it). A
-    /// redirect that is not a directory would collapse the four modes into one file,
-    /// so it is refused — before a run measures anything, through [`Record::prepare`].
+    /// redirect that is not a directory would collapse every mode into one file, so it
+    /// is refused — before a run measures anything, through [`Record::prepare`].
     fn dir() -> Result<PathBuf> {
         let dir = match std::env::var_os("MAHBOT_MEASUREMENTS").filter(|path| !path.is_empty()) {
             Some(path) => PathBuf::from(path),
@@ -95,9 +108,9 @@ impl Record {
     /// The recipe states the switch that produced *this* take, so the two stand records cannot
     /// contradict the `- device:` line beside them: a forced take names the switch, and a take
     /// that ran on the processor because no graphics device was there names the plain
-    /// invocation a machine without one runs. Only those records are reached that way — the
-    /// corpus run and the bench have no processor record — so the mode is asked first and the
-    /// arrival only where the mode has a device of its own to explain.
+    /// invocation a machine without one runs. Only the stand's two records need that: the corpus
+    /// run, the accuracy run and the bench have no processor record, so the only take of theirs
+    /// that writes is a graphics one and their mode's own invocation reproduces it.
     fn command(self, arrival: Option<crate::device::Arrival>) -> &'static str {
         use crate::device::Arrival;
         match self {
@@ -120,6 +133,10 @@ impl Record {
             Self::TranscriptionCorpus => {
                 "cargo run --release -p mahbot-inference --features bench --bin \
                  transcription-corpus"
+            }
+            Self::TranscriptionAccuracy => {
+                "cargo run --release -p mahbot-inference --features bench --bin \
+                 transcription-accuracy"
             }
             Self::WakeWordBench => {
                 "cargo bench -p mahbot-inference --features bench --bench wake_word -- \
@@ -728,6 +745,28 @@ pub(crate) fn sha256_file(path: &Path) -> Result<String> {
     Ok(hex(&hasher.finalize()))
 }
 
+/// Hold one file to its pin: the size first, then the SHA-256. `what` names the file in the
+/// message, so each caller's own kind of input reads as itself.
+pub(crate) fn check_pin(path: &Path, what: &str, bytes: u64, sha256: &str) -> Result<()> {
+    let len = std::fs::metadata(path)
+        .with_context(|| format!("cannot read {what} {}", path.display()))?
+        .len();
+    if len != bytes {
+        bail!(
+            "{what} {} is {len} bytes, the pin says {bytes}",
+            path.display()
+        );
+    }
+    let actual = sha256_file(path)?;
+    if actual != sha256 {
+        bail!(
+            "{what} {} hashes {actual}, the pin says {sha256}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 /// Lowercase hex.
 pub(crate) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
@@ -786,15 +825,38 @@ mod tests {
         }
     }
 
+    /// One checked-in record, or `None` when a [`Record::optional`] record is not there: the
+    /// accuracy record is written by its own deliberate run, so a checkout without it has nothing
+    /// to check. Every other record is read, and an unreadable one is a failure rather than a
+    /// skip.
+    fn written(root: &Path, record: Record) -> Option<String> {
+        let path = root.join(record.file());
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Some(text),
+            Err(error) if record.optional() => {
+                assert_eq!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound,
+                    "{}: {error}",
+                    path.display()
+                );
+                None
+            }
+            Err(error) => panic!("{}: {error}", path.display()),
+        }
+    }
+
     /// The fork's checkout root, or `None` for a tree that ships no record at all — a published
     /// archive, which has nothing to check. `CARGO_MANIFEST_DIR` is baked in at compile time,
     /// so the tree that compiled the crate is the one asked, and a checkout is recognised by
-    /// shipping *some* of the four: one that ships some and not others is a failure rather than
-    /// a skip, because otherwise deleting a record would leave this gate green, which is the
-    /// silent skip it exists to remove.
+    /// shipping *some* of the records a checkout must carry: one that ships some and not others is
+    /// a failure rather than a skip, because otherwise deleting a record would leave this gate
+    /// green, which is the silent skip it exists to remove. [`Record::optional`] names the one
+    /// record a checkout need not carry; when it is there, the heading and format checks read it
+    /// like any other.
     ///
     /// # Panics
-    /// Panics when the tree ships any record but not all four.
+    /// Panics when the tree ships any record but not every one a checkout must carry.
     fn repository_root() -> Option<PathBuf> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let there = |record: &Record| root.join(record.file()).is_file();
@@ -803,12 +865,12 @@ mod tests {
         }
         let missing: Vec<&str> = Record::ALL
             .iter()
-            .filter(|record| !there(record))
+            .filter(|record| !record.optional() && !there(record))
             .map(|record| record.file())
             .collect();
         assert!(
             missing.is_empty(),
-            "a record this crate owns is missing from {}: {missing:?}",
+            "a record this crate ships is missing from {}: {missing:?}",
             root.display()
         );
         Some(root)
@@ -823,14 +885,14 @@ mod tests {
             return;
         };
         for record in Record::ALL {
-            let path = root.join(record.file());
-            let text = std::fs::read_to_string(&path)
-                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            let Some(text) = written(&root, record) else {
+                continue;
+            };
             assert_eq!(
                 text.lines().next().map(str::trim),
                 Some(record.heading()),
                 "{} does not open with `{}`",
-                path.display(),
+                record.file(),
                 record.heading()
             );
         }
@@ -869,7 +931,7 @@ mod tests {
         }
     }
 
-    /// The digest leaves out the four records, every Markdown document, every
+    /// The digest leaves out every record, every Markdown document, every
     /// `tests/` directory, every `tests.rs` module and a writer's leftover
     /// temporary; a source file under `src/` is content.
     #[test]
@@ -912,9 +974,9 @@ mod tests {
         };
         let rule = exclusions_note();
         for record in Record::ALL {
-            let path = root.join(record.file());
-            let text = std::fs::read_to_string(&path)
-                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            let Some(text) = written(&root, record) else {
+                continue;
+            };
             assert_eq!(
                 prose(&text, &rule),
                 None,
@@ -1077,6 +1139,10 @@ mod tests {
                 Record::TranscriptionCorpus,
                 Some(Arrival::Forced(Device::Gpu)),
             ),
+            (
+                Record::TranscriptionAccuracy,
+                Some(Arrival::Forced(Device::Gpu)),
+            ),
             (Record::WakeWordBench, None),
         ] {
             let line = record.command_line(arrival);
@@ -1100,8 +1166,9 @@ mod tests {
             Record::StandProcessor.command_line(Some(Arrival::Absent)),
             "- command: cargo run --release -p mahbot-inference\n"
         );
-        // The corpus run and the bench are never reached through a device switch: a forced
-        // graphics take of either names its own invocation, not the stand's.
+        // A mode with no processor record states its own invocation whatever arrival produced
+        // it: the accuracy run may be taken under `MAHBOT_DEVICE=gpu`, and the plain invocation
+        // reproduces that take, since the switch only forces what an unforced run already picks.
         assert_eq!(
             Record::WakeWordBench.command_line(Some(Arrival::Forced(Device::Gpu))),
             "- command: cargo bench -p mahbot-inference --features bench --bench wake_word -- \

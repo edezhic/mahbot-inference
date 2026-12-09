@@ -5,7 +5,8 @@
 # do now. The same generation/encoding/decision code is exposed as a library
 # (`synth`, `listen`, `transcribe`, `wake`) so the wake-word bench can measure
 # recall, false reactions and false accepts per hour on this crate's own models,
-# and `transcription-corpus` measures the pinned real-audio corpus.
+# and `transcription-corpus` measures the pinned real-audio corpus while
+# `transcription-accuracy` scores the pinned accuracy material against its reference texts.
 #
 # Every input lives at one fixed path per operating system (src/paths.rs); there
 # is no crate-relative default, no environment variable and no argument that names
@@ -21,7 +22,7 @@ authors.workspace      = true
 license.workspace      = true
 repository             = "https://github.com/edezhic/mahbot-rlx"
 documentation          = "https://docs.rs/mahbot-inference"
-# Three binaries: without this, a bare `cargo run -p mahbot-inference --features bench`
+# Four binaries: without this, a bare `cargo run -p mahbot-inference --features bench`
 # is ambiguous. The stand is the product entry point.
 default-run = "mahbot-inference"
 
@@ -38,6 +39,13 @@ test = false
 [[bin]]
 name = "transcription-corpus"
 path = "src/bin/transcription_corpus.rs"
+required-features = ["bench"]
+
+# The accuracy run: the pinned accuracy material through the product's own call,
+# one row per recording per source. Deliberate, never automatic.
+[[bin]]
+name = "transcription-accuracy"
+path = "src/bin/transcription_accuracy.rs"
 required-features = ["bench"]
 
 # The corpus build: the one deliberate operation that renders the wake-word
@@ -94,8 +102,9 @@ libc = "0.2"
 workspace = true
 
 [features]
-# The wake-word bench, its corpus build and the transcription corpus run are
-# deliberate, never automatic: without this feature none of them is built.
+# The wake-word bench, its corpus build, the transcription corpus run and the
+# transcription accuracy run are deliberate, never automatic: without this feature
+# none of them is built.
 bench = []
 # Targets gated behind this feature are the hand-run circle: the twenty-seven below, which
 # open the model tree or run a real pass. A routine `cargo test` does not build them;

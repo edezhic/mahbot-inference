@@ -14,20 +14,21 @@
 //!
 //! # The count
 //!
-//! Word-level edit distance — substitutions plus deletions plus insertions — between the
-//! reference span and the transcript, after normalising case, punctuation and `ё`/`е`.
-//! Digits and abbreviations are not expanded: the reading speaks numbers as words while a
-//! published text writes them as digits, so the absolute counts carry that much; the
-//! comparison across aims does not. Hyphens split a word, in the reference and the reading
-//! alike.
+//! Word-level edit distance over the normalised text, as [`accuracy`]'s own module doc states
+//! it: substitutions plus deletions plus insertions, per source and never pooled. Digits and
+//! abbreviations are not expanded — the reading speaks numbers as words while a published text
+//! writes them as digits — so the absolute counts carry that much; the comparison across aims
+//! does not.
 //!
 //! # The material
 //!
 //! Audio and reference texts live beside this crate's models, never in the repository, and
 //! are pinned by byte size and SHA-256 in `<models>/asr-samples/accuracy/manifest.json`.
-//! The manifest is pinned here by its own size and hash, and it pins the recognition model
-//! as well: a wrong-word count taken on an unpinned model is not reproducible. Each source
-//! states its terms in the manifest. The sources:
+//! The manifest is pinned by its own size and hash (`accuracy::manifest`), and it pins the
+//! recognition model as well: a wrong-word count taken on an unpinned model is not
+//! reproducible. The normalisation, the alignment and the pins are the accuracy record's own
+//! reader, so this check and the record cannot drift apart. Each source states its terms in
+//! the manifest. The sources:
 //!
 //! * `common-voice` — Mozilla Common Voice Russian validated clips (CC0), recorded by many
 //!   speakers on their own devices. The "voice message" reality: short, noisy, varied.
@@ -89,10 +90,9 @@
 //! business, reached either side of a share by [`transcribe::CUT_TWO_SIDED`] and priced in
 //! [`transcribe::CUT_SECONDS`].
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use sha2::{Digest, Sha256};
-
+use mahbot_inference::accuracy::{self, Entry, Source, Wrong, words, wrongs};
 use mahbot_inference::graphs;
 use mahbot_inference::host;
 use mahbot_inference::paths;
@@ -100,82 +100,10 @@ use mahbot_inference::transcribe::{self, Cut, Transcriber};
 
 mod support;
 
-/// The manifest, pinned by size and SHA-256. Every audio file and reference text it names
-/// is pinned the same way inside it.
-const MANIFEST_BYTES: u64 = 54_881;
-const MANIFEST_SHA256: &str = "f7611b1eec7032095b86efb0e84f07615cbe0c8475a7574af529c24218b57c52";
-
 /// The aims the sweep reads, in seconds, and the window shapes it reads them with: one
 /// second at a time down from the aim the tree shipped, so no length is skipped.
 const AIMS: [usize; 7] = [7, 6, 5, 4, 3, 2, 1];
 const SHAPES: [(&str, bool); 2] = [("back", false), ("both", true)];
-
-fn manifest_path() -> PathBuf {
-    paths::asr_samples().join("accuracy").join("manifest.json")
-}
-
-/// One pinned file: what it is, where it is, and what it must be.
-struct Pinned {
-    path: PathBuf,
-    bytes: u64,
-    sha256: String,
-}
-
-impl Pinned {
-    /// The file, or `None` when it is absent — a source that is not installed is not a
-    /// failure. A file that is there and does not match its pin is: the material moved.
-    fn verify(&self) -> Option<()> {
-        let Ok(meta) = std::fs::metadata(&self.path) else {
-            return None;
-        };
-        assert_eq!(
-            meta.len(),
-            self.bytes,
-            "{} is {} bytes, the pin says {}",
-            self.path.display(),
-            meta.len(),
-            self.bytes
-        );
-        let digest = sha256(&self.path);
-        assert_eq!(
-            digest,
-            self.sha256,
-            "{} hashes to {digest}, the pin says {}",
-            self.path.display(),
-            self.sha256
-        );
-        Some(())
-    }
-}
-
-/// One recording of a source and the reference span of its text.
-struct Entry {
-    audio: Pinned,
-    /// Seconds of the recording before the reference span begins, cut off by time rather than
-    /// matched word by word.
-    skip_seconds: f64,
-    /// The reference words: the whole text, or the span `[start, end)` of it.
-    reference: Vec<String>,
-}
-
-/// One kind of material: what it is, under what terms, and its recordings.
-struct Source {
-    name: String,
-    terms: String,
-    entries: Vec<Entry>,
-}
-
-/// A word of normalised text: lowercased, `ё` folded to `е`, punctuation and hyphens split
-/// away. Digits stay — the reading speaks them as words and the reference writes them as
-/// digits, which the manifest's terms own.
-fn words(text: &str) -> Vec<String> {
-    text.to_lowercase()
-        .replace('ё', "е")
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .map(str::to_string)
-        .collect()
-}
 
 /// Everything a transcription's regions said, as words.
 fn heard_words(out: &transcribe::Transcription) -> Vec<String> {
@@ -188,60 +116,41 @@ fn heard_words(out: &transcribe::Transcription) -> Vec<String> {
     )
 }
 
-fn sha256(path: &Path) -> String {
-    let mut file = std::fs::File::open(path).expect("the pinned file opens");
-    let mut hasher = Sha256::new();
-    std::io::copy(&mut file, &mut hasher).expect("the pinned file reads");
-    format!("{:x}", hasher.finalize())
-}
-
-/// The manifest's JSON, read from the models root and held to its own pin.
+/// The manifest's JSON, read from the models root and held to its own pin by the shared reader.
 fn manifest() -> Option<serde_json::Value> {
-    let path = manifest_path();
-    if !path.is_file() {
+    let value = accuracy::manifest().unwrap_or_else(|error| panic!("{error:#}"));
+    if value.is_none() {
         eprintln!(
             "skip: {} is not installed, so the accuracy material was not measured",
-            path.display()
+            accuracy::manifest_path().display()
         );
-        return None;
     }
-    let bytes = std::fs::metadata(&path)
-        .expect("the manifest's metadata")
-        .len();
-    assert_eq!(bytes, MANIFEST_BYTES, "{} moved", path.display());
-    assert_eq!(sha256(&path), MANIFEST_SHA256, "{} moved", path.display());
-    let text = std::fs::read_to_string(&path).expect("the manifest reads");
-    Some(serde_json::from_str(&text).expect("the manifest parses"))
-}
-
-fn pinned(root: &Path, value: &serde_json::Value) -> Pinned {
-    Pinned {
-        path: root.join(value["file"].as_str().expect("a file")),
-        bytes: value["bytes"].as_u64().expect("a byte count"),
-        sha256: value["sha256"].as_str().expect("a hash").to_string(),
-    }
+    value
 }
 
 /// The recognition model the counts are taken on, or `None` with the reason printed: a count
 /// taken on an unpinned model is not reproducible, and a machine without the file skips rather
 /// than failing.
 fn model_installed(root: &Path, value: &serde_json::Value) -> Option<()> {
-    let model = pinned(root, &value["model"]);
-    if model.verify().is_some() {
-        return Some(());
+    let model = accuracy::pinned(root, &value["model"]).unwrap_or_else(|error| panic!("{error:#}"));
+    if !model.path.is_file() {
+        eprintln!(
+            "skip: the recognition model {} is not installed",
+            model.path.display()
+        );
+        return None;
     }
-    eprintln!(
-        "skip: the recognition model {} is not installed",
-        model.path.display()
-    );
-    None
+    model.verify().unwrap_or_else(|error| panic!("{error:#}"));
+    Some(())
 }
 
-/// The sources whose material is installed, in manifest order. A source with any recording or
-/// reference text absent is printed and left out — one missing clip leaves the whole source
-/// unmeasured rather than silently shrinking it. The sources the set names but cannot measure
-/// at all are printed with their reasons first, so an unmeasured source is never mistaken for
-/// one that was measured.
+/// The sources whose material is installed, in manifest order. The sources the manifest names but
+/// cannot measure are printed with their reasons first, so an unmeasured source is never mistaken
+/// for one that was measured — the walk is the record's own reader, so the two cannot list
+/// different sources. A pinned input that is not there leaves the source out here rather than
+/// failing: a hand-run check on a partly provisioned tree measures what is installed. (A reference
+/// text the manifest pins but that is not there is the other case: the reader fails naming its
+/// path, as it does for the record.)
 fn sources(root: &Path, value: &serde_json::Value) -> Vec<Source> {
     for missing in value["unavailable"].as_array().into_iter().flatten() {
         eprintln!(
@@ -250,77 +159,8 @@ fn sources(root: &Path, value: &serde_json::Value) -> Vec<Source> {
             missing["reason"].as_str().expect("a reason")
         );
     }
-    let mut out = Vec::new();
-    for source in value["sources"].as_array().expect("sources") {
-        let name = source["name"].as_str().expect("a name").to_string();
-        let mut entries = Vec::new();
-        let mut absent: Option<String> = None;
-        for entry in source["entries"].as_array().expect("entries") {
-            let audio = pinned(root, &entry["audio"]);
-            if audio.verify().is_none() {
-                absent = Some(format!("{} is not installed", audio.path.display()));
-                break;
-            }
-            let text = match entry.get("text") {
-                Some(text) if text.is_object() => {
-                    let pinned = pinned(root, text);
-                    if pinned.verify().is_none() {
-                        absent = Some(format!("{} is not installed", pinned.path.display()));
-                        break;
-                    }
-                    std::fs::read_to_string(&pinned.path).expect("the reference text reads")
-                }
-                // A source whose reference text is not installed — or does not exist — is
-                // skipped with its own reason, not measured empty.
-                Some(_) => {
-                    absent = Some(match entry.get("note").and_then(|note| note.as_str()) {
-                        Some(note) => format!("`{name}` is not measured — {note}"),
-                        None => format!("the reference text for `{name}` is not installed"),
-                    });
-                    break;
-                }
-                None => entry["text_inline"]
-                    .as_str()
-                    .expect("a reference text")
-                    .to_string(),
-            };
-            let mut reference = words(&text);
-            if let Some(span) = entry.get("span") {
-                let start = span[0].as_u64().expect("a start word") as usize;
-                let end = span[1].as_u64().expect("an end word") as usize;
-                reference = reference[start..end].to_vec();
-                // The span's own first and last words, so the indices are named and a
-                // re-cut of the text cannot move them silently.
-                if let Some(named) = entry.get("span_words") {
-                    assert_eq!(
-                        named["first"].as_str(),
-                        reference.first().map(String::as_str),
-                        "the span's first word is not the one the manifest names"
-                    );
-                    assert_eq!(
-                        named["last"].as_str(),
-                        reference.last().map(String::as_str),
-                        "the span's last word is not the one the manifest names"
-                    );
-                }
-            }
-            entries.push(Entry {
-                audio,
-                skip_seconds: entry["skip_seconds"].as_f64().unwrap_or(0.0),
-                reference,
-            });
-        }
-        if let Some(missing) = absent {
-            eprintln!("skip source `{name}`: {missing}");
-            continue;
-        }
-        out.push(Source {
-            name,
-            terms: source["terms"].as_str().unwrap_or("").to_string(),
-            entries,
-        });
-    }
-    out
+    accuracy::sources(root, value, accuracy::Absence::Skip)
+        .unwrap_or_else(|error| panic!("{error:#}"))
 }
 
 /// The installed sources `MAHBOT_ACCURACY_SOURCES` names, and every one when it does not. A name
@@ -369,12 +209,10 @@ struct Count {
     plan_longest: usize,
 }
 
-/// An entry's audio as every reading reads it: its file from [`Entry::skip_seconds`] on, at
-/// [`transcribe::RATE`].
+/// An entry's audio as every reading reads it, through the record's own loader so the sweep and
+/// the record read the same samples.
 fn load(entry: &Entry) -> Vec<f32> {
-    let offset = (entry.skip_seconds * f64::from(transcribe::RATE)).round() as usize;
-    host::wav_mono_16k(&entry.audio.path.display().to_string(), offset, usize::MAX)
-        .unwrap_or_else(|error| panic!("{}: {error:#}", entry.audio.path.display()))
+    accuracy::load(entry).unwrap_or_else(|error| panic!("{error:#}"))
 }
 
 fn read_entry(transcriber: &mut Transcriber, entry: &Entry, cut: Cut) -> Count {
@@ -597,21 +435,26 @@ fn pinned_recordings_keep_their_readings() {
     if model_installed(&root, &value).is_none() {
         return;
     }
-    let readings: Vec<Pinned> = value["readings"]
+    let readings: Vec<accuracy::Pinned> = value["readings"]
         .as_array()
         .expect("readings")
         .iter()
-        .map(|value| pinned(&root, value))
+        .map(|value| accuracy::pinned(&root, value).unwrap_or_else(|error| panic!("{error:#}")))
         .collect();
     let mut transcriber =
         Transcriber::open_product(support::ceiling_mib()).expect("the product's transcriber opens");
     let before = Cut::quietest_at(7, false);
     let mut measured = 0;
     for recording in &readings {
-        if recording.verify().is_none() {
+        if !recording.path.is_file() {
             eprintln!("skip: {} is not installed", recording.path.display());
             continue;
         }
+        // A witness that is there is held to its own size and hash: a re-encoded or truncated
+        // copy would otherwise be compared as if it were the pinned one.
+        recording
+            .verify()
+            .unwrap_or_else(|error| panic!("{error:#}"));
         let audio = host::wav_mono_16k(&recording.path.display().to_string(), 0, usize::MAX)
             .unwrap_or_else(|error| panic!("{}: {error:#}", recording.path.display()));
         let old = transcriber
@@ -732,81 +575,133 @@ fn a_short_input_is_still_read() {
     );
 }
 
-/// One wrong word, as the alignment paired it: a substitution when it holds both words, a
-/// deletion when only the reference's, an insertion when only the heard one.
-struct Wrong {
-    /// The reference word; `None` for an insertion, which has none.
-    reference: Option<String>,
-    /// The word heard; `None` for a deletion.
-    heard: Option<String>,
-}
-
-impl Wrong {
-    /// What the pairing makes it, for the account's print.
-    fn kind(&self) -> &'static str {
-        match (&self.reference, &self.heard) {
-            (Some(_), Some(_)) => "sub",
-            (Some(_), None) => "del",
-            (None, Some(_)) => "ins",
-            (None, None) => unreachable!("an alignment step pairs at least one word"),
-        }
-    }
-}
-
-/// The wrong words between the reference and a reading, in reading order — this *is* the
-/// alignment, and a matched word is not a wrong word.
+/// **The measurement's two paths the pinned material never takes.** Across the installed
+/// recordings no piece is refused at any detector level, and every take reads at the shipped
+/// threshold, so neither the refusal view nor the threshold parameter has real-audio evidence.
+/// Both are driven here through the entry point the accuracy record reads with
+/// ([`Transcriber::transcribe_measured`]), on the shortest installed clip — which is shorter than
+/// the shipped aim, so one span of it is one piece:
 ///
-/// Substitutions, deletions and insertions each cost one; ties resolve toward the diagonal and
-/// then the deletion.
-fn wrongs(reference: &[String], heard: &[String]) -> Vec<Wrong> {
-    let (n, m) = (reference.len(), heard.len());
-    let mut d = vec![vec![0usize; m + 1]; n + 1];
-    for (i, row) in d.iter_mut().enumerate() {
-        row[0] = i;
+/// * the threshold, at the two ends of the detector's range. At 0 every hop is speech, so the
+///   whole input is one piece and one region; at 2 — above the top of the score range, which is
+///   why the crate's own `vad` test uses 2 rather than 1 — no hop is, so no piece is read at all.
+///   Neither is reachable unless the parameter reaches the mask, which the shipped 0.5 does not
+///   show.
+/// * a refusal, on the clip cut to exactly a second and read at a one-second aim with every hop
+///   speech. The piece is then exactly the aim long — the placeholder rule's own threshold
+///   ([`transcribe::FILLER_WORDS`] over a piece at least that long) — and the clip's one word
+///   over it is a reading the rule must refuse. The same audio under a two-second aim is kept,
+///   so the refusal is the aim's and not the material's. The rule's name and the text it refused
+///   are what the measurement sees, and the caller still receives no text: the refused text is
+///   not among the regions the call returned, exactly as for a refused piece the record counts.
+#[test]
+#[ignore = "needs the installed accuracy material; run by hand"]
+fn the_measured_path_states_a_threshold_and_a_refusal() {
+    let _solo = support::solo("transcript accuracy");
+    let Some(value) = manifest() else {
+        return;
+    };
+    let root = paths::root();
+    if model_installed(&root, &value).is_none() {
+        return;
     }
-    for j in 0..=m {
-        d[0][j] = j;
-    }
-    for i in 1..=n {
-        for j in 1..=m {
-            let cost = usize::from(reference[i - 1] != heard[j - 1]);
-            d[i][j] = (d[i - 1][j - 1] + cost)
-                .min(d[i - 1][j] + 1)
-                .min(d[i][j - 1] + 1);
-        }
-    }
-    let (mut i, mut j) = (n, m);
-    let mut steps = Vec::with_capacity(n.max(m));
-    while i > 0 || j > 0 {
-        let diagonal = (i > 0 && j > 0).then(|| {
-            let cost = usize::from(reference[i - 1] != heard[j - 1]);
-            d[i - 1][j - 1] + cost
-        });
-        if diagonal == Some(d[i][j]) {
-            if reference[i - 1] != heard[j - 1] {
-                steps.push(Wrong {
-                    reference: Some(reference[i - 1].clone()),
-                    heard: Some(heard[j - 1].clone()),
-                });
-            }
-            i -= 1;
-            j -= 1;
-        } else if i > 0 && d[i - 1][j] + 1 == d[i][j] {
-            steps.push(Wrong {
-                reference: Some(reference[i - 1].clone()),
-                heard: None,
-            });
-            i -= 1;
-        } else {
-            steps.push(Wrong {
-                reference: None,
-                heard: Some(heard[j - 1].clone()),
-            });
-            j -= 1;
-        }
-    }
-    steps.reverse();
-    steps
+    let installed = sources(&root, &value);
+    let Some(entry) = installed
+        .iter()
+        .flat_map(|source| &source.entries)
+        .min_by_key(|entry| entry.audio.bytes)
+    else {
+        panic!("no accuracy source is installed, so no threshold was driven");
+    };
+    let audio = load(entry);
+    let clip = entry.audio.path.display();
+    let aim = transcribe::CUT_SECONDS * transcribe::RATE as usize;
+    assert!(
+        audio.len() < aim && audio.len() > transcribe::RATE as usize,
+        "{clip}: the shortest clip is {:.2} s, which is not between one second and the {}-second \
+         aim this test's two constructions are built on",
+        audio.len() as f64 / f64::from(transcribe::RATE),
+        transcribe::CUT_SECONDS
+    );
+    let mut transcriber =
+        Transcriber::open_product(support::ceiling_mib()).expect("the product's transcriber opens");
+    let read_at = |transcriber: &mut Transcriber,
+                   audio: &[f32],
+                   threshold: f32,
+                   cut: Cut|
+     -> (transcribe::Transcription, transcribe::Measure) {
+        let mut measure = transcribe::Measure::default();
+        let detector = transcribe::Detector {
+            threshold,
+            ..transcribe::Detector::SHIPPED
+        };
+        let out = transcriber
+            .transcribe_measured(audio, transcribe::RATE, cut, detector, Some(&mut measure))
+            .unwrap_or_else(|error| panic!("{clip}: {error:#}"));
+        (out, measure)
+    };
+
+    // The threshold: everything speech, and nothing.
+    let (all, every_hop) = read_at(&mut transcriber, &audio, 0.0, Cut::SHIPPED);
+    assert_eq!(
+        (every_hop.pieces.len(), all.regions.len()),
+        (1, 1),
+        "{clip}: with every hop speech the whole input is one piece and one region"
+    );
+    let (none, nothing) = read_at(&mut transcriber, &audio, 2.0, Cut::SHIPPED);
+    assert!(
+        nothing.pieces.is_empty(),
+        "{clip}: no detector score reaches a threshold of 2, so no piece is read"
+    );
+    assert!(
+        none.regions.iter().all(|region| !region.read),
+        "{clip}: an input with no speech reads nothing"
+    );
+
+    // The control: the same audio and threshold under a two-second aim, where the piece is under
+    // the aim and so is a reading rather than a placeholder.
+    let second: Vec<f32> = audio
+        .iter()
+        .copied()
+        .take(transcribe::RATE as usize)
+        .collect();
+    let (kept, two) = read_at(&mut transcriber, &second, 0.0, Cut::at(2, true));
+    let transcribe::PieceReading::Read(reading) = &two.pieces[0] else {
+        panic!("{clip}: the same piece under a two-second aim is a reading");
+    };
+    assert!(
+        kept.regions.iter().any(|region| region.read),
+        "{clip}: and the caller receives it"
+    );
+    // The refusal's precondition, asserted rather than assumed: the clip's own reading is no more
+    // words than the placeholder rule allows, so what refuses it below is the aim.
+    assert!(
+        words(reading).len() <= transcribe::FILLER_WORDS,
+        "{clip}: the clip reads {reading:?}, which is more than the {} words a placeholder may \
+         hold — the refusal below would not be the aim's",
+        transcribe::FILLER_WORDS
+    );
+
+    // The refusal: the same audio cut to exactly the aim, so the piece is the aim long.
+    let (refused, one) = read_at(&mut transcriber, &second, 0.0, Cut::at(1, true));
+    let transcribe::PieceReading::Refused { rule, text } = &one.pieces[0] else {
+        panic!("{clip}: one word over a piece of exactly the aim must be refused");
+    };
+    assert_eq!(
+        *rule, "filler",
+        "{clip}: one word over a piece at least the aim long is the placeholder rule"
+    );
+    assert!(
+        !text.trim().is_empty(),
+        "{clip}: the refused text is observable to the measurement"
+    );
+    assert!(
+        refused
+            .regions
+            .iter()
+            .all(|region| region.text.as_deref() != Some(text.as_str())),
+        "{clip}: a caller receives no text for a refused reading"
+    );
 }
 
 /// What a wrong word is: the account's buckets. "Cannot tell" is not one of them — no far-field
@@ -924,7 +819,7 @@ fn buckets(clip: usize, wrong: &[Wrong], seen: &mut [bool]) -> Vec<Bucket> {
     wrong
         .iter()
         .map(|wrong| {
-            let Some(word) = wrong.reference.as_deref() else {
+            let Some(word) = wrong.reference() else {
                 return Bucket::Ours;
             };
             let occurrence = said.iter().filter(|said| **said == word).count();
@@ -1065,8 +960,8 @@ fn the_far_field_account() {
                 "  {:<3} [{}] : {} -> {}",
                 wrong.kind(),
                 bucket.name(),
-                wrong.reference.as_deref().unwrap_or("-"),
-                wrong.heard.as_deref().unwrap_or("-")
+                wrong.reference().unwrap_or("-"),
+                wrong.heard().unwrap_or("-")
             );
         }
         if !whole_words.is_empty() {
