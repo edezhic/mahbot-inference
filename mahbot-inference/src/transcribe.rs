@@ -31,6 +31,17 @@
 //! the guards do not establish is anything about the words: loops, density and
 //! placeholders, not wrong words. The pinned music pool the music check reads lives in
 //! [`crate::music`], not in this surface.
+//!
+//! # The untouched path
+//!
+//! [`Transcriber::transcribe_untouched`] is the measurement's third arrangement and nothing the
+//! product calls: one recording, read once, whole, with the audio handed to the recogniser as it
+//! arrives — no peak conditioning, no recogniser level, no detector, no cut — and with the encoder
+//! reading it at its own frame count instead of at a rung of [`FRAME_RUNGS`]. It answers what the
+//! model scores on this material when nothing is done to the audio, which no take on the shipped
+//! path can. It is not the reference implementation's own path either: that chunks its front end
+//! and windows its attention, and this reads the recording at its natural length through the
+//! encoder the product ships.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -426,6 +437,14 @@ fn condition(audio: &mut Cow<'_, [f32]>) -> f32 {
         scaled(audio.to_mut(), by);
     }
     by
+}
+
+/// The gain the untouched path applies to the audio it is handed: the peak divided out only when
+/// it is past full scale, and nothing otherwise — what arrives is what the encoder reads, at the
+/// level it arrived at. No conditioning, no level of the tree's own ([`RECOGNISER_GAIN`]).
+fn untouched_gain(samples: &[f32]) -> f32 {
+    let peak = samples.iter().fold(0f32, |m, v| m.max(v.abs()));
+    if peak > 1.0 { 1.0 / peak } else { 1.0 }
 }
 
 /// A span of the analysed input, in samples.
@@ -1114,6 +1133,28 @@ fn frames_of(samples: usize) -> usize {
     samples / graphs::MEL_HOP
 }
 
+/// The frame count the untouched path reads a recording at: its own length in mel frames, the
+/// trailing partial hop padded with silence rather than dropped so the whole recording is read,
+/// and no rung — [`FRAME_RUNGS`] is the product's ladder, not this path's.
+///
+/// The encoder adds a learned position table of `rows` rows to its tokens, and its front halves
+/// the mel axis three times, so one pass reads at most eight mel frames a row ([`graphs::asr_tokens`]
+/// inverted): past that the pass is refused here, naming the limit, rather than failing deep in a
+/// graph build on a prefix the table does not hold.
+fn untouched_frames(samples: usize, rows: usize) -> Result<usize> {
+    let frames = samples.div_ceil(graphs::MEL_HOP);
+    let cap = rows * 8;
+    if frames > cap {
+        bail!(
+            "a recording of {:.2} s is {frames} mel frames; one pass reads at most {cap} ({:.2} s, \
+             the encoder's {rows}-row position table)",
+            samples as f64 / f64::from(RATE),
+            cap as f64 * graphs::MEL_HOP as f64 / f64::from(RATE),
+        );
+    }
+    Ok(frames)
+}
+
 // ── the model-backed half ───────────────────────────────────────────
 
 /// One region of the returned result.
@@ -1240,6 +1281,10 @@ impl Transcription {
 /// rebuilds, which is the accepted price of returning the memory.
 /// [`crate::release_process_memory`] gives back the rest: the pair's decode graph, the mel
 /// graphs and the caches the weights are read through.
+///
+/// The one exception is [`Transcriber::transcribe_untouched`], the measurement's instrument: it
+/// reads one recording at its own frame count, so it compiles one graph set per recording it
+/// reads. No product call reaches it.
 pub struct Transcriber {
     pair: Arc<Pair>,
     decoder: Decoder,
@@ -1586,6 +1631,58 @@ impl Transcriber {
         Ok(listen::recognise(&self.pair, &self.decoder, audio16)?.text)
     }
 
+    /// One recording read the way the model's reference implementation hands audio over: once,
+    /// whole, at its own length, with nothing done to the audio but the division a peak past full
+    /// scale needs ([`untouched_gain`]).
+    ///
+    /// The measurement's instrument, not a second product path: no detector, no cut, no region, no
+    /// label, and no caller receives one — [`Transcriber::transcribe`] is the product's reading and
+    /// nothing here is reachable from it. It answers what the model scores on a recording when the
+    /// audio reaches it untouched, which is the one question the shipped path's conditioning, its
+    /// level, its gating, its cut and its rung padding make unanswerable on this tree.
+    ///
+    /// The guards stay on ([`guard`] is what the product reads by, and a take without them would
+    /// not be the same reading), and the budget is the one a piece of the recording's own length
+    /// gets. One piece is one recording here, so a refusal discards a whole recording rather than a
+    /// piece, and [`Untouched::reading`] names the rule that refused it.
+    ///
+    /// A recording's language is not held over it: the hold-over is decided from the pieces a
+    /// recording was cut into (`read_pieces`), and there is one piece here, so this path reads
+    /// every recording on its own verdict — the take's difference from the shipped figures is the
+    /// handover and the hold together.
+    ///
+    /// # Errors
+    /// A recording longer than one encoder pass reads ([`untouched_frames`]), an input the run's
+    /// resident-set ceiling cannot hold, a zero sample rate, or a graph that will not build.
+    #[doc(hidden)]
+    pub fn transcribe_untouched(&self, audio: &[f32], sample_rate: u32) -> Result<Untouched> {
+        let mut audio16 = self.resampled(audio, sample_rate)?;
+        let gain = untouched_gain(&audio16);
+        if gain != 1.0 {
+            scaled(audio16.to_mut(), gain);
+        }
+        let rows = graphs::asr_position_rows(&self.pair.sound)?;
+        let frames = untouched_frames(audio16.len(), rows)?;
+        let whole = Span {
+            start: 0,
+            end: audio16.len(),
+        };
+        let piece = pad_to(&audio16, frames * graphs::MEL_HOP);
+        let mut clip = listen::Clip::once(&self.pair, &self.decoder, frames)
+            .with_context(|| format!("building the {frames}-frame recognition graphs"))?;
+        let Some(walk) = clip
+            .run_group(vec![(piece, chunk_budget(span_seconds(whole)))])?
+            .pop()
+        else {
+            bail!("a one-piece pass answered no walk");
+        };
+        Ok(Untouched {
+            reading: piece_reading(&walk, verdict(&walk, whole, Cut::SHIPPED)),
+            frames,
+            gain,
+        })
+    }
+
     /// Refuse an input the run cannot hold, naming every figure the sum holds: the
     /// call's own whole-input buffers (the input it is given, the working copy at
     /// [`RATE`], the tagger's log-mel over that copy, and `disk` bytes of the file being
@@ -1774,6 +1871,20 @@ pub struct Measure {
     pub pieces: Vec<PieceReading>,
 }
 
+/// One recording read by [`Transcriber::transcribe_untouched`]: the take's own view of it, with no
+/// region and no label, because nothing a caller receives comes from that path.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct Untouched {
+    /// The reading, the model's silence, or the rule that refused it.
+    pub reading: PieceReading,
+    /// The mel frames the recording was read at: its own length, not a rung of [`FRAME_RUNGS`].
+    pub frames: usize,
+    /// The gain the audio arrived with: 1.0 unless its peak was past full scale
+    /// ([`untouched_gain`]).
+    pub gain: f32,
+}
+
 /// The transcript a caller receives for one piece: the walk's own text, and only where the call
 /// stands behind it. [`measured`] builds its reading from this too, so the measurement's view and
 /// the caller's answer cannot disagree about which pieces have text.
@@ -1781,20 +1892,25 @@ fn kept(walk: &listen::Walk, outcome: Outcome) -> Option<String> {
     matches!(outcome, Outcome::Read).then(|| walk.text.clone())
 }
 
-/// The measurement's view of a call's readings: each piece's reading, silence, or the rule that
-/// refused it and the text it refused.
+/// The measurement's view of one piece's walk: the reading the call stands behind, the model's own
+/// silence, or the rule that refused it and the text it refused.
+fn piece_reading(walk: &listen::Walk, outcome: Outcome) -> PieceReading {
+    match outcome {
+        Outcome::Refused(rule) => PieceReading::Refused {
+            rule: rule.name(),
+            text: walk.text.clone(),
+        },
+        Outcome::Read | Outcome::Silent => {
+            kept(walk, outcome).map_or(PieceReading::Silent, PieceReading::Read)
+        }
+    }
+}
+
+/// The measurement's view of a call's readings, one entry per piece in the plan's own order.
 fn measured(readings: &[(usize, Reading)]) -> Vec<PieceReading> {
     readings
         .iter()
-        .map(|(_, (walk, outcome))| match *outcome {
-            Outcome::Refused(rule) => PieceReading::Refused {
-                rule: rule.name(),
-                text: walk.text.clone(),
-            },
-            Outcome::Read | Outcome::Silent => {
-                kept(walk, *outcome).map_or(PieceReading::Silent, PieceReading::Read)
-            }
-        })
+        .map(|(_, (walk, outcome))| piece_reading(walk, *outcome))
         .collect()
 }
 
@@ -2234,8 +2350,17 @@ fn read_groups(
     Ok(())
 }
 
-/// One chunk's reading, guarded: a walk that ran out of its own budget was circling, not reading,
-/// so what it said is not a reading of the chunk either.
+/// The guards' verdict on one piece's walk: a walk that ran out of its own budget was circling, not
+/// reading, so what it said is not a reading of the piece either.
+fn verdict(walk: &listen::Walk, piece: Span, cut: Cut) -> Outcome {
+    if walk.truncated {
+        Outcome::Refused(Refusal::Budget)
+    } else {
+        guard(cut, &walk.text, span_seconds(piece))
+    }
+}
+
+/// One chunk's reading with the verdict [`verdict`] made of it, at the chunk's own index.
 fn push_reading(
     readings: &mut Vec<(usize, Reading)>,
     index: usize,
@@ -2243,11 +2368,7 @@ fn push_reading(
     chunk: Span,
     cut: Cut,
 ) {
-    let outcome = if walk.truncated {
-        Outcome::Refused(Refusal::Budget)
-    } else {
-        guard(cut, &walk.text, span_seconds(chunk))
-    };
+    let outcome = verdict(&walk, chunk, cut);
     readings.push((index, (walk, outcome)));
 }
 
@@ -3559,5 +3680,60 @@ mod tests {
                 "every piece a cut leaves has a rung"
             );
         }
+    }
+
+    /// The untouched path's own handover: a peak past full scale is divided out, and nothing else
+    /// about the audio's level is touched — no conditioning, no recogniser gain.
+    #[test]
+    fn the_untouched_path_divides_only_a_peak_past_full_scale() {
+        assert_eq!(
+            untouched_gain(&[]),
+            1.0,
+            "a silent input has no peak to divide"
+        );
+        assert_eq!(
+            untouched_gain(&[0.008, -0.004]),
+            1.0,
+            "a quiet clip is left quiet"
+        );
+        assert_eq!(
+            untouched_gain(&[0.5, -1.0]),
+            1.0,
+            "full scale is not past it"
+        );
+        assert_eq!(
+            untouched_gain(&[0.5, -2.0]),
+            0.5,
+            "a peak past it is divided out"
+        );
+    }
+
+    /// The untouched path reads a recording at its own length — a trailing partial hop padded, not
+    /// dropped — and refuses a recording longer than one encoder pass by name, at the table's own
+    /// limit.
+    #[test]
+    fn the_untouched_path_reads_its_own_length_and_refuses_past_the_table() {
+        let rows = 1_500;
+        assert_eq!(
+            untouched_frames(14_890 * 16, rows).unwrap(),
+            1_489,
+            "14.89 s is its own frame count, and no rung"
+        );
+        assert_eq!(
+            untouched_frames(1_489 * graphs::MEL_HOP + 1, rows).unwrap(),
+            1_490,
+            "a partial hop is read as silence rather than dropped"
+        );
+        assert_eq!(
+            untouched_frames(12_000 * graphs::MEL_HOP, rows).unwrap(),
+            12_000,
+            "1500 rows of eight frames each is the last pass the table holds"
+        );
+        let refused = untouched_frames(12_000 * graphs::MEL_HOP + 1, rows).unwrap_err();
+        let message = format!("{refused:#}");
+        assert!(
+            message.contains("120.00 s") && message.contains("1500-row"),
+            "the refusal names the limit: {message}"
+        );
     }
 }

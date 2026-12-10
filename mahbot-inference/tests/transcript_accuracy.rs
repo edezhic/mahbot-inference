@@ -89,6 +89,16 @@
 //! does about seams is place them where the speech pauses — `transcribe::nearest_pause`'s
 //! business, reached either side of a share by [`transcribe::CUT_TWO_SIDED`] and priced in
 //! [`transcribe::CUT_SECONDS`].
+//!
+//! # The untouched path
+//!
+//! [`the_wrong_word_count_with_the_audio_untouched`] is the third arrangement: every scored
+//! recording read once, whole, with the audio handed to the recogniser as it arrives and the
+//! encoder reading it at its own frame count. Its lines say `path untouched`, and it writes no
+//! record — the accuracy record states the shipped arrangement only. What it can say is bounded:
+//! it is our encoder at a recording's natural length, not the reference implementation's chunked
+//! front end, and it holds no language over a recording's pieces because one piece is one
+//! recording.
 
 use std::path::Path;
 
@@ -391,6 +401,103 @@ fn the_wrong_word_count_per_source_and_aim() {
                 total.plan_longest as f64 / f64::from(transcribe::RATE),
             );
         }
+    }
+}
+
+/// **What the audio alone is worth.** Every scored recording of the installed sources read once,
+/// whole, with the audio handed to the recogniser as it arrives: no peak conditioning, no
+/// recogniser level, no detector, no cut, and the encoder reading each recording at its own frame
+/// count instead of at a rung of [`transcribe::FRAME_RUNGS`].
+///
+/// `path untouched` on every line is the provenance: these figures are this arrangement's and
+/// never the shipped path's, whose count is the `shipped` arm of
+/// [`the_wrong_word_count_per_source_and_aim`] over the same material, model and device. Nothing
+/// here writes a record — the accuracy record states the shipped arrangement only, and a take on
+/// another must never overwrite it.
+///
+/// It is not the reference implementation's own path: that chunks its front end and windows its
+/// attention differently, and this reads the recording at its natural length through the encoder
+/// the product ships. It does not hold a recording's language over its pieces either, because one
+/// piece is one recording here. This material is quiet — the far field's median peak is 0.0075 and
+/// no clip's peak is past full scale — so the untouched path feeds far quieter audio than the
+/// shipped one, and that level is the dominant thing the take changes.
+///
+/// A refusal is a whole recording here rather than a piece, so every recording's own line states
+/// its reading, its silence or the rule that refused it, and the source's line counts them beside
+/// the words. Reading 143 recordings at their own lengths compiles one graph set per recording, so
+/// the take is slow by construction.
+///
+/// Taken on this machine — the pinned material, the recognition model, the graphics device — it
+/// reads 231 wrong of 726 on the voice messages and 206 of 424 on the far field, against the
+/// shipped arm's 113 and 139: handing the audio over untouched does not close the gap. One
+/// far-field clip's reading was refused (the filler rule) and one came back silent; both count as
+/// deletions.
+#[test]
+#[ignore = "measures the installed accuracy material; run by hand"]
+fn the_wrong_word_count_with_the_audio_untouched() {
+    let _solo = support::solo("transcript accuracy");
+    let Some(value) = manifest() else {
+        return;
+    };
+    let root = paths::root();
+    if model_installed(&root, &value).is_none() {
+        return;
+    }
+    let installed = selected(sources(&root, &value));
+    if installed.is_empty() {
+        eprintln!("skip: no accuracy source is installed");
+        return;
+    }
+    let transcriber =
+        Transcriber::open_product(support::ceiling_mib()).expect("the product's transcriber opens");
+    for source in &installed {
+        println!(
+            "source {} — {} recordings · path untouched",
+            source.name,
+            source.entries.len()
+        );
+        let (mut wrong, mut reference, mut heard, mut refused, mut silent) = (0, 0, 0, 0, 0);
+        let (mut gain_max, mut longest) = (0f32, 0usize);
+        for entry in &source.entries {
+            let audio = load(entry);
+            let read = transcriber
+                .transcribe_untouched(&audio, transcribe::RATE)
+                .unwrap_or_else(|error| panic!("{}: {error:#}", entry.audio.path.display()));
+            let said = match &read.reading {
+                transcribe::PieceReading::Read(text) => words(text),
+                _ => Vec::new(),
+            };
+            let count = wrongs(&entry.reference, &said).len();
+            wrong += count;
+            reference += entry.reference.len();
+            heard += said.len();
+            gain_max = gain_max.max(read.gain);
+            longest = longest.max(read.frames);
+            let state = match &read.reading {
+                transcribe::PieceReading::Read(_) => "read".to_string(),
+                transcribe::PieceReading::Silent => {
+                    silent += 1;
+                    "silent".to_string()
+                }
+                transcribe::PieceReading::Refused { rule, text } => {
+                    refused += 1;
+                    format!("refused({rule}) text={text:?}")
+                }
+            };
+            println!(
+                "  {} frames={} gain={:.2} {state} wrong={count} reference={}",
+                entry.name,
+                read.frames,
+                read.gain,
+                entry.reference.len(),
+            );
+        }
+        println!(
+            "  path untouched  wrong={wrong} words={reference} heard={heard} recordings={} \
+             refused={refused} silent={silent} gain-max={gain_max:.2} longest={:.2}s",
+            source.entries.len(),
+            longest as f64 * graphs::MEL_HOP as f64 / f64::from(transcribe::RATE),
+        );
     }
 }
 

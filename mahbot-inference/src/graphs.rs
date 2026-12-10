@@ -3810,6 +3810,13 @@ pub fn asr_tokens(frames: usize) -> usize {
     w
 }
 
+/// The rows of the recognition encoder's learned position table: one per encoder token, so a
+/// single pass reads at most eight mel frames a row — [`asr_tokens`]' inverse. Read from the file
+/// rather than written down, because it is a weight's own shape.
+pub fn asr_position_rows(sound: &Model) -> Result<usize> {
+    Ok(sound.plan("a.position_embd.weight")?.dims[0])
+}
+
 /// The conv front's width per token: 480 channels over the mel bins the three
 /// stride-2 convolutions halve. Written once — the front's reshape, the tail's
 /// `conv_out` and the group pass all read it, and a mismatch between them would
