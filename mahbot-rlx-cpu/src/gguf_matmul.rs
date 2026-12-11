@@ -5,10 +5,27 @@
 //! weights (Tier C.11).
 //!
 //! Computes `C[m,n] = A[m,k] @ B^T` where `B` is `[n,k]` row-major in
-//! packed GGUF layout. For Q4_K decode GEMVs (`m==1`, `k` multiple of 256)
-//! activations are quantized once to Q8_K and dotted with int8 NEON kernels
-//! (llama.cpp-style); other schemes still fold one 256-element super-block
-//! at a time into stack storage.
+//! packed GGUF layout. For a single row (`m == 1`) of Q4_K, Q6_K and Q8_0 —
+//! the formats the product's decode steps read — activations are quantized once
+//! to Q8_K and dotted with the integer kernels (llama.cpp-style); every other
+//! scheme widens a row and dots it in f32.
+//!
+//! **The pool width never changes the answer.** Every route here is chosen from the
+//! shape, the scheme and the host; the width of [`crate::pool`] only decides whether a
+//! route's independent rows or tiles are walked across the pool or one after another,
+//! with the same kernel over the same reduction. The instrument is [`single_row_routes`].
+//! A caller that allows no nesting ([`gguf_matmul_bt_serial`]) keeps its own route at
+//! every width, which is what a multi-worker process's MoE groups ask for. The one shape no
+//! well-formed call reaches — a `k` that is not a whole number of the scheme's blocks — takes
+//! the same block fold at every width: the pooled fold it replaced reduced in the pool's own
+//! order, so there was no pooled answer for a one-worker machine to match.
+//!
+//! The single-row and tiled routes that invariant covers walk their rows or stripes by
+//! plain iteration at one worker — never a Rayon entry point — so a process whose pool
+//! could not be built reads the same answer instead of failing. That state cannot be
+//! forced from a harness, so it rests on this: nothing those arms call is a Rayon entry
+//! point. Other arms (the Q2_0 single-row kernel, a grouped MoE multiply) drive Rayon at
+//! every width; the width does not choose them.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -222,23 +239,16 @@ fn gguf_matmul_bt_ex(
 
     let mut block_f32 = [0f32; QK_K];
 
+    // The width only picks how independent rows or tiles are walked; the module header
+    // states the rule.
+    let parallel = crate::pool::num_threads() > 1;
+
     if m == 1 {
-        let x_row = x;
-        if allow_parallel && m1_parallel_takes(num_blocks) {
-            gguf_matmul_bt_m1_parallel(
-                x_row,
-                w_bytes,
-                out,
-                k,
-                n,
-                scheme,
-                num_blocks,
-                block_bytes,
-                block_elems,
-            );
-        } else {
+        // No-nesting callers, and every shape below the packed arm's floor, keep the one
+        // block fold at every width: the route must not move with the pool.
+        if !allow_parallel || !m1_packed_takes(num_blocks) {
             gguf_matmul_bt_m1_sequential(
-                x_row,
+                x,
                 w_bytes,
                 out,
                 scheme,
@@ -247,15 +257,28 @@ fn gguf_matmul_bt_ex(
                 block_elems,
                 k,
             );
+            return;
         }
+        if gguf_matmul_bt_m1_packed(x, w_bytes, out, k, n, scheme, block_elems, parallel) {
+            note_single_row_route(parallel);
+            return;
+        }
+        gguf_matmul_bt_m1_generic(
+            x,
+            w_bytes,
+            out,
+            k,
+            n,
+            scheme,
+            num_blocks,
+            block_bytes,
+            block_elems,
+            parallel,
+        );
         return;
     }
 
-    if allow_parallel
-        && k.is_multiple_of(block_elems)
-        && block_elems <= QK_K
-        && crate::pool::num_threads() > 1
-    {
+    if allow_parallel && k.is_multiple_of(block_elems) && block_elems <= QK_K {
         // The crowded multiply: a tile of weight rows dequantised into f32 and
         // handed to the vendor BLAS, which is the only route here that reaches the
         // matrix units. `gguf_tiled`'s doc comment carries the reading; the fused
@@ -275,6 +298,7 @@ fn gguf_matmul_bt_ex(
             scheme,
             block_bytes,
             block_elems,
+            parallel,
         );
         return;
     }
@@ -379,7 +403,6 @@ pub(crate) fn note_rows(direct: bool, rows: usize) {
 /// weight row widened once into a buffer, then dotted with every activation
 /// row. Single-threaded; the dot is written so it vectorizes (NEON, SSE)
 /// without fast-math.
-#[allow(clippy::too_many_arguments)]
 fn gguf_matmul_bt_rows_dot(
     x: &[f32],
     w_bytes: &[u8],
@@ -462,8 +485,8 @@ const CACHED_BLAS_MIN_WEIGHT_ELEMS: usize = 32 * 32;
 /// keeps decode numerics independent of whether the f32 dequant cache happened
 /// to fit.
 ///
-/// Its callers are the rayon arm of `gguf_matmul_bt_m1_parallel` and the activation
-/// resolution in [`crate::gguf_activation`].
+/// Its callers are the packed single-row arm of `gguf_matmul_bt_m1_packed` and the
+/// activation resolution in [`crate::gguf_activation`].
 pub(crate) fn q4k_exact_gemv() -> bool {
     mahbot_rlx_ir::env::flag("RLX_Q4K_EXACT_GEMV")
 }
@@ -474,9 +497,10 @@ fn q4k_fused_decode_min_n() -> usize {
         .unwrap_or(usize::MAX)
 }
 
-/// The fewest blocks of weight [`gguf_matmul_bt_ex`] takes its parallel single-row arm
-/// with.
-const M1_PARALLEL_MIN_BLOCKS: usize = 32;
+/// The fewest blocks of weight a single-row call takes the packed integer route
+/// with. A shape gate only: the pool width picks how that route's rows are walked,
+/// never whether it runs.
+const M1_PACKED_MIN_BLOCKS: usize = 32;
 
 /// The blocks of weight a call of this shape actually holds — clamped to the bytes stored,
 /// as [`gguf_matmul_bt_ex`] needs, so a caller's `k`/`n` that imply more blocks than the
@@ -486,14 +510,37 @@ pub(crate) fn packed_blocks(k: usize, n: usize, w_len: usize, scheme: QuantSchem
     (k * n / scheme.gguf_block_size() as usize).min(w_len / scheme.gguf_block_bytes() as usize)
 }
 
-/// Whether [`gguf_matmul_bt_ex`]'s parallel single-row arm takes a call with this many
-/// blocks of weight: a pool of more than one worker and at least
-/// [`M1_PARALLEL_MIN_BLOCKS`]. The single-row integer routes are reached through it rather
-/// than through a copy of its conditions, and a caller that allows no nesting
-/// ([`gguf_matmul_bt_serial`]) never reaches the arm at all.
+/// Whether a single-row call with this many blocks of weight takes the packed integer
+/// route: at least [`M1_PACKED_MIN_BLOCKS`], and nothing else. The width is not a
+/// condition here — [`gguf_matmul_bt_m1_packed`] runs the same rows one after another on a
+/// one-worker pool — so a shape this refuses reads the same way at every width too. A
+/// caller that allows no nesting ([`gguf_matmul_bt_serial`]) never reaches the arm at all.
 #[inline]
-pub(crate) fn m1_parallel_takes(blocks: usize) -> bool {
-    crate::pool::num_threads() > 1 && blocks >= M1_PARALLEL_MIN_BLOCKS
+pub(crate) fn m1_packed_takes(blocks: usize) -> bool {
+    blocks >= M1_PACKED_MIN_BLOCKS
+}
+
+static M1_POOLED: AtomicU64 = AtomicU64::new(0);
+static M1_SERIAL: AtomicU64 = AtomicU64::new(0);
+
+/// The single-row multiplies this process has walked across the pool and one row after
+/// another — `(pooled, sequential)` — for a harness that has to prove which execution a call
+/// took. Counted once by [`gguf_matmul_bt_m1_packed`]'s caller, so every arm counts —
+/// the exact f32 one `RLX_Q4K_EXACT_GEMV` asks for included, since what the two halves
+/// separate is the walk, not the kernel. The two produce the same values by construction,
+/// so a take cannot tell them apart from its answer; the same instrument [`row_decodes`]
+/// gives the row-decode arm.
+pub(crate) fn single_row_routes() -> (u64, u64) {
+    (
+        M1_POOLED.load(Ordering::Relaxed),
+        M1_SERIAL.load(Ordering::Relaxed),
+    )
+}
+
+/// Record one single-row multiply walked the way `parallel` names.
+fn note_single_row_route(parallel: bool) {
+    let counter = if parallel { &M1_POOLED } else { &M1_SERIAL };
+    counter.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Whether an eight-bit single-row call of this shape is taken whatever the dequant cache
@@ -603,7 +650,7 @@ pub fn gguf_matmul_bt_cached(
     // arm is already packed-only and needs no BLAS, so it needs none.) Shape
     // decides that, never the budget.
     if m == 1 && scheme == QuantScheme::GgufQ4K && k.is_multiple_of(QK_K) {
-        q4k_exact_gemv_rows(x, w_bytes, out, k);
+        q4k_exact_gemv_rows(x, w_bytes, out, k, crate::pool::num_threads() > 1);
         return;
     }
     gguf_matmul_bt(x, w_bytes, out, m, k, n, scheme);
@@ -640,16 +687,15 @@ pub fn gguf_matmul_bt_dispatch_at(
         q2_0_gemv_parallel(x, w_bytes, out, k);
         return;
     }
-    // Large Q4_K decode GEMV: the parallel int8 (Q8_K-dot) kernel beats
-    // cached-f32-BLAS (single-thread AMX) once `n` is big — measured ~3× at
-    // n≈128k, ~tie at n≈3k, BLAS ahead below. So route wide matmuls (LM head,
-    // large FFN gate/up) to the fused path; narrow ones stay on AMX. Tune the
-    // crossover with `RLX_Q4K_FUSED_MIN_N` (set huge to disable).
+    // Large Q4_K decode GEMV: the int8 (Q8_K-dot) kernel beats cached-f32-BLAS
+    // (single-thread AMX) once `n` is big — measured ~3× at n≈128k, ~tie at n≈3k,
+    // BLAS ahead below. So route wide matmuls (LM head, large FFN gate/up) to the
+    // fused path; narrow ones stay on AMX. Tune the crossover with
+    // `RLX_Q4K_FUSED_MIN_N` (set huge to disable).
     if m == 1
         && scheme == QuantScheme::GgufQ4K
         && k.is_multiple_of(QK_K)
         && n >= q4k_fused_decode_min_n()
-        && crate::pool::num_threads() > 1
         && !mahbot_rlx_ir::reproducible::reproducible()
     {
         gguf_matmul_bt(x, w_bytes, out, m, k, n, scheme);
@@ -925,7 +971,10 @@ pub fn gguf_matmul_bt_parallel(
     gguf_matmul_bt_dispatch(x, w_bytes, out, m, k, n, scheme);
 }
 
-/// Decode GEMV (`m == 1`): single-threaded block fold.
+/// Decode GEMV (`m == 1`) for a caller that allows no nesting
+/// ([`gguf_matmul_bt_serial`]) and for every shape below the packed arm's floor: one
+/// route at every pool width, so its readers — a multi-worker process's MoE groups and a
+/// small single-row multiply — keep the route and the answer they have.
 fn gguf_matmul_bt_m1_sequential(
     x_row: &[f32],
     w_bytes: &[u8],
@@ -937,9 +986,36 @@ fn gguf_matmul_bt_m1_sequential(
     k: usize,
 ) {
     if scheme == QuantScheme::GgufQ4K && k.is_multiple_of(QK_K) && block_elems == QK_K {
-        q4k_gemv_rowmajor(x_row, w_bytes, out, k);
+        q4k_gemv_rowmajor(x_row, w_bytes, out, k, false);
         return;
     }
+    fold_blocks(
+        x_row,
+        w_bytes,
+        out,
+        scheme,
+        num_blocks,
+        block_bytes,
+        block_elems,
+        k,
+    );
+}
+
+/// One dequantised block at a time, folded into `out`: the arm a no-nesting caller keeps
+/// at every width, and the one single-row shape no well-formed call reaches. That shape is
+/// the same fold at every width on purpose — the pooled arm it replaced was a Rayon
+/// fold-and-reduce whose summation order depended on the pool, so there is no pooled answer
+/// for a one-worker machine to match, and no product call can ask for the shape.
+fn fold_blocks(
+    x_row: &[f32],
+    w_bytes: &[u8],
+    out: &mut [f32],
+    scheme: QuantScheme,
+    num_blocks: usize,
+    block_bytes: usize,
+    block_elems: usize,
+    k: usize,
+) {
     let mut block_f32 = [0f32; QK_K];
     for bi in 0..num_blocks {
         let off = bi * block_bytes;
@@ -971,7 +1047,8 @@ fn gguf_matmul_bt_m1_sequential(
 
 /// 256-element dot with 4 independent accumulators.
 ///
-/// Both callers are the rayon-parallel `gguf_qk_kernels!` GEMV/GEMM.
+/// Both callers are `gguf_qk_kernels!`'s GEMV/GEMM, which walk their rows across the pool
+/// or one after another.
 #[inline(always)]
 fn dot256(xs: &[f32], blk: &[f32; QK_K]) -> f32 {
     let (mut a0, mut a1, mut a2, mut a3) = (0f32, 0f32, 0f32, 0f32);
@@ -986,19 +1063,62 @@ fn dot256(xs: &[f32], blk: &[f32; QK_K]) -> f32 {
     (a0 + a1) + (a2 + a3)
 }
 
+/// Walk a row-indexed output across the pool or one after another: the only difference
+/// between the two executions of a route whose rows are independent, since `row` is the
+/// same arithmetic either way.
+#[inline]
+pub(crate) fn walk_rows<F>(out: &mut [f32], parallel: bool, row: F)
+where
+    F: Fn(usize) -> f32 + Sync + Send,
+{
+    if parallel {
+        use rayon::prelude::*;
+        out.par_iter_mut()
+            .enumerate()
+            .for_each(|(j, slot)| *slot = row(j));
+    } else {
+        for (j, slot) in out.iter_mut().enumerate() {
+            *slot = row(j);
+        }
+    }
+}
+
+/// The same for a column-indexed `m x n` output: `col(j)` computes column `j`'s `m`
+/// values and the walk scatters them into `out` row-major. The closure does the
+/// arithmetic either way.
+#[inline]
+fn walk_cols<F>(out: &mut [f32], n: usize, parallel: bool, col: F)
+where
+    F: Fn(usize) -> Vec<f32> + Sync + Send,
+{
+    let cols: Vec<Vec<f32>> = if parallel {
+        use rayon::prelude::*;
+        (0..n).into_par_iter().map(&col).collect()
+    } else {
+        (0..n).map(&col).collect()
+    };
+    for (j, acc) in cols.iter().enumerate() {
+        for (mi, a) in acc.iter().enumerate() {
+            out[mi * n + j] = *a;
+        }
+    }
+}
+
 macro_rules! gguf_qk_kernels {
     ($( $scheme:path => ($gemv:ident, $gemm:ident, $dq:path) ),+ $(,)?) => {
         $(
-            /// Row-parallel GEMV (`m == 1`) specialized to one precision.
-            fn $gemv(x_row: &[f32], w_bytes: &[u8], out: &mut [f32], k: usize, block_bytes: usize) {
-                use rayon::prelude::*;
+            /// GEMV (`m == 1`) specialized to one precision: the rows walked across the
+            /// pool or one after another, the same block fold either way.
+            fn $gemv(
+                x_row: &[f32], w_bytes: &[u8], out: &mut [f32], k: usize, block_bytes: usize,
+                parallel: bool,
+            ) {
                 let blocks_per_row = k / QK_K;
                 let row_bytes = blocks_per_row * block_bytes;
-                out.par_iter_mut().enumerate().for_each(|(j, slot)| {
+                let row = |j: usize| -> f32 {
                     let start = j * row_bytes;
                     let Some(row) = w_bytes.get(start..start + row_bytes) else {
-                        *slot = 0.0;
-                        return;
+                        return 0.0;
                     };
                     let mut blk = [0f32; QK_K];
                     let mut acc = 0f32;
@@ -1006,21 +1126,21 @@ macro_rules! gguf_qk_kernels {
                         $dq(&row[b * block_bytes..(b + 1) * block_bytes], &mut blk);
                         acc += dot256(&x_row[b * QK_K..(b + 1) * QK_K], &blk);
                     }
-                    *slot = acc;
-                });
+                    acc
+                };
+                walk_rows(out, parallel, row);
             }
 
-            /// Row-parallel GEMM (`m > 1`) specialized to one precision. Each block
-            /// is dequantized ONCE and reused across all `m` rows.
-            #[allow(clippy::too_many_arguments)]
+            /// GEMM (`m > 1`) specialized to one precision. Each block is dequantized
+            /// ONCE and reused across all `m` rows; a column is one independent task, so
+            /// the pool decides only how many run at a time.
             fn $gemm(
                 x: &[f32], w_bytes: &[u8], out: &mut [f32],
-                m: usize, k: usize, n: usize, block_bytes: usize,
+                m: usize, k: usize, n: usize, block_bytes: usize, parallel: bool,
             ) {
-                use rayon::prelude::*;
                 let blocks_per_row = k / QK_K;
                 let row_bytes = blocks_per_row * block_bytes;
-                let cols: Vec<Vec<f32>> = (0..n).into_par_iter().map(|j| {
+                let col = |j: usize| -> Vec<f32> {
                     let mut acc = vec![0f32; m];
                     let start = j * row_bytes;
                     let Some(row) = w_bytes.get(start..start + row_bytes) else { return acc };
@@ -1033,34 +1153,29 @@ macro_rules! gguf_qk_kernels {
                         }
                     }
                     acc
-                }).collect();
-                for (j, acc) in cols.iter().enumerate() {
-                    for (mi, a) in acc.iter().enumerate() {
-                        out[mi * n + j] = *a;
-                    }
-                }
+                };
+                walk_cols(out, n, parallel, col);
             }
         )+
 
         /// Route to a specialized GEMV when one exists. `false` ⇒ caller falls back.
         fn gguf_gemv_specialized(
             scheme: QuantScheme, x_row: &[f32], w_bytes: &[u8], out: &mut [f32],
-            k: usize, block_bytes: usize,
+            k: usize, block_bytes: usize, parallel: bool,
         ) -> bool {
             match scheme {
-                $( $scheme => { $gemv(x_row, w_bytes, out, k, block_bytes); true } )+
+                $( $scheme => { $gemv(x_row, w_bytes, out, k, block_bytes, parallel); true } )+
                 _ => false,
             }
         }
 
         /// Route to a specialized GEMM when one exists. `false` ⇒ caller falls back.
-        #[allow(clippy::too_many_arguments)]
         fn gguf_gemm_specialized(
             scheme: QuantScheme, x: &[f32], w_bytes: &[u8], out: &mut [f32],
-            m: usize, k: usize, n: usize, block_bytes: usize,
+            m: usize, k: usize, n: usize, block_bytes: usize, parallel: bool,
         ) -> bool {
             match scheme {
-                $( $scheme => { $gemm(x, w_bytes, out, m, k, n, block_bytes); true } )+
+                $( $scheme => { $gemm(x, w_bytes, out, m, k, n, block_bytes, parallel); true } )+
                 _ => false,
             }
         }
@@ -1089,9 +1204,9 @@ gguf_qk_kernels! {
 ///
 /// When `k` is a whole number of blocks, block `b` of row `j` covers input
 /// positions `[b*block_elems, (b+1)*block_elems)` — the row index is structural,
-/// so no division is needed at all. Rows are independent, so this parallelizes
-/// over `n` exactly like the Q4_K path, and the inner loop is a contiguous
-/// f32 dot the autovectorizer can handle.
+/// so no division is needed at all. Rows are independent, so `parallel` decides only
+/// whether they are walked across the pool or one after another, and the inner loop
+/// is a contiguous f32 dot the autovectorizer can handle.
 fn gguf_matmul_bt_m1_rows_generic(
     x_row: &[f32],
     w_bytes: &[u8],
@@ -1100,18 +1215,19 @@ fn gguf_matmul_bt_m1_rows_generic(
     scheme: QuantScheme,
     block_bytes: usize,
     block_elems: usize,
+    parallel: bool,
 ) {
-    use rayon::prelude::*;
-    if block_elems == QK_K && gguf_gemv_specialized(scheme, x_row, w_bytes, out, k, block_bytes) {
+    if block_elems == QK_K
+        && gguf_gemv_specialized(scheme, x_row, w_bytes, out, k, block_bytes, parallel)
+    {
         return;
     }
     let blocks_per_row = k / block_elems;
     let row_bytes = blocks_per_row * block_bytes;
-    out.par_iter_mut().enumerate().for_each(|(j, slot)| {
+    let row = |j: usize| -> f32 {
         let start = j * row_bytes;
         let Some(row) = w_bytes.get(start..start + row_bytes) else {
-            *slot = 0.0;
-            return;
+            return 0.0;
         };
         let mut blk = [0f32; QK_K];
         let mut acc = 0f32;
@@ -1126,8 +1242,9 @@ fn gguf_matmul_bt_m1_rows_generic(
                 acc += xs[t] * blk[t];
             }
         }
-        *slot = acc;
-    });
+        acc
+    };
+    walk_rows(out, parallel, row);
 }
 
 /// Generic GEMM (`m > 1`) for any GGUF scheme with a row-aligned `k`.
@@ -1152,52 +1269,101 @@ fn gguf_matmul_bt_rows_generic_gemm(
     scheme: QuantScheme,
     block_bytes: usize,
     block_elems: usize,
+    parallel: bool,
 ) {
-    use rayon::prelude::*;
-    if block_elems == QK_K && gguf_gemm_specialized(scheme, x, w_bytes, out, m, k, n, block_bytes) {
+    if block_elems == QK_K
+        && gguf_gemm_specialized(scheme, x, w_bytes, out, m, k, n, block_bytes, parallel)
+    {
         return;
     }
     let blocks_per_row = k / block_elems;
     let row_bytes = blocks_per_row * block_bytes;
-    // One task per output column; each writes `out[mi * n + j]` for every mi, so
-    // scatter into a per-column buffer then transpose in.
-    let cols: Vec<Vec<f32>> = (0..n)
-        .into_par_iter()
-        .map(|j| {
-            let mut acc = vec![0f32; m];
-            let start = j * row_bytes;
-            let Some(row) = w_bytes.get(start..start + row_bytes) else {
-                return acc;
-            };
-            let mut blk = [0f32; QK_K];
-            for b in 0..blocks_per_row {
-                dequant_block(
-                    scheme,
-                    &row[b * block_bytes..(b + 1) * block_bytes],
-                    &mut blk,
-                );
-                let off = b * block_elems;
-                for (mi, a) in acc.iter_mut().enumerate() {
-                    let xs = &x[mi * k + off..mi * k + off + block_elems];
-                    let mut s = 0f32;
-                    for t in 0..block_elems {
-                        s += xs[t] * blk[t];
-                    }
-                    *a += s;
+    let col = |j: usize| -> Vec<f32> {
+        let mut acc = vec![0f32; m];
+        let start = j * row_bytes;
+        let Some(row) = w_bytes.get(start..start + row_bytes) else {
+            return acc;
+        };
+        let mut blk = [0f32; QK_K];
+        for b in 0..blocks_per_row {
+            dequant_block(
+                scheme,
+                &row[b * block_bytes..(b + 1) * block_bytes],
+                &mut blk,
+            );
+            let off = b * block_elems;
+            for (mi, a) in acc.iter_mut().enumerate() {
+                let xs = &x[mi * k + off..mi * k + off + block_elems];
+                let mut s = 0f32;
+                for t in 0..block_elems {
+                    s += xs[t] * blk[t];
                 }
+                *a += s;
             }
-            acc
-        })
-        .collect();
-    for (j, acc) in cols.iter().enumerate() {
-        for (mi, a) in acc.iter().enumerate() {
-            out[mi * n + j] = *a;
         }
-    }
+        acc
+    };
+    walk_cols(out, n, parallel, col);
 }
 
-/// Decode GEMV (`m == 1`): fold/reduce over GGUF super-blocks across Rayon workers.
-fn gguf_matmul_bt_m1_parallel(
+/// The packed single-row route (`m == 1`) a decode step reads: Q4_K, Q6_K and Q8_0
+/// quantise the activation row once and dot each packed weight row against it, as
+/// integers where that kernel is compiled in. `false` means "not this scheme", and the
+/// caller keeps [`gguf_matmul_bt_m1_generic`]; `parallel` picks only how the independent
+/// rows are walked, never the arithmetic.
+fn gguf_matmul_bt_m1_packed(
+    x_row: &[f32],
+    w_bytes: &[u8],
+    out: &mut [f32],
+    k: usize,
+    n: usize,
+    scheme: QuantScheme,
+    block_elems: usize,
+    parallel: bool,
+) -> bool {
+    if scheme == QuantScheme::GgufQ4K && k.is_multiple_of(QK_K) && block_elems == QK_K {
+        // Independent output rows — no n-wide partial reduction. A Q4_K decode GEMV
+        // reaches this branch on a tile of at least [`M1_PACKED_MIN_BLOCKS`] blocks, and
+        // only when the fused path is taken: `RLX_Q4K_FUSED_MIN_N`,
+        // `RLX_GGUF_MATMUL_LEGACY`, or a caller that calls `gguf_matmul_bt` directly
+        // instead of going through the dispatch. There `RLX_Q4K_EXACT_GEMV` picks the
+        // exact kernel over the Q8_K one.
+        if q4k_exact_gemv() {
+            q4k_exact_gemv_rows(x_row, w_bytes, out, k, parallel);
+        } else {
+            q4k_gemv_rowmajor(x_row, w_bytes, out, k, parallel);
+        }
+        return true;
+    }
+    // Q6_K: the output head and every `ffn_down`, dotted as integers against one
+    // Q8_K-quantised activation row instead of being unpacked to f32 in scalar
+    // code. aarch64 only.
+    if scheme == QuantScheme::GgufQ6K
+        && k.is_multiple_of(QK_K)
+        && block_elems == QK_K
+        && out.len() == n
+        && crate::gguf_q6k::gemv(x_row, w_bytes, out, k, parallel)
+    {
+        return true;
+    }
+    // Q8_0: the code predictor's every multiply, dotted as integers against one
+    // Q8_K-quantised activation row instead of 32 elements at a time through a f32
+    // unpack. aarch64 only.
+    if scheme == QuantScheme::GgufQ8_0
+        && out.len() == n
+        && crate::gguf_q8_0::gemv(x_row, w_bytes, out, k, parallel)
+    {
+        return true;
+    }
+    false
+}
+
+/// The single-row route for every scheme the packed arm does not take: the
+/// specialised monomorphic GEMV where one exists, else the division-free row loop, else
+/// — for a `k` that is not a whole number of the scheme's blocks — [`fold_blocks`], which
+/// is the one single-row shape no well-formed call reaches.
+#[allow(clippy::too_many_arguments)]
+fn gguf_matmul_bt_m1_generic(
     x_row: &[f32],
     w_bytes: &[u8],
     out: &mut [f32],
@@ -1207,91 +1373,33 @@ fn gguf_matmul_bt_m1_parallel(
     num_blocks: usize,
     block_bytes: usize,
     block_elems: usize,
+    parallel: bool,
 ) {
-    if scheme == QuantScheme::GgufQ4K && k.is_multiple_of(QK_K) && block_elems == QK_K {
-        // Independent output rows — no n-wide partial reduction.
-        {
-            use rayon::prelude::*;
-            let blocks_per_row = k / QK_K;
-            let row_bytes = blocks_per_row * mahbot_rlx_gguf::Q4K_BLOCK_BYTES;
-            debug_assert_eq!(n * row_bytes, w_bytes.len().min(n * row_bytes));
-            // A Q4_K decode GEMV reaches this branch only on a tile wide enough
-            // and a pool threaded enough for `gguf_matmul_bt_ex` to choose it, and
-            // only when the fused path is taken on purpose: `RLX_Q4K_FUSED_MIN_N`,
-            // `RLX_GGUF_MATMUL_LEGACY`, or a caller that calls `gguf_matmul_bt`
-            // directly instead of going through the dispatch. There
-            // `RLX_Q4K_EXACT_GEMV` picks the exact kernel over the Q8_K one.
-            if q4k_exact_gemv() {
-                q4k_exact_gemv_rows(x_row, w_bytes, out, k);
-                return;
-            }
-            let mut x_q8 = vec![0u8; blocks_per_row * mahbot_rlx_gguf::Q8K_BLOCK_BYTES];
-            mahbot_rlx_gguf::quantize_q8_k_row(&x_row[..k], &mut x_q8);
-            out.par_iter_mut().enumerate().for_each(|(j, slot)| {
-                let row = &w_bytes[j * row_bytes..(j + 1) * row_bytes];
-                *slot = q4k_dot_row_q8(row, &x_q8, blocks_per_row);
-            });
-            return;
-        }
-    }
-    // Q6_K: the output head and every `ffn_down`, dotted as integers against one
-    // Q8_K-quantised activation row instead of being unpacked to f32 in scalar
-    // code. aarch64 only.
-    if scheme == QuantScheme::GgufQ6K
-        && k.is_multiple_of(QK_K)
-        && block_elems == QK_K
-        && out.len() == n
-        && crate::gguf_q6k::gemv(x_row, w_bytes, out, k)
-    {
-        return;
-    }
-    // Q8_0: the code predictor's every multiply, dotted as integers against one
-    // Q8_K-quantised activation row instead of 32 elements at a time through a f32
-    // unpack. aarch64 only.
-    if scheme == QuantScheme::GgufQ8_0
-        && out.len() == n
-        && crate::gguf_q8_0::gemv(x_row, w_bytes, out, k)
-    {
-        return;
-    }
-    // Every other scheme (Q5_K / Q2_K / Q3_K / IQ*): row-parallel,
-    // division-free generic GEMV whenever `k` is a whole number of blocks.
+    // Every other scheme (Q5_K / Q2_K / Q3_K / IQ*): division-free generic GEMV
+    // whenever `k` is a whole number of blocks.
     if k.is_multiple_of(block_elems) && block_elems <= QK_K && out.len() == n {
-        gguf_matmul_bt_m1_rows_generic(x_row, w_bytes, out, k, scheme, block_bytes, block_elems);
+        gguf_matmul_bt_m1_rows_generic(
+            x_row,
+            w_bytes,
+            out,
+            k,
+            scheme,
+            block_bytes,
+            block_elems,
+            parallel,
+        );
         return;
     }
-    {
-        use rayon::prelude::*;
-
-        let partial = (0..num_blocks)
-            .into_par_iter()
-            .fold(
-                || vec![0f32; n],
-                |mut local, bi| {
-                    let off = bi * block_bytes;
-                    let mut block_f32 = [0f32; QK_K];
-                    dequant_block(scheme, &w_bytes[off..off + block_bytes], &mut block_f32);
-                    let idx0 = bi * block_elems;
-                    for t in 0..block_elems {
-                        let idx = idx0 + t;
-                        let j = idx / k;
-                        let p = idx % k;
-                        local[j] += x_row[p] * block_f32[t];
-                    }
-                    local
-                },
-            )
-            .reduce(
-                || vec![0f32; n],
-                |mut acc, chunk| {
-                    for (a, b) in acc.iter_mut().zip(chunk) {
-                        *a += b;
-                    }
-                    acc
-                },
-            );
-        out.copy_from_slice(&partial);
-    }
+    fold_blocks(
+        x_row,
+        w_bytes,
+        out,
+        scheme,
+        num_blocks,
+        block_bytes,
+        block_elems,
+        k,
+    );
 }
 
 /// One Q4_K row of an exact decode GEMV: each super-block dequantized on the fly
@@ -1336,54 +1444,44 @@ fn q4k_exact_row_dot(x_row: &[f32], row: &[u8], blocks_per_row: usize) -> f32 {
 /// that reproduces without this kernel, where lowering `RLX_Q4K_FUSED_MIN_N` from
 /// 2048 to 1 *raised* 2.6B RSS from 5.17 GB to 14.46 GB when it should have
 /// lowered it.
-fn q4k_exact_gemv_rows(x_row: &[f32], w_bytes: &[u8], out: &mut [f32], k: usize) {
+fn q4k_exact_gemv_rows(x_row: &[f32], w_bytes: &[u8], out: &mut [f32], k: usize, parallel: bool) {
     let blocks_per_row = k / QK_K;
     let row_bytes = blocks_per_row * mahbot_rlx_gguf::Q4K_BLOCK_BYTES;
     debug_assert!(w_bytes.len() >= out.len() * row_bytes);
-    let row = |j: usize| &w_bytes[j * row_bytes..(j + 1) * row_bytes];
-    {
-        use rayon::prelude::*;
-        out.par_iter_mut()
-            .enumerate()
-            .for_each(|(j, slot)| *slot = q4k_exact_row_dot(x_row, row(j), blocks_per_row));
-    }
+    let row = |j: usize| -> f32 {
+        q4k_exact_row_dot(
+            x_row,
+            &w_bytes[j * row_bytes..(j + 1) * row_bytes],
+            blocks_per_row,
+        )
+    };
+    walk_rows(out, parallel, row);
 }
 
 /// `C[n] = x[k] @ W[n,k]^T` for Q4_K with `k` a multiple of [`QK_K`].
 ///
-/// Activations are quantized once to Q8_K; each output row then uses the
-/// int8 Q4_K×Q8_K vec-dot (llama.cpp-style). This is the hot path for MoE
-/// expert GEMVs.
-fn q4k_gemv_rowmajor(x: &[f32], w_bytes: &[u8], out: &mut [f32], k: usize) {
+/// Activations are quantized once to Q8_K; each output row then uses the int8
+/// Q4_K×Q8_K vec-dot (llama.cpp-style). It is the Q4_K arm of the packed single-row route
+/// and of every shape below [`M1_PACKED_MIN_BLOCKS`], at every width: `parallel` walks the
+/// same rows across the pool or one after another, with the same quantisation and the same
+/// dot. Two arms take [`q4k_exact_gemv_rows`] instead — `RLX_Q4K_EXACT_GEMV=1`, and the
+/// cached entry of a build with no vendor BLAS, whose single-row body is f32.
+fn q4k_gemv_rowmajor(x: &[f32], w_bytes: &[u8], out: &mut [f32], k: usize, parallel: bool) {
     let n = out.len();
     let blocks_per_row = k / QK_K;
     let row_bytes = blocks_per_row * mahbot_rlx_gguf::Q4K_BLOCK_BYTES;
     debug_assert!(x.len() >= k);
     debug_assert!(w_bytes.len() >= n * row_bytes);
-
     let mut x_q8 = vec![0u8; blocks_per_row * mahbot_rlx_gguf::Q8K_BLOCK_BYTES];
     mahbot_rlx_gguf::quantize_q8_k_row(&x[..k], &mut x_q8);
-
-    for j in 0..n {
-        let row = &w_bytes[j * row_bytes..(j + 1) * row_bytes];
-        out[j] = q4k_dot_row_q8(row, &x_q8, blocks_per_row);
-    }
-}
-
-/// Like [`q4k_gemv_rowmajor`] but `x` is already packed Q8_K (for parallel rows).
-#[allow(dead_code)] // kept for callers that pre-quantize activations
-fn q4k_gemv_rowmajor_q8(x_q8: &[u8], w_bytes: &[u8], out: &mut [f32], k: usize) {
-    let n = out.len();
-    let blocks_per_row = k / QK_K;
-    let row_bytes = blocks_per_row * mahbot_rlx_gguf::Q4K_BLOCK_BYTES;
-    debug_assert_eq!(
-        x_q8.len(),
-        blocks_per_row * mahbot_rlx_gguf::Q8K_BLOCK_BYTES
-    );
-    for j in 0..n {
-        let row = &w_bytes[j * row_bytes..(j + 1) * row_bytes];
-        out[j] = q4k_dot_row_q8(row, x_q8, blocks_per_row);
-    }
+    let row = |j: usize| -> f32 {
+        q4k_dot_row_q8(
+            &w_bytes[j * row_bytes..(j + 1) * row_bytes],
+            &x_q8,
+            blocks_per_row,
+        )
+    };
+    walk_rows(out, parallel, row);
 }
 
 /// One weight row of `blocks_per_row` Q4_K super-blocks dotted against the Q8_K
@@ -2091,7 +2189,7 @@ mod tests {
             eprintln!("decode GEMV k={k} n={n}:");
             // int8 Q4_K GEMV (serial int8 Q8_K dots — the path SDOT would speed up).
             time("int8 q4k gemv (serial)", &mut || {
-                super::q4k_gemv_rowmajor(&x, &packed, &mut out, k)
+                super::q4k_gemv_rowmajor(&x, &packed, &mut out, k, false)
             });
             // int8 Q4_K GEMV (parallel, rayon over rows) — the actual decode path
             // when routed to the fused kernel; the real competitor to single-AMX.
@@ -2310,8 +2408,12 @@ mod tests {
         }
     }
 
+    /// Two single-row routes over one packed weight: the division-free row GEMV
+    /// `m1_generic` walks at every width, and the block fold `m1_sequential` a caller that
+    /// allows no nesting keeps. They sum the same work in different orders, so they agree
+    /// to a tolerance rather than bit for bit.
     #[test]
-    fn parallel_m1_matches_sequential_q8k() {
+    fn the_generic_gemv_and_the_block_fold_agree() {
         let k = 512;
         let n = 128;
         let scale = 0.5f32;
@@ -2333,41 +2435,92 @@ mod tests {
         let block_elems = scheme.gguf_block_size() as usize;
         let block_bytes = scheme.gguf_block_bytes() as usize;
         let num_blocks = packed_blocks(k, n, packed.len(), scheme);
-        let mut seq = vec![0f32; n];
-        let mut par = vec![0f32; n];
+        let mut gemv = vec![0f32; n];
+        let mut fold = vec![0f32; n];
+        gguf_matmul_bt_m1_generic(
+            &x,
+            &packed,
+            &mut gemv,
+            k,
+            n,
+            scheme,
+            num_blocks,
+            block_bytes,
+            block_elems,
+            false,
+        );
         gguf_matmul_bt_m1_sequential(
             &x,
             &packed,
-            &mut seq,
+            &mut fold,
             scheme,
             num_blocks,
             block_bytes,
             block_elems,
             k,
         );
-        if m1_parallel_takes(num_blocks) {
-            gguf_matmul_bt_m1_parallel(
+        for i in 0..n {
+            let tol = gemv[i].abs().max(1.0) * 1e-5 + 1e-3;
+            assert!(
+                (gemv[i] - fold[i]).abs() <= tol,
+                "the two single-row routes disagree at {i}: {} vs {} (tol {tol})",
+                gemv[i],
+                fold[i]
+            );
+        }
+    }
+
+    /// The packed single-row route reads the same values whether the pool walks its rows
+    /// or one worker does: the same activation rounding, the same integer dot, and one
+    /// row's own order untouched by either. This is the invariant `gguf_activation` and
+    /// the product's one-worker machines rest on.
+    ///
+    /// Q4_K's arm is compiled on every architecture, so that half holds everywhere; the
+    /// six-bit and eight-bit arms are aarch64-only, and the packed arm refuses them
+    /// elsewhere — the generic row GEMV keeps their calls, at every width.
+    #[test]
+    fn the_packed_single_row_route_is_width_independent() {
+        let _q4k = mahbot_rlx_ir::env::scoped("RLX_Q4K_EXACT_GEMV", "0");
+        let _q6k = mahbot_rlx_ir::env::scoped("RLX_Q6K_EXACT_GEMV", "0");
+        let _q8_0 = mahbot_rlx_ir::env::scoped("RLX_Q8_0_EXACT_GEMV", "0");
+        let _reproducible = mahbot_rlx_ir::env::scoped("RLX_REPRODUCIBLE", "0");
+        let (k, n) = (512usize, 64usize);
+        let mut schemes = vec![mahbot_rlx_gguf::GgmlType::Q4K];
+        if crate::gguf_m1::COMPILED {
+            schemes.extend([
+                mahbot_rlx_gguf::GgmlType::Q6K,
+                mahbot_rlx_gguf::GgmlType::Q8_0,
+            ]);
+        }
+        for ggml in schemes {
+            let w: Vec<f32> = (0..k * n).map(|i| (i as f32 * 0.013).sin()).collect();
+            let packed = mahbot_rlx_gguf::quantize(&w, ggml).expect("pack the weight");
+            let scheme = crate::gguf_scheme::quant_scheme_for_ggml(ggml).expect("a scheme");
+            let block_elems = scheme.gguf_block_size() as usize;
+            let x: Vec<f32> = (0..k).map(|i| (i as f32 * 0.007).cos()).collect();
+            let mut pooled = vec![0f32; n];
+            let mut serial = vec![0f32; n];
+            assert!(gguf_matmul_bt_m1_packed(
                 &x,
                 &packed,
-                &mut par,
+                &mut pooled,
                 k,
                 n,
                 scheme,
-                num_blocks,
-                block_bytes,
                 block_elems,
-            );
-        } else {
-            par.copy_from_slice(&seq);
-        }
-        for i in 0..n {
-            let tol = seq[i].abs().max(1.0) * 1e-5 + 1e-3;
-            assert!(
-                (seq[i] - par[i]).abs() <= tol,
-                "parallel mismatch at {i}: {} vs {} (tol {tol})",
-                seq[i],
-                par[i]
-            );
+                true,
+            ));
+            assert!(gguf_matmul_bt_m1_packed(
+                &x,
+                &packed,
+                &mut serial,
+                k,
+                n,
+                scheme,
+                block_elems,
+                false,
+            ));
+            assert_eq!(pooled, serial, "{ggml:?}: the width moved the answer");
         }
     }
 

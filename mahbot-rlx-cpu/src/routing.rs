@@ -40,8 +40,31 @@ pub fn rounds_to_q8k_at(k: usize, n: usize, w_len: usize, scheme: QuantScheme) -
 }
 
 /// Why the multi-row tiled route does not take a shape on this host, or `None` when it
-/// does: a harness labels the arm it timed with this, so the ratio names the route that
-/// ran.
+/// does: a harness that means to exercise that route reads this first, so it says which
+/// route it measured instead of assuming one. The pool width is not among the reasons —
+/// one worker runs the route's stripes one after another.
 pub fn tiled_refusal(m: usize, k: usize, n: usize, scheme: QuantScheme) -> Option<&'static str> {
     crate::gguf_tiled::refusal(m, k, n, scheme)
+}
+
+/// The single-row multiplies this process has walked across the pool and one row after
+/// another — `(pooled, sequential)` — so a harness can prove which execution a call took at
+/// the width it ran at. The counter names the walk, not the kernel: the exact f32 arm
+/// `RLX_Q4K_EXACT_GEMV` asks for counts here too.
+pub fn single_row_routes() -> (u64, u64) {
+    crate::gguf_matmul::single_row_routes()
+}
+
+/// The same for the multi-row tiled route: the multiplies walked across the pool and one
+/// after another, `(pooled, sequential)`, one count per call. A prefill or an encoder call
+/// is this route, and a reading that agrees cannot say which walk it took — this can.
+pub fn tiled_routes() -> (u64, u64) {
+    crate::gguf_tiled::tiled_routes()
+}
+
+/// Whether this host has the tiled route at all, whatever the shape: a harness comparing
+/// widths on a portable or no-vendor-BLAS build reads this to say that the multi-row route
+/// is not part of the comparison there.
+pub fn tiled_available() -> bool {
+    crate::gguf_tiled::available()
 }

@@ -3,16 +3,17 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The skeleton the aarch64 single-row integer routes share: one Q8_K quantisation of
 //! the activation row, then every packed weight row dotted in place by that route's own
-//! `dot`, across the pool. `gguf_q6k` and `gguf_q8_0` differ only in their block layout
-//! and in that function.
+//! `dot`. `gguf_q6k` and `gguf_q8_0` differ only in their block layout and in that
+//! function.
 //!
 //! `dot` is one indirect call per row rather than one per 16-element group, and it is
 //! named for the feature it needs — which is also what the instruction-set scan reads:
 //! the `sdot` stays inside the arm named after it.
 //!
-//! Both routes are reached from the parallel single-row arm of
-//! [`crate::gguf_matmul::gguf_matmul_bt`]; the gate is
-//! [`crate::gguf_matmul::m1_parallel_takes`]'s.
+//! Both routes are reached from the packed single-row arm of
+//! [`crate::gguf_matmul::gguf_matmul_bt`], whose only gate is
+//! [`crate::gguf_matmul::m1_packed_takes`] — a shape gate, so the width never chooses
+//! them.
 
 #[cfg(target_arch = "aarch64")]
 use mahbot_rlx_gguf::{Q8K_BLOCK_BYTES, QK_K};
@@ -38,7 +39,8 @@ pub(crate) fn q8k_d(block: &[u8]) -> f32 {
 
 /// `out[n] = W[n,k] . x[k]` for a packed weight of `row_bytes` per row, `k` a whole
 /// number of Q8_K super-blocks: `dot` reduces one row against the whole quantised
-/// activation. `false` means "not this route" and the caller keeps its own.
+/// activation. `parallel` only picks how the rows are walked. `false` means "not this
+/// route" and the caller keeps its own.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn gemv(
     x: &[f32],
@@ -47,18 +49,17 @@ pub(crate) fn gemv(
     k: usize,
     row_bytes: usize,
     dot: unsafe fn(&[u8], &[u8]) -> f32,
+    parallel: bool,
 ) -> bool {
-    use rayon::prelude::*;
     if x.len() < k || w.len() < out.len() * row_bytes {
         return false;
     }
     let mut y = vec![0u8; k / QK_K * Q8K_BLOCK_BYTES];
     mahbot_rlx_gguf::quantize_q8_k_row(&x[..k], &mut y);
-    out.par_iter_mut().enumerate().for_each(|(j, slot)| {
-        // SAFETY: `dot` was chosen by the runtime feature check, and both arms read
-        // whole blocks out of `w` and `y`.
-        *slot = unsafe { dot(&w[j * row_bytes..(j + 1) * row_bytes], &y) };
-    });
+    // SAFETY: `dot` was chosen by the runtime feature check, and both arms read
+    // whole blocks out of `w` and `y`.
+    let row = |j: usize| unsafe { dot(&w[j * row_bytes..(j + 1) * row_bytes], &y) };
+    crate::gguf_matmul::walk_rows(out, parallel, row);
     true
 }
 

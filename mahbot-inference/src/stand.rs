@@ -76,9 +76,11 @@ const ROW_CHILD: &str = "MAHBOT_STAND_ROW";
 /// out of the listing by position, so a reordering of the bench's table cannot
 /// re-point these rows at other material; `corpus::pinned` holds it to its own pin.
 pub const RECOGNITION_RECORDING: &str = "speech/librivox/speech-librivox-0027.wav";
-/// The short and typical voice messages, in samples at 16 kHz.
-const SHORT_SAMPLES: usize = 10 * 16_000;
-const TYPICAL_SAMPLES: usize = 30 * 16_000;
+/// The short and typical voice messages, in samples at 16 kHz. Named here because the
+/// stand's rows are cut to them; a harness that measures a row on its own reads the same
+/// prefix, so the lengths are public rather than copied.
+pub const SHORT_SAMPLES: usize = 10 * 16_000;
+pub const TYPICAL_SAMPLES: usize = 30 * 16_000;
 
 /// The two synthesis requests: a greeting and a sentence about a sentence. The
 /// greeting is the short request a read-back harness reads too, so it is named once;
@@ -857,8 +859,28 @@ fn table(readings: &[Reading]) -> String {
 /// and the basis the memory columns were taken on.
 fn inputs_note(readings: &[Reading]) -> String {
     let basis = report::Basis::of(readings.iter().map(|reading| reading.memory.footprint));
+    // The processor record states the width its rows ran at — the one number that says why
+    // the same rows are slower on a machine with fewer processors — from what each row's own
+    // process reported, never from a width this process would have asked for. A take is the
+    // processor's only when its rows ran there, and only then may a width be stated: a
+    // graphics record states none even if a row were ever stamped with one.
+    let processor = readings.iter().all(|reading| {
+        crate::device::from_label(&reading.device) == Some(mahbot_rlx_runtime::Device::Cpu)
+    });
+    let widths: Vec<usize> = if processor {
+        readings.iter().filter_map(|reading| reading.pool).collect()
+    } else {
+        Vec::new()
+    };
+    let pool = match (widths.iter().min(), widths.iter().max()) {
+        (Some(&low), Some(&high)) if low == high => {
+            format!("- pool: {low} worker{}\n", if low == 1 { "" } else { "s" })
+        }
+        (Some(low), Some(high)) => format!("- pool: {low}–{high} workers\n"),
+        _ => String::new(),
+    };
     format!(
-        "- memory: {}\n- models: `{}`\n- corpus: `{}`\n",
+        "{pool}- memory: {}\n- models: `{}`\n- corpus: `{}`\n",
         basis.field(),
         crate::paths::root().display(),
         crate::paths::corpus().display()
@@ -877,6 +899,40 @@ mod tests {
             memory,
             run::detail([("regions", json!(3))]),
         )
+    }
+
+    /// The processor record states the pool width its rows ran at, from what each row's own
+    /// process reported: one bullet, singular for one worker, both ends when the rows
+    /// disagreed, and nothing when no row carried a width — nor on a graphics take, which
+    /// states none whatever its rows carry.
+    #[test]
+    fn the_pool_bullet_states_the_widths_the_rows_reported() {
+        let memory = report::Memory {
+            now: Some(2 << 30),
+            peak: Some(3 << 30),
+            gpu_now: None,
+            gpu_peak: None,
+            footprint: true,
+        };
+        let mut rows = [reading(&ROWS[0], memory), reading(&ROWS[1], memory)];
+        for row in &mut rows {
+            row.device = "cpu".to_string();
+            row.pool = Some(5);
+        }
+        assert!(inputs_note(&rows).contains("- pool: 5 workers\n"));
+        rows[1].pool = Some(1);
+        assert!(inputs_note(&rows).contains("- pool: 1–5 workers\n"));
+        rows[0].pool = Some(1);
+        assert!(inputs_note(&rows).contains("- pool: 1 worker\n"));
+        for row in &mut rows {
+            row.device = "gpu".to_string();
+        }
+        assert!(!inputs_note(&rows).contains("- pool:"));
+        for row in &mut rows {
+            row.device = "cpu".to_string();
+            row.pool = None;
+        }
+        assert!(!inputs_note(&rows).contains("- pool:"));
     }
 
     /// A row's label states the magnitude its surface names — the cut in seconds, the
@@ -951,7 +1007,7 @@ mod tests {
 
     #[test]
     fn a_reading_round_trips() {
-        let printed = Reading::new(
+        let mut printed = Reading::new(
             "synthesis.typical",
             12_345.6,
             6_789.0,
@@ -964,6 +1020,10 @@ mod tests {
             },
             run::detail([("frames", json!(330)), ("digest", json!("deadbeef"))]),
         );
+        // A processor row, so the width has something to carry: the lib-test process has
+        // settled on no device, so `Reading::new` stamps a graphics one.
+        printed.device = "cpu".to_string();
+        printed.pool = Some(5);
         let parsed =
             Reading::parse(&format!("setup line\n{}\n", printed.line())).expect("a reading");
         assert_eq!(parsed.row, printed.row);
@@ -975,6 +1035,7 @@ mod tests {
         assert_eq!(parsed.memory.gpu_peak, printed.memory.gpu_peak);
         assert!(parsed.memory.footprint);
         assert_eq!(parsed.device, printed.device);
+        assert_eq!(parsed.pool, printed.pool);
         assert_eq!(parsed.detail, printed.detail);
     }
 

@@ -425,9 +425,10 @@ fn profile() -> String {
 /// The machine's load average when the record is written, as the kernel states it, or
 /// empty where it cannot be read. A figure taken under another process's load is not
 /// comparable with one taken on a quiet machine, and two records cannot be subtracted
-/// without knowing which is which — so the take states it.
+/// without knowing which is which — so the take states it. Public because the width
+/// harness states the same figure beside its two takes.
 #[must_use]
-fn load() -> String {
+pub fn load() -> String {
     let raw = std::process::Command::new("sysctl")
         .args(["-n", "vm.loadavg"])
         .output()
@@ -451,7 +452,9 @@ fn load() -> String {
 
 /// The one provenance block every record carries: when and where the row was taken,
 /// from what code, under which switches, by which invocation, and the run's own
-/// input pins. `inputs` is `record`'s own bullets — the material the rows read.
+/// input pins. `inputs` is `record`'s own bullets — the material the rows read and, for the
+/// processor record, the pool width its rows ran at, because that width is the one number
+/// that says why the same rows are slower on a machine with fewer processors.
 #[must_use]
 fn provenance(
     record: Record,

@@ -34,10 +34,10 @@ pub(crate) enum Activation {
 /// switch is set. The six-bit and eight-bit switches reach their arms only where those
 /// routes are compiled (aarch64).
 ///
-/// It is the scheme's answer, not the call's: the parallel arms have a gate of their own
-/// ([`crate::gguf_matmul::m1_parallel_takes`]), so a host or a shape they refuse multiplies
+/// It is the scheme's answer, not the call's: the packed single-row arm has a shape gate of
+/// its own ([`crate::gguf_matmul::m1_packed_takes`]), so a shape it refuses multiplies
 /// those widths in f32 while this still names Q8_K. For routing that is the safe direction;
-/// a harness asks [`rounds_to_q8k_at`] instead.
+/// a harness asks [`rounds_to_q8k_at`] instead. Neither answer turns on the pool width.
 pub(crate) fn activation(scheme: QuantScheme) -> Activation {
     match scheme {
         QuantScheme::GgufQ4K if crate::gguf_matmul::q4k_exact_gemv() => Activation::F32,
@@ -77,7 +77,9 @@ pub(crate) fn fused_m1_quantizes_activation(scheme: QuantScheme) -> bool {
 /// Both ambient states move a call off the route this names — a thrashing cache sends a
 /// rounding arm that keeps it (Q4_K, Q6_K) to the f32 slab, and reproducible mode sends
 /// every one of them there — while the eight-bit arm's taken calls never reach the cache
-/// at all. A harness reading this pins both off, as the ones here do.
+/// at all. A harness reading this pins both off, as the ones here do. The pool width is
+/// never one of them: the packed arm runs the same rows one after another on a one-worker
+/// pool.
 pub(crate) fn rounds_to_q8k_at(k: usize, n: usize, w_len: usize, scheme: QuantScheme) -> bool {
     // Every arm that rounds to Q8_K quantises the activation a whole super-block at a
     // time, so a `k` that is not a multiple of QK_K falls to an f32 route.
@@ -85,13 +87,17 @@ pub(crate) fn rounds_to_q8k_at(k: usize, n: usize, w_len: usize, scheme: QuantSc
         return false;
     }
     match scheme {
-        // Q4_K's sequential single-row kernel quantises too (`q4k_gemv_rowmajor`), so
-        // the pool gate does not reach it.
+        // Q4_K's single-row arm quantises at every width and on every build: the sub-floor
+        // and the no-nesting arms take `q4k_gemv_rowmajor` too. Two things move a call to an
+        // f32 kernel, neither of them the width: `RLX_Q4K_EXACT_GEMV`, inside the packed arm,
+        // and the cached arm — `prefer_cached_blas`, which a cache this predicate states as
+        // off never reaches, and whose single-row body is f32 whatever the build: the f32
+        // slab through `sgemv_nn`, or the exact GEMV where there is no vendor BLAS.
         QuantScheme::GgufQ4K => true,
         QuantScheme::GgufQ8_0 => crate::gguf_q8_0::takes(k, n, w_len),
-        // The six-bit route lives in the parallel single-row arm, so its own gate
-        // decides whether the call reaches it.
-        _ => crate::gguf_matmul::m1_parallel_takes(crate::gguf_matmul::packed_blocks(
+        // The six-bit route's shape gate is the packed arm's own, and it is the only
+        // one left: the width does not reach it.
+        _ => crate::gguf_matmul::m1_packed_takes(crate::gguf_matmul::packed_blocks(
             k, n, w_len, scheme,
         )),
     }
@@ -135,9 +141,9 @@ mod tests {
             QuantScheme::GgufQ8_0
         ));
         // A `k` that is not a whole super-block reaches no Q8_K arm, whatever the scheme:
-        // the six-bit route's own super-block gate is the one this has to carry, since the
-        // arm below it is the shared parallel one. The weight is a six-bit one of the
-        // whole super-blocks `k` covers.
+        // the six-bit route's own super-block gate is the one this has to carry, since
+        // the arm below it walks the same rows at every width. The weight is a six-bit
+        // one of the whole super-blocks `k` covers.
         assert!(!rounds_to_q8k_at(
             1024 + 32,
             64,

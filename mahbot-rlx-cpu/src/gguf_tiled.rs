@@ -88,6 +88,13 @@
 //! `mahbot-rlx-gpu-host` stages a `DequantMatMul` on the host, and where `mahbot-rlx-wgpu`'s
 //! own host fallback lands through `gguf_host`, so this route runs there too and
 //! moves that backend's summation order as well.
+//!
+//! **The route needs no pool.** A stripe splits the output columns and never the
+//! reduction, so one worker walks one stripe after another over the same tiles with the
+//! same vendor calls and reads exactly what a full pool reads; its scratch is then a
+//! single tile. That is why [`refusal`] does not name the width.
+
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use mahbot_rlx_gguf::QK_K;
 use mahbot_rlx_ir::quant::QuantScheme;
@@ -122,9 +129,11 @@ fn tile_rows(k: usize, n: usize) -> usize {
     (TILE_BYTES / (k * 4)).max(1).min(n)
 }
 
-/// How many workers a striped call runs: the pool width, clamped to the tiles there
-/// are and to the stripes [`MAX_SCRATCH_BYTES`] pays for. Zero means not one stripe
-/// fits, which [`admits`] refuses; [`matmul_bt_striped`] then runs the minimum of one.
+/// How many stripes a call runs at once: the pool width, clamped to the tiles there are
+/// and to the stripes [`MAX_SCRATCH_BYTES`] pays for. One worker gives one stripe, walked
+/// after another, so the scratch a one-worker call holds is a single tile. Zero means not
+/// one stripe fits, which [`admits`] refuses; [`matmul_bt_striped`] then runs the minimum
+/// of one.
 fn stripes_for(m: usize, k: usize, n: usize) -> usize {
     crate::pool::num_threads()
         .min(n.div_ceil(tile_rows(k, n)))
@@ -144,7 +153,8 @@ pub(crate) fn admits(m: usize, k: usize, n: usize, scheme: QuantScheme) -> bool 
 /// the one list of conditions behind the admission, so a caller that reports a skip can
 /// name the cause that actually held instead of the first one that comes to mind. The
 /// shape's own conditions come before the host's, so a refusal is the shape's wherever
-/// the host cannot tell the difference.
+/// the host cannot tell the difference. The pool width is not among them: one worker runs
+/// one stripe after another, which is the same tiles and the same answer.
 pub(crate) fn refusal(m: usize, k: usize, n: usize, scheme: QuantScheme) -> Option<&'static str> {
     if m <= 1 || k == 0 || n == 0 {
         Some("the shape is not a multi-row multiply")
@@ -154,9 +164,14 @@ pub(crate) fn refusal(m: usize, k: usize, n: usize, scheme: QuantScheme) -> Opti
         Some("k is not a whole number of blocks")
     } else if per_stripe_bytes(m, k, n) > MAX_SCRATCH_BYTES {
         Some("one stripe of this shape is over the scratch cap")
-    } else if crate::pool::num_threads() <= 1 {
-        Some("the pool is one worker, which cannot stripe")
-    } else if !cfg!(rlx_cpu_blas) {
+    } else {
+        host_refusal()
+    }
+}
+
+/// [`refusal`]'s host conditions, without a shape: the build, the run mode and the switch.
+fn host_refusal() -> Option<&'static str> {
+    if !cfg!(rlx_cpu_blas) {
         Some("this build has no vendor BLAS")
     } else if crate::config::portable() {
         Some("this is a portable run")
@@ -165,6 +180,26 @@ pub(crate) fn refusal(m: usize, k: usize, n: usize, scheme: QuantScheme) -> Opti
     } else {
         None
     }
+}
+
+/// Whether this host has the tiled route at all, whatever the shape — what a harness asks
+/// before it holds a width comparison to the route.
+pub(crate) fn available() -> bool {
+    host_refusal().is_none()
+}
+
+static TILED_POOLED: AtomicU64 = AtomicU64::new(0);
+static TILED_SERIAL: AtomicU64 = AtomicU64::new(0);
+
+/// The tiled multiplies this process has walked across the pool and one after another —
+/// `(pooled, sequential)`, one count per call whatever its stripe count — the instrument
+/// that pins a width claim for the multi-row route, as
+/// [`crate::gguf_matmul::single_row_routes`] does for the single-row one.
+pub(crate) fn tiled_routes() -> (u64, u64) {
+    (
+        TILED_POOLED.load(Ordering::Relaxed),
+        TILED_SERIAL.load(Ordering::Relaxed),
+    )
 }
 
 /// `C[m,n] = A[m,k] @ B^T` with `B` packed `[n,k]`, dequantised a tile at a time
@@ -182,14 +217,15 @@ pub(crate) fn matmul_bt(
 }
 
 /// [`matmul_bt`] at an explicit stripe count: `stripes` workers run at once, each
-/// taking every `stripes`-th tile, and one stripe is a single sequential pass.
+/// taking every `stripes`-th tile, and a one-worker pool walks those stripes one after
+/// another through the same closure.
 ///
 /// The arithmetic is BLAS's over the whole `k`, so the answer does not depend on
-/// `stripes` — a tile splits the output columns, never the reduction — and no rows, no
-/// columns or no reduction is the zero product. A `k` that is not a whole number of
-/// blocks is not the zero product and not this function's to refuse: `blocks_per_row`
-/// truncates and the bytes it reads are then the wrong ones, so [`admits`] is what
-/// keeps that shape away.
+/// `stripes` or on how many run at once — a tile splits the output columns, never the
+/// reduction — and no rows, no columns or no reduction is the zero product. A `k` that is
+/// not a whole number of blocks is not the zero product and not this function's to
+/// refuse: `blocks_per_row` truncates and the bytes it reads are then the wrong ones, so
+/// [`admits`] is what keeps that shape away.
 fn matmul_bt_striped(
     x: &[f32],
     w_bytes: &[u8],
@@ -228,59 +264,72 @@ fn matmul_bt_striped(
     // and each exactly `jn` wide, and `out` is `m * n` long as asserted above — so
     // every `r * n + j0` the scatter below forms is a whole row of a band.
     let dst = out.as_mut_ptr() as usize;
-    weights
-        .par_chunks_mut(rows * k)
-        .zip(cols.par_chunks_mut(m * rows))
-        .enumerate()
-        .for_each(|(stripe, (wbuf, obuf))| {
-            let mut blk = [0f32; QK_K];
-            let mut widened = 0usize;
-            let mut tile = stripe;
-            while tile < tiles {
-                let j0 = tile * rows;
-                let jn = (j0 + rows).min(n) - j0;
-                for j in 0..jn {
-                    let start = (j0 + j) * row_bytes;
-                    let Some(row) = w_bytes.get(start..start + row_bytes) else {
-                        // Short weight: leave the tile zero, as the fused route's
-                        // per-row `get` does.
-                        wbuf[j * k..(j + 1) * k].fill(0.0);
-                        continue;
-                    };
-                    crate::gguf_matmul::dequant_row(
-                        scheme,
-                        row,
-                        &mut wbuf[j * k..(j + 1) * k],
-                        block_bytes,
-                        block_elems,
-                        &mut blk,
-                        direct,
-                    );
-                    widened += 1;
-                }
-                let ot = &mut obuf[..m * jn];
-                crate::blas::sgemm_bt(x, &wbuf[..jn * k], ot, m, k, jn, 1.0);
-                // `out` is `[m, n]` row-major and a tile is a band of columns, so
-                // the tile lands strided. BLAS cannot write it in place: its `ldc`
-                // is `n`, which no BLAS entry point here takes.
-                for r in 0..m {
-                    // SAFETY: this stripe owns columns `j0..j0 + jn` of every row,
-                    // and no other stripe touches them.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            ot[r * jn..].as_ptr(),
-                            (dst as *mut f32).add(r * n + j0),
-                            jn,
-                        );
-                    }
-                }
-                tile += stripes;
+    let stripe_pass = |s: usize, wbuf: &mut [f32], obuf: &mut [f32]| {
+        let mut blk = [0f32; QK_K];
+        let mut widened = 0usize;
+        let mut tile = s;
+        while tile < tiles {
+            let j0 = tile * rows;
+            let jn = (j0 + rows).min(n) - j0;
+            for j in 0..jn {
+                let start = (j0 + j) * row_bytes;
+                let Some(row) = w_bytes.get(start..start + row_bytes) else {
+                    // Short weight: leave the tile zero, as the fused route's
+                    // per-row `get` does.
+                    wbuf[j * k..(j + 1) * k].fill(0.0);
+                    continue;
+                };
+                crate::gguf_matmul::dequant_row(
+                    scheme,
+                    row,
+                    &mut wbuf[j * k..(j + 1) * k],
+                    block_bytes,
+                    block_elems,
+                    &mut blk,
+                    direct,
+                );
+                widened += 1;
             }
-            crate::gguf_matmul::note_rows(
-                crate::gguf_matmul::direct_arm(direct, block_elems),
-                widened,
-            );
-        });
+            let ot = &mut obuf[..m * jn];
+            crate::blas::sgemm_bt(x, &wbuf[..jn * k], ot, m, k, jn, 1.0);
+            // `out` is `[m, n]` row-major and a tile is a band of columns, so
+            // the tile lands strided. BLAS cannot write it in place: its `ldc`
+            // is `n`, which no BLAS entry point here takes.
+            for r in 0..m {
+                // SAFETY: this stripe owns columns `j0..j0 + jn` of every row,
+                // and no other stripe touches them.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        ot[r * jn..].as_ptr(),
+                        (dst as *mut f32).add(r * n + j0),
+                        jn,
+                    );
+                }
+            }
+            tile += stripes;
+        }
+        crate::gguf_matmul::note_rows(crate::gguf_matmul::direct_arm(direct, block_elems), widened);
+    };
+    // The pool walks the stripes at once; one worker walks them one after another with
+    // the same tiles and the same answer. `stripes` already carries the width, so it is
+    // the only thing read here.
+    if stripes > 1 {
+        TILED_POOLED.fetch_add(1, Ordering::Relaxed);
+        weights
+            .par_chunks_mut(rows * k)
+            .zip(cols.par_chunks_mut(m * rows))
+            .enumerate()
+            .for_each(|(s, (wbuf, obuf))| stripe_pass(s, wbuf, obuf));
+    } else {
+        TILED_SERIAL.fetch_add(1, Ordering::Relaxed);
+        for (s, (wbuf, obuf)) in weights
+            .chunks_mut(rows * k)
+            .zip(cols.chunks_mut(m * rows))
+            .enumerate()
+        {
+            stripe_pass(s, wbuf, obuf);
+        }
+    }
 }
 
 #[cfg(test)]

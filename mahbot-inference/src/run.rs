@@ -289,6 +289,11 @@ pub(crate) struct Reading {
     pub(crate) arrival: String,
     /// What the row is, per surface: regions and gain, frames and digest, a score.
     pub(crate) detail: Map<String, Value>,
+    /// The worker width a processor row's own process ran its pool at, stamped where the
+    /// reading is built like [`Reading::device`] and `None` on a graphics row, which must not
+    /// build a pool just to name it. Only the processor record prints it; a corpus or bench
+    /// row carries it because it ran inference on that pool too.
+    pub(crate) pool: Option<usize>,
 }
 
 impl Reading {
@@ -301,16 +306,19 @@ impl Reading {
         memory: Memory,
         detail: Map<String, Value>,
     ) -> Self {
+        let device = crate::device::of();
         Self {
             row: row.to_string(),
             cold_ms,
             warm_ms,
             memory,
-            device: crate::device::label().to_string(),
+            device: crate::device::name(device).to_string(),
             arrival: crate::device::arrival()
                 .map_or("", crate::device::Arrival::token)
                 .to_string(),
             detail,
+            pool: (device == mahbot_rlx_runtime::Device::Cpu)
+                .then(mahbot_rlx_runtime::cpu_pool_width),
         }
     }
 
@@ -349,6 +357,7 @@ impl Reading {
             "memory": Basis::of([self.memory.footprint]).field(),
             "device": self.device,
             "arrival": self.arrival,
+            "pool": self.pool,
             "detail": self.detail,
         })
         .to_string()
@@ -419,6 +428,10 @@ impl Reading {
             },
             device: string("device")?.to_string(),
             detail,
+            pool: object
+                .get("pool")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize),
         })
     }
 
@@ -954,6 +967,7 @@ mod tests {
             memory: crate::report::Memory::take(),
             device: device.to_string(),
             detail: detail([("regions", Value::from(1))]),
+            pool: (device == "cpu").then_some(5),
         }
     }
 

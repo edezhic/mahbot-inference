@@ -36,9 +36,10 @@
 //!   overlap on a box carrying a load of 8-11. The row figure is therefore the per-pass
 //!   figure times the row's own pass count, and the route take above is what holds the
 //!   change.
-//! - The single-worker arm (`mahbot-rlx-cpu`'s `gguf_matmul_bt_serial`, the route a one-worker
-//!   build takes): four activation rows over the widest four-bit weight, 8.8 ms against
-//!   5.9; over the widest six-bit, 156.4 against 144.2. Bit-identical either way.
+//! - The no-nesting arm (`mahbot-rlx-cpu`'s `gguf_matmul_bt_serial`, the row-dot route a
+//!   caller asks for when its rows are already inside a pool task): four activation rows
+//!   over the widest four-bit weight, 8.8 ms against 5.9; over the widest six-bit, 156.4
+//!   against 144.2. Bit-identical either way.
 //!
 //! The six- and eight-bit decoders are untouched: four-bit weight is 85% of what the row
 //! unpacks and is what this route is for. The six-bit blocks still gain the direct write

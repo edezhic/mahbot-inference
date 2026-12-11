@@ -282,7 +282,7 @@ pub(crate) fn from_label(label: &str) -> Option<Device> {
 }
 
 /// A device's name as a console line and a reading state it.
-fn name(device: Device) -> &'static str {
+pub(crate) fn name(device: Device) -> &'static str {
     if device == Device::Cpu { "cpu" } else { "gpu" }
 }
 

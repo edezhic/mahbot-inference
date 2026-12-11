@@ -5,8 +5,8 @@
 //! The four-bit block decode the row-widening routes call, on the product's own weights:
 //! every Q4_K block of both model files against `mahbot_rlx_gguf::dequant_q4_k_block`, every
 //! row of the one-row multiply against `mahbot_rlx_gguf::q4_k_dot_q8_k`, the route's answer with
-//! and without the change, what the decode costs per weight, whether the single-worker arm
-//! gains too, and whether the saving reaches the recognition row on the processor.
+//! and without the change, what the decode costs per weight, what the no-nesting row-dot route
+//! costs, and whether the saving reaches the recognition row on the processor.
 //!
 //! `RLX_GGUF_ROW_DECODE=0` is the change's own arm — each scheme's reference block decode
 //! (`mahbot_rlx_gguf::dequant_q4_k_block`, `dequant_q6_k_block`) through the staging copy — so
@@ -501,17 +501,22 @@ fn the_route_marginal_per_pass() {
     );
 }
 
-/// **The single-worker arm gains too.** `gguf_matmul_bt_serial` is the row-dot route: one
-/// weight row widened once, then dotted against every activation row, no tile and no
-/// vendor BLAS. A one-worker build takes the same route, and it takes the direct
-/// arrangement by default as well, so its blast radius is measured rather than assumed —
-/// four activation rows, the widest weight of each scheme the change touches, the switch
-/// on and off and alternating, the two answers held bit-identical. The other no-BLAS arm,
-/// `gguf_matmul_bt_rows_generic_gemm`, decodes through `dequant_block` and is untouched.
+/// **The no-nesting row-dot route costs what it costs.** `gguf_matmul_bt_serial` is the
+/// row-dot route: one weight row widened once, then dotted against every activation row, no
+/// tile and no vendor BLAS. It is the *caller's* choice rather than the width's: a
+/// multi-worker process asks for it for its MoE groups, whose rows are already nested inside
+/// a pool task and must not nest another, so one take at this machine's width prices it. A
+/// one-worker multi-row product call takes the tiled route instead — the same tiles, one
+/// stripe after another — so what this test prices is the caller's choice, not a width's
+/// fallback. The row-dot arm takes the direct arrangement by default as well, so its blast
+/// radius is measured rather than assumed — four activation rows, the widest weight of each
+/// scheme the change touches, the switch on and off and alternating, the two answers held
+/// bit-identical. The other no-BLAS arm, `gguf_matmul_bt_rows_generic_gemm`, decodes through
+/// `dequant_block` and is untouched.
 #[test]
 #[ignore = "needs the installed model tree"]
-fn the_single_worker_arm_gains_too() {
-    let _alone = support::solo("the single-worker arm's marginal");
+fn the_no_nesting_row_dot_route_costs_what_it_costs() {
+    let _alone = support::solo("the no-nesting row-dot route's marginal");
     let Some(models) = models() else { return };
     const ROWS: usize = 4;
     for (ggml, scheme) in [

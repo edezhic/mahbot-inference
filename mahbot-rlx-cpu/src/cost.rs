@@ -4,14 +4,17 @@
 
 //! Cost model — estimates execution time for kernel dispatch decisions.
 //!
-//! Instead of hardcoded thresholds scattered across the thunk module, all dispatch
-//! decisions are routed through this cost model. The model considers:
+//! Kernel choices made here go through the model rather than through thresholds
+//! scattered across the thunk module; the ones still decided elsewhere (SDPA's
+//! `sdpa_seq_threshold`) are shape thresholds with no width in them. The model considers:
 //! - Hardware: cache sizes, AMX availability, NEON throughput
 //! - Workload: matrix dimensions, batch size, sequence length
-//! - Strategy: BLAS vs NEON, parallel vs sequential, fused vs individual
+//! - Strategy: BLAS vs NEON, fused vs individual
 //!
-//! The model is per-arch compile-time constants — nothing is probed at runtime;
-//! the worker width it divides by is the pool's width in effect.
+//! The model is per-arch compile-time constants — nothing is probed at runtime, and
+//! nothing here reads the pool width: a choice between two kernels that sum differently
+//! must not turn on how many workers the pool has, or a one-worker machine would answer
+//! differently from a full one.
 
 /// Estimated cost in nanoseconds for a kernel execution strategy.
 #[derive(Debug, Clone, Copy)]
@@ -31,7 +34,8 @@ pub struct HwModel {
     pub blas_flops: f64,
     /// BLAS call overhead in nanoseconds (function call + AMX sync)
     pub blas_overhead_ns: f64,
-    /// par_for dispatch overhead in nanoseconds
+    /// par_for dispatch overhead in nanoseconds — the runtime's cost model reads it as a
+    /// task roundtrip's fixed cost
     pub par_for_overhead_ns: f64,
     /// L1 data cache size in bytes
     pub l1_bytes: usize,
@@ -83,36 +87,6 @@ impl HwModel {
         let blas_time = flops / self.blas_flops + self.blas_overhead_ns * 1e-9;
         let neon_time = flops / self.neon_flops;
         neon_time < blas_time
-    }
-
-    /// Should we use par_for for this element-wise operation?
-    /// Returns true when parallelism benefit exceeds dispatch overhead.
-    pub fn prefer_parallel(&self, total_elements: usize, cost_per_element_ns: f64) -> bool {
-        let seq_time = total_elements as f64 * cost_per_element_ns;
-        let par_time = seq_time / crate::pool::num_threads() as f64 + self.par_for_overhead_ns;
-        par_time < seq_time
-    }
-
-    /// Should we use strided BLAS for SDPA, or sequential NEON dots?
-    pub fn prefer_blas_sdpa(
-        &self,
-        batch: usize,
-        seq: usize,
-        num_heads: usize,
-        head_dim: usize,
-    ) -> bool {
-        let total_heads = batch * num_heads;
-        // Two sgemm per head (Q@K^T + scores@V)
-        let per_head_flops = 2.0 * seq as f64 * seq as f64 * head_dim as f64 * 2.0;
-        let blas_per_head = per_head_flops / self.blas_flops + 2.0 * self.blas_overhead_ns * 1e-9;
-        let neon_per_head = per_head_flops / self.neon_flops;
-
-        // With par_for, BLAS heads run in parallel
-        let blas_total = blas_per_head * total_heads as f64 / crate::pool::num_threads() as f64
-            + self.par_for_overhead_ns * 1e-9;
-        let neon_total = neon_per_head * total_heads as f64; // sequential
-
-        blas_total < neon_total
     }
 
     /// Should we fuse the entire transformer layer into one thunk?

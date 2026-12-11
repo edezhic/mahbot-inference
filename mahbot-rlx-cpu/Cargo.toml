@@ -17,7 +17,9 @@ name = "mahbot_rlx_cpu"
 [features]
 # Targets gated behind this feature are the hand-run circle:
 # `cargo test -p mahbot-rlx-cpu --features hand-run --tests` runs them, a routine
-# `cargo test` does not build them.
+# `cargo test` does not build them. `pool_width_single` is not among them and has no
+# `[[test]]` entry: it needs no model tree and no device, only the width it pins itself,
+# so autodiscovery builds it and a routine `cargo test` runs it.
 hand-run = []
 
 [dependencies]
@@ -96,10 +98,6 @@ required-features = ["hand-run"]
 
 [[test]]
 name = "pool_width_claimed"
-required-features = ["hand-run"]
-
-[[test]]
-name = "pool_width_single"
 required-features = ["hand-run"]
 
 [[test]]

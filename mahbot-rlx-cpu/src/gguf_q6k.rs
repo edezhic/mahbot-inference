@@ -12,10 +12,10 @@
 //! weight; the integer dot below runs at 66-71, which is 7.9x on the head's shape
 //! and 8.5x on an `ffn_down` (median of five alternating rounds on the processor).
 //!
-//! It is reached from the parallel single-row arm of
-//! [`crate::gguf_matmul::gguf_matmul_bt`], whose gate is
-//! [`crate::gguf_matmul::m1_parallel_takes`]; a host or a caller it refuses keeps the
-//! sequential block loop.
+//! It is reached from the packed single-row arm of
+//! [`crate::gguf_matmul::gguf_matmul_bt`], whose shape gate is
+//! [`crate::gguf_matmul::m1_packed_takes`]; `parallel` picks only how the rows are
+//! walked, so a one-worker pool reads the same integers this one does.
 //!
 //! This is the same arrangement the neighbouring Q4_K arm in
 //! [`crate::gguf_matmul`] uses, and the one llama.cpp uses for both: quantise the
@@ -59,11 +59,11 @@ pub(crate) fn exact_asked() -> bool {
 const Q6K_BLOCK_BYTES: usize = QuantScheme::GgufQ6K.gguf_block_bytes() as usize;
 
 /// `out[n] = W[n,k] . x[k]` for Q6_K with `k` a whole number of super-blocks.
-/// `false` means "not this route" and the caller keeps its own — including when
-/// [`exact_asked`] asks for the f32-activation arm, which is what the measurement
-/// above takes this one against.
+/// `parallel` reaches only [`crate::gguf_matmul::walk_rows`]. `false` means "not this route" and
+/// the caller keeps its own — including when [`exact_asked`] asks for the f32-activation
+/// arm, which is what the measurement above takes this one against.
 #[cfg(target_arch = "aarch64")]
-pub(crate) fn gemv(x: &[f32], w: &[u8], out: &mut [f32], k: usize) -> bool {
+pub(crate) fn gemv(x: &[f32], w: &[u8], out: &mut [f32], k: usize, parallel: bool) -> bool {
     if exact_asked() || !k.is_multiple_of(QK_K) {
         return false;
     }
@@ -72,11 +72,11 @@ pub(crate) fn gemv(x: &[f32], w: &[u8], out: &mut [f32], k: usize) -> bool {
     } else {
         dot_row_vmull
     };
-    crate::gguf_m1::gemv(x, w, out, k, k / QK_K * Q6K_BLOCK_BYTES, dot)
+    crate::gguf_m1::gemv(x, w, out, k, k / QK_K * Q6K_BLOCK_BYTES, dot, parallel)
 }
 
 #[cfg(not(target_arch = "aarch64"))]
-pub(crate) fn gemv(_x: &[f32], _w: &[u8], _out: &mut [f32], _k: usize) -> bool {
+pub(crate) fn gemv(_x: &[f32], _w: &[u8], _out: &mut [f32], _k: usize, _parallel: bool) -> bool {
     false
 }
 
@@ -210,7 +210,13 @@ mod tests {
         let w = packed_q6k(k, n);
         let x = activation(k);
         let mut got = vec![0f32; n];
-        assert!(gemv(&x, &w, &mut got, k), "the route must take this shape");
+        assert!(
+            gemv(&x, &w, &mut got, k, true),
+            "the route must take this shape"
+        );
+        // The width's half — these rows walked one after another — is
+        // `gguf_matmul`'s `the_packed_single_row_route_is_width_independent`, which covers
+        // all three schemes at once.
 
         let mut y = vec![0u8; k / QK_K * Q8K_BLOCK_BYTES];
         mahbot_rlx_gguf::quantize_q8_k_row(&x, &mut y);
@@ -234,7 +240,7 @@ mod tests {
         // A nested guard shadows the masked one for the rest of the test: dropping the
         // outer one would truncate the whole thread-local stack.
         let _exact_on = mahbot_rlx_ir::env::scoped("RLX_Q6K_EXACT_GEMV", "1");
-        let took = gemv(&x, &w, &mut got, k);
+        let took = gemv(&x, &w, &mut got, k, true);
         assert!(
             !took,
             "the exact arm must leave the route to the f32 kernel"
