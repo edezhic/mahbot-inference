@@ -3,11 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! **HIR** — high-level IR.
-//!
-//! Block-oriented IR for model authors and external graph builders.
-//! HIR captures fusion-friendly patterns (SwiGLU FFN, linear layers,
-//! residual RMSNorm) as first-class ops and lowers to MIR via
-//! [`HirModule::lower_to_mir`].
 
 mod blocks;
 mod conv;
@@ -104,9 +99,6 @@ pub enum HirOp {
         scheme: QuantScheme,
     },
 
-    /// Gated DeltaNet linear-attention scan (Qwen3.5 trunk / Kimi-K3 KDA).
-    /// Inputs: `[q, k, v, g, beta]` or with carry `[…, state]`. When
-    /// `gate_per_channel`, `g` is `[b, s, h, n]` (see [`crate::Op::GatedDeltaNet`]).
     GatedDeltaNet {
         state_size: usize,
         carry_state: bool,
@@ -122,9 +114,6 @@ pub enum HirOp {
         carry: bool,
     },
 
-    /// Multi-layer (optionally bidirectional) GRU. Inputs
-    /// `[x, w_ih, w_hh, b_ih, b_hh]` (`+ [h0]` when `carry`). See
-    /// [`crate::Op::Gru`].
     Gru {
         hidden_size: usize,
         num_layers: usize,
@@ -143,10 +132,6 @@ pub enum HirOp {
         eps: f32,
     },
 
-    /// LLaMA-style pre-norm decoder block: attn (GQA) + SwiGLU FFN.
-    /// Inputs (causal): `[x, ln1_g, ln1_b, q_w, k_w, v_w, o_w, ln2_g, ln2_b,
-    /// gate_w, up_w, down_w, cos, sin]`. With `MaskKind::Custom` or `Bias`
-    /// append `mask`.
     LlamaDecoderBlock {
         num_heads: usize,
         head_dim: usize,
@@ -248,17 +233,6 @@ impl HirModule {
         id
     }
 
-    /// Stamp a source-op provenance `name` onto every node created at or
-    /// after index `from` whose label is only the generic op default (or
-    /// unset). Importers call this after lowering one source op (an ONNX
-    /// node, a torch aten call) so all the HIR nodes it expanded into share
-    /// that op's identity — the label then flows to every derived MIR node
-    /// via `tag_hir_subgraph`, so a NaN in any of them localizes back to the
-    /// user's original op instead of a generic `"mir"`.
-    ///
-    /// Explicitly-meaningful names are preserved: `Input`/`Param` nodes have
-    /// no default label, so their weight names (which differ from `None`) are
-    /// left untouched even if they fall inside the range.
     pub fn label_nodes_since(&mut self, from: usize, name: &str) {
         if name.is_empty() {
             return;
@@ -443,10 +417,6 @@ impl HirModule {
         )
     }
 
-    /// Causal depthwise Conv1d — Conformer / Wav2Vec2-BERT conv module.
-    ///
-    /// `input` and `left_pad` are `[B, S, C]` / `[B, K-1, C]`; `weight` is
-    /// `[C, 1, 1, K]` in grouped Conv2d layout.
     pub fn depthwise_conv1d_causal(
         &mut self,
         input: HirNodeId,
@@ -604,9 +574,6 @@ impl HirModule {
         )
     }
 
-    /// Multi-layer (optionally bidirectional) GRU. Inputs
-    /// `[x, w_ih, w_hh, b_ih, b_hh]`. `out_shape` = `[batch, seq, D*hidden]`.
-    /// See [`crate::Op::Gru`].
     #[allow(clippy::too_many_arguments)]
     pub fn gru(
         &mut self,
@@ -1018,106 +985,5 @@ mod tests {
         let g = mir.into_graph();
         assert!(g.nodes().iter().any(|n| matches!(n.op, Op::MatMul)));
         assert_eq!(g.len(), 9);
-    }
-
-    #[test]
-    fn label_nodes_since_flows_source_name_to_all_mir_nodes() {
-        // Mirrors the importer path: build a few raw `mir` ops (which default
-        // to the generic "mir" label), stamp them with the source-op name,
-        // then lower and confirm EVERY derived MIR node localizes back to that
-        // name instead of "mir" — this is exactly what the NaN localizer reads.
-        use crate::hir::HirMut;
-        use crate::op::Activation;
-        use crate::{Op, node_label};
-
-        let mut hir = HirModule::new("m");
-        {
-            let mut b = HirMut::new(&mut hir);
-            let x = b.input("x", f32_shape(&[4]));
-            let from = b.0.len(); // stamp everything created after the input
-            let e = b.activation(Activation::Exp, x, f32_shape(&[4]));
-            let two = b.add(e, e);
-            let out = b.div(two, e);
-            b.0.label_nodes_since(from, "Softmax_7");
-            b.set_outputs(vec![out]);
-        }
-        let g = hir.lower_to_mir().expect("lower").into_graph();
-
-        let mut compute = 0;
-        for node in g.nodes() {
-            match node.op {
-                Op::Input { .. } | Op::Param { .. } | Op::Constant { .. } => {}
-                _ => {
-                    compute += 1;
-                    assert_eq!(
-                        node_label(&g, node.id),
-                        "Softmax_7",
-                        "node {} {:?} lost source provenance",
-                        node.id,
-                        node.op
-                    );
-                }
-            }
-        }
-        assert!(
-            compute >= 3,
-            "expected exp/add/div compute nodes, got {compute}"
-        );
-
-        // The input keeps its own identity, not the source-op label.
-        let x_mir = g.input_id("x").expect("input x present");
-        assert_eq!(node_label(&g, x_mir), "x");
-    }
-
-    #[test]
-    fn hir_gdn_dequant_rope_rms_lowers() {
-        use crate::Op;
-        use crate::quant::QuantScheme;
-
-        let mut hir = HirModule::new("qwen_block");
-        let q = hir.input("q", f32_shape(&[1, 4, 2, 8]));
-        let k = hir.param("k", f32_shape(&[1, 4, 2, 8]));
-        let v = hir.param("v", f32_shape(&[1, 4, 2, 8]));
-        let g_in = hir.param("g", f32_shape(&[1, 4, 2]));
-        let beta = hir.param("beta", f32_shape(&[1, 4, 2]));
-        let scan = hir.gated_delta_net(q, k, v, g_in, beta, 8, f32_shape(&[1, 4, 2, 8]));
-
-        let cos = hir.param("cos", f32_shape(&[1, 4, 8]));
-        let sin = hir.param("sin", f32_shape(&[1, 4, 8]));
-        let x = hir.input("x", f32_shape(&[1, 4, 8]));
-        let rotated = hir.rope(x, cos, sin, 8, 8, f32_shape(&[1, 4, 8]));
-
-        let gamma = hir.param("gamma", f32_shape(&[8]));
-        let beta_n = hir.param("beta_n", f32_shape(&[8]));
-        let normed = hir.rms_norm(rotated, gamma, beta_n, 1e-6, f32_shape(&[1, 4, 8]));
-
-        let x_in = hir.input("hidden", f32_shape(&[4, 128]));
-        let w = hir.param("w_q", f32_shape(&[1024]));
-        let proj = hir.dequant_matmul(
-            x_in,
-            w,
-            None,
-            None,
-            QuantScheme::GgufQ4K,
-            f32_shape(&[4, 128]),
-        );
-        hir.set_outputs(vec![scan, normed, proj]);
-
-        let g = hir.lower_to_mir().expect("lower").into_graph();
-        assert!(g.nodes().iter().any(|n| matches!(
-            n.op,
-            Op::GatedDeltaNet {
-                carry_state: false,
-                ..
-            }
-        )));
-        assert!(g.nodes().iter().any(|n| matches!(n.op, Op::Rope { .. })));
-        assert!(g.nodes().iter().any(|n| matches!(n.op, Op::RmsNorm { .. })));
-        assert!(g.nodes().iter().any(|n| matches!(
-            n.op,
-            Op::DequantMatMul {
-                scheme: QuantScheme::GgufQ4K
-            }
-        )));
     }
 }

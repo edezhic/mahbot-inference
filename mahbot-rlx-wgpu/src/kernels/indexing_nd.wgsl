@@ -8,10 +8,6 @@
 // difference, and it is deliberate: the scatters here are
 // overwrite-only (no f32 atomics in core WGSL — see `reduction` below).
 //
-// These four were the last ops still taking `Step::CpuIndexing` on wgpu — a
-// readback of data + indices + updates, a CPU pass, and an upload of the
-// result, in the middle of a graph.
-//
 // Index slots hold f32-ENCODED integers: the wgpu arena is f32-uniform, so an
 // I64 index tensor is widened to f32 on upload (`force_indices_f32`). Reading
 // such a slot as raw integer bits is the bug that drifted F5 DiT, so every read

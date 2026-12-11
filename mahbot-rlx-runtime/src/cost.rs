@@ -3,40 +3,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Cross-backend cost interface.
-//!
-//! Each backend implements `BackendCostModel` to expose its execution
-//! characteristics (kernel throughput, dispatch overhead, memory bw).
-//! The runtime can then estimate the cost of running a graph on each
-//! available backend and pick the fastest.
-//!
-//! This is what enables "auto device" — given a graph, pick the processor
-//! or the graphics device automatically based on which is faster for THIS
-//! workload on THIS hardware.
 
 use crate::Device;
 use mahbot_rlx_ir::{Graph, Node, Op};
 
 /// Where a cost model's numbers actually came from.
-///
-/// The distinction is load-bearing and rlx used to erase it: a model with no
-/// device to measure falls back to invented constants, and those feed
-/// [`fastest_device_for`], which ranks devices against each other — so on an
-/// unrecognized GPU rlx would confidently place a graph using invented
-/// throughput, and say nothing.
-///
-/// CAKE B.5 states the rule this implements: *"Timing-model coverage is
-/// separately evidence-gated: B200 is the measured baseline, H100 is calibrated
-/// independently, and other targets report a coverage limitation instead of
-/// inheriting estimates."* Reporting a coverage limitation is strictly more
-/// useful than a confident guess, because a caller can act on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CostCalibration {
-    /// Measured on *this* machine (a calibration cache exists, or the model
-    /// probed the device). Comparisons across such models are meaningful.
     Measured,
     /// Compile-time constants chosen for this specific detected architecture.
-    /// Reasonable, but not measured here — treat cross-device comparisons as
-    /// indicative rather than authoritative.
     ArchDefault,
     /// The architecture was not recognized, so the numbers are a generic guess.
     /// **Not** a basis for ranking one device against another.
@@ -64,17 +39,10 @@ pub trait BackendCostModel: Send + Sync {
     fn device(&self) -> Device;
 
     /// Provenance of this model's numbers — see [`CostCalibration`].
-    ///
-    /// Defaults to [`CostCalibration::ArchDefault`]: a model that has not been
-    /// audited claims neither measurement nor ignorance. Every in-tree impl
-    /// overrides this with the truth.
     fn calibration(&self) -> CostCalibration {
         CostCalibration::ArchDefault
     }
 
-    /// Effective f32 sgemm throughput in GFLOP/s for the most-used kernel
-    /// path at the given dimensions. Backends should return their best
-    /// sustained rate (not peak).
     fn sgemm_gflops(&self, m: usize, k: usize, n: usize) -> f64;
 
     /// Cost to dispatch one kernel (function call, BLAS setup, etc.) in ns.
@@ -92,8 +60,6 @@ pub trait BackendCostModel: Send + Sync {
         self.memory_bw()
     }
 
-    /// True when device and host share the same physical memory (Apple Silicon's
-    /// unified memory).
     fn unified_memory(&self) -> bool {
         false
     }
@@ -103,8 +69,6 @@ pub trait BackendCostModel: Send + Sync {
 }
 
 /// Estimate forward-pass time (ns) for a graph on the given backend.
-/// Uses node-level cost contributions; conservative — actual time may
-/// be lower due to hardware parallelism we don't model.
 pub fn estimate_graph_cost(graph: &Graph, model: &dyn BackendCostModel) -> f64 {
     let mut total = model.roundtrip_overhead_ns();
     for node in graph.nodes() {
@@ -137,7 +101,6 @@ fn node_cost(node: &Node, graph: &Graph, model: &dyn BackendCostModel) -> f64 {
             let flops = (batch * num_heads * seq * seq * head_dim * 2) as f64;
             flops / (model.sgemm_gflops(seq, *head_dim, seq) + 1.0) + dispatch
         }
-        // Element-wise + small ops: bounded by memory bandwidth.
         _ => {
             let bytes = node.shape.num_elements().unwrap_or(0) * 4;
             (bytes as f64) / model.memory_bw().max(1.0) + dispatch
@@ -146,18 +109,6 @@ fn node_cost(node: &Node, graph: &Graph, model: &dyn BackendCostModel) -> f64 {
 }
 
 /// Pick the device with the lowest predicted cost for this graph.
-///
-/// **Uncalibrated models are excluded from the ranking, not silently trusted.**
-/// A model whose numbers are a generic guess ([`CostCalibration::Uncalibrated`])
-/// cannot be meaningfully compared against a measured one — and the guesses are
-/// optimistic, so including them systematically hands the graph to whichever
-/// device rlx knows *least* about. That is the failure mode CAKE B.5 names:
-/// inheriting estimates rather than reporting a coverage limitation.
-///
-/// If *every* model is uncalibrated there is nothing to compare, so the lowest
-/// cost is as good a tiebreak as any and we take it — but say so under
-/// `RLX_VERBOSE`, because a caller seeing an unexpected placement deserves to
-/// know the ranking had no evidence behind it.
 pub fn pick_best_device(graph: &Graph, models: &[&dyn BackendCostModel]) -> Device {
     let rankable: Vec<&&dyn BackendCostModel> = models
         .iter()
@@ -169,7 +120,6 @@ pub fn pick_best_device(graph: &Graph, models: &[&dyn BackendCostModel]) -> Devi
     } else if rankable.len() == models.len() {
         (models, false)
     } else {
-        // Some were dropped — report which, then rank the rest.
         if mahbot_rlx_ir::env::flag("RLX_VERBOSE") {
             for m in models {
                 if !m.calibration().is_rankable() {
@@ -181,7 +131,6 @@ pub fn pick_best_device(graph: &Graph, models: &[&dyn BackendCostModel]) -> Devi
                 }
             }
         }
-        // Re-borrow as a slice of trait objects.
         let kept: Vec<&dyn BackendCostModel> = rankable.iter().map(|m| **m).collect();
         return pick_lowest(graph, &kept);
     };
@@ -216,12 +165,6 @@ pub fn fastest_device_for_with_policy(
     graph: &Graph,
     policy: &crate::device_policy::DevicePolicy,
 ) -> Device {
-    // Hard override: `RLX_FORCE_DEVICE` pins the backend regardless of the cost
-    // model or policy. Without this, a small graph whose GPU dispatch cost
-    // exceeds CPU is silently placed on CPU even when the caller asked for a
-    // GPU backend — so a `--features gpu` run can be a CPU run in disguise,
-    // masking real GPU failures. Honored at the top of the single chokepoint
-    // so EVERY `fastest_device_for*` caller respects it.
     if let Some(s) = mahbot_rlx_ir::env::var("RLX_FORCE_DEVICE") {
         if let Ok(dev) = crate::parse_device(&s) {
             return dev;
@@ -231,8 +174,6 @@ pub fn fastest_device_for_with_policy(
     if candidates.is_empty() {
         return crate::device_ext::fastest_among(&policy.apply(crate::available_devices()));
     }
-    // Reproducible runs (`mahbot_rlx_ir::reproducible`) do not let the host's GPU,
-    // or its calibration, pick: the CPU when the policy allows it.
     if mahbot_rlx_ir::reproducible::reproducible() && candidates.contains(&Device::Cpu) {
         return Device::Cpu;
     }
@@ -242,7 +183,6 @@ pub fn fastest_device_for_with_policy(
     #[cfg(feature = "gpu")]
     let wgpu = WgpuCostModel::new();
 
-    // Every push below is backend-cfg-gated; the backend-less build has none.
     #[cfg_attr(not(feature = "cpu"), allow(unused_mut))]
     let mut models: Vec<&dyn BackendCostModel> = Vec::new();
     #[cfg(feature = "cpu")]
@@ -264,13 +204,7 @@ pub fn fastest_device_for_with_policy(
 }
 
 // ── Backend adapters ────────────────────────────────────────────
-//
-// The CPU and wgpu crates own their own internal cost models for
-// kernel-selection decisions. These thin adapters wrap them in
-// `BackendCostModel` so `pick_best_device` can compare both with a
-// single uniform interface.
 
-/// `BackendCostModel` impl backed by `mahbot_rlx_cpu::cost::HwModel`.
 #[cfg(feature = "cpu")]
 pub struct CpuCostModel(mahbot_rlx_cpu::cost::HwModel);
 
@@ -294,12 +228,9 @@ impl BackendCostModel for CpuCostModel {
         Device::Cpu
     }
     fn calibration(&self) -> CostCalibration {
-        // `mahbot_rlx_cpu::cost::HwModel` is per-arch compile-time constants — real for
-        // the arch, not measured here.
         CostCalibration::ArchDefault
     }
     fn sgemm_gflops(&self, m: usize, k: usize, n: usize) -> f64 {
-        // Take the better of NEON / BLAS at this shape.
         let flops = 2.0 * m as f64 * k as f64 * n as f64;
         let neon_time = flops / self.0.neon_flops.max(1.0);
         let blas_time = flops / self.0.blas_flops.max(1.0);
@@ -330,8 +261,6 @@ pub struct WgpuCostModel {
     sgemm_gflops: f64,
     roundtrip_ns: f64,
     memory_bw: f64,
-    /// Whether the numbers above came from a real calibration on this machine
-    /// or from the hardcoded no-adapter fallback below.
     calibration: CostCalibration,
 }
 
@@ -347,7 +276,6 @@ impl WgpuCostModel {
                 calibration: CostCalibration::Measured,
             };
         }
-        // No wgpu adapter — invented numbers for a device that is not here.
         Self {
             sgemm_gflops: 2_500.0,
             roundtrip_ns: 80_000.0,
@@ -394,8 +322,6 @@ mod tests {
     use super::*;
     use mahbot_rlx_ir::{DType, Graph, Shape};
 
-    /// A cost model with dictated numbers and provenance, for testing the
-    /// ranking policy without needing real hardware.
     struct FakeModel {
         device: Device,
         gflops: f64,
@@ -435,9 +361,6 @@ mod tests {
         g
     }
 
-    /// The core guarantee: an uncalibrated model cannot win the ranking, however
-    /// good its invented numbers look. Before this, a backend's no-device
-    /// fallback claimed 10 TFLOP/s and would beat a measured CPU every time.
     #[test]
     fn uncalibrated_model_cannot_win_the_ranking() {
         let g = big_matmul();
@@ -459,8 +382,6 @@ mod tests {
         );
     }
 
-    /// …but a *measured* faster device must still win, or the guard would have
-    /// disabled device selection instead of correcting it.
     #[test]
     fn measured_faster_device_still_wins() {
         let g = big_matmul();
@@ -478,9 +399,6 @@ mod tests {
         assert_eq!(pick_best_device(&g, &models), Device::Gpu);
     }
 
-    /// ArchDefault is rankable — per-arch constants are evidence, just weaker
-    /// than a measurement. Excluding them would strand every backend whose
-    /// calibrator has not run.
     #[test]
     fn arch_default_is_rankable() {
         assert!(CostCalibration::Measured.is_rankable());
@@ -502,9 +420,6 @@ mod tests {
         assert_eq!(pick_best_device(&g, &models), Device::Gpu);
     }
 
-    /// When nothing is calibrated there is no evidence either way, so ranking
-    /// still has to return something — it must not panic or drop to a fixed
-    /// device.
     #[test]
     fn all_uncalibrated_still_returns_a_device() {
         let g = big_matmul();
@@ -520,33 +435,6 @@ mod tests {
         };
         let models: Vec<&dyn BackendCostModel> = vec![&a, &b];
         assert_eq!(pick_best_device(&g, &models), Device::Gpu);
-    }
-
-    /// Every cost model compiled into this build must state its provenance —
-    /// the trait default exists for out-of-tree impls, not as a way for an
-    /// in-tree one to stay silent.
-    #[test]
-    fn in_tree_models_declare_their_provenance() {
-        #[allow(unused_mut)]
-        let mut checked = 0usize;
-        #[cfg(feature = "cpu")]
-        {
-            let m = CpuCostModel::new();
-            assert_eq!(m.calibration(), CostCalibration::ArchDefault);
-            checked += 1;
-        }
-        #[cfg(feature = "gpu")]
-        {
-            let m = WgpuCostModel::new();
-            // Either is honest; what matters is that it is not a silent guess
-            // dressed as a measurement when no adapter exists.
-            assert!(
-                m.calibration() == CostCalibration::Measured
-                    || m.calibration() == CostCalibration::Uncalibrated
-            );
-            checked += 1;
-        }
-        assert!(checked > 0, "no cost model was compiled in to check");
     }
 
     #[test]

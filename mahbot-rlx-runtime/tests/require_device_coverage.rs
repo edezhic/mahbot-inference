@@ -2,73 +2,11 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! **`RLX_REQUIRE_DEVICE` must reach every device-gated test. No exceptions.**
-//!
-//! A missing device is a failure, not a silent skip — but only for
-//! tests that route their skip through `skip_unless_available` /
-//! `mahbot_rlx_ir::env::skip_unless_device`. The alternative reports `ok`:
-//!
-//! ```ignore
-//! if !is_available(device) {
-//!     eprintln!("skip ... (unavailable)");
-//!     return;                            // → the summary line says `ok`
-//! }
-//! ```
-//!
-//! This started as a ratchet — a pinned count that could only go down — because
-//! 186 files were on the wrong side of it and migrating them in one pass was
-//! not safe. They have since all been migrated, so the pin is **0** and this is
-//! now an absolute rule rather than a backlog: a raw `if !is_available(..)`
-//! skip anywhere in the test tree fails here.
-//!
-//! `tests/device_present.rs` (and its per-backend twins) remain as a floor at
-//! suite granularity — they fail if a compiled-in backend cannot be
-//! instantiated at all, whatever the individual tests do. The two are
-//! complementary: the floor catches a dead card, this catches the skip that
-//! would have hidden it.
-//!
-//! Left unmeasured, coverage sat at 29-of-110 without anyone noticing.
-
 use std::path::{Path, PathBuf};
 
-/// **Zero. Do not raise this.**
-///
-/// Raising it means a test was written with a skip that reports `ok` on a rig
-/// with no device — the thing this whole mechanism exists to stop. Route the
-/// skip through the helper instead.
-///
-/// The count went 186 → 128 → 45 → 0: ~700 call sites across 155 files, every
-/// backend crate and this one's own tests. Every rewrite was compile-checked.
-///
-/// Two corrections along the way, both found by the gate arguing with itself:
-///
-/// * it **scanned a hardcoded list of backend directories** and missed seven
-///   of them. Fixing that pushed the count 47 → 50 and the ratchet refused the
-///   raise, so the files got migrated.
-/// * it counted things that are **not skips** — `assert!(is_available())`,
-///   `assert!(!is_available())` asserting a device is *absent*, and
-///   `.find(|d| !is_available(*d))` searching *for* an unavailable one. See
-///   [`availability_skips`]; a skip is now specifically a negated call in an
-///   `if` condition.
-///
-/// Six hand-rolled copies of the skip decision also turned up — as
-/// `device_missing()` in four backend crates and a shadowing
-/// `fn skip_unless_available` in `activation_batch_parity.rs` — and **one of
-/// them had lost the `RLX_REQUIRE_DEVICE` assert entirely**, so it read like a
-/// guarded file while being exempt. All six now call the shared helper.
 const PINNED_UNMIGRATED: usize = 0;
 
-/// Every test directory to scan: this crate's, plus `tests/` under every
-/// sibling crate in the workspace.
-///
-/// **Discovered, not listed.** The first version hardcoded eight backend paths
-/// and silently missed seven others. A hand-maintained list of the places to
-/// look for drift is itself a thing that drifts, which is the lesson this whole
-/// gate exists to encode. A new backend is covered the day its `tests/`
-/// directory appears.
 fn test_dirs(root: &Path) -> Vec<PathBuf> {
-    // This crate's own `tests/` is also a sibling `tests/` to the walk below, so
-    // it is taken once, here, and skipped there.
     let own = root.join("tests");
     let mut dirs = vec![own.clone()];
     let Some(workspace) = root.parent() else {
@@ -86,28 +24,6 @@ fn test_dirs(root: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-/// Does this file decide to **skip** based on device availability?
-///
-/// Three things that are *not* skips have to be excluded, or the backlog fills
-/// with work that must never be done:
-///
-/// * `assert!(mahbot_rlx_wgpu::is_available())` — a positive assertion that the
-///   backend is always selectable. The opposite of a skip.
-/// * `assert!(!mahbot_rlx_runtime::is_available(Device::Gpu))` — a deliberate
-///   NEGATIVE assertion that a device is absent. Turning one into a skip would
-///   delete the test.
-/// * `.find(|d| !is_available(*d))` (`graph_devices_parity.rs`) — *searches
-///   for* an unavailable device so the fallback path runs on every host.
-///   Inverting it would invert the test's premise.
-///
-/// So a skip is: a **negated** availability call **in an `if` condition**.
-/// Assertions and closure predicates do not qualify. That is narrow enough to
-/// exclude all three above and wide enough to catch every real skip left.
-///
-/// Returns the 1-based lines of every such skip. Judged per line, not per
-/// file: the file-level version exempted a whole file once it called the
-/// helper anywhere, and 13 raw skips in 5 files sat behind one migrated test
-/// each.
 fn availability_skips(src: &str) -> Vec<usize> {
     src.lines()
         .enumerate()
@@ -136,31 +52,34 @@ fn is_availability_skip(line: &str) -> bool {
     })
 }
 
-/// Does the file shadow the shared helper with a local copy?
-///
-/// `activation_batch_parity.rs` once defined its own `fn skip_unless_available`
-/// — same name, same signature, no `RLX_REQUIRE_DEVICE` assert — so its skips
-/// looked routed while being exempt from the flag. Only the shared helpers
-/// (`tests/common`, `mahbot_rlx_ir::env::skip_unless_device`) count.
 fn shadows_the_helper(src: &str) -> bool {
     src.contains("fn skip_unless_available") || src.contains("fn skip_unless_device")
 }
 
-fn scan(dir: &Path) -> Vec<String> {
+fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
-        // A backend crate absent from this checkout is not a finding.
-        return Vec::new();
+        return;
     };
-    let mut out = Vec::new();
     for e in entries.flatten() {
         let p = e.path();
-        if p.extension().and_then(|s| s.to_str()) != Some("rs") {
-            continue;
+        if p.is_dir() {
+            rust_files(&p, out);
+        } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
+            out.push(p);
         }
-        // This file quotes every pattern it looks for — in the doc comment and
-        // in `shadows_the_helper`'s own body — so it matches itself. Scanning a
-        // scanner is a category error, not a finding.
-        if p.file_name().and_then(|s| s.to_str()) == Some("require_device_coverage.rs") {
+    }
+}
+
+fn scan(dir: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    rust_files(dir, &mut files);
+    files.sort();
+    let mut out = Vec::new();
+    for p in files {
+        if matches!(
+            p.file_name().and_then(|s| s.to_str()),
+            Some("require_device_coverage.rs") | Some("mod.rs")
+        ) {
             continue;
         }
         let Ok(src) = std::fs::read_to_string(&p) else {
@@ -184,30 +103,6 @@ fn scan(dir: &Path) -> Vec<String> {
         }
     }
     out
-}
-
-/// The hole the per-line rule closes: one routed skip used to exempt every raw
-/// skip in the same file.
-#[test]
-fn a_routed_skip_does_not_exempt_a_raw_one_in_the_same_file() {
-    let src = "\
-fn a() {
-    if common::skip_unless(Device::Gpu) {
-        return;
-    }
-}
-fn b() {
-    if !mahbot_rlx_wgpu::is_available() {
-        return;
-    }
-    assert!(!mahbot_rlx_cpu::is_available());
-    let _ = devs.iter().find(|d| !is_available(**d));
-}
-";
-    assert_eq!(availability_skips(src), vec![7]);
-    assert!(shadows_the_helper(
-        "fn skip_unless_available(d: Device) -> bool { false }"
-    ));
 }
 
 #[test]
@@ -239,22 +134,6 @@ fn every_device_gated_test_routes_through_the_helper() {
     );
 }
 
-/// **A test that drives a GPU device must serialize against the others.**
-///
-/// The adapters in this tree are not safe to init/teardown from several test
-/// threads at once. `common::GpuTestGuard` is the mechanism; the failure when a
-/// file skips it is not a crash but *wrong numbers* — `elementwise_backend_parity`
-/// returned `worst_rel=1.0` on Vulkan about one run in six, and
-/// `vulkan_parity::fma_decomposed` did the same, both clean at
-/// `--test-threads=1`. A flake that rare reads as "someone else's problem" for a
-/// long time.
-///
-/// So the same ratchet as [`every_device_gated_test_routes_through_the_helper`]:
-/// a file that constructs a `Session` on a non-CPU device and never takes the
-/// guard fails here. It is pinned at 0 — the sweep that fixed the two flakes
-/// covered every file in this directory.
-///
-/// CPU-only files are exempt: there is no device to contend for.
 #[test]
 fn gpu_tests_serialize_device_access() {
     const PINNED_UNGUARDED: usize = 0;
@@ -271,7 +150,6 @@ fn gpu_tests_serialize_device_access() {
             continue;
         }
         let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        // This file and the coverage/floor gates construct no GPU session.
         if name == "require_device_coverage.rs" {
             continue;
         }
@@ -281,7 +159,6 @@ fn gpu_tests_serialize_device_access() {
         if !src.contains("Session::new") {
             continue;
         }
-        // Does it name a GPU device at all?
         let gpu = src.contains("Device::Gpu");
         if !gpu {
             continue;

@@ -94,15 +94,11 @@ fn matmul_qkv_coop_f32(
         // it into `RowMajorKHR`/`ColumnMajorKHR` on
         // `OpCooperativeMatrixLoadKHR`. So the same WGSL does NOT mean the same
         // thing on Metal and Vulkan, and a convention validated on one is not
-        // transferable to the other. Measured both ways (see below).
+        // transferable to the other.
         //
         // With the non-T forms this kernel computed `b·a` instead of `a·b`: for
         // unrelated matrices those are near-orthogonal, which is the cos≈0.016
-        // "orthogonal garbage" that kept Metal CoopF32 opt-in. Probe, at
-        // M=N=32/K=8 with A a column vector and B a row vector — `a·b` is a dense
-        // rank-1 outer product, `b·a` collapses to one value per 8x8 fragment:
-        // out[0][0] was 0.01*SUM (c+1)^2 = 2.04 and out[0][8] was
-        // 0.01*SUM (c+1)(c+9) = 4.92, both exactly `b·a`.
+        // "orthogonal garbage" that kept Metal CoopF32 opt-in.
         //
         // The Vulkan siblings use a DIFFERENT and equally deliberate convention
         // (`coopLoad` on A, `coopLoadT` on B — see the header of

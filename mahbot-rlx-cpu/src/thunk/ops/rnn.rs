@@ -4,12 +4,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::thunk::*;
 
-/// Execute a compiled scan body over `length` steps against a raw arena buffer
-/// `base`. `outer_init_off` / `outer_final_off` are byte offsets into that
-/// arena; `xs_outer[i] = (outer_off, per_step_bytes)` and
-/// `bcast_outer[i] = (outer_off, total_bytes)` align with the plan's
-/// `xs_body_offs` / `bcast_body_offs`. When `save_trajectory`, row `t` is
-/// written to `outer_final_off + t * carry_bytes`, every step.
+/// Execute a compiled scan body over `length` steps against a raw arena buffer `base`.
 ///
 /// # Safety
 /// `base` must point to a valid arena spanning every referenced offset.
@@ -424,31 +419,18 @@ pub(crate) fn compile_scan(
         unreachable!()
     };
     {
-        // Plan + compile the body sub-graph standalone. The body
-        // gets its own Arena; per execution we clone its
-        // pristine bytes, copy the outer carry (and per-step xs
-        // slices, if any) into the body's Input slots, run the
-        // body schedule N times, then copy the body's output
-        // back to the outer arena.
-        //
-        // Body invariants: 1 + num_xs Op::Inputs in NodeId order
-        // — first declared is the carry, rest are x_t_i. Single
-        // graph output (the next carry), same shape as carry.
-        // Compiled as any graph is: integer storage kept, claimed fused ops
-        // expanded (an I32 gather index otherwise read as f32 bits).
+        // Plan + compile the body sub-graph standalone.
         let body = &crate::expand::prepare_graph_for_thunks(Graph::clone(body));
         let body_plan = mahbot_rlx_compile::memory::plan_memory(body);
         let _body_arena_size = body_plan.arena_size;
-        // Snapshot per-input byte offsets before plan_memory
-        // moves into the Arena below.
+        // Snapshot per-input byte offsets before plan_memory moves into the Arena below.
         let body_offsets: HashMap<NodeId, usize> = body_plan
             .assignments
             .iter()
             .map(|(id, slot)| (*id, slot.offset))
             .collect();
 
-        // Collect body Input nodes in NodeId order; first is
-        // carry, rest are per-step xs in matching order.
+        // Collect body Input nodes in NodeId order; first is carry, rest are per-step xs in matching order.
         let mut body_inputs: Vec<NodeId> = body
             .nodes()
             .iter()
@@ -488,8 +470,8 @@ pub(crate) fn compile_scan(
         let body_output_off = body_offsets[&body_output_id];
 
         let mut body_arena = crate::arena::Arena::from_plan(body_plan);
-        // Fill body Constant nodes — mirror the outer-graph logic
-        // in mahbot-rlx-runtime/src/backend/cpu_backend.rs (dtype-aware).
+        // Fill body Constant nodes — mirror the outer-graph logic in
+        // mahbot-rlx-runtime/src/backend/cpu_backend.rs (dtype-aware).
         for n in body.nodes() {
             if let Op::Constant { data } = &n.op
                 && body_arena.has_buffer(n.id)
@@ -522,10 +504,8 @@ pub(crate) fn compile_scan(
         let body_init = body_arena.raw_buf().to_vec();
         let body_schedule = compile_thunks_with_rng(body, &body_arena, rng);
 
-        // Carry bytes — for trajectory mode, the outer node's
-        // shape is [length, *carry_shape], so dividing by length
-        // gives one row's bytes; the body's input slot still
-        // holds carry_shape bytes.
+        // Carry bytes — for trajectory mode, the outer node's shape is [length, *carry_shape], so dividing by
+        // length gives one row's bytes; the body's input slot still holds carry_shape bytes.
         let carry_bytes = if *save_trajectory {
             let total = node
                 .shape
@@ -538,10 +518,7 @@ pub(crate) fn compile_scan(
                 .expect("Op::Scan carry must have static shape")
         };
 
-        // Bcast inputs occupy body_inputs[1..1+num_bcast] and
-        // outer node.inputs[1..1+num_bcast]. They keep their
-        // natural shape (no [length, ...] prefix) and are
-        // copied into body_buf ONCE before the scan loop.
+        // Bcast inputs occupy body_inputs[1..1+num_bcast] and outer node.inputs[1..1+num_bcast].
         let mut bcast_inputs: Vec<(usize, usize, u32)> = Vec::with_capacity(*num_bcast as usize);
         for i in 0..*num_bcast as usize {
             let body_b_id = body_inputs[1 + i];
@@ -555,9 +532,7 @@ pub(crate) fn compile_scan(
             bcast_inputs.push((body_b_off, outer_b_off, total as u32));
         }
 
-        // xs occupy body_inputs[1+num_bcast..] and node.inputs
-        // [1+num_bcast..]. Each has shape [length, *per_step];
-        // per-step bytes = total / length.
+        // xs occupy body_inputs[1+num_bcast..] and node.inputs [1+num_bcast..].
         let mut xs_inputs: Vec<(usize, usize, u32)> = Vec::with_capacity(*num_xs as usize);
         let xs_base = 1 + *num_bcast as usize;
         for i in 0..*num_xs as usize {
@@ -617,9 +592,7 @@ pub(crate) fn exec_scan(t: &Thunk, base: *mut u8) {
                 body_buf.as_mut_ptr().add(*body_input_off),
                 cb,
             );
-            // Broadcast inputs: copy each one into the body's
-            // input slot ONCE. They aren't touched in the
-            // iteration loop below (in contrast to xs).
+            // Broadcast inputs: copy each one into the body's input slot ONCE.
             for (body_b_off, outer_b_off, total_bytes) in bcast_inputs.iter() {
                 std::ptr::copy_nonoverlapping(
                     base.add(*outer_b_off),
@@ -906,14 +879,7 @@ pub(crate) fn exec_selective_scan(t: &Thunk, base: *mut u8) {
     }
 }
 
-/// Expected packed-buffer element counts for the RNN-family ops, derived
-/// purely from the op parameters. `gates` = 4 (LSTM), 3 (GRU), 1 (RNN).
-///
-/// The `execute_{lstm,gru,rnn}_f32` kernels read their weights through raw
-/// pointers sized from these same parameters, so a caller that supplies a
-/// mis-shaped buffer (e.g. a `w_hh` missing the `×hidden` factor) reads out of
-/// bounds and returns silent garbage instead of erroring. Callers should
-/// validate their buffers against this up front — see [`check_rnn_lens`].
+/// Expected packed-buffer element counts for the RNN-family ops, derived purely from the op parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RnnLens {
     /// `x`: `batch·seq·input_size`.
@@ -954,8 +920,7 @@ pub fn rnn_expected_lens(
     }
 }
 
-/// Validate a labeled `(actual, expected)` list, returning a clear error on the
-/// first mismatch. Turns an out-of-bounds kernel read into a loud failure.
+/// Validate a labeled `(actual, expected)` list, returning a clear error on the first mismatch.
 pub fn check_rnn_lens(op: &str, checks: &[(&str, usize, usize)]) -> Result<(), String> {
     for &(name, actual, expected) in checks {
         if actual != expected {
@@ -968,8 +933,8 @@ pub fn check_rnn_lens(op: &str, checks: &[(&str, usize, usize)]) -> Result<(), S
     Ok(())
 }
 
-/// `Σ a[j]·b[j]` with four independent accumulators (vectorizes to NEON /
-/// SSE); the recurrent mat-vec of the LSTM cell.
+/// `Σ a[j]·b[j]` with four independent accumulators (vectorizes to NEON / SSE); the recurrent mat-vec
+/// of the LSTM cell.
 #[inline]
 fn dot4(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
@@ -988,12 +953,8 @@ fn dot4(a: &[f32], b: &[f32]) -> f32 {
     s
 }
 
-/// Reference / host-fallback entry for `Op::Lstm` (multi-layer,
-/// optionally bidirectional, optional decode carry). Gate order i, f, g,
-/// o. Shared by the CPU backend and the wgpu host fallback. Tensors are `f32` in the arena; weights are packed (see
-/// `Op::Lstm`). `h0`/`c0` are byte offsets when `carry`, else ignored;
-/// the final `hn`/`cn` are written back into them in place. `dst` is
-/// `[batch, seq, D*hidden]`. Batch items run in parallel per direction.
+/// Reference / host-fallback entry for `Op::Lstm` (multi-layer, optionally bidirectional, optional
+/// decode carry).
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn execute_lstm_f32(
     x: usize,
@@ -1014,11 +975,8 @@ pub unsafe fn execute_lstm_f32(
 ) {
     #[inline]
     fn sigmoid(z: f32) -> f32 {
-        // Polynomial, not libm: this runs 3x per hidden unit per timestep, and
-        // for small/medium hidden the gate transcendentals outweigh the gate
-        // matmuls. `exp_poly` is Cody-Waite range-reduced, i.e. the same class
-        // of approximation as the fix for the wide-LSTM break on the device, not
-        // the `fast::exp` that caused it.
+        // Polynomial, not libm: this runs 3x per hidden unit per timestep, and for small/medium hidden the
+        // gate transcendentals outweigh the gate matmuls.
         1.0 / (1.0 + crate::vmath::exp_poly(-z))
     }
 
@@ -1034,8 +992,8 @@ pub unsafe fn execute_lstm_f32(
         // Layer 0 reads x; later layers read the previous layer's output.
         let mut layer_in: Vec<f32> = f32s(x, batch * seq * input_size).to_vec();
         let mut in_l = input_size;
-        // Running element cursor into the packed `w_ih` buffer (block width
-        // `4h * in_l` varies per layer; `w_hh`/`bias` blocks are uniform).
+        // Running element cursor into the packed `w_ih` buffer (block width `4h * in_l` varies per layer;
+        // `w_hh`/`bias` blocks are uniform).
         let mut wih_cursor = 0usize;
 
         for l in 0..num_layers {
@@ -1053,9 +1011,8 @@ pub unsafe fn execute_lstm_f32(
                 let h0p = bptr + h0 + ld * batch * hidden * 4;
                 let c0p = bptr + c0 + ld * batch * hidden * 4;
 
-                // The input projection has no recurrence: one GEMM over every
-                // (batch, t) row, `zin = x · W_ihᵀ + b`, on the BLAS / SME
-                // path. Only `W_hh · h` stays inside the time loop.
+                // The input projection has no recurrence: one GEMM over every (batch, t) row, `zin = x · W_ihᵀ + b`,
+                // on the BLAS / SME path.
                 let rows = batch * seq;
                 let mut zin = vec![0f32; rows * four_h];
                 crate::blas::sgemm_bt(li_ref, wih, &mut zin, rows, in_l, four_h, 1.0);
@@ -1097,8 +1054,7 @@ pub unsafe fn execute_lstm_f32(
                             c[k] = c_new;
                             let h_new = o_g * crate::vmath::tanh_poly(c_new);
                             h[k] = h_new;
-                            // [batch, seq, D*hidden]; this direction owns the
-                            // `dir*hidden .. dir*hidden+hidden` feature slice.
+                            // [batch, seq, D*hidden]; this direction owns the `dir*hidden ..
                             *lo.add((b * seq + t) * out_width + dir * hidden + k) = h_new;
                         }
                     }
@@ -1128,11 +1084,8 @@ pub unsafe fn execute_lstm_f32(
     }
 }
 
-/// Reference / host-fallback for `Op::Gru` (PyTorch GRU; gate order r, z, n;
-/// multi-layer / bidirectional / carry). Separate `b_ih`/`b_hh` because the
-/// reset gate is applied to the hidden term *after* its bias:
-/// `n = tanh(x·W_inᵀ+b_in + r ⊙ (h·W_hnᵀ+b_hn))`,
-/// `h' = (1-z)⊙n + z⊙h`. Packing mirrors `Op::Lstm` with `3*hidden` gate rows.
+/// Reference / host-fallback for `Op::Gru` (PyTorch GRU; gate order r, z, n; multi-layer /
+/// bidirectional / carry).
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn execute_gru_f32(
     x: usize,
@@ -1153,11 +1106,8 @@ pub unsafe fn execute_gru_f32(
 ) {
     #[inline]
     fn sigmoid(z: f32) -> f32 {
-        // Polynomial, not libm: this runs 3x per hidden unit per timestep, and
-        // for small/medium hidden the gate transcendentals outweigh the gate
-        // matmuls. `exp_poly` is Cody-Waite range-reduced, i.e. the same class
-        // of approximation as the fix for the wide-LSTM break on the device, not
-        // the `fast::exp` that caused it.
+        // Polynomial, not libm: this runs 3x per hidden unit per timestep, and for small/medium hidden the
+        // gate transcendentals outweigh the gate matmuls.
         1.0 / (1.0 + crate::vmath::exp_poly(-z))
     }
 
@@ -1250,10 +1200,8 @@ pub unsafe fn execute_gru_f32(
     }
 }
 
-/// Reference / host-fallback for `Op::Rnn` (Elman; `act = relu` when `relu`
-/// else `tanh`; multi-layer / bidirectional / carry). Single merged bias.
-/// `h' = act(x·W_ihᵀ + h·W_hhᵀ + bias)`. Packing mirrors `Op::Lstm` with
-/// `hidden` gate rows.
+/// Reference / host-fallback for `Op::Rnn` (Elman; `act = relu` when `relu` else `tanh`; multi-layer /
+/// bidirectional / carry).
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn execute_rnn_f32(
     x: usize,
@@ -1353,10 +1301,7 @@ pub unsafe fn execute_rnn_f32(
     }
 }
 
-/// Reference for `Op::Mamba2` — SSD scalar-decay SSM scan. Inputs (f32):
-/// `x [B,S,H,P]`, `dt [B,S,H]`, `a [H]`, `b/c [B,S,H,N]`. Per `(batch, head)`
-/// the state `S[P,N]` is zero-init: `dA=exp(dt·a)`, `S=dA·S + (dt·x)⊗b`,
-/// `y=Σ_n S[:,n]·c[n]`. Output `[B,S,H,P]`.
+/// Reference for `Op::Mamba2` — SSD scalar-decay SSM scan.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn execute_mamba2_f32(
     x: usize,
@@ -1414,11 +1359,7 @@ pub unsafe fn execute_mamba2_f32(
     }
 }
 
-/// Mamba selective-scan reference (f32). Shared by the CPU `Thunk::SelectiveScan`
-/// arm and the wgpu unified-memory host fallback. `base` is the arena byte
-/// pointer; the five inputs (`x`, `delta`, `a`, `b`, `c`) and `dst` are byte
-/// offsets into it. Recurrence per `(batch, seq, channel, state)`:
-/// `h[t] = exp(Δ·A)·h[t-1] + Δ·B·x;  y = Σ_n C·h`. State resets per batch row.
+/// Mamba selective-scan reference (f32).
 pub unsafe fn execute_selective_scan_f32(
     x: usize,
     delta: usize,
@@ -1441,8 +1382,7 @@ pub unsafe fn execute_selective_scan_f32(
         let cm = sl(c, base, bn * s * n);
         let out = sl_mut(dst, base, bn * s * h);
 
-        // State buffer per-batch: h channels × n state. Sequential along
-        // the seq dimension; reset at the start of each batch row.
+        // State buffer per-batch: h channels × n state.
         let mut state = vec![0f32; h * n];
         for bi in 0..bn {
             for v in state.iter_mut() {
@@ -1572,8 +1512,8 @@ pub unsafe fn execute_gated_delta_net_f32(
             }
         };
 
-        // Prefill (seq>1, ephemeral state): time-outer, parallel over heads —
-        // better occupancy than head-outer when prompt length dominates.
+        // Prefill (seq>1, ephemeral state): time-outer, parallel over heads — better occupancy than head-outer
+        // when prompt length dominates.
         if !use_external && s > 1 {
             for bi in 0..b {
                 crate::pool::par_range(h, |hi| {
@@ -1739,15 +1679,6 @@ pub unsafe fn execute_gated_delta_net_f16(
 
 #[cfg(test)]
 mod poly_gate_accumulation_tests {
-    /// The LSTM cell state is RECURRENT, so a per-step error in the gate
-    /// transcendentals does not just sit there — it feeds back through `h` into
-    /// the next step's pre-activations. That accumulation, not width on its
-    /// own, is what made a fast exp/tanh break wide LSTM on the device before, so
-    /// the question for `exp_poly`/`tanh_poly` is not "how accurate is one
-    /// gate" but "where is the state after T steps".
-    ///
-    /// Drives the exact cell recurrence both ways — polynomial gates vs libm
-    /// gates — over a long sequence and compares the final state.
     #[test]
     fn lstm_cell_recurrence_does_not_drift_with_polynomial_gates() {
         fn run(hidden: usize, steps: usize, poly: bool) -> (Vec<f32>, Vec<f32>) {
@@ -1755,8 +1686,6 @@ mod poly_gate_accumulation_tests {
             let mut h = vec![0f32; hidden];
             for t in 0..steps {
                 for k in 0..hidden {
-                    // Deterministic pre-activations that depend on h, so the
-                    // recurrence actually feeds back.
                     let base = ((t * 31 + k * 17) % 97) as f32 * 0.04 - 1.9;
                     let z_i = base + 0.5 * h[k];
                     let z_f = base * 0.7 + 1.0 + 0.25 * h[k];
@@ -1790,7 +1719,6 @@ mod poly_gate_accumulation_tests {
             (c, h)
         }
 
-        // Wide and long: the regime that previously broke.
         for &(hidden, steps) in &[(32usize, 64usize), (128, 256), (512, 512)] {
             let (cp, hp) = run(hidden, steps, true);
             let (cl, hl) = run(hidden, steps, false);
@@ -1804,13 +1732,6 @@ mod poly_gate_accumulation_tests {
                 .zip(&hl)
                 .map(|(a, b)| (a - b).abs())
                 .fold(0f32, f32::max);
-            let scale = cl.iter().fold(0f32, |m, v| m.max(v.abs())).max(1.0);
-            println!("hidden={hidden} steps={steps}: |dc|={dc:e} |dh|={dh:e} (|c|max={scale:e})");
-            // Measured, flat across every size on BOTH arches: aarch64
-            // 2.38e-7 / 1.19e-7, baseline x86 1.49e-7 / 5.96e-8. It does not
-            // accumulate because the recurrence is contractive (f_g < 1), so
-            // per-step error decays instead of compounding. A bound set from
-            // one arch would be the trap here (FMA contraction differs).
             assert!(
                 dc < 1e-5,
                 "cell state drifted {dc:e} at hidden={hidden} steps={steps}"

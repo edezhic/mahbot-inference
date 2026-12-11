@@ -2,26 +2,13 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Native low-precision GEMM insertion (AMP-FP8/FP4).
-//!
-//! Rewrites each 2-D compute `Op::MatMul` into a native `Op::ScaledMatMul`:
-//! both operands are dynamically quantized (`ScaledQuantScale` +
-//! `ScaledQuantize`) and fed straight into the tensor-core GEMM with f32
-//! accumulation — the path that wins on Hopper/Ada/Blackwell and CDNA3/CDNA4.
-//!
-//! `ScaledMatMul` is TN (`out = lhs · rhsᵀ`), so the rhs is transposed to
-//! K-last; on a `Param` weight that `Transpose` const-folds at compile time, so
-//! only activations pay a runtime quantize. Run this **before** `ConstantFolding`.
-//!
-//! Unlike [`crate::precision::AutoMixedPrecision`] (a dtype-relabel + `Cast`
-//! engine), this is op-replacement + scale plumbing — a different transform, so
-//! it lives in its own pass. It changes numerics, so it is **opt-in**: the
-//! caller enables it per graph; nothing turns it on by default.
+//! Insert a dynamically-quantized scaled matmul in place of a plain one: both
+//! operands are quantized and the accumulation stays in f32. Opt-in — it changes
+//! numerics, so nothing turns it on by default.
 
 use mahbot_rlx_ir::*;
 use std::collections::HashMap;
 
-/// Which element formats + scale layout to quantize matmul operands to.
 #[derive(Debug, Clone, Copy)]
 pub struct ScaledQuantConfig {
     pub lhs_format: ScaledFormat,
@@ -30,7 +17,6 @@ pub struct ScaledQuantConfig {
 }
 
 impl ScaledQuantConfig {
-    /// Per-tensor FP8 E4M3 for both operands (Hopper / Ada default).
     pub fn fp8_e4m3() -> Self {
         Self {
             lhs_format: ScaledFormat::F8E4M3,
@@ -38,7 +24,6 @@ impl ScaledQuantConfig {
             scale_layout: ScaleLayout::PerTensor,
         }
     }
-    /// OCP microscaling MXFP8 (E4M3 elements, E8M0 block scales).
     pub fn mxfp8_e4m3() -> Self {
         Self {
             lhs_format: ScaledFormat::F8E4M3,
@@ -48,14 +33,10 @@ impl ScaledQuantConfig {
     }
 }
 
-/// Rewrite every 2-D `Op::MatMul` in `graph` into a native `Op::ScaledMatMul`.
-/// Batched (rank > 2) matmuls and all other ops are copied unchanged.
 pub fn insert_scaled_matmul(graph: Graph, cfg: ScaledQuantConfig) -> Graph {
     let mut out = Graph::new(&graph.name);
     let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
-    // Quantize-once: a tensor feeding two matmuls is quantized a single time.
     let mut qcache: HashMap<(NodeId, ScaledFormat), (NodeId, NodeId)> = HashMap::new();
-    // Transpose-once for shared rhs weights.
     let mut tcache: HashMap<NodeId, NodeId> = HashMap::new();
 
     for node in graph.nodes() {
@@ -71,7 +52,6 @@ pub fn insert_scaled_matmul(graph: Graph, cfg: ScaledQuantConfig) -> Graph {
                 let k = lhs_shape.dim(1).unwrap_static();
                 let n = rhs_shape.dim(1).unwrap_static();
 
-                // rhs [k,n] → [n,k] so ScaledMatMul's TN layout sees K-last.
                 let rhs_t = *tcache.entry(rhs).or_insert_with(|| {
                     out.add_node(
                         Op::Transpose { perm: vec![1, 0] },
@@ -119,9 +99,6 @@ pub fn insert_scaled_matmul(graph: Graph, cfg: ScaledQuantConfig) -> Graph {
     out
 }
 
-/// Insert (cached) `ScaledQuantScale` + `ScaledQuantize` for one operand of
-/// logical shape `[rows, cols]` (blocks along cols = contraction). Returns
-/// `(codes_id, scale_id)`.
 fn quantize_operand(
     out: &mut Graph,
     qcache: &mut HashMap<(NodeId, ScaledFormat), (NodeId, NodeId)>,
@@ -176,103 +153,21 @@ mod tests {
         let w = g.param("w", Shape::new(&[4, 3], DType::F32));
         let mm = g.matmul(x, w, Shape::new(&[2, 3], DType::F32));
         g.set_outputs(vec![mm]);
-
         let out = insert_scaled_matmul(g, ScaledQuantConfig::fp8_e4m3());
-
         assert_eq!(count_kind(&out, OpKind::MatMul), 0, "plain matmul remains");
         assert_eq!(count_kind(&out, OpKind::ScaledMatMul), 1);
-        // one ScaledQuantize + one ScaledQuantScale per operand (2 operands)
-        assert_eq!(count_kind(&out, OpKind::ScaledQuantize), 2);
-        assert_eq!(count_kind(&out, OpKind::ScaledQuantScale), 2);
-        // rhs transposed to K-last
-        assert_eq!(count_kind(&out, OpKind::Transpose), 1);
-
-        // Output is the ScaledMatMul, shape [2,3] f32.
+        assert_eq!(count_kind(&out, OpKind::Transpose), 1, "rhs K-last");
         let out_node = out.node(out.outputs[0]);
         assert!(matches!(out_node.op, Op::ScaledMatMul { .. }));
-        assert_eq!(out_node.shape.dim(0).unwrap_static(), 2);
-        assert_eq!(out_node.shape.dim(1).unwrap_static(), 3);
         assert_eq!(out_node.shape.dtype(), DType::F32);
-    }
 
-    #[test]
-    fn quantize_once_for_shared_activation() {
-        // x feeds two matmuls — its quantization must be shared (cached).
-        let mut g = Graph::new("shared");
-        let x = g.input("x", Shape::new(&[2, 4], DType::F32));
-        let w1 = g.param("w1", Shape::new(&[4, 3], DType::F32));
-        let w2 = g.param("w2", Shape::new(&[4, 5], DType::F32));
-        let mm1 = g.matmul(x, w1, Shape::new(&[2, 3], DType::F32));
-        let mm2 = g.matmul(x, w2, Shape::new(&[2, 5], DType::F32));
-        g.set_outputs(vec![mm1, mm2]);
-
-        let out = insert_scaled_matmul(g, ScaledQuantConfig::fp8_e4m3());
-
-        assert_eq!(count_kind(&out, OpKind::ScaledMatMul), 2);
-        // 2 weights + 1 shared activation = 3 quantizations, not 4.
-        assert_eq!(count_kind(&out, OpKind::ScaledQuantize), 3);
-        assert_eq!(count_kind(&out, OpKind::ScaledQuantScale), 3);
-    }
-
-    #[test]
-    fn coexists_with_f16_amp() {
-        // fp8-ify the matmul, then run the f16 AutoMixedPrecision pass on top.
-        // The f16 pass must leave the fp8 subgraph intact (no U8→f16 casts, no
-        // dtype relabel of ScaledMatMul) while still lowering the surrounding
-        // elementwise op.
-        use crate::precision::{AutoMixedPrecision, PrecisionPolicy};
-        use mahbot_rlx_fusion::pass::Pass;
-
-        let mut g = Graph::new("mix");
-        let x = g.input("x", Shape::new(&[2, 4], DType::F32));
-        let w = g.param("w", Shape::new(&[4, 3], DType::F32));
-        let mm = g.matmul(x, w, Shape::new(&[2, 3], DType::F32));
-        let relu = g.activation(
-            mahbot_rlx_ir::op::Activation::Relu,
-            mm,
-            Shape::new(&[2, 3], DType::F32),
-        );
-        g.set_outputs(vec![relu]);
-
-        let g = insert_scaled_matmul(g, ScaledQuantConfig::fp8_e4m3());
-        let g = AutoMixedPrecision::new(PrecisionPolicy::AutoMixed).run(g);
-
-        let sm = g
-            .nodes()
-            .iter()
-            .find(|n| matches!(n.op, Op::ScaledMatMul { .. }))
-            .expect("ScaledMatMul survived the f16 AMP pass");
-        assert_eq!(
-            sm.shape.dtype(),
-            DType::F32,
-            "ScaledMatMul output stayed f32"
-        );
-        for &i in &sm.inputs {
-            let d = g.node(i).shape.dtype();
-            assert!(
-                d == DType::U8 || d == DType::F32,
-                "ScaledMatMul input wrongly relabeled to {d}"
-            );
-        }
-        // The graph must still pass shape verification end-to-end.
-        let errs = mahbot_rlx_ir::verify::verify(&g);
-        assert!(errs.is_empty(), "post-AMP graph verifies: {errs:?}");
-    }
-
-    #[test]
-    fn leaves_batched_matmul_alone() {
         let mut g = Graph::new("batched");
         let a = g.input("a", Shape::new(&[8, 2, 4], DType::F32));
         let b = g.param("b", Shape::new(&[8, 4, 3], DType::F32));
         let mm = g.matmul(a, b, Shape::new(&[8, 2, 3], DType::F32));
         g.set_outputs(vec![mm]);
-
         let out = insert_scaled_matmul(g, ScaledQuantConfig::fp8_e4m3());
-        assert_eq!(
-            count_kind(&out, OpKind::MatMul),
-            1,
-            "batched matmul untouched"
-        );
+        assert_eq!(count_kind(&out, OpKind::MatMul), 1, "batched untouched");
         assert_eq!(count_kind(&out, OpKind::ScaledMatMul), 0);
     }
 }

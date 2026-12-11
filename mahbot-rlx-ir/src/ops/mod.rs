@@ -3,16 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Per-op graph builders (plan #53).
-//!
-//! Borrowed from MAX's `max/python/max/graph/ops/` layout: each
-//! op family lives in its own file, all of them
-//! `impl crate::Graph { ... }`, so the IR core (`Graph` struct +
-//! `push` + analysis helpers) stays small and ops can evolve
-//! independently.
-//!
-//! Adding a new op family = drop a new file here, register it in
-//! `mod.rs`, write the `impl Graph { ... }` block. No edits to
-//! `graph.rs`.
 
 pub mod attention;
 pub mod audio_ops;

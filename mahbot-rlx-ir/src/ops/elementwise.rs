@@ -18,10 +18,6 @@ impl Graph {
         self.push(Op::Activation(act), vec![input], shape, None)
     }
 
-    /// Per-tensor INT8 quantization. Output dtype = `I8`, same shape
-    /// otherwise. `scale` and `zero_point` apply uniformly to every
-    /// element. Use `quantize_per_channel` when weights deserve
-    /// per-channel scales (the standard PTQ improvement).
     pub fn quantize(&mut self, x: NodeId, scale: f32, zero_point: i32) -> NodeId {
         let shape = self.shape(x).clone().with_dtype(crate::DType::I8);
         self.push(
@@ -36,11 +32,6 @@ impl Graph {
         )
     }
 
-    /// Per-channel INT8 quantization. `scales` and `zero_points` must
-    /// each have length `input.dim(axis)`; the kernel picks the i-th
-    /// pair when quantizing the i-th slice along `axis`. The most
-    /// common usage is `axis = 0` for a `[C_out, C_in, kH, kW]`
-    /// conv weight (one scale per output channel).
     pub fn quantize_per_channel(
         &mut self,
         x: NodeId,
@@ -111,9 +102,6 @@ impl Graph {
         )
     }
 
-    /// Element-wise complex squared-magnitude: `|z|² = re² + im²`.
-    /// Input must be `DType::C64`; output is same logical shape but
-    /// `DType::F32`.
     pub fn complex_norm_sq(&mut self, z: NodeId) -> NodeId {
         let z_shape = self.shape(z).clone();
         debug_assert_eq!(

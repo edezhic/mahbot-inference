@@ -2,26 +2,12 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The music pool: the ground truth the music check is tested against.
-//!
-//! It lives here rather than in `transcribe` because it is a product check's
-//! input, not the product's: the surface a caller transcribes with opens any
-//! audio it is given, and nothing it does depends on this listing. The split is
-//! the truth —
-//! `instrumental/` holds music with no words (a transcript over any of it is the
-//! defect this pool exists to catch) and `vocal/` holds singing, which the
-//! product transcribes only where the words come out.
-//!
-//! One table, not three: [`CLIPS`] carries each clip's path, hash, size and
-//! source, so a renamed file cannot leave the check's provenance and the rule
-//! describing different files.
+//! The pinned music pool and its SHA-256 pins.
 
 use std::path::PathBuf;
 
 use anyhow::{Context as _, Result, bail};
 
-/// One pinned clip: where it lives in the pool, what it hashes, and what it is the
-/// ground truth for — the licence and the expectation the check reads.
 pub struct Clip {
     pub path: &'static str,
     pub sha256: &'static str,
@@ -29,9 +15,6 @@ pub struct Clip {
     pub source: &'static str,
 }
 
-/// The pool's pins. They were copied from the pool's own `list.txt` (which stays
-/// authoritative) and every SHA-256 and byte size was re-checked when they were
-/// taken.
 pub const CLIPS: &[Clip] = &[
     Clip {
         path: "instrumental/01-orchestra.wav",
@@ -90,14 +73,10 @@ pub const CLIPS: &[Clip] = &[
     },
 ];
 
-/// The pool's directory ([`crate::paths::music`]), or the error naming it.
 pub fn dir() -> Result<PathBuf> {
     crate::paths::require_dir(crate::paths::music(), "music pool")
 }
 
-/// Every pinned clip present with its size and sha256 — the same gate the models
-/// get, run before any measurement starts. Returns the absolute paths in listing
-/// order. A missing or mismatched file is an error naming it.
 pub fn verify() -> Result<Vec<PathBuf>> {
     let dir = std::path::absolute(dir()?)?;
     let mut paths = Vec::with_capacity(CLIPS.len());

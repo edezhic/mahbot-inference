@@ -3,9 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Host-side RNG fill for wgpu arenas (fill on host → H2D).
-//!
-//! Thin adapter over [`mahbot_rlx_gpu_host::run_rng_normal`] /
-//! [`mahbot_rlx_gpu_host::run_rng_uniform`].
 
 use crate::buffer::Arena;
 use crate::host_stage::WgpuArena;

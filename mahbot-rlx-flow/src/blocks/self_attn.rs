@@ -21,38 +21,23 @@ pub struct SelfAttnPrefillSpec {
     pub head_dim: usize,
     pub num_kv_heads: usize,
     /// Number of leading per-head dimensions that get rotary-rotated.
-    /// Equals `head_dim` for plain RoPE; smaller values express
-    /// partial RoPE (Gemma 4 full-attention p-RoPE with
-    /// `partial_rotary_factor=0.25`, Qwen3.5 MRoPE, etc.). Backends
-    /// already handle `n_rot < head_dim` via [`mahbot_rlx_ir::op::Op::Rope`].
     pub n_rot: usize,
-    /// Optional named RoPE table to use instead of the default
-    /// (`state.rope_cos` / `state.rope_sin`). When set, the emitter
-    /// looks up `state.named["{name}_cos"]` / `…_sin`. Populate via
-    /// `crate::blocks::NamedRopeTablesStage`.
+    /// Optional named RoPE table to use instead of the default (`state.rope_cos` / `state.rope_sin`).
     pub rope_table: Option<String>,
     /// Reuse the K projection as V (Gemma 4 `attention_k_eq_v`).
-    /// When true, `v_key` is ignored and V is sourced from K
-    /// **before** RoPE rotation.
     pub k_eq_v: bool,
     pub mask: MaskKind,
     pub score_scale: Option<f32>,
     pub attn_logit_softcap: Option<f32>,
-    /// RoPE pairing flavor. Defaults to NeoX (HF rotate-half); set
-    /// [`mahbot_rlx_ir::op::RopeStyle::GptJ`] for GGUF-Llama-style interleaved pairs so
-    /// prefill matches the (already style-aware) decode path.
+    /// RoPE pairing flavor.
     pub rope_style: mahbot_rlx_ir::op::RopeStyle,
     /// Per-head RMS norms on Q/K (and optionally V) before RoPE — Gemma 3/4.
-    /// `None` for families without them.
     pub head_norm: Option<HeadNormSpec>,
-    /// Name of a declared flow input holding an additive attention bias
-    /// (`[batch, heads?, seq, seq]`), used with [`MaskKind::Bias`] — e.g. a
-    /// media-span mask that lets image tokens attend bidirectionally.
+    /// Name of a declared flow input holding an additive attention bias (`[batch, heads?, seq, seq]`).
     pub bias_input: Option<String>,
 }
 
-/// Per-head RMS norms applied to the Q/K projections (and, for Gemma 4, a
-/// weightless one on V) before RoPE.
+/// Per-head RMS norms applied to the Q/K projections (and, for Gemma 4, a weightless one on V) before RoPE.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HeadNormSpec {
     pub q_key: String,
@@ -171,9 +156,7 @@ fn gain(
     }
 }
 
-/// A synthesized `[len]` param registered once per name: several stages of a
-/// layer (KV tap, attention) ask for the same constant, and two `Param` nodes
-/// with one name would be two independent values to the runtime.
+/// A synthesized `[len]` param registered once per name: several stages of a layer (KV tap, attention) ask for the same constant, and two `Param` nodes with one name would be two independent values to the runtime.
 pub(crate) fn synth_once(
     ctx: &mut FlowCtx<'_>,
     name: &str,
@@ -193,8 +176,7 @@ pub(crate) fn synth_once(
     id
 }
 
-/// RMS-normalize each `head_dim`-wide head of `x` (`[…, heads·head_dim]`),
-/// whatever its leading shape; one leading dim may be dynamic.
+/// RMS-normalize each `head_dim`-wide head of `x` (`[…, heads·head_dim]`), whatever its leading shape; one leading dim may be dynamic.
 fn per_head_rms_any(
     gb: &mut HirMut,
     x: mahbot_rlx_ir::HirNodeId,
@@ -261,22 +243,19 @@ impl SelfAttnPrefillSpec {
         self
     }
 
-    /// Builder-style override for partial RoPE. Pass `n_rot < head_dim`
-    /// for layers that only rotate the leading slice.
+    /// Builder-style override for partial RoPE.
     pub fn with_n_rot(mut self, n_rot: usize) -> Self {
         self.n_rot = n_rot;
         self
     }
 
-    /// Switch this layer to a named RoPE table (see
-    /// `crate::blocks::NamedRopeTablesStage`).
+    /// Switch this layer to a named RoPE table (see `crate::blocks::NamedRopeTablesStage`).
     pub fn with_rope_table(mut self, name: impl Into<String>) -> Self {
         self.rope_table = Some(name.into());
         self
     }
 
-    /// Enable Gemma 4 `attention_k_eq_v`: reuse the K projection
-    /// output as V (pre-RoPE), skipping the V matmul + V weight load.
+    /// Enable Gemma 4 `attention_k_eq_v`: reuse the K projection output as V (pre-RoPE), skipping the V matmul + V weight load.
     pub fn with_k_eq_v(mut self) -> Self {
         self.k_eq_v = true;
         self
@@ -335,8 +314,7 @@ impl BlockStage for SelfAttnPrefillStage {
         let mut gb = HirMut::new(ctx.hir());
         let q = gb.mm(input.id, q_w);
         let k = gb.mm(input.id, k_w);
-        // V is the pre-RoPE K projection when `attention_k_eq_v` —
-        // RoPE only affects positional info, which V doesn't need.
+        // V is the pre-RoPE K projection when `attention_k_eq_v` — RoPE only affects positional info, which V doesn't need.
         let v = match v_w {
             Some(w) => gb.mm(input.id, w),
             None => k,
@@ -382,10 +360,7 @@ impl BlockStage for SelfAttnPrefillStage {
     }
 }
 
-/// Resolve `(cos, sin)` HIR handles, honouring an optional named RoPE
-/// table. Defaults to `state.rope_cos`/`state.rope_sin` when no name
-/// is supplied — i.e. preserves the single-table contract every
-/// pre-Gemma-4 model relies on.
+/// Resolve `(cos, sin)` HIR handles, honouring an optional named RoPE table.
 pub(crate) fn resolve_rope_handles(
     ctx: &FlowCtx<'_>,
     name: Option<&str>,
@@ -425,14 +400,7 @@ pub(crate) fn repeat_kv(
     if group == 1 {
         return x;
     }
-    // GQA KV-head replication as a single broadcast, NOT narrow+concat. Repeating
-    // each of `num_kv_heads` contiguous head-blocks `group` times is exactly
-    // reshape([…, nkv, 1, dh]) → expand([…, nkv, group, dh]) → reshape([…, nkv*group*dh]),
-    // preserving the interleaved [kv0,kv0,…,kv1,kv1,…] order the old code built.
-    // The old form emitted `num_kv_heads` Narrow ops plus a many-input Concat that
-    // lowers to ONE kernel launch PER piece (num_kv_heads*group of them) — ~48
-    // launches/layer of pure data movement that dominate a launch-bound decode.
-    // Expand is one native kernel on every backend; the reshapes are views.
+    // GQA KV-head replication as a single broadcast, NOT narrow+concat.
     let sh = g.shape(x);
     let rank = sh.rank();
     let last_ax = rank - 1;
@@ -441,8 +409,7 @@ pub(crate) fn repeat_kv(
         .collect::<Vec<_>>()
         .iter()
         .map(|d| {
-            // Fall back to the old path if a leading dim is dynamic (can't build a
-            // concrete reshape target); decode/prefill shapes are static.
+            // Fall back to the old path if a leading dim is dynamic (can't build a concrete reshape target); decode/prefill shapes are static.
             if d.is_static() {
                 d.unwrap_static() as i64
             } else {

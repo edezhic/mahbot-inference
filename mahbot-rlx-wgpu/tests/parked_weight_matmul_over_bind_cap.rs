@@ -2,16 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! A matmul whose weight is a graph parameter, in a graph whose arena outgrows
-//! the device's storage-binding limit.
-//!
-//! Past the limit the arena parks every parameter in a separate weight buffer
-//! and generic ops stage a parked weight into their bind window. KittenTTS on
-//! an RTX 3080 Ti (2 GiB bindings, 3.2 GB arena) got every such matmul back as
-//! zeros. `RLX_WGPU_MAX_BIND_MB` caps the binding size the device is created
-//! with, so the regime reproduces on any adapter; the device is process-wide,
-//! so this file holds one test and sets the cap before anything touches wgpu.
-
+mod common;
 use mahbot_rlx_ir::{DType, Graph, GraphExt, Shape};
 use mahbot_rlx_runtime::{Device, Session};
 
@@ -20,29 +11,15 @@ const CAP_MB: usize = 64;
 #[test]
 fn param_matmul_is_right_when_the_arena_exceeds_the_binding_limit() {
     mahbot_rlx_ir::env::set("RLX_WGPU_MAX_BIND_MB", CAP_MB.to_string());
-    // Each stripe keeps a staging reserve at its tail; it has to be smaller
-    // than the stripe for the planner to leave room for activations.
     mahbot_rlx_ir::env::set("RLX_WGPU_SHARD_STAGE_MIB", "24");
-    if mahbot_rlx_ir::env::skip_unless_device(
-        "wgpu",
-        true,
-        mahbot_rlx_runtime::is_available(Device::Gpu),
-    ) {
+    if common::no_gpu_device() {
         return;
     }
-    // A long elementwise chain over `big` keeps several 32 MiB activations
-    // alive, pushing the arena well past the cap.
     let big = 8 << 20;
     let (m, k, n) = (64usize, 256usize, 128usize);
     let mut g = Graph::new("parked_weight_matmul");
     let mp = g.param("mp", Shape::new(&[n], DType::F32));
     let mi = g.input("mi", Shape::new(&[n], DType::F32));
-    // Hand-staged elementwise arms: Kitten's attention mask is
-    // `Compare(Eq)` of two zero tensors feeding a `Where`; under the cap both
-    // came out as if every operand read from the wrong stripe. Built first so
-    // the planner puts them in a low stripe, away from the global scratch.
-    // Both Compare operands are activations already inside the output's
-    // window — the case that needed no staging and still had its window moved.
     let mj = g.input("mj", Shape::new(&[n], DType::F32));
     let ce = g.add_node(
         mahbot_rlx_ir::Op::Compare(mahbot_rlx_ir::op::CmpOp::Eq),
@@ -54,14 +31,11 @@ fn param_matmul_is_right_when_the_arena_exceeds_the_binding_limit() {
         vec![ce, mi, mp],
         Shape::new(&[n], DType::F32),
     );
-    // `Fma` stages the same way.
     let fm = g.add_node(
         mahbot_rlx_ir::Op::Fma,
         vec![mi, mj, mi],
         Shape::new(&[n], DType::F32),
     );
-    // Norm host steps (`GroupNormHost`, `LayerNorm2dHost`) kept gamma/beta
-    // offsets as `u32`; parked, those read activations instead.
     let (nc, nh, nw) = (8usize, 4usize, 5usize);
     let nx = g.input("nx", Shape::new(&[1, nc, nh, nw], DType::F32));
     let gg = g.param("gg", Shape::new(&[nc], DType::F32));
@@ -87,17 +61,12 @@ fn param_matmul_is_right_when_the_arena_exceeds_the_binding_limit() {
     let h3 = g.mul(h2, h1);
     let side = g.add(h3, h2);
     let y = g.mm(a, w);
-    // `x · W + b` with `W`, `b` params fuses into `FusedMatMulBiasAct`, a
-    // separate lowering — Kitten's zeroed matmuls are all of this form.
     let a3 = g.input("a3", Shape::new(&[1, m, k], DType::F32));
     let b = g.param("b", Shape::new(&[n], DType::F32));
     let y3 = g.mm(a3, w);
     let yb = g.add(y3, b);
-    // Kitten compiles with fusion off: its matmuls are plain `[1, M, K] · W`.
     let a4 = g.input("a4", Shape::new(&[1, m, k], DType::F32));
     let y4 = g.mm(a4, w);
-    // Kitten's iSTFT: a ConvTranspose2d whose operands span stripes is hosted;
-    // its weight is a parked param.
     let (cl, ct_in) = (11usize, 4001usize);
     let ct_out = (ct_in - 1) * 5 + 20;
     let cx = g.input("cx", Shape::new(&[1, cl, 1, ct_in], DType::F32));
@@ -115,7 +84,6 @@ fn param_matmul_is_right_when_the_arena_exceeds_the_binding_limit() {
         vec![cx, cw],
         Shape::new(&[1, 1, 1, ct_out], DType::F32),
     );
-    // …and, as in the iSTFT, two of them feed a GPU `Sub`.
     let ct2 = g.add_node(
         mahbot_rlx_ir::Op::ConvTranspose2d {
             kernel_size: vec![1, 20],
@@ -129,9 +97,6 @@ fn param_matmul_is_right_when_the_arena_exceeds_the_binding_limit() {
         Shape::new(&[1, 1, 1, ct_out], DType::F32),
     );
     let d = g.sub(ct, ct2);
-    // A host-delegated custom op (`Step::CustomHost`) reading a parked param:
-    // Kitten's baked-weight matmul read its baked weight from a truncated
-    // offset and returned zeros.
     let md = g.add_node(
         mahbot_rlx_ir::Op::Custom {
             name: "onnx.Mod".into(),
@@ -141,10 +106,6 @@ fn param_matmul_is_right_when_the_arena_exceeds_the_binding_limit() {
         vec![mi, mp],
         Shape::new(&[n], DType::F32),
     );
-    // The Bool mask itself reads back differently per device (packed bytes on
-    // CPU), so it is checked through the `Where` it selects with.
-    // Kernels that bind the output's window but address operands by absolute
-    // arena offset (`Cumsum` here) are wrong off stripe 0 and on parked params.
     let cs_param = g.add_node(
         mahbot_rlx_ir::Op::Cumsum {
             axis: -1,
@@ -165,7 +126,6 @@ fn param_matmul_is_right_when_the_arena_exceeds_the_binding_limit() {
     g.set_outputs(vec![
         y, side, yb, y4, d, ct, ct2, md, wh, fm, gn, ln2, cs_param, cs_late,
     ]);
-
     let xv: Vec<f32> = (0..big).map(|i| ((i % 977) as f32 * 0.01).sin()).collect();
     let av: Vec<f32> = (0..m * k).map(|i| (i as f32 * 0.013).cos()).collect();
     let wv: Vec<f32> = (0..k * n).map(|i| (i as f32 * 0.007).sin() * 0.1).collect();
@@ -227,56 +187,42 @@ fn param_matmul_is_right_when_the_arena_exceeds_the_binding_limit() {
             .iter()
             .zip(&cpu[1])
             .fold(0f32, |s, (a, b)| s.max((a - b).abs()));
-        eprintln!(
-            "matmul rel {mm_err:.2e} (gpu peak {:e}), side max|d| {side_err:e}",
-            gpu[0].iter().fold(0f32, |s, v| s.max(v.abs()))
-        );
         let bscale = cpu[2].iter().fold(0f32, |s, v| s.max(v.abs()));
         let fused_err = gpu[2]
             .iter()
             .zip(&cpu[2])
             .fold(0f32, |s, (a, b)| s.max((a - b).abs()))
             / bscale;
-        eprintln!("fused matmul+bias rel {fused_err:.2e}");
         let p_err = gpu[3]
             .iter()
             .zip(&cpu[3])
             .fold(0f32, |s, (a, b)| s.max((a - b).abs()))
             / scale;
-        eprintln!("plain 3-D matmul rel {p_err:.2e}");
         let cscale = cpu[4].iter().fold(0f32, |s, v| s.max(v.abs()));
         let c_err = gpu[4]
             .iter()
             .zip(&cpu[4])
             .fold(0f32, |s, (a, b)| s.max((a - b).abs()))
             / cscale;
-        for (j, nm) in [(5, "ct"), (6, "ct2")] {
+        for (j, _nm) in [(5, "ct"), (6, "ct2")] {
             let sc = cpu[j].iter().fold(0f32, |s, v| s.max(v.abs()));
-            let e = gpu[j]
+            let _e = gpu[j]
                 .iter()
                 .zip(&cpu[j])
                 .fold(0f32, |s, (a, b)| s.max((a - b).abs()))
                 / sc;
-            eprintln!("  {nm} rel {e:.2e}");
         }
-        eprintln!(
-            "hosted conv-transpose rel {c_err:.2e} (gpu peak {:e})",
-            gpu[4].iter().fold(0f32, |s, v| s.max(v.abs()))
-        );
         let md_bad = (0..n)
             .filter(|&i| gpu[7][i].to_bits() != cpu[7][i].to_bits())
             .count();
-        eprintln!("hosted onnx.Mod over a parked param: {md_bad} of {n} differ");
         assert_eq!(md_bad, 0, "parked-param custom host op off CPU");
         let wh_bad = (0..n)
             .filter(|&i| gpu[8][i].to_bits() != cpu[8][i].to_bits())
             .count();
-        eprintln!("Where(Compare(Eq)) over a parked param: {wh_bad} of {n} differ");
         assert_eq!(wh_bad, 0, "Compare/Where off CPU under the binding cap");
         let fm_bad = (0..n)
             .filter(|&i| gpu[9][i].to_bits() != cpu[9][i].to_bits())
             .count();
-        eprintln!("Fma over in-window activations: {fm_bad} of {n} differ");
         assert_eq!(fm_bad, 0, "Fma off CPU under the binding cap");
         for (j, nm) in [
             (12, "Cumsum of a parked param"),
@@ -285,7 +231,6 @@ fn param_matmul_is_right_when_the_arena_exceeds_the_binding_limit() {
             let bad = (0..n)
                 .filter(|&i| gpu[j][i].to_bits() != cpu[j][i].to_bits())
                 .count();
-            eprintln!("{nm}: {bad} of {n} differ");
             assert_eq!(bad, 0, "{nm} off CPU under the binding cap");
         }
         for (j, nm) in [(10, "GroupNorm"), (11, "LayerNorm2d")] {
@@ -293,7 +238,6 @@ fn param_matmul_is_right_when_the_arena_exceeds_the_binding_limit() {
                 .iter()
                 .zip(&cpu[j])
                 .fold(0f32, |s, (a, b)| s.max((a - b).abs()));
-            eprintln!("{nm} with parked gamma/beta: max|d| {e:e}");
             assert!(e < 1e-5, "{nm} with parked gamma/beta off CPU by {e:e}");
         }
         assert!(
@@ -315,9 +259,6 @@ fn param_matmul_is_right_when_the_arena_exceeds_the_binding_limit() {
         );
     };
     check(&run(Device::Gpu));
-    // Sharded arenas host elementwise ops by default; `RLX_WGPU_SHARD_GPU`
-    // runs them on the GPU, through the hand-staged `Where`/`Fma` arms.
     mahbot_rlx_ir::env::set("RLX_WGPU_SHARD_GPU", "1");
-    eprintln!("-- RLX_WGPU_SHARD_GPU=1");
     check(&run(Device::Gpu));
 }

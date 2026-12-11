@@ -3,18 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Mirrors of the x86-64 AVX2+FMA kernels, lane for lane.
-//!
-//! The targets with no SIMD arm here (riscv, portable) used to run portable
-//! loops of the same *functions* in a different *arithmetic*: no fused
-//! multiply-adds, one accumulator instead of eight, so a run of a LayerNorm or
-//! a GELU differed from the Linux x86-64 run in the last bits.
-//! These compute what the AVX2 kernels compute: each `_mm256_fmadd_ps` is a
-//! fused multiply-add, each reduction keeps the eight lanes and folds them in
-//! the kernel's order, and the scalar tails are the kernels' own tails.
-//!
-//! Written once over [`Lanes`], `f32` (one lane) here.
-//!
-//! Compiled everywhere so that x86-64 can test each mirror against its kernel.
 
 #![allow(dead_code)]
 
@@ -25,9 +13,11 @@ pub(crate) trait Lanes: Copy {
     const W: usize;
     fn splat(x: f32) -> Self;
     /// # Safety
+    ///
     /// `p` points at `W` floats.
     unsafe fn load(p: *const f32) -> Self;
     /// # Safety
+    ///
     /// `p` points at `W` writable floats.
     unsafe fn store(self, p: *mut f32);
     fn add(self, o: Self) -> Self;
@@ -125,16 +115,14 @@ macro_rules! wide {
     }};
 }
 
-/// The kernels' horizontal sum of eight lanes: `lo + hi`, then
-/// `(s0 + s2) + (s1 + s3)`.
+/// The kernels' horizontal sum of eight lanes: `lo + hi`, then `(s0 + s2) + (s1 + s3)`.
 #[inline(always)]
 fn hsum8(v: &[f32; 8]) -> f32 {
     let s: [f32; 4] = std::array::from_fn(|i| v[i] + v[i + 4]);
     (s[0] + s[2]) + (s[1] + s[3])
 }
 
-/// The kernels' horizontal max of eight lanes, folded like [`hsum8`] with
-/// `max_ps`.
+/// The kernels' horizontal max of eight lanes, folded like [`hsum8`] with `max_ps`.
 #[inline(always)]
 fn hmax8(v: &[f32; 8]) -> f32 {
     let s: [f32; 4] = std::array::from_fn(|i| v[i].max_ps(v[i + 4]));
@@ -193,15 +181,15 @@ fn tanh_lane<V: Lanes>(x: V) -> V {
     e.sub(one).div(e.add(one))
 }
 
-/// `f` on the first `len / 8 · 8` elements (the kernel's vector body), `W`
-/// at a time, then `tail` on the rest.
+/// `f` on the first `len / 8 · 8` elements (the kernel's vector body), `W` at a time, then `tail` on
+/// the rest.
 #[inline(always)]
 fn by_lanes<V: Lanes>(data: &mut [f32], f: impl Fn(V) -> V, tail: impl Fn(f32) -> f32) {
     let body = data.len() / 8 * 8;
     let p = data.as_mut_ptr();
     let mut i = 0;
-    // Two independent chains per iteration: the kernels are long dependency
-    // chains (Horner steps), and one at a time leaves the units idle.
+    // Two independent chains per iteration: the kernels are long dependency chains (Horner steps), and one
+    // at a time leaves the units idle.
     while i + 2 * V::W <= body {
         // SAFETY: `i + 2W <= body <= len`.
         unsafe {
@@ -252,8 +240,8 @@ pub(crate) fn silu_inplace(data: &mut [f32]) {
 
 /// `vvexpf_avx2`, with the caller's tail function.
 pub(crate) fn vvexpf(y: &mut [f32], x: &[f32], tail: impl Fn(f32) -> f32) {
-    // `vmath`'s in-place forms pass the same buffer as both: copying it onto
-    // itself is a `copy_nonoverlapping` of overlapping ranges.
+    // `vmath`'s in-place forms pass the same buffer as both: copying it onto itself is a
+    // `copy_nonoverlapping` of overlapping ranges.
     if y.as_ptr() != x.as_ptr() {
         y.copy_from_slice(x);
     }
@@ -262,8 +250,8 @@ pub(crate) fn vvexpf(y: &mut [f32], x: &[f32], tail: impl Fn(f32) -> f32) {
 
 /// `vvtanhf_avx2`, with the caller's tail function.
 pub(crate) fn vvtanhf(y: &mut [f32], x: &[f32], tail: impl Fn(f32) -> f32) {
-    // `vmath`'s in-place forms pass the same buffer as both: copying it onto
-    // itself is a `copy_nonoverlapping` of overlapping ranges.
+    // `vmath`'s in-place forms pass the same buffer as both: copying it onto itself is a
+    // `copy_nonoverlapping` of overlapping ranges.
     if y.as_ptr() != x.as_ptr() {
         y.copy_from_slice(x);
     }
@@ -407,9 +395,8 @@ fn layer_norm_row_with<V: Lanes>(
 
 #[cfg(all(test, rlx_cpu_x86))]
 mod tests {
-    //! Each mirror against its AVX2 kernel, bit for bit, on lengths that leave
-    //! every tail size and on inputs spanning the kernels' ranges (including
-    //! the exp clamp, signed zeros and subnormals).
+    //! Each mirror against its AVX2 kernel, bit for bit, on lengths that leave every tail size and on
+    //! inputs spanning the kernels' ranges (including the exp clamp, signed zeros and subnormals).
 
     fn avx2() -> bool {
         std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")

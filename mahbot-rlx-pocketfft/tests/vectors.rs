@@ -2,12 +2,9 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Bit-exact parity against `scipy.fft` (SciPy 1.17.1; `tests/vectors/scipy_fft.txt`,
-//! pinned). Tolerance is **zero**: every output is compared
-//! as its IEEE-754 bit pattern (long outputs through an FNV-1a hash of those bits).
+//! Bit-exact parity against `scipy.fft` (SciPy 1.17.1, pinned): every output
+//! compared as its IEEE-754 bit pattern (long outputs through an FNV-1a hash).
 
-/// SciPy's outputs on the reference for this target: macOS arm64 on Apple targets,
-/// the Linux x86-64 wheel (msi) elsewhere.
 #[cfg(target_vendor = "apple")]
 const VECTORS: &str = include_str!("vectors/scipy_fft.txt");
 #[cfg(not(target_vendor = "apple"))]
@@ -23,12 +20,15 @@ fn lcg(n: usize, seed: u64) -> Vec<f64> {
         })
         .collect()
 }
+
 fn cplx(v: &[f64]) -> Vec<C64> {
     v.chunks(2).map(|c| [c[0], c[1]]).collect()
 }
+
 fn flat(v: &[C64]) -> Vec<f64> {
     v.iter().flat_map(|c| [c[0], c[1]]).collect()
 }
+
 fn fnv(v: &[f64]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for x in v {
@@ -38,6 +38,7 @@ fn fnv(v: &[f64]) -> u64 {
     }
     h
 }
+
 fn norm(s: &str) -> Norm {
     match s {
         "backward" => Norm::Backward,
@@ -46,7 +47,7 @@ fn norm(s: &str) -> Norm {
         o => panic!("norm {o}"),
     }
 }
-/// `Err` describes the first difference.
+
 fn check(got: &[f64], want: &[&str]) -> Result<(), String> {
     if want[0] == "fnv" {
         let (h, len) = (
@@ -110,7 +111,6 @@ fn matches_scipy_fft_bit_for_bit() {
                 last_rfft = Some(r.clone());
                 flat(&r)
             }
-            // the input is the rfft line just before, at the same norm
             "irfft" => irfft(last_rfft.as_ref().unwrap(), Some(n), nm),
             "irfft_n" => irfft(&rfft(&x, None, Norm::Backward), Some(n), nm),
             "fft" => flat(&fft(&cplx(&lcg(2 * len, 7 * len as u64)), None, nm)),

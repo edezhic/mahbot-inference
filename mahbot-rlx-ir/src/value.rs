@@ -2,10 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The serde value tree behind symbolic-attribute generalization: any
-//! `Serialize` becomes a [`Value`] that keeps enum variants and struct fields
-//! by name, and a [`Value`] deserializes back into the type. Floats keep
-//! `NaN` and `±inf` (JSON cannot), and a `Vec<u8>` stays bytes.
+//! The serde value tree behind symbolic-attribute generalization.
 
 use serde::de::{self, DeserializeSeed, IntoDeserializer, Visitor};
 use serde::ser::{self, Serialize};

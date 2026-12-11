@@ -3,9 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! MIR fusion passes and fused-op decomposition.
-//!
-//! Pattern-matching fusion (`FuseMatMulBiasAct`, `FuseSwiGLU`, …) and
-//! the inverse [`unfuse_fused_ops`] rewrite.
 
 pub mod analysis;
 pub mod control_flow;

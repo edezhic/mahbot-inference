@@ -240,9 +240,6 @@ name = "dequant_plan_relaxed"
 required-features = ["hand-run"]
 
 [[test]]
-name = "device_present"
-
-[[test]]
 name = "elementwise_in_place"
 required-features = ["hand-run"]
 

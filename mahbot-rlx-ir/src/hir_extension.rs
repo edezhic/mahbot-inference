@@ -3,9 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Retroactive HIR extensions (Slang `extension` declarations).
-//!
-//! Third-party or arch-specific crates register transforms that run on a built
-//! [`HirModule`] before lower — without editing core block definitions.
 
 use std::sync::{OnceLock, RwLock};
 

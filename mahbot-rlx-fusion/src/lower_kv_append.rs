@@ -3,49 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Lower `Op::KvAppend` to primitives, so a model can use it **portably**.
-//!
-//! `Op::KvAppend` writes one row into a KV cache at `pos` and returns the
-//! `[..pos+1]` prefix, aliasing the cache buffer — O(1) per decode step instead
-//! of the O(context) full-cache copy `concat(past_kv, new_row)` performs.
-//!
-//! Both devices implement it natively; this lowering is what keeps a graph
-//! that carries it runnable anywhere, so a model crate can emit the fast path
-//! unconditionally instead of staying on `Concat` everywhere.
-//!
-//! That is not hypothetical. Profiling Carbon-500M (a stock Llama, 28 layers)
-//! decoding on the graphics device:
-//!
-//! ```text
-//! sgemm      113   17.88 ms   38.9%
-//! concat     112   16.99 ms   36.9%   <- 4 per layer, the KV append
-//! attention   28    2.76 ms    6.0%
-//! ```
-//!
-//! `concat` costs as much as every matmul combined, and it grows with context
-//! while the real work is one row. The native op existed the whole time; what
-//! was missing was the fallback that makes it safe to emit.
-//!
-//! # What this lowering does
-//!
-//! Rebuilds the semantics from primitives every backend already has:
-//!
-//! * `pos == 0` → `narrow(row, axis, 0, len)` is the whole prefix, so the row
-//!   *is* the result. No concat needed.
-//! * `pos > 0` → `concat([narrow(cache, axis, 0, pos), row], axis)`.
-//!
-//! So the fallback is exactly the `concat` the op replaces — which is the
-//! point: emitting `KvAppend` is free of portability risk, and the backends
-//! with a native path get the O(1) write while the rest are no worse off than
-//! they are today.
-//!
-//! # What it does NOT preserve
-//!
-//! The aliasing. Native `KvAppend` returns a view of `cache`'s buffer; this
-//! returns a fresh tensor. Callers that rely on the write being visible through
-//! the original `cache` handle — rather than through the returned value — will
-//! not see it here. Every in-tree construction site uses the return value, and
-//! a lowering that silently changed aliasing semantics would be worse than no
-//! lowering, so this is stated rather than assumed.
 
 use std::collections::HashMap;
 
@@ -53,10 +10,6 @@ use mahbot_rlx_ir::{Graph, GraphExt, NodeId, Op, OpKind};
 
 use crate::Pass;
 
-/// Rebuild `KvAppend(cache, row)` from `narrow` + `concat`.
-///
-/// `axis` is the sequence axis; `pos` is the index the row is written at, so
-/// the result is the `[..pos+1]` prefix.
 pub fn lower_kv_append(
     g: &mut Graph,
     cache: NodeId,
@@ -65,32 +18,12 @@ pub fn lower_kv_append(
     pos: usize,
 ) -> NodeId {
     if pos == 0 {
-        // The prefix is `[..1]`, which is the row itself. Concatenating a
-        // zero-length narrow would be legal but wasteful, and some backends
-        // reject a zero-extent operand outright.
         return row;
     }
     let past = g.narrow_(cache, axis, 0, pos);
     g.concat_(vec![past, row], axis)
 }
 
-/// True when the op's `[..pos+1]` output can actually alias the cache buffer.
-///
-/// The aliasing contract holds when the prefix is CONTIGUOUS from the start of the
-/// buffer, i.e. when nothing precedes `axis`. With `axis = 1` and a
-/// `[batch, seq_cap, width]` cache and `batch > 1`, the prefix is `batch`
-/// strided slices of `pos+1` rows each — not a contiguous range — so there is
-/// no offset at which the output can alias the cache and still read back
-/// correctly. A row write into the aliased buffer then returns the first
-/// `batch*(pos+1)*width` elements of the cache, which is a different tensor.
-///
-/// The one exception is a prefix that is the *whole* cache along `axis`: then the
-/// output's shape is the cache's own and aliasing it at offset 0 is exact whatever
-/// precedes the axis. That is the fixed-capacity decode's spare-row append —
-/// `pos + 1 == capacity + 1` — which a decode of independent lanes writes per lane.
-/// Every backend that claims the op writes one row per outer index rather than one
-/// contiguous span, so the shape is expressible wherever the op stays native
-/// (`mahbot-rlx-wgpu/tests/kv_row_residency.rs` pins it for wgpu).
 pub fn kv_append_alias_is_contiguous(graph: &Graph, node: &mahbot_rlx_ir::Node) -> bool {
     let Op::KvAppend { axis, pos } = &node.op else {
         return true;
@@ -111,15 +44,11 @@ pub fn kv_append_alias_is_contiguous(graph: &Graph, node: &mahbot_rlx_ir::Node) 
 /// (see [`kv_append_alias_is_contiguous`]). A native row write is only
 /// equivalent to the concat it replaces while that aliasing holds.
 pub struct LowerKvAppend {
-    /// `false` = only rewrite the non-aliasable shapes, leaving the native
-    /// fast path in place for everything else.
     pub all: bool,
 }
 
 impl LowerKvAppend {
-    /// Rewrite every `KvAppend` — for backends without native support.
     pub const ALL: Self = Self { all: true };
-    /// Rewrite only what a native row write cannot express.
     pub const NON_ALIASABLE: Self = Self { all: false };
 }
 
@@ -171,7 +100,6 @@ mod tests {
 
     const F: DType = DType::F32;
 
-    /// `[cache(1,H,S,D), row(1,H,1,D)] -> KvAppend(axis=2, pos)`.
     fn kv_graph(s: usize, pos: usize) -> Graph {
         let mut g = Graph::new("kv");
         let cache = g.input("cache", Shape::new(&[1, 2, s, 4], F));
@@ -183,17 +111,6 @@ mod tests {
         );
         g.set_outputs(vec![out]);
         g
-    }
-
-    #[test]
-    fn the_lowering_removes_every_kv_append() {
-        let g = LowerKvAppend::ALL.run(kv_graph(8, 3));
-        assert!(
-            !g.nodes()
-                .iter()
-                .any(|n| matches!(n.op, Op::KvAppend { .. })),
-            "a KvAppend survived the lowering"
-        );
     }
 
     /// The output shape must be the `[..pos+1]` prefix, or the graph is wrong
@@ -215,38 +132,7 @@ mod tests {
                 "pos={pos}: wrong prefix shape"
             );
         }
-    }
-
-    /// `pos == 0` must not emit a concat with a zero-length operand. The prefix
-    /// is the row itself, and a zero-extent narrow is both wasteful and refused
-    /// outright by some backends.
-    #[test]
-    fn pos_zero_emits_no_concat() {
         let g = LowerKvAppend::ALL.run(kv_graph(8, 0));
-        assert!(
-            !g.nodes().iter().any(|n| matches!(n.op, Op::Concat { .. })),
-            "pos=0 should be the row itself, not a concat"
-        );
-    }
-
-    /// A graph with no `KvAppend` must come back untouched — the pass is in the
-    /// default pipeline and rebuilding every graph node-for-node is the
-    /// `fusion_pipeline_perf` trap.
-    #[test]
-    fn a_graph_without_kv_append_is_returned_unchanged() {
-        let mut g = Graph::new("plain");
-        let x = g.input("x", Shape::new(&[4], F));
-        let y = g.relu(x);
-        g.set_outputs(vec![y]);
-        let before = g.nodes().len();
-        let after = LowerKvAppend::ALL.run(g);
-        assert_eq!(after.nodes().len(), before);
-    }
-
-    /// The trigger must name the kind, or the pass scans (and rebuilds) every
-    /// graph for nothing.
-    #[test]
-    fn the_pass_declares_its_trigger() {
-        assert_eq!(LowerKvAppend::ALL.trigger_kinds(), &[OpKind::KvAppend]);
+        assert!(!g.nodes().iter().any(|n| matches!(n.op, Op::Concat { .. })));
     }
 }

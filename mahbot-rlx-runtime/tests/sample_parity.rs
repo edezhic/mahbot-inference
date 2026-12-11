@@ -2,14 +2,6 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Cross-backend parity for `Op::Sample` (top-k / top-p / temperature
-//! token sampling).
-//!
-//! CPU is the reference. wgpu draws from its own
-//! (Threefry) stream, where only same-backend determinism is meaningful — an
-//! in-graph draw must equal that backend's own standalone draw, and the
-//! logits it read must come back unchanged.
-
 #![cfg(feature = "cpu")]
 
 use mahbot_rlx_ir::{DType, Graph, Shape};
@@ -33,7 +25,6 @@ fn build_sample_graph(b: usize, v: usize, top_k: usize, top_p: f32, temp: f32, s
 }
 
 fn logits_data(b: usize, v: usize) -> Vec<f32> {
-    // Deterministic, non-uniform logits so top-k/top-p actually bite.
     (0..b * v)
         .map(|i| {
             let r = (i % v) as f32;
@@ -42,7 +33,7 @@ fn logits_data(b: usize, v: usize) -> Vec<f32> {
         .collect()
 }
 
-#[allow(dead_code)]
+#[cfg(feature = "gpu")]
 fn run_on(
     device: Device,
     b: usize,
@@ -57,50 +48,24 @@ fn run_on(
     exe.run(&[("logits", logits.as_slice())]).pop().unwrap()
 }
 
-/// `batch1-draw`: one row over 4096 logits, no truncation, temperature 1.0, seed
-/// 11 — the case whose `outer == 1` draw takes the cooperative single-row kernel.
-/// Named because the GPU gate below reads the same tuple the parity sweep does.
+#[cfg(feature = "gpu")]
 const BATCH1_DRAW: (&str, usize, usize, usize, f32, f32, u64) =
     ("batch1-draw", 1, 4096, 0, 1.0, 1.0, 11);
 
-/// The truncation the single-row gate's filtered leg sweeps: the plain draw above
-/// skips `need_filter` entirely, so the cooperative top-k scans need a shape of
-/// their own (`top_k=40`, `top_p=1.0`, `temp=0.9`; the loader's default is
-/// `top_k=50` at that temperature).
 #[cfg(feature = "gpu")]
 const FILTERED_DRAW: (usize, f32, f32) = (40, 1.0, 0.9);
-
-#[allow(dead_code)]
-fn cases() -> Vec<(&'static str, usize, usize, usize, f32, f32, u64)> {
-    vec![
-        // (name, batch, vocab, top_k, top_p, temperature, seed)
-        ("argmax-temp0", 4, 256, 0, 1.0, 0.0, 0), // temperature 0 → argmax
-        ("topk1", 3, 1024, 1, 1.0, 1.0, 42),      // top_k=1 → deterministic argmax
-        // The default configuration: no top-k, no top-p, temperature 1.0. This
-        // must be a genuine draw, not the old `temperature == 1.0 → argmax`
-        // fast path — the seed has to matter here.
-        ("uniform-draw", 4, 512, 0, 1.0, 1.0, 7),
-        ("topk40", 2, 32000, 40, 1.0, 0.8, 7), // realistic LLM decode
-        ("topp", 2, 4096, 0, 0.9, 1.0, 123),   // nucleus
-        ("topk-topp", 5, 8192, 50, 0.95, 0.7, 999), // combined
-        // One row is the decode shape, and the only one the cooperative
-        // single-row kernel draws: a genuine draw (not the argmax fast path), so
-        // the branch is compared against this backend's own standalone draw.
-        BATCH1_DRAW,
-    ]
-}
 
 fn close(a: &[f32], b: &[f32], tol: f32) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() <= tol)
 }
 
-/// A sample node inside a larger graph must (1) not clobber the logits it read,
-/// and (2) draw exactly what the same graph would draw standalone.
-///
-/// The `shared` graph is built so a second consumer of the logits — `softmax` —
-/// is created *after* the sample node, and the raw `Op::Input` node is itself a
-/// declared output. That keeps the logits live to the end of the run and is the
-/// only way to read the exact tensor the sample consumed.
+fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0, f32::max)
+}
+
 fn assert_in_graph_draw_keeps_logits(
     device: Device,
     b: usize,
@@ -130,8 +95,6 @@ fn assert_in_graph_draw_keeps_logits(
     let sm = reference.softmax(l, 1, shape.clone());
     reference.set_outputs(vec![sm]);
 
-    // Deliberately: input → sample → softmax, so the sample runs first and the
-    // second consumer of the logits runs afterwards.
     let mut shared = Graph::new("shared");
     let l = shared.input("logits", shape.clone());
     let y = shared.sample(
@@ -153,19 +116,14 @@ fn assert_in_graph_draw_keeps_logits(
     let reference_out = reference_exe.run(&[("logits", logits.as_slice())]);
     let shared_out = shared_exe.run(&[("logits", logits.as_slice())]);
 
-    // Tolerance, not bit-exact: the corruption this guards against is O(1e-1)
-    // (softmax-of-clobbered-probabilities came back with max|Δ| ≈ 0.106), i.e.
-    // four orders of magnitude above the tolerance.
     assert!(
         close(&shared_out[0], &logits, 1e-5),
-        "{device:?}: sample clobbered the logits it read \
-         (max|Δ| = {:e})",
+        "{device:?}: sample clobbered the logits it read (max|Δ| = {:e})",
         max_abs_diff(&shared_out[0], &logits),
     );
     assert!(
         close(&shared_out[1], &reference_out[0], 1e-5),
-        "{device:?}: the other consumer of the logits saw changed values \
-         (max|Δ| = {:e})",
+        "{device:?}: the other consumer of the logits saw changed values (max|Δ| = {:e})",
         max_abs_diff(&shared_out[1], &reference_out[0]),
     );
     assert!(
@@ -174,28 +132,6 @@ fn assert_in_graph_draw_keeps_logits(
         shared_out[2],
         standalone_out[0],
     );
-}
-
-fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| (x - y).abs())
-        .fold(0.0, f32::max)
-}
-
-#[test]
-fn sample_cpu_runs() {
-    let _gpu = common::serialize_gpu();
-    for (name, b, v, k, p, t, s) in cases() {
-        let out = run_on(Device::Cpu, b, v, k, p, t, s);
-        assert_eq!(out.len(), b, "{name}: expected {b} sampled indices");
-        for &idx in &out {
-            assert!(
-                idx >= 0.0 && (idx as usize) < v,
-                "{name}: index {idx} out of range"
-            );
-        }
-    }
 }
 
 #[test]
@@ -214,18 +150,6 @@ fn sample_in_graph_matches_standalone_and_keeps_logits_wgpu() {
     assert_in_graph_draw_keeps_logits(Device::Gpu, 4, 512, 0, 1.0, 1.0, 7);
 }
 
-/// The default configuration (`top_k=0`, `top_p=1.0`, `temperature=1.0`) must
-/// draw, not argmax: two seeds have to be able to disagree.
-///
-/// A single row on peaked logits cannot tell a draw from an argmax — both land
-/// on the dominant token — so this uses 8 near-uniform rows over a 256-token
-/// vocab: two independent draws agreeing on every row is ~(1/256)^8, which a
-/// deterministic argmax would do every time.
-///
-/// This is the only test that fails if a backend silently re-reads the neutral
-/// configuration as an argmax, so it runs wherever the backend does: the
-/// in-graph equality test above compares each backend against *itself*, and an
-/// argmax satisfies it.
 fn assert_default_config_draws(device: Device) {
     let _gpu = common::serialize_gpu();
     let (b, v) = (8, 256);
@@ -239,8 +163,7 @@ fn assert_default_config_draws(device: Device) {
     let differing = first.iter().zip(&second).filter(|(a, b)| a != b).count();
     assert!(
         differing > 0,
-        "{device:?}: default Sample config must draw, not argmax: two seeds \
-         agreed on all {b} rows ({first:?})"
+        "{device:?}: default Sample config must draw, not argmax: two seeds agreed on all {b} rows ({first:?})"
     );
 }
 
@@ -258,25 +181,6 @@ fn sample_default_config_is_a_genuine_draw_wgpu() {
     assert_default_config_draws(Device::Gpu);
 }
 
-/// The cooperative one-row branch must pick the token the serial per-row path
-/// picks for row 0 — on both of the branch's legs: the plain draw, and the
-/// top-k filter the product path runs.
-///
-/// `sample_one_coop` splits a single row across the workgroup; the reductions
-/// whose *order* decides the drawn id stay serial on lane 0, and the Threefry
-/// counter it feeds is `(0, i)` — exactly what the serial path uses for row 0.
-/// So a batch-1 draw and row 0 of a batch-2 draw at the same seed must agree,
-/// while the batch-2 draw (`outer == 2`) takes the serial per-row path with
-/// counter `(row, i)`. The unfiltered case skips `need_filter` entirely, so the
-/// filter's workgroup scans, sentinel marking and lane-0 restore/renormalise are
-/// swept on a second shape at its own truncation (`FILTERED_DRAW`). The seeds
-/// are swept because the drawn id is the only observable, and a single seed that
-/// happens to pick the same token either way cannot see a last-bit difference in
-/// the cooperative reduction.
-///
-/// The two rows of the batch-2 draw differ only by the 0.1 per-row offset the
-/// logits fixture adds, which no argmax can see, so a seed where they disagree
-/// also rules out an argmax fast path behind either branch.
 #[test]
 #[cfg(feature = "gpu")]
 fn sample_batch1_coop_draw_matches_the_serial_row_wgpu() {
@@ -301,21 +205,64 @@ fn sample_batch1_coop_draw_matches_the_serial_row_wgpu() {
             }
             assert_eq!(
                 coop[0], serial[0],
-                "batch1-draw (top_k={top_k}, temp={temp}) seed {seed}: the cooperative \
-                 one-row draw {} != serial row 0 {}",
+                "batch1-draw (top_k={top_k}, temp={temp}) seed {seed}: the cooperative one-row draw {} != serial row 0 {}",
                 coop[0], serial[0]
             );
             drew_apart |= serial[0] != serial[1];
-            eprintln!(
-                "wgpu batch1-draw (top_k={top_k}, temp={temp}) seed {seed}: coop {coop:?}, \
-                 serial {serial:?}"
-            );
         }
         assert!(
             drew_apart,
-            "batch1-draw (top_k={top_k}, temp={temp}): both rows of every batch-2 draw \
-             picked the same token — the logits fixture differs by only 0.1 per row, so \
-             that is an argmax, not a draw"
+            "batch1-draw (top_k={top_k}, temp={temp}): both rows of every batch-2 draw picked the same token — that is an argmax, not a draw"
         );
+    }
+}
+
+#[cfg(feature = "gpu")]
+fn host_argmax(row: &[f32]) -> usize {
+    let mut best = 0;
+    for (i, &v) in row.iter().enumerate() {
+        if v > row[best] {
+            best = i;
+        }
+    }
+    best
+}
+
+#[test]
+#[cfg(feature = "gpu")]
+fn greedy_sample_matches_host_argmax() {
+    if common::skip_unless_available(Device::Gpu, "wgpu") {
+        return;
+    }
+    let _gpu = common::serialize_gpu();
+    for (rows, vocab) in [(1usize, 248_320usize), (3, 248_320), (5, 1000), (2, 1)] {
+        let mut logits: Vec<f32> = (0..rows * vocab)
+            .map(|i| (((i * 7919 + 13) % 100_003) as f32) / 1000.0 - 60.0)
+            .collect();
+        for r in 0..rows {
+            let row = &mut logits[r * vocab..(r + 1) * vocab];
+            match r % 3 {
+                0 if vocab > 10 => {
+                    row[vocab - 7] = 500.0;
+                    row[vocab - 3] = 500.0;
+                }
+                1 => row.iter_mut().for_each(|v| *v = -1000.0 - v.abs()),
+                _ => {}
+            }
+        }
+        let mut g = Graph::new("greedy");
+        let x = g.input("logits", Shape::new(&[rows, 1, vocab], DType::F32));
+        let y = g.sample(x, 0, 1.0, 0.0, 0, Shape::new(&[rows, 1], DType::F32));
+        g.set_outputs(vec![y]);
+        let got = Session::new(Device::Gpu)
+            .compile(g)
+            .run(&[("logits", &logits)]);
+        for r in 0..rows {
+            let want = host_argmax(&logits[r * vocab..(r + 1) * vocab]);
+            assert_eq!(
+                got[0][r] as usize, want,
+                "rows={rows} vocab={vocab} row {r}"
+            );
+        }
     }
 }

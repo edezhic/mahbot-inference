@@ -11,23 +11,7 @@ enable wgpu_cooperative_matrix;
 // Hardware GEMM matmul via wgpu cooperative_matrix (8×8 tiles —
 // despite the file name, see HARDWARE FINDING below).
 //
-// END-TO-END PERF NOTE: this kernel runs ~7× faster than the f32
-// baseline matmul on its own (micro-bench: 1865µs vs 13036µs for
-// M=1024 K=384 N=1536 on M4 Pro). However the current dispatcher
-// integration **regresses BERT end-to-end** (~2× slower) because
-// every matmul gets a `Step::CastF32ToF16` pre-pass that mirrors A
-// from the f32 arena into the f16 shadow buffer. The cast adds
-// memory bandwidth pressure equivalent to A's bytes; for BERT-class
-// shapes this dominates the saved matmul time. Two follow-ups to
-// recoup the win:
-//   1. Fold the f32→f16 cast into the matmul kernel itself (read
-//      from a 5th f32 binding, cast at workgroup-shared-mem load).
-//      Eliminates the cast dispatch + halves A's memory traffic.
-//   2. Mirror activation writes from every kernel into arena_f16
-//      (each kernel writes both f32 and f16 versions). Avoids the
-//      cast entirely but doubles every activation write.
-// Today's behavior is correct (cosine ≥ 0.9999) but slower than f32;
-// the dispatcher only routes Coop16 when the IR has an explicit f16
+// The dispatcher only routes Coop16 when the IR has an explicit f16
 // dtype tag (PrecisionPolicy::AutoMixed), so the default path is
 // unchanged.
 //
@@ -89,12 +73,6 @@ struct Params {
 // workgroup tiles FOUR 8×8 ops in M and FOUR in N — a 32×32 effective
 // output tile, 16 hardware GEMM ops per workgroup. Brings dispatch
 // count to parity with the f32 baseline matmul (also 32×32 output).
-//
-// Tried 64×32 (8×4 sub-tiles, 32 ops/wg): kernel went 36% slower per
-// dispatch (681 → 931 µs at M=1024 K=384 N=1536). The bigger tile
-// has higher register pressure per simdgroup and the K-loop's
-// memory loads don't overlap well with 32 sequential simdgroup_matrix
-// ops. The 32×32 / 16-op version is the local optimum on Apple M4.
 const TILE_M: u32 = 32u;
 const TILE_N: u32 = 32u;
 const TILE_K: u32 = 8u;     // K iterates one 8×8 micro-tile at a time
@@ -236,15 +214,11 @@ fn matmul_coop16(
         // it into `RowMajorKHR`/`ColumnMajorKHR` on
         // `OpCooperativeMatrixLoadKHR`. So the same WGSL does NOT mean the same
         // thing on Metal and Vulkan, and a convention validated on one is not
-        // transferable to the other. Measured both ways (see below).
+        // transferable to the other.
         //
         // With the non-T forms this kernel computed `b·a` instead of `a·b`: for
         // unrelated matrices those are near-orthogonal, which is the cos≈0.016
-        // "orthogonal garbage" that kept Metal CoopF32 opt-in. Probe, at
-        // M=N=32/K=8 with A a column vector and B a row vector — `a·b` is a dense
-        // rank-1 outer product, `b·a` collapses to one value per 8x8 fragment:
-        // out[0][0] was 0.01*SUM (c+1)^2 = 2.04 and out[0][8] was
-        // 0.01*SUM (c+1)(c+9) = 4.92, both exactly `b·a`.
+        // "orthogonal garbage" that kept Metal CoopF32 opt-in.
         //
         // The Vulkan siblings use a DIFFERENT and equally deliberate convention
         // (`coopLoad` on A, `coopLoadT` on B — see the header of

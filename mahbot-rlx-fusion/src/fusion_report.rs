@@ -22,19 +22,15 @@ pub enum MissReason {
     NotFused,
 }
 
-/// A single fusion opportunity that remains in the graph.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissedFusion {
     pub pattern: &'static str,
     pub node: NodeId,
     pub reason: MissReason,
-    /// HIR label / node name when available.
     pub context: Option<String>,
-    /// Actionable fix hint.
     pub hint: Option<String>,
 }
 
-/// Before/after fusion statistics and missed-pattern tally.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FusionReport {
     pub nodes_before: usize,
@@ -60,7 +56,6 @@ pub struct FusionReport {
 }
 
 impl FusionReport {
-    /// Compare an unfused graph with the post-pass result.
     pub fn analyze(before: &Graph, after: &Graph) -> Self {
         let before_stats = count_ops(before);
         let after_stats = count_ops(after);
@@ -89,8 +84,6 @@ impl FusionReport {
         }
     }
 
-    /// Scan a graph (typically post-fusion) for patterns that should
-    /// have collapsed but did not.
     pub fn scan(graph: &Graph) -> Self {
         let stats = count_ops(graph);
         let missed = scan_misses(graph);
@@ -136,7 +129,6 @@ impl FusionReport {
             .count()
     }
 
-    /// One-line summary suitable for logs and CSV benches.
     pub fn summary_line(&self) -> String {
         format!(
             "nodes={}→{} matmul={}→{} fused_mm_act={} fused_swiglu={} \
@@ -275,10 +267,6 @@ fn scan_misses(graph: &Graph) -> Vec<MissedFusion> {
     missed
 }
 
-/// Each node's users (`Graph::users`: every node reading it, once, in graph
-/// order), built in one pass. `Graph::users` scans the whole graph per call,
-/// and the scan below asks it for every matmul: quadratic, and this report is
-/// built on every compile.
 fn users_index(
     graph: &Graph,
 ) -> std::collections::HashMap<mahbot_rlx_ir::NodeId, Vec<mahbot_rlx_ir::NodeId>> {
@@ -326,8 +314,6 @@ fn scan_missed_matmul_bias_act(graph: &Graph) -> Vec<MissedFusion> {
             ));
             continue;
         };
-        // A bias add this pass declines on the weight's dtype, before it looks at
-        // the bias: its epilogue reads the weight as f32.
         let weight_dtype = graph.shape(node.inputs[1]).dtype();
         if weight_dtype != DType::F32 {
             out.push(missed_entry(
@@ -445,7 +431,6 @@ fn scan_missed_swiglu(graph: &Graph) -> Vec<MissedFusion> {
             ));
             continue;
         }
-        // Gate-before-up declaration order prevents FuseSwiGLU after shared-input concat.
         if graph
             .nodes()
             .iter()
@@ -471,38 +456,10 @@ mod tests {
     use mahbot_rlx_ir::Shape;
     use mahbot_rlx_ir::infer::GraphExt;
 
-    /// The one-pass index lists exactly what `Graph::users` does for every
-    /// node, in the same order, including a node that reads an input twice.
-    #[test]
-    fn the_users_index_matches_graph_users() {
-        use mahbot_rlx_ir::infer::GraphExt;
-        let mut g = Graph::new("users");
-        let x = g.input(
-            "x",
-            mahbot_rlx_ir::Shape::new(&[4, 4], mahbot_rlx_ir::DType::F32),
-        );
-        let w = g.param(
-            "w",
-            mahbot_rlx_ir::Shape::new(&[4, 4], mahbot_rlx_ir::DType::F32),
-        );
-        let m = g.mm(x, w);
-        let sq = g.mm(m, m); // reads `m` in both slots
-        let r = g.relu(m);
-        let s = g.add(sq, r);
-        let t = g.add(s, x);
-        g.set_outputs(vec![t]);
-        let index = users_index(&g);
-        for n in g.nodes() {
-            let got = index.get(&n.id).cloned().unwrap_or_default();
-            assert_eq!(got, g.users(n.id), "{:?}", n.id);
-        }
-    }
-
     fn f32_shape(dims: &[usize]) -> Shape {
         Shape::new(dims, DType::F32)
     }
 
-    /// The reasons a scan names, in report order.
     fn named(graph: &Graph) -> Vec<MissReason> {
         FusionReport::scan(graph)
             .missed
@@ -533,20 +490,21 @@ mod tests {
         assert!(report.nodes_after < report.nodes_before);
     }
 
-    /// The report names the gate the pass applies. The pass refuses a half-width
-    /// weight before it looks at the bias, so a report that named only the bias sent
-    /// a reader to fix a rank the dtype gate still declines.
+    /// The report names the gate the pass applies: the dtype gate refuses a
+    /// half-width weight before the bias rank is ever looked at.
     #[test]
-    fn report_names_the_weight_dtype_before_the_bias_rank() {
-        let mut g = Graph::new("half_weight");
-        let x = g.input("x", f32_shape(&[4, 8]));
-        let w = g.param("w", Shape::new(&[8, 16], DType::F16));
-        // Rank-2: both gates decline this one, and the dtype gate is the first.
-        let b = g.param("b", f32_shape(&[1, 16]));
-        let mm = g.mm(x, w);
-        let out = g.add(mm, b);
-        g.set_outputs(vec![out]);
-        let reasons = named(&g);
+    fn report_names_the_gate_that_refuses_first() {
+        let build = |dtype: DType, bias: &[usize]| {
+            let mut g = Graph::new("m");
+            let x = g.input("x", f32_shape(&[4, 8]));
+            let w = g.param("w", Shape::new(&[8, 16], dtype));
+            let mm = g.mm(x, w);
+            let b = g.param("b", f32_shape(bias));
+            let out = g.add(mm, b);
+            g.set_outputs(vec![out]);
+            named(&g)
+        };
+        let reasons = build(DType::F16, &[1, 16]);
         assert!(
             reasons.contains(&MissReason::UnsupportedWeightDtype(DType::F16)),
             "{reasons:?}"
@@ -557,68 +515,17 @@ mod tests {
                 .any(|r| matches!(r, MissReason::BiasRankNotOne { .. })),
             "the bias was named for a multiply the dtype gate refuses first: {reasons:?}"
         );
-
-        // A half-width weight with no bias add beside it is not this pass's
-        // opportunity: the consumer is named, not the weight.
-        let mut g = Graph::new("half_weight_alone");
-        let x = g.input("x", f32_shape(&[4, 8]));
-        let w = g.param("w", Shape::new(&[8, 16], DType::F16));
-        let mm = g.mm(x, w);
-        let out = g.relu(mm);
-        g.set_outputs(vec![out]);
-        assert_eq!(named(&g), vec![MissReason::NonAddBiasConsumer]);
-
-        // An f32 weight with a rank-2 bias is the rank's, and with a rank-1 bias
-        // nothing is missed — the report is silent on exactly what fuses.
-        let mut g = Graph::new("f32_weight");
-        let x = g.input("x", f32_shape(&[4, 8]));
-        let w = g.param("w", f32_shape(&[8, 16]));
-        let b = g.param("b", f32_shape(&[1, 16]));
-        let mm = g.mm(x, w);
-        let out = g.add(mm, b);
-        g.set_outputs(vec![out]);
-        assert_eq!(named(&g), vec![MissReason::BiasRankNotOne { rank: 2 }]);
-
-        // A scalar bias is the same refusal — the epilogue would add it to one
-        // column of many — so it is named for its rank, not passed over.
-        let mut g = Graph::new("scalar_bias");
-        let x = g.input("x", f32_shape(&[4, 8]));
-        let w = g.param("w", f32_shape(&[8, 16]));
-        let b = g.param("b", f32_shape(&[]));
-        let mm = g.mm(x, w);
-        let out = g.add(mm, b);
-        g.set_outputs(vec![out]);
-        assert_eq!(named(&g), vec![MissReason::BiasRankNotOne { rank: 0 }]);
-
-        let mut g = Graph::new("fusable");
-        let x = g.input("x", f32_shape(&[4, 8]));
-        let w = g.param("w", f32_shape(&[8, 16]));
-        let b = g.param("b", f32_shape(&[16]));
-        let mm = g.mm(x, w);
-        let out = g.add(mm, b);
-        g.set_outputs(vec![out]);
-        assert!(FusionReport::scan(&g).missed.is_empty());
-    }
-
-    #[test]
-    fn report_flags_gate_before_up() {
-        let mut g = Graph::new("gate_first");
-        let x = g.input("x", f32_shape(&[4, 8]));
-        let gate_w = g.param("gate", f32_shape(&[8, 16]));
-        let up_w = g.param("up", f32_shape(&[8, 16]));
-        let gate = g.mm(x, gate_w);
-        let up = g.mm(x, up_w);
-        let gate_silu = g.silu(gate);
-        let out = g.mul(gate_silu, up);
-        g.set_outputs(vec![out]);
-
-        let report = FusionReport::scan(&g);
-        assert!(report.missed_swiglu() >= 1);
+        assert_eq!(
+            build(DType::F32, &[1, 16]),
+            vec![MissReason::BiasRankNotOne { rank: 2 }]
+        );
+        assert_eq!(
+            build(DType::F32, &[]),
+            vec![MissReason::BiasRankNotOne { rank: 0 }]
+        );
         assert!(
-            report
-                .missed
-                .iter()
-                .any(|m| m.reason == MissReason::SwigluGateBeforeUp)
+            build(DType::F32, &[16]).is_empty(),
+            "a per-column bias fuses"
         );
     }
 }

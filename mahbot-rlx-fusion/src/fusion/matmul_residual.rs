@@ -2,12 +2,6 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! `matmul_residual` — fuse `Add(MatMul(a, b), residual)` into
-//! [`Op::FusedMatMulResidual`] so a backend can fold the transformer residual
-//! add into the matmul's store instead of a separate elementwise-add dispatch.
-//! Registered only for a backend that claims `OpKind::FusedMatMulResidual`; no
-//! backend claims it today, so every pipeline keeps the plain `MatMul` + `Add`.
-
 #![allow(unused_imports)]
 
 use crate::analysis::{AnalysisManager, LazyUseCounts, OpKindIndex, UseCounts};
@@ -29,16 +23,9 @@ use mahbot_rlx_ir::OpKind;
 pub struct FuseMatMulResidual;
 
 impl FuseMatMulResidual {
-    /// The pass body, parameterised over where its use-counts come from.
-    ///
-    /// `shared` carries the pipeline-wide relation when one is cached, so a
-    /// run of ~20 fusion passes builds it once rather than once per pass.
-    /// `None` falls back to a deferred per-pass build, which is what a direct
-    /// `pass.run(graph)` call gets.
     fn fuse_with(&self, graph: Graph, shared: Option<&UseCounts>) -> PassResult {
         let uses = LazyUseCounts::from_shared(shared, &graph);
 
-        // Phase 1 — scan only. No graph is allocated until something matches.
         let mut matches: HashMap<NodeId, (NodeId, [NodeId; 3], mahbot_rlx_ir::Shape)> =
             HashMap::new();
         let mut fused_away: HashMap<NodeId, ()> = HashMap::new();
@@ -52,13 +39,10 @@ impl FuseMatMulResidual {
             }
         }
 
-        // Nothing matched: return the original graph rather than rebuilding it
-        // node-for-node into an identical copy.
         if matches.is_empty() {
             return PassResult::unchanged(graph);
         }
 
-        // Phase 2 — rebuild.
         let mut rw = Rewriter::new(&graph.name);
         for node in graph.nodes() {
             if fused_away.contains_key(&node.id) {
@@ -79,7 +63,6 @@ impl FuseMatMulResidual {
 }
 
 impl Pass for FuseMatMulResidual {
-    // Required by construction: the pattern starts at a MatMul.
     fn trigger_kinds(&self) -> &[OpKind] {
         &[OpKind::MatMul]
     }

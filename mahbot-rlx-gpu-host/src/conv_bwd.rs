@@ -2,15 +2,14 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Compact-scratch host fallback for the 2-D convolution input-gradient, which
-//! also serves `Op::ConvTranspose2d`'s forward (transposed conv is `col2im`).
-//!
-//! Stages only the touched tensors, so a multi-GiB arena is not mirrored.
-//! Offsets are **f32 elements**.
+//! Compact-scratch host fallback for the 2-D convolution input-gradient, which also
+//! serves `Op::ConvTranspose2d`'s forward (transposed conv is `col2im`). Stages only
+//! the touched tensors, so a multi-GiB arena is not mirrored. Offsets are **f32
+//! elements**.
 
 use crate::DeviceArena;
 
-/// Host-side conv input-gradient (`col2im`) via compact scratch. Offsets are **f32 elements**.
+/// Conv input-gradient (`col2im`) via compact scratch.
 #[allow(clippy::too_many_arguments)]
 pub fn run_conv2d_backward_input<A: DeviceArena>(
     a: &mut A,

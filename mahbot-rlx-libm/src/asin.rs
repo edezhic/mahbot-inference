@@ -2,10 +2,8 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! glibc's double `asin` / `acos` (IBM Accurate Mathematical Library,
-//! `sysdeps/ieee754/dbl-64/e_asin.c`) as x86-64 runs them on an FMA CPU:
-//! `__ieee754_asin_fma` / `__ieee754_acos_fma`, gcc fusing every product whose
-//! uses are all adds or subtracts.
+//! glibc's double `asin` / `acos` (`__ieee754_asin_fma` / `__ieee754_acos_fma`):
+//! every product whose uses are all adds or subtracts is fused.
 
 #[path = "asin_data.rs"]
 mod data;
@@ -32,7 +30,6 @@ fn a(n: usize) -> f64 {
     f64::from_bits(ASNCS[n])
 }
 
-/// `((((f6·z + f5)·z + f4)·z + f3)·z + f2)·z + f1`, fused.
 #[inline(always)]
 fn fpoly(z: f64) -> f64 {
     let mut q = fma(F6, z, F5);
@@ -55,8 +52,7 @@ fn table(n: usize, deg: usize, ax: f64) -> (f64, f64) {
     (fma(a(n + 1), xx, p), a(n + 3 + deg))
 }
 
-/// Table index and polynomial degree of `|x|` (high word `k`) in
-/// `[0.125, 0.96875)`.
+/// Table index and polynomial degree of `|x|` in `[0.125, 0.96875)`.
 #[inline(always)]
 fn arm(k: u32) -> (usize, usize) {
     if k < 0x3fe0_0000 {
@@ -77,9 +73,8 @@ fn arm(k: u32) -> (usize, usize) {
     }
 }
 
-/// `√z`-based pieces of the arm near 1, `z = (1 − |x|)/2`: `(y, cc, p)`
-/// with `y + cc ≈ √z` and `p = z·fpoly(z)`. `y` splits `c` at 2^24
-/// (`asin`) or 2^27 (`acos`).
+/// The arm near 1, `z = (1 − |x|)/2`: `(y, cc, p)` with `y + cc ≈ √z`; `y`
+/// splits `c` at 2^24 (`asin`) or 2^27 (`acos`).
 #[inline(always)]
 fn near_one(z: f64, acos: bool) -> (f64, f64, f64) {
     let k = (z.to_bits() >> 32) as u32;
@@ -93,12 +88,11 @@ fn near_one(z: f64, acos: bool) -> (f64, f64, f64) {
     } else {
         (c + T24) - T24
     };
-    // `t = c·w` is only added (`t + y`), so fused there
+    // `t = c·w` is only added, so fused there
     let cc = fma(-y, y, z) / fma(c, w, y);
     (y, cc, fpoly(z) * z)
 }
 
-/// glibc `asin`.
 pub fn asin(x: f64) -> f64 {
     let bits = x.to_bits();
     let m = (bits >> 32) as u32 as i32;
@@ -130,7 +124,6 @@ pub fn asin(x: f64) -> f64 {
     (x - x) / (x - x)
 }
 
-/// glibc `acos`.
 pub fn acos(x: f64) -> f64 {
     let bits = x.to_bits();
     let m = (bits >> 32) as u32 as i32;
@@ -158,8 +151,8 @@ pub fn acos(x: f64) -> f64 {
     if k < 0x3ff0_0000 {
         let z = 0.5 * (if pos { 1.0 - x } else { 1.0 + x });
         let (y, cc, p) = near_one(z, true);
-        // Here gcc leaves `(y + cc)·p` unfused in both arms (found against
-        // glibc 2.43; fusing it moved ~2·10^-4 of the results by an ULP).
+        // gcc leaves `(y + cc)·p` unfused in both arms (fusing it moved
+        // ~2·10^-4 of the results by an ULP).
         let res = if m < 0 {
             let cor = (HP1 - cc) - (y + cc) * p;
             (HP0 - y) + cor

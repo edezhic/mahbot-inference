@@ -29,10 +29,8 @@ pub fn gdn_step_blas(
     crate::blas::sgemv_at(s_mat, q_row, out_row, n, scale, 0.0);
 }
 
-/// One recurrent timestep with a **per-channel** log-gate (Kimi-K3 KDA): the
-/// state decays per key-row `S[i, j] *= exp(g_row[i])` instead of by a single
-/// scalar `exp(g_t)`. `g_row` has length `n` (one log-gate per key channel).
-/// Everything else matches [`gdn_step_blas`].
+/// One recurrent timestep with a **per-channel** log-gate (Kimi-K3 KDA): the state decays per key-row
+/// `S[i, j] *= exp(g_row[i])` instead of by a single scalar `exp(g_t)`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub fn gdn_step_blas_pc(

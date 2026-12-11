@@ -3,17 +3,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Backend trait — the abstraction over CPU and GPU execution.
-//!
-//! Each backend implements `Backend::compile(graph, &CompileOptions)` and
-//! returns an `ExecutableGraph`. New compile knobs go in `CompileOptions`
-//! rather than as new trait methods.
 
 use crate::CompileOptions;
 use mahbot_rlx_ir::Graph;
 use mahbot_rlx_ir::hir::HirModule;
 use mahbot_rlx_ir::lir::LirModule;
-// Used only by `cpu`-gated backend machinery (every real backend implies `cpu`);
-// gated so the backend-less build stays warning-clean.
 #[cfg(feature = "cpu")]
 use std::collections::HashMap;
 #[cfg(feature = "cpu")]
@@ -21,21 +15,6 @@ use std::sync::Arc;
 
 use crate::cpu_low_precision;
 
-/// Claim the process-wide Rayon pool at RLX's CPU width before Rayon work that
-/// RLX itself starts can size it at Rayon's default.
-///
-/// Rayon's pool is created once and whoever creates it fixes the width for the
-/// process, so a host-side Rayon user that runs *before* the first CPU compile
-/// (weight widening below, `.rlxp` tier materialization in [`crate::pkg`]) would
-/// otherwise pin the process to Rayon's default width — all logical CPUs
-/// including the E-cores — and the CPU backend's tuned default could no longer
-/// take effect. The callers are about to create the pool anyway, so this only
-/// decides its width; `mahbot_rlx_cpu::pool::ensure_pool` is a no-op without the `cpu`
-/// feature.
-///
-/// The pool is process-wide, so this is CPU policy on a shared path:
-/// [`widen_bytes_to_f32`] serves every backend with an f32-uniform arena, so a
-/// GPU-only process widens at the CPU width rather than Rayon's default.
 #[inline]
 pub(crate) fn claim_cpu_pool() {
     #[cfg(feature = "cpu")]
@@ -44,36 +23,12 @@ pub(crate) fn claim_cpu_pool() {
 
 // ── Typed I/O helpers (shared across f32-arena backends) ────────────────
 
-/// Widen (or, for F64, narrow) a typed byte buffer to `Vec<f32>`. Used by
-/// `set_param_typed` / `run_typed` overrides on backends whose internal
-/// arena is f32-uniform (wgpu) so
-/// callers can hand in F16/BF16/F64 without doing the host-side cast
-/// themselves. F64 is narrowed to f32 to match the f32-uniform arena slot.
-/// Panics on dtypes the f32 arena can't carry.
-///
-/// `data` may be **any** alignment — a `&buf[1..]` subslice or a tensor at an
-/// odd offset inside an mmap is 1-aligned, and `data.len() % 4 == 0` says
-/// nothing about the pointer. Decoding goes through [`mahbot_rlx_ir::bytes::decode_le`],
-/// which borrows zero-copy when the pointer happens to be aligned for the
-/// element type and decodes elementwise when it is not. `data` is interpreted
-/// as little-endian, matching the `to_le_bytes` convention
-/// [`narrow_f32_to_bytes`] writes with.
-///
-/// Reinterpreting the bytes directly (`from_raw_parts(data.as_ptr() as
-/// *const f32, n)`) was undefined behaviour for exactly this reason; see the
-/// `alignment_tests` module below for the regression guard.
 #[allow(dead_code)]
 pub fn widen_bytes_to_f32(data: &[u8], dtype: mahbot_rlx_ir::DType) -> Vec<f32> {
     use mahbot_rlx_ir::DType;
-    // An empty typed input (e.g. an unused KV-cache slot passed as `Vec::new()`)
-    // has a dangling, 1-byte-aligned pointer. Nothing to widen — return empty.
     if data.is_empty() {
         return Vec::new();
     }
-    // `data` is caller-supplied and carries no alignment guarantee — it can be
-    // a subslice like `&buf[1..]` or a tensor at an odd offset inside an mmap.
-    // `decode_le` borrows zero-copy when it *is* aligned and decodes
-    // elementwise when it is not; see `mahbot_rlx_ir::bytes`.
     match dtype {
         DType::F32 => mahbot_rlx_ir::bytes::decode_le_vec::<f32>(data),
         DType::F64 => mahbot_rlx_ir::bytes::decode_le::<f64>(data)
@@ -81,14 +36,8 @@ pub fn widen_bytes_to_f32(data: &[u8], dtype: mahbot_rlx_ir::DType) -> Vec<f32> 
             .map(|&x| x as f32)
             .collect(),
         DType::F16 => {
-            // `half::f16` is `repr(transparent)` over `u16`, so decoding the
-            // raw bits keeps the aligned fast path zero-copy while leaving
-            // `mahbot-rlx-ir` free of a `half` dependency. `from_bits` is a no-op.
             let bits = mahbot_rlx_ir::bytes::decode_le::<u16>(data);
             let bits = bits.as_ref();
-            // Parallel for large buffers (e.g. the MXFP4 expert scales: ~124M
-            // elements/layer — serial was the measured ~1.9s upload). Elementwise
-            // + order-independent → bit-identical to the serial map.
             if bits.len() >= 1 << 20 {
                 claim_cpu_pool();
                 use rayon::prelude::*;
@@ -116,10 +65,6 @@ pub fn widen_bytes_to_f32(data: &[u8], dtype: mahbot_rlx_ir::DType) -> Vec<f32> 
                     .collect()
             }
         }
-        // Integer I/O (token ids, durations, masks) widened to f32 for the
-        // f32-uniform arena — same convention wgpu already uses. Values are
-        // small integers (<2^24), so f32 is exact. This lets TTS/LM graphs
-        // that feed I64/I32 inputs run on the graphics device (VITS token ids).
         DType::I64 => mahbot_rlx_ir::bytes::decode_le::<i64>(data)
             .iter()
             .map(|&x| x as f32)
@@ -135,15 +80,7 @@ pub fn widen_bytes_to_f32(data: &[u8], dtype: mahbot_rlx_ir::DType) -> Vec<f32> 
         DType::I8 => data.iter().map(|&b| b as i8 as f32).collect(),
         DType::U8 | DType::Bool => data.iter().map(|&b| b as f32).collect(),
         // ── Complex (shared f32-uniform GPU boundary) ───────────────────
-        // C64 = 2 f32 lanes `[re, im]`; the host already stores it as
-        // interleaved f32 pairs, so widening is a pure reinterpret — no
-        // conversion, N complex elements → 2N f32 lanes.
         DType::C64 => mahbot_rlx_ir::bytes::decode_le_vec::<f32>(data),
-        // C128 = 4 f32 lanes df64 `[re_hi, re_lo, im_hi, im_lo]`. The host
-        // stores it as 2×f64 (16 B/elem); this is the df64 SPLIT boundary:
-        // each f64 component `v` becomes `hi=(f32)v` + `lo=(f32)(v-(f64)hi)`
-        // so `(f64)hi + (f64)lo` reconstructs `v` to full double precision.
-        // Read via `from_le_bytes` (host `Vec<u8>` is only 1-aligned).
         DType::C128 => {
             let split = |v: f64| -> (f32, f32) {
                 let hi = v as f32;
@@ -170,10 +107,6 @@ pub fn widen_bytes_to_f32(data: &[u8], dtype: mahbot_rlx_ir::DType) -> Vec<f32> 
     }
 }
 
-/// Narrow a `&[f32]` buffer down to the declared output dtype, returning
-/// the corresponding little-endian byte stream. Mirrors the bytes a
-/// backend that stores the native dtype would emit. Used by `run_typed`
-/// to keep the byte-level output contract identical across backends.
 #[allow(dead_code)]
 fn narrow_half(v: &[f32], f: impl Fn(f32) -> u16 + Sync) -> Vec<u8> {
     let mut bytes = vec![0u8; v.len() * 2];
@@ -204,8 +137,6 @@ pub fn narrow_f32_to_bytes(v: &[f32], dt: mahbot_rlx_ir::DType) -> Vec<u8> {
             }
             bytes
         }
-        // Large weights narrow in parallel (a 12B bf16 checkpoint is ~24 GB
-        // of these); elementwise, so bit-identical to the serial loop.
         DType::F16 => narrow_half(v, |x| half::f16::from_f32(x).to_bits()),
         DType::BF16 => narrow_half(v, |x| half::bf16::from_f32(x).to_bits()),
         DType::F64 => {
@@ -250,10 +181,6 @@ pub fn narrow_f32_to_bytes(v: &[f32], dt: mahbot_rlx_ir::DType) -> Vec<u8> {
             .map(|&x| if x != 0.0 { 1u8 } else { 0u8 })
             .collect(),
         DType::C64 => {
-            // C64 = 2 f32 lanes `[re, im]`. The arena already holds a genuine
-            // complex tensor as interleaved f32 pairs (2N lanes for N complex
-            // elements), so narrowing is a pure reinterpret — emit the lanes as
-            // 8-byte `[re, im]` pairs, no real→complex promotion.
             let mut bytes = Vec::with_capacity(v.len() * 4);
             for &x in v {
                 bytes.extend_from_slice(&x.to_le_bytes());
@@ -261,9 +188,6 @@ pub fn narrow_f32_to_bytes(v: &[f32], dt: mahbot_rlx_ir::DType) -> Vec<u8> {
             bytes
         }
         DType::C128 => {
-            // C128 = 4 f32 lanes df64 `[re_hi, re_lo, im_hi, im_lo]` per
-            // complex element. This is the df64 COMBINE boundary: each host f64
-            // component = `(f64)hi + (f64)lo`. Emit 16-byte `[re_f64, im_f64]`.
             let mut bytes = Vec::with_capacity((v.len() / 4) * 16);
             for lanes in v.as_chunks::<4>().0 {
                 let re = lanes[0] as f64 + lanes[1] as f64;
@@ -272,95 +196,6 @@ pub fn narrow_f32_to_bytes(v: &[f32], dt: mahbot_rlx_ir::DType) -> Vec<u8> {
                 bytes.extend_from_slice(&im.to_le_bytes());
             }
             bytes
-        }
-    }
-}
-
-#[cfg(test)]
-mod f64_boundary_tests {
-    use super::{narrow_f32_to_bytes, widen_bytes_to_f32};
-    use mahbot_rlx_ir::DType;
-
-    /// Regression: `widen_bytes_to_f32` used to `panic!` on F64, so uploading
-    /// an F64 param/input (e.g. SPDNet's learnable `G`) on an f32-uniform
-    /// backend crashed. It must now narrow f64→f32 for the f32 arena slot.
-    #[test]
-    fn widen_f64_narrows_without_panic() {
-        let vals = [1.5f64, -2.25, 3.0, 4.5];
-        let bytes: Vec<u8> = vals.iter().flat_map(|x| x.to_le_bytes()).collect();
-        let out = widen_bytes_to_f32(&bytes, DType::F64);
-        assert_eq!(out, vec![1.5f32, -2.25, 3.0, 4.5]);
-    }
-
-    /// F64 output round-trips: narrow f32→f64-bytes then widen back.
-    #[test]
-    fn f64_boundary_round_trips() {
-        let v = [0.5f32, -1.0, 2.0];
-        let bytes = narrow_f32_to_bytes(&v, DType::F64);
-        assert_eq!(bytes.len(), v.len() * 8);
-        assert_eq!(widen_bytes_to_f32(&bytes, DType::F64), v.to_vec());
-    }
-
-    /// C64 widen is a pure reinterpret: N complex host elements (`[re,im]`
-    /// f32 pairs) → 2N f32 lanes, byte-identical.
-    #[test]
-    fn c64_widen_is_reinterpret() {
-        // 2 complex elements: (1.5+2.5i), (-3.0+4.0i).
-        let comps = [1.5f32, 2.5, -3.0, 4.0];
-        let bytes: Vec<u8> = comps.iter().flat_map(|x| x.to_le_bytes()).collect();
-        let lanes = widen_bytes_to_f32(&bytes, DType::C64);
-        assert_eq!(lanes, comps.to_vec());
-        // Narrow back → identical bytes.
-        assert_eq!(narrow_f32_to_bytes(&lanes, DType::C64), bytes);
-    }
-
-    /// df64 C128 boundary: host f64 → widen(SPLIT) → 4 f32 lanes → narrow
-    /// (COMBINE) → host f64. Sweeps π, 1/3, and an exactly-f32-representable
-    /// value (round-trips bit-exact); rel err ≤ 1e-14.
-    #[test]
-    fn c128_df64_boundary_round_trips() {
-        let reals = [
-            std::f64::consts::PI,
-            1.0 / 3.0,
-            0.5,   // exactly f32-representable → bit-exact
-            -2.25, // exactly f32-representable → bit-exact
-            1.0e-12,
-            123456.789012345,
-        ];
-        // Build a C128 host buffer: element k = reals[k] + reals[k]*2 i.
-        let mut host = Vec::new();
-        for &r in &reals {
-            host.extend_from_slice(&r.to_le_bytes());
-            host.extend_from_slice(&(r * 2.0).to_le_bytes());
-        }
-        let lanes = widen_bytes_to_f32(&host, DType::C128);
-        assert_eq!(lanes.len(), reals.len() * 4, "4 f32 lanes per C128 element");
-        let back = narrow_f32_to_bytes(&lanes, DType::C128);
-        assert_eq!(back.len(), host.len());
-        for (k, &r) in reals.iter().enumerate() {
-            let re = f64::from_le_bytes(back[k * 16..k * 16 + 8].try_into().unwrap());
-            let im = f64::from_le_bytes(back[k * 16 + 8..k * 16 + 16].try_into().unwrap());
-            let rel = |a: f64, b: f64| {
-                if b == 0.0 {
-                    a.abs()
-                } else {
-                    (a - b).abs() / b.abs()
-                }
-            };
-            assert!(rel(re, r) <= 1e-14, "re[{k}]={re} vs {r}");
-            assert!(rel(im, r * 2.0) <= 1e-14, "im[{k}]={im} vs {}", r * 2.0);
-        }
-        // f32-exact values round-trip bit-exact.
-        for &exact in &[0.5f64, -2.25] {
-            let mut h = Vec::new();
-            h.extend_from_slice(&exact.to_le_bytes());
-            h.extend_from_slice(&0.0f64.to_le_bytes());
-            let l = widen_bytes_to_f32(&h, DType::C128);
-            let b = narrow_f32_to_bytes(&l, DType::C128);
-            assert_eq!(
-                b, h,
-                "f32-exact C128 value {exact} must round-trip bit-exact"
-            );
         }
     }
 }
@@ -383,8 +218,6 @@ mod capabilities_tests {
         assert!(caps.persistent_handles);
         assert!(caps.typed_io);
         assert!(caps.active_extent);
-        // Resident KV: the arena is host memory, so a "resident" cache is a
-        // persistent handle plus a one-row feed per step.
         assert!(caps.gpu_handles);
         assert!(caps.kv_resident);
         assert_eq!(
@@ -403,22 +236,7 @@ mod capabilities_tests {
 }
 
 /// A compiled, ready-to-execute graph on a specific backend.
-///
-/// # Method groups
-///
-/// See [`crate::ExecutableCapabilities`] for the optional feature bits and a
-/// table of which trait methods belong to which group. Core execution is
-/// `set_param` / `run` (and friends); everything else defaults to unsupported.
-///
-/// The GPU-handle family — `bind_gpu_handle`, the two feed registrations,
-/// `feed_kv_row`, `read_gpu_handle_row` / `read_gpu_handle_rows` — is the one
-/// group whose answers say whether this executable really did what was asked. A
-/// wrapper that has not adopted that contract answers without consulting
-/// anything, so each backend owes its own route a gate on the answers it gives.
 pub trait ExecutableGraph: Send {
-    /// Advisory optional-feature bitmask. Default: all clear. Override when
-    /// you implement MoE / GPU handles / typed I/O / etc. Callers must still
-    /// treat individual method return values as authoritative.
     fn capabilities(&self) -> crate::ExecutableCapabilities {
         crate::ExecutableCapabilities::NONE
     }
@@ -426,44 +244,20 @@ pub trait ExecutableGraph: Send {
     /// Set a named parameter (weight) buffer.
     fn set_param(&mut self, name: &str, data: &[f32]);
 
-    /// Incrementally write raw `data` into a named param starting `byte_offset`
-    /// bytes into its storage. Returns true if the backend performed the partial
-    /// write; false means "this graph cannot take a piece" — a caller that never
-    /// holds the whole parameter writes it in pieces with this, and a caller that
-    /// receives `false` from here has no whole buffer to fall back on. Default:
-    /// unsupported.
     fn set_param_range(&mut self, _name: &str, _byte_offset: usize, _data: &[u8]) -> bool {
         false
     }
 
-    /// Whether the named parameter's bytes were already put there by another compile of the
-    /// same scope, so a caller holding a copy only to hand it over may drop it instead of
-    /// uploading.
-    ///
-    /// `len` is the parameter's storage length in bytes. `false` by default: a backend that
-    /// cannot answer is never told it may skip a write.
     fn param_resident(&self, _name: &str, _len: usize) -> bool {
         false
     }
 
-    /// A parameter's bytes have all landed, whichever route wrote them. A backend that shares
-    /// weight pages across a scope records residency here, so a slot is resident because its
-    /// bytes are in it rather than because a mapping of it was made. It is called for the
-    /// routes a backend cannot see whole — a parameter written in pieces, whose last piece is
-    /// the one that completes it; the whole-value routes are the backend's own, and it marks
-    /// those itself.
     fn mark_param_written(&mut self, _name: &str) {}
 
     /// Called after all params are uploaded (`set_param` / `set_param_typed`).
     /// Backends may warm caches here.
     fn finalize_params(&mut self) {}
 
-    /// Deep-clone this executable into a fresh `Box`. Lets
-    /// `CompiledGraph` implement `Clone` so callers (e.g. eda-mna's
-    /// `SensitivityContext`) can spin up N independent executor
-    /// copies for thread-parallel dispatch without paying the full
-    /// graph-compile cost N times. Default implementation panics;
-    /// backends that support cloning override.
     fn clone_box(&self) -> Box<dyn ExecutableGraph> {
         panic!("clone_box not implemented for this backend");
     }
@@ -471,23 +265,14 @@ pub trait ExecutableGraph: Send {
     /// Execute the graph with named inputs. Returns output data (copies from arena).
     fn run(&mut self, inputs: &[(&str, &[f32])]) -> Vec<Vec<f32>>;
 
-    /// [`Self::run`] that returns a failure of the device itself (a context
-    /// it cannot create, a lost context) as an error instead of panicking, so
-    /// a caller can run on another backend. Default: `run`.
     fn try_run(&mut self, inputs: &[(&str, &[f32])]) -> Result<Vec<Vec<f32>>, String> {
         Ok(self.run(inputs))
     }
 
-    /// Start a run without waiting for its outputs, for a backend that can:
-    /// the caller prepares the next run meanwhile and takes these with
-    /// [`Self::try_collect`]. `None`: not supported here — use
-    /// [`Self::try_run`].
     fn try_submit(&mut self, _inputs: &[(&str, &[f32])]) -> Option<Result<(), String>> {
         None
     }
 
-    /// [`Self::try_submit`] with the inputs as IEEE half bits — half the
-    /// bytes to send. The buffers come back for the caller's next run.
     /// `None`: not supported here.
     #[allow(clippy::type_complexity)]
     fn try_submit_half(
@@ -512,18 +297,12 @@ pub trait ExecutableGraph: Send {
         match read_indices {
             None => self.run(inputs),
             Some(ix) => {
-                // Backends without a native partial-read path still run the full
-                // graph; only clone the requested outputs on the host.
                 let all = self.run(inputs);
                 ix.iter().filter_map(|&i| all.get(i).cloned()).collect()
             }
         }
     }
 
-    /// Rewrite the draw seeds of this executable's `Sample` steps, in schedule
-    /// order. `Op::Sample`'s seed is a uniform word, so one compiled sampling
-    /// graph serves every request; a backend whose steps bake it answers false.
-    /// Default: unsupported.
     fn set_sample_seeds(&mut self, _seeds: &[u64]) -> bool {
         false
     }
@@ -545,34 +324,10 @@ pub trait ExecutableGraph: Send {
         std::ptr::null()
     }
 
-    /// Hint the executor that subsequent `run` calls should process
-    /// only the first `actual` rows along the bucket axis (out of
-    /// `upper`, the extent the graph was compiled at). Backends that
-    /// support per-kernel active-extent dispatch honor this; others
-    /// ignore it and process the full compiled extent.
-    ///
-    /// Pass `None` to clear the hint. The hint is sticky — set it
-    /// before each `run` and clear it after, or maintain it across
-    /// runs at your discretion.
-    ///
-    /// Even when honored, callers must not rely on the contents of the
-    /// output past `actual` rows — that region may contain stale data
-    /// from earlier runs (kernels skip it).
-    ///
-    /// Default: no-op. See `BucketedCompileCache::run_padded` for the
-    /// canonical caller; backends opt in by overriding this method.
     fn set_active_extent(&mut self, extent: Option<(usize, usize)>) {
         let _ = extent;
     }
 
-    /// Return this graph's idle scratch (activation) memory to the OS while its
-    /// compiled form stays cached — for a multi-subgraph pipeline (e.g. a TTS
-    /// duration→encoder→flow→vocoder chain) whose stages run sequentially and
-    /// would otherwise each pin a multi-hundred-MB activation arena resident at
-    /// once. Params/weights stay resident; the next run transparently refaults +
-    /// re-zeros scratch. Purely advisory — safe to leave as a no-op.
-    /// Call only when the graph won't run again immediately (not inside a hot
-    /// loop). Default: no-op; CPU overrides.
     fn release_scratch(&mut self) {}
 
     /// Override RNG policy for in-graph random ops without recompiling.
@@ -618,23 +373,10 @@ pub trait ExecutableGraph: Send {
         None
     }
 
-    /// GPU-resident input handle: upload once, reuse across runs, and (on
-    /// backends that track it) keep the rows in this executable's storage.
     fn bind_gpu_handle(&mut self, _name: &str, _data: &[f32]) -> bool {
         false
     }
 
-    /// Write `rows` f32 into a bound graph input's own arena slot at `row`, keeping
-    /// no host copy, and mark the handle device-resident — the write counterpart of
-    /// [`Self::read_gpu_handle_row`], for a cache whose seed rows are another graph's
-    /// output. `row_elems` is one row's width. The write is bounded by the slot's own
-    /// extent — the same address and extent [`Self::read_gpu_handle_rows`] answers
-    /// under — and it touches only the rows it is given: the rows above them hold
-    /// whatever the slot already held, which is zero in a fresh arena and the previous
-    /// write's values in one that has been written before.
-    ///
-    /// Default: unsupported, so a backend without resident handles refuses rather
-    /// than silently dropping the rows.
     fn write_gpu_handle_rows(
         &mut self,
         _name: &str,
@@ -649,9 +391,6 @@ pub trait ExecutableGraph: Send {
         false
     }
 
-    /// Feed output `_output_index` back into the resident handle
-    /// `_handle_name`. `false` when the name is not one this executable can bind
-    /// as a GPU handle.
     fn set_gpu_handle_feed(&mut self, _handle_name: &str, _output_index: usize) -> bool {
         false
     }
@@ -661,8 +400,6 @@ pub trait ExecutableGraph: Send {
     }
 
     /// Copy the named inputs' device contents aside so [`Self::restore_inputs`]
-    /// can put them back — recurrent state a step updates in place. False
-    /// when the backend has no device-side copy (keep a host copy instead).
     fn save_inputs(&mut self, _names: &[&str]) -> bool {
         false
     }
@@ -673,77 +410,25 @@ pub trait ExecutableGraph: Send {
     }
 
     /// Read one row from a resident GPU input handle without full-tensor D2H.
-    /// Resolves the same slot [`Self::read_gpu_handle`] does, but answers only
-    /// that row and costs only that row.
-    ///
-    /// `_row_inner` is the row width the caller states: the window is
-    /// `[_row * _row_inner, (_row + 1) * _row_inner)`, so a width that is not the
-    /// cache's own row size reads across the rows beside it rather than being
-    /// refused — the caller that knows the row width passes it.
-    ///
-    /// `None` when the handle does not hold it: a row outside the extent the
-    /// handle declares, a zero-length row, or no rows held in this executable at
-    /// all. A shortened answer would not be tellable apart from a truncated one,
-    /// so nothing about the row is guessed.
-    ///
-    /// A consumer that reads one row of each of many handles — the rows a decode
-    /// step consumes — wants [`Self::read_gpu_handle_rows`]: asking a handle at a
-    /// time costs a device round trip per row.
     fn read_gpu_handle_row(&self, _name: &str, _row: usize, _row_inner: usize) -> Option<Vec<f32>> {
         None
     }
 
-    /// Read many rows in **one** device round trip, each request a
-    /// `(handle, row, row_inner)` triple answered in request order. The shape a
-    /// decode step needs: its rows span one handle per layer per K/V, so a shape
-    /// that reads a single handle per call pays a device round trip per row and
-    /// puts a floor under the step however small the rows are — and the floor is
-    /// what a batch exists to remove.
-    ///
-    /// Every answer holds what [`Self::read_gpu_handle_row`] answers for that one
-    /// request — the same extent bounds, the same refusals — and a `None` is that
-    /// request's alone, so a row that is not there withholds nothing its
-    /// neighbours asked for.
-    ///
-    /// Default: one [`Self::read_gpu_handle_row`] per request — every backend
-    /// answers a whole step correctly, and one that serves rows a handle at a
-    /// time pays a round trip for each of them.
     fn read_gpu_handle_rows(&self, rows: &[(&str, usize, usize)]) -> Vec<Option<Vec<f32>>> {
         rows.iter()
             .map(|&(name, row, row_inner)| self.read_gpu_handle_row(name, row, row_inner))
             .collect()
     }
 
-    /// Register a targeted *row* feed for resident KV decode (graphs that emit
-    /// the new token at the last bucket-padded output row). Answers whether this
-    /// executable can bind `_handle_name` as a GPU handle — the same question
-    /// `bind_gpu_handle` asks. Returns false on backends with no GPU-resident
-    /// handle support. See `feed_kv_row`.
     fn register_kv_row_feed(&mut self, _handle_name: &str, _output_index: usize) -> bool {
         false
     }
 
     /// Fold each registered row feed's new-token row (`src_row` of its output)
-    /// into the resident handle slot at `dst_row` (`row_elems` = kv_dim),
-    /// in-place on device. Call after a logits-only run.
-    ///
-    /// `false` when the row cannot be put where it was asked to go: nothing is
-    /// registered, a registered name is not a graph input this executable can
-    /// bind, its output index is past the graph's outputs, `row_elems` is zero,
-    /// this executable holds no such cache (never bound or seeded here, a clone,
-    /// or one that recompiled), a row is outside the extent its own node declares
-    /// (`dst_row` the cache input's, `src_row` the output's), or either slot is
-    /// missing from the arena this executable has. The caller keeps the host KV
-    /// path, and must find every cache reading back as it did before the call —
-    /// nothing may be left claiming to be current.
     fn feed_kv_row(&mut self, _src_row: usize, _dst_row: usize, _row_elems: usize) -> bool {
         false
     }
 
-    /// Batch-major resident KV: `new` is `[B,1,row_elems]`, past is
-    /// `[B,seq_cap,row_elems]`. Writes each batch's new row into
-    /// `past[b, dst_row, :]`. Default falls back to contiguous `feed_kv_row`
-    /// when `batch == 1`.
     fn feed_kv_batch_major(
         &mut self,
         dst_row: usize,
@@ -758,9 +443,6 @@ pub trait ExecutableGraph: Send {
         false
     }
 
-    /// Strided-source batch-major KV feed (folds the new token from a
-    /// `[B, src_seq_cap, row_elems]` output at `src_row` into a `[B, dst_seq_cap,
-    /// row_elems]` resident handle at `dst_row`). Default: unsupported.
     #[allow(clippy::too_many_arguments)]
     fn feed_kv_batch_major_src(
         &mut self,
@@ -775,8 +457,6 @@ pub trait ExecutableGraph: Send {
         false
     }
 
-    /// Ragged variant of [`Self::feed_kv_batch_major_src`]: each batch element
-    /// folds into its own `dst_rows[b]`. Default: unsupported.
     fn feed_kv_batch_major_ragged(
         &mut self,
         src_row: usize,
@@ -797,8 +477,6 @@ pub trait ExecutableGraph: Send {
     /// Upload bound (non-resident) GPU handle mirrors into the arena.
     fn stage_bound_gpu_handles_to_arena(&mut self) {}
 
-    /// D2D seed of resident `past_k_*` / `past_v_*` from another executable's
-    /// resident prefix (bucket rollover without host DRAM round-trip).
     fn seed_resident_kv_prefix_from(
         &mut self,
         _src: &dyn ExecutableGraph,
@@ -830,20 +508,11 @@ pub trait ExecutableGraph: Send {
         false
     }
 
-    /// Share (retain, don't copy) the packed weight storage of another executable
-    /// on the same backend when the weight layout matches EXACTLY — one GPU copy
-    /// of the (large, read-only) weights backs both executables, instead of a
-    /// per-executable duplicate. Returns false (caller must fall back to a full
-    /// upload/copy) when unsupported or the layouts differ. `src` must already be
-    /// fully populated.
     fn share_params_from(&mut self, src: &dyn ExecutableGraph) -> bool {
         let _ = src;
         false
     }
 
-    /// Whether param `name` already holds its values: its storage is a
-    /// copy another executable of the same weights made and bound, so binding
-    /// it again would only re-read the same bytes.
     fn param_already_set(&self, name: &str) -> bool {
         let _ = name;
         false
@@ -877,19 +546,8 @@ pub trait ExecutableGraph: Send {
     }
 
     // ── Pipelined / async execution (Phase C) ─────────────────────────
-    //
-    // These allow callers to amortize per-run sync latency on backends where
-    // it matters. The CPU has no such cost, so the default impls just call
-    // `run` serially.
 
     /// Encode + commit a forward pass without waiting for completion.
-    ///
-    /// Outputs of intermediate calls are stomped — use `run_pipelined` if
-    /// you need outputs from each individual commit. Pair with
-    /// `sync_pending` to drain.
-    ///
-    /// Default: synchronous fallback (calls `run`, discards output). CPU
-    /// uses this default since BLAS is synchronous anyway.
     fn commit_no_wait(&mut self, inputs: &[(&str, &[f32])]) {
         let _ = self.run(inputs);
     }
@@ -899,26 +557,11 @@ pub trait ExecutableGraph: Send {
     fn sync_pending(&mut self) {}
 
     /// Issue a batch of forward passes pipelined, returning per-run outputs.
-    ///
-    /// A backend whose commits share one arena encodes a per-commit blit so
-    /// each in-flight run's outputs survive subsequent commits stomping it.
-    /// The CPU default is just sequential `run`s — equally correct, no perf
-    /// penalty (the processor has no GPU sync cost to amortize).
-    ///
-    /// Returns `out[run_idx][output_idx][element_idx]`.
     fn run_pipelined(&mut self, input_sets: &[Vec<(&str, &[f32])>]) -> Vec<Vec<Vec<f32>>> {
         input_sets.iter().map(|inputs| self.run(inputs)).collect()
     }
 
     // ── Typed (non-F32) host I/O ──────────────────────────────────
-    //
-    // `set_param` and `run` are F32 by contract. The typed entry
-    // points let callers pass and receive raw bytes in any mahbot-rlx-ir
-    // dtype, avoiding the f32 widen/narrow round-trip that's
-    // wasteful for F16/BF16 weights and activations.
-    //
-    // The default impls only handle F32 — any other dtype panics.
-    // Backends that support typed I/O natively override these.
 
     /// Set a named parameter from raw bytes in the given dtype.
     fn set_param_typed(&mut self, name: &str, data: &[u8], dtype: mahbot_rlx_ir::DType) {
@@ -934,22 +577,14 @@ pub trait ExecutableGraph: Send {
                 data.len()
             );
         }
-        // `data` is caller-supplied, so it carries no alignment guarantee —
-        // the `% 4` length check above says nothing about the pointer. Borrow
-        // zero-copy when it is 4-aligned, decode elementwise when it is not.
         let f32_slice = mahbot_rlx_ir::bytes::decode_le::<f32>(data);
         self.set_param(name, f32_slice.as_ref());
     }
 
-    /// Run with typed inputs and typed outputs. Returns
-    /// `(bytes, dtype)` per output; the dtype is whatever the
-    /// graph's output node was declared as.
     fn run_typed(
         &mut self,
         inputs: &[(&str, &[u8], mahbot_rlx_ir::DType)],
     ) -> Vec<(Vec<u8>, mahbot_rlx_ir::DType)> {
-        // Default impl: convert each typed input to f32 (F32-only),
-        // run, then re-emit outputs as F32 bytes.
         let mut owned: Vec<(String, Vec<f32>)> = Vec::with_capacity(inputs.len());
         for (name, data, dt) in inputs {
             if *dt != mahbot_rlx_ir::DType::F32 {
@@ -984,65 +619,29 @@ pub trait ExecutableGraph: Send {
             .collect()
     }
 
-    /// One line naming the host-executed steps in this executable's schedule,
-    /// how many sync points they cost, and how many are independent — or
-    /// `None` when it runs entirely on the device.
-    ///
-    /// What a caller needs to decide whether a graph is worth moving to this
-    /// backend at all.
     fn wgpu_host_summary(&self) -> Option<String> {
         None
     }
 
-    /// The compiled schedule's step names, in run order — `None` for a backend
-    /// that does not report one.
-    ///
-    /// For a gate that must pin a property of the schedule the *product* path
-    /// compiles (fusion and all), which is a different schedule from the one the
-    /// backend's direct compile entry produces.
     fn wgpu_step_names(&self) -> Option<Vec<&'static str>> {
         None
     }
 
-    /// The bytes of tail scratch this executable's arena reserves past its activation
-    /// plan — the panel a conv route books, which the plan does not carry. `None` for a
-    /// backend that does not report one.
-    ///
-    /// The arena report's `plan … + scratch …` line is the same figure on stderr; this is
-    /// what lets a gate read it without parsing a log.
     fn wgpu_scratch_bytes(&self) -> Option<u64> {
         None
     }
 
-    /// The bytes this executable's arena was built at — the activation plan, whatever
-    /// parameters the plan left in it, and the tail scratch, at the binding alignment.
-    /// `None` for a backend that does not report one.
-    ///
-    /// Not the plan a caller can compute plus [`Self::wgpu_scratch_bytes`]: the arena's
-    /// plan is its own (it carries the parameters the lowering left in place), and the
-    /// scratch is folded into it 16-byte aligned. The arena report's
-    /// `plan … + scratch … -> size` line is the same figure on stderr.
     fn wgpu_arena_bytes(&self) -> Option<u64> {
         None
     }
 }
 
 /// Backend implementation trait.
-///
-/// Single compile entry point. New compile-time knobs are added to
-/// `CompileOptions`, not as new trait methods.
-///
-/// `Send + Sync` because backends are stateless factories — multiple
-/// threads can call `compile` concurrently. The returned
-/// `Box<dyn ExecutableGraph>` is `Send` (moveable to a worker thread)
-/// but **not** `Sync` (`run`/`run_slots` take `&mut self`).
 pub trait Backend: Send + Sync {
     /// Compile a graph for this backend with the given options.
     fn compile(&self, graph: Graph, options: &CompileOptions) -> Box<dyn ExecutableGraph>;
 
     /// Compile pre-optimized LIR (HIR → MIR → LIR pipeline output).
-    /// Default re-enters [`Self::compile`] — backends should override
-    /// when they can reuse the embedded buffer plan.
     fn compile_lir(&self, lir: LirModule, options: &CompileOptions) -> Box<dyn ExecutableGraph> {
         self.compile(lir.into_graph(), options)
     }
@@ -1072,11 +671,6 @@ pub trait Backend: Send + Sync {
     }
 
     /// PLAN L4: declare which `OpKind`s this backend can lower.
-    /// Default: empty slice = "no claim made — accept everything"
-    /// (preserves existing behavior; backends opt in by overriding).
-    /// When non-empty, the `LegalizeForBackend` pass will refuse to
-    /// compile a graph that contains an op outside this set, instead
-    /// of silently falling through to slower / wrong dispatch.
     fn supported_ops(&self) -> &'static [mahbot_rlx_ir::OpKind] {
         &[]
     }
@@ -1105,8 +699,6 @@ fn prepare_fused_graph(
             mahbot_rlx_compile::format_dispatch_report(&report)
         );
     }
-    // Backends that claim `OpKind::Scan` keep long Scans for host-fallback;
-    // short ones IR-unroll so the body runs as ordinary device ops.
     if supported_ops.contains(&mahbot_rlx_ir::OpKind::Scan) {
         graph = apply_scan_device_preference(graph, options);
     }
@@ -1121,8 +713,6 @@ fn prepare_fused_graph(
 /// Short-length + small-budget Scan unroll so GPU backends run the body on-device.
 #[cfg_attr(not(feature = "cpu"), allow(unused_variables))]
 fn apply_scan_device_preference(graph: Graph, options: &CompileOptions) -> Graph {
-    // The short-length unroll macro lives in mahbot-rlx-cpu; without it, fall through
-    // to the budget-only unroll (both are pure IR rewrites).
     #[cfg(feature = "cpu")]
     let graph = mahbot_rlx_cpu::rlx_maybe_unroll_scans!(graph, options.scan_unroll_max_length);
     mahbot_rlx_fusion::maybe_unroll_scans_budget(graph, 4096)
@@ -1141,10 +731,6 @@ fn declared_output_dtypes(
 }
 
 // ── Convenience helpers preserved from older API ──────────────────────
-//
-// These let existing call sites keep working unchanged while the new
-// trait is the canonical one. We provide free functions rather than
-// trait methods so adding them doesn't grow the trait surface.
 
 /// Compile at default options (F32, no policy).
 pub fn compile(backend: &dyn Backend, graph: Graph) -> Box<dyn ExecutableGraph> {
@@ -1180,10 +766,6 @@ pub fn compile_with_precision(
     backend.compile(graph, &CompileOptions::new().precision(precision))
 }
 
-/// Helper retained for backward compatibility — applies the precision
-/// rewrite at the runtime layer if backends don't override their
-/// pipeline placement. Modern code: pass the policy via CompileOptions
-/// and let the backend handle ordering.
 fn _legacy_apply_policy(
     graph: Graph,
     policy: Option<mahbot_rlx_compile::PrecisionPolicy>,
@@ -1197,8 +779,6 @@ fn _legacy_apply_policy(
 
 // ── Backends ────────────────────────────────────────────────────────────
 
-// Per-device Backend / ExecutableGraph wiring (feature-gated).
-
 #[cfg(feature = "cpu")]
 pub mod cpu_backend;
 
@@ -1210,10 +790,6 @@ mod alignment_tests {
     use super::widen_bytes_to_f32;
     use mahbot_rlx_ir::DType;
 
-    /// Build `n_elems` elements of `dtype` as bytes, offset by `skew` filler
-    /// bytes so the tensor data starts at `base + skew`. Returns the whole
-    /// buffer; the caller slices `[skew..]` to get a deliberately misaligned
-    /// `&[u8]`.
     fn skewed(dtype: DType, n_elems: usize, skew: usize) -> Vec<u8> {
         let mut out = vec![0xAAu8; skew];
         for i in 0..n_elems {
@@ -1237,16 +813,6 @@ mod alignment_tests {
         out
     }
 
-    /// Guard for the `&[u8]` → `&[f32]` unsoundness (issue #1): the host I/O
-    /// boundary takes caller-supplied byte slices, which carry no alignment
-    /// guarantee — `&buf[1..]`, or a tensor at an odd offset inside an mmap,
-    /// is 1-aligned. The old `from_raw_parts(data.as_ptr() as *const f32, n)`
-    /// was UB there (Miri: "encountered an unaligned reference"), and a
-    /// `len % 4 == 0` check says nothing about the pointer.
-    ///
-    /// Skews 0..8 cover every residue class mod 8 relative to the allocator's
-    /// base, so every dtype sees both aligned and misaligned input and all of
-    /// them must decode bit-identically.
     #[test]
     fn widen_is_bit_identical_on_misaligned_input() {
         const DTYPES: &[DType] = &[
@@ -1279,8 +845,6 @@ mod alignment_tests {
         }
     }
 
-    /// Byte-granular dtypes have no alignment requirement, but they share the
-    /// same match arm, so pin them too.
     #[test]
     fn widen_byte_dtypes_ignore_skew() {
         for dt in [DType::U8, DType::I8, DType::Bool] {
@@ -1295,11 +859,88 @@ mod alignment_tests {
     }
 
     /// An empty typed input (an unused KV-cache slot passed as `Vec::new()`)
-    /// has a dangling pointer; it must not reach a reinterpret at all.
     #[test]
     fn widen_empty_is_empty() {
         for dt in [DType::F32, DType::F16, DType::I64, DType::C128] {
             assert!(widen_bytes_to_f32(&[], dt).is_empty(), "{dt:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod f64_boundary_tests {
+    use super::{narrow_f32_to_bytes, widen_bytes_to_f32};
+    use mahbot_rlx_ir::DType;
+
+    #[test]
+    fn widen_f64_narrows_without_panic() {
+        let vals = [1.5f64, -2.25, 3.0, 4.5];
+        let bytes: Vec<u8> = vals.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let out = widen_bytes_to_f32(&bytes, DType::F64);
+        assert_eq!(out, vec![1.5f32, -2.25, 3.0, 4.5]);
+    }
+
+    /// F64 output round-trips: narrow f32→f64-bytes then widen back.
+    #[test]
+    fn f64_boundary_round_trips() {
+        let v = [0.5f32, -1.0, 2.0];
+        let bytes = narrow_f32_to_bytes(&v, DType::F64);
+        assert_eq!(bytes.len(), v.len() * 8);
+        assert_eq!(widen_bytes_to_f32(&bytes, DType::F64), v.to_vec());
+    }
+
+    /// C64 widen is a pure reinterpret: N complex host elements (`[re,im]`
+    #[test]
+    fn c64_widen_is_reinterpret() {
+        let comps = [1.5f32, 2.5, -3.0, 4.0];
+        let bytes: Vec<u8> = comps.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let lanes = widen_bytes_to_f32(&bytes, DType::C64);
+        assert_eq!(lanes, comps.to_vec());
+        assert_eq!(narrow_f32_to_bytes(&lanes, DType::C64), bytes);
+    }
+
+    #[test]
+    fn c128_df64_boundary_round_trips() {
+        let reals = [
+            std::f64::consts::PI,
+            1.0 / 3.0,
+            0.5,   // exactly f32-representable → bit-exact
+            -2.25, // exactly f32-representable → bit-exact
+            1.0e-12,
+            123456.789012345,
+        ];
+        let mut host = Vec::new();
+        for &r in &reals {
+            host.extend_from_slice(&r.to_le_bytes());
+            host.extend_from_slice(&(r * 2.0).to_le_bytes());
+        }
+        let lanes = widen_bytes_to_f32(&host, DType::C128);
+        assert_eq!(lanes.len(), reals.len() * 4, "4 f32 lanes per C128 element");
+        let back = narrow_f32_to_bytes(&lanes, DType::C128);
+        assert_eq!(back.len(), host.len());
+        for (k, &r) in reals.iter().enumerate() {
+            let re = f64::from_le_bytes(back[k * 16..k * 16 + 8].try_into().unwrap());
+            let im = f64::from_le_bytes(back[k * 16 + 8..k * 16 + 16].try_into().unwrap());
+            let rel = |a: f64, b: f64| {
+                if b == 0.0 {
+                    a.abs()
+                } else {
+                    (a - b).abs() / b.abs()
+                }
+            };
+            assert!(rel(re, r) <= 1e-14, "re[{k}]={re} vs {r}");
+            assert!(rel(im, r * 2.0) <= 1e-14, "im[{k}]={im} vs {}", r * 2.0);
+        }
+        for &exact in &[0.5f64, -2.25] {
+            let mut h = Vec::new();
+            h.extend_from_slice(&exact.to_le_bytes());
+            h.extend_from_slice(&0.0f64.to_le_bytes());
+            let l = widen_bytes_to_f32(&h, DType::C128);
+            let b = narrow_f32_to_bytes(&l, DType::C128);
+            assert_eq!(
+                b, h,
+                "f32-exact C128 value {exact} must round-trip bit-exact"
+            );
         }
     }
 }

@@ -7,28 +7,11 @@
 
 enable f16;
 
-// Matmul with f16 weight storage. EXPERIMENTAL — currently slower
-// than the f32 baseline on Apple Silicon; see WHY below.
+// Matmul with f16 weight storage.
 //
 // Reads the B (weight) input as `array<vec4<f16>>` (8-byte vector
 // loads, 4 weights per access) and casts to f32 for compute. Same
 // 32×32 output tile / 4×4 register block as `matmul.wgsl`.
-//
-// WHY THIS IS SLOWER (currently): BERT-class matmul is COMPUTE-BOUND
-// at the shapes we care about — arithmetic intensity ≈ 112 FLOPs/byte,
-// well above the Apple-GPU break-even of ~7.5 FLOPs/byte. Halving B's
-// read bandwidth by storing f16 wins us nothing because we're not
-// waiting on memory. Worse, the per-element f16→f32 widen on the load
-// path adds work to the already-saturated compute pipe. Measured 4-5×
-// slowdown vs f32 matmul on M4 Pro across MiniLM-L6/L12, BGE-small/base.
-//
-// PATH TO ACTUAL F16 SPEEDUP (not yet implemented): full f16 COMPUTE,
-// not just storage. Apple GPUs run f16 ALU at 2× f32 throughput, but
-// only when the multiplies and FMAs stay in f16. A future kernel
-// would: (a) cast tile_a to f16 at load, (b) keep tile_b as f16 in
-// shared mem, (c) accumulate in f32 (or f16 for short-K cases), (d)
-// cast acc → f32 only at output. That's a real rewrite, not a
-// drop-in change.
 //
 // Alignment requirement: B's per-matmul base offset must be a multiple
 // of 4 (in f16 elements) AND `n` must be divisible by 4. BERT shapes
@@ -77,8 +60,7 @@ var<workgroup> tile_b: array<array<f32, 32>, 16>;
 
 // Exact GELU — A&S 7.1.26 erf, the same as `matmul.wgsl` / `matmul_coop_f32.wgsl`
 // and mahbot-rlx-cpu's `scalar_gelu`. Opcode 9 (`Activation::Gelu`) is the EXACT form;
-// only opcode 11 (`GeluApprox`) is the tanh form. This kernel used to map both
-// to tanh, so a fused matmul+bias+GELU here drifted ~3e-4 from CPU at |x|≈2–3.
+// only opcode 11 (`GeluApprox`) is the tanh form.
 fn gelu_erf(x: f32) -> f32 {
     let arg = x * 0.70710678118654752;
     let s = select(-1.0, 1.0, arg >= 0.0);

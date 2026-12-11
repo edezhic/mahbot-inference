@@ -2,15 +2,6 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! A joined packed multiply costs one submission, not one per weight. The
-//! counters are the backend's process-global [`mahbot_rlx_wgpu::device_submit_count`] /
-//! [`mahbot_rlx_wgpu::device_wait_count`], read around one forward pass of a synthetic
-//! graph built from packed weights — no model files are involved.
-//!
-//! The graph is the join set's shape: two row-grouped packed multiplies with a
-//! dense device multiply between them. A single test in its own binary, because
-//! the counters are process-global; it skips on a host with no wgpu adapter.
-
 use mahbot_rlx_ir::quant::QuantScheme;
 use mahbot_rlx_ir::{DType, Graph, GraphExt, Op, Shape};
 use mahbot_rlx_runtime::{Device, Session};
@@ -23,7 +14,6 @@ const N: usize = 64;
 /// Above one row, so both packed multiplies take the row-grouped arm.
 const M: usize = 4;
 
-/// Deterministic packed Q4_K bytes for a `[k, n]` weight.
 fn packed(k: usize, n: usize) -> Vec<u8> {
     let w: Vec<f32> = (0..k * n)
         .map(|i| ((i as f32) * 0.011).sin() * 0.5)
@@ -31,12 +21,11 @@ fn packed(k: usize, n: usize) -> Vec<u8> {
     mahbot_rlx_gguf::quantize(&w, mahbot_rlx_gguf::GgmlType::Q4K).expect("quantize")
 }
 
-/// `dq(Q4_K) → mm → dq(Q4_K)`: both packed multiplies are device work, and the
-/// dense multiply between them keeps the batch from ending at the first call.
+/// `dq(Q4_K) → mm → dq(Q4_K)`: the dense multiply between them keeps the batch from
+/// ending at the first call.
 #[test]
 fn one_run_of_a_joined_packed_multiply_issues_one_submission() {
-    // The report's own fence is not this run's: under it the counts this test pins
-    // are the instrument's, so refuse instead of asserting them.
+    // Under the report's own fence the counts this test pins are the instrument's.
     support::assert_run_report_off();
     if mahbot_rlx_ir::env::skip_unless_device("wgpu", true, mahbot_rlx_wgpu::is_available()) {
         return;

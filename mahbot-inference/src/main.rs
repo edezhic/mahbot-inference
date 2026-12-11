@@ -2,8 +2,6 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The measurement stand's entry point: [`mahbot_inference::stand::main_entry`].
-
 fn main() {
     mahbot_inference::stand::main_entry();
 }

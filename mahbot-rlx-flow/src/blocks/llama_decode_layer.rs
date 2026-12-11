@@ -16,16 +16,14 @@ use crate::value::FlowValue;
 pub struct LlamaDecodeLayerSpec {
     pub num_heads: usize,
     pub head_dim: usize,
-    /// Leading per-head dims that get rotary-rotated (`head_dim` unless
-    /// partial RoPE — Phi-3 / long-context variants).
+    /// Leading per-head dims that get rotary-rotated (`head_dim` unless partial RoPE — Phi-3 / long-context variants).
     pub n_rot: usize,
     pub num_kv_heads: usize,
     pub kv_group_size: usize,
     pub eps: f32,
     pub use_custom_mask: bool,
     pub hidden_shape: mahbot_rlx_ir::Shape,
-    /// RoPE pairing flavor. GGUF Llama weights need [`mahbot_rlx_ir::RopeStyle::GptJ`];
-    /// HF-safetensors checkpoints use [`mahbot_rlx_ir::RopeStyle::NeoX`] (default).
+    /// RoPE pairing flavor.
     pub rope_style: mahbot_rlx_ir::RopeStyle,
 }
 
@@ -35,10 +33,7 @@ pub struct LlamaDecodeLayerStage {
     pub spec: LlamaDecodeLayerSpec,
     pub layer_idx: usize,
     pub kv_out: std::sync::Arc<std::sync::Mutex<Vec<mahbot_rlx_ir::HirNodeId>>>,
-    /// Optional EAGLE3-style tap for the pre-attention-norm layer
-    /// input. Mirrors the field on
-    /// [`crate::blocks::GemmaDecodeLayerStage`]; see that doc for
-    /// semantics and push-order guarantees.
+    /// Optional EAGLE3-style tap for the pre-attention-norm layer input.
     pub aux_in_out: Option<std::sync::Arc<std::sync::Mutex<Vec<mahbot_rlx_ir::HirNodeId>>>>,
 }
 

@@ -2,14 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! wgpu vs CPU for matmuls that now take CoopF32 through
-//! `matmul_coop_f32_edge.wgsl` on Metal: K not a multiple of 8, N not a
-//! multiple of 32, and B an ACTIVATION (not a Param) — multi-head attention at
-//! head_dim 25 (`[S,25]·[25,S]`, `[S,S]·[S,25]`) and d_model-200 projections.
-//! Before, every one of these fell to the scalar tiled kernel; the edge kernel
-//! zero-pads both operands on ragged tiles, so a wrong pad shows up here as a
-//! large error rather than a rounding-level one.
-
+mod common;
 use mahbot_rlx_ir::infer::GraphExt as _;
 use mahbot_rlx_ir::op::Activation;
 use mahbot_rlx_ir::{DType, Graph, Shape};
@@ -68,7 +61,7 @@ fn bmm(batch: usize, m: usize, k: usize, n: usize) {
 
 #[test]
 fn activation_b_ragged_k_and_n() {
-    if mahbot_rlx_ir::env::skip_unless_device("wgpu", true, mahbot_rlx_wgpu::is_available()) {
+    if common::no_device() {
         return;
     }
     bmm(16, 191, 25, 191); // scores: K % 8 != 0, N % 32 != 0
@@ -80,7 +73,6 @@ fn linear(m: usize, k: usize, n: usize, act: Option<Activation>) {
     let x = noise(m * k, 3);
     let w = noise(k * n, 4);
     let bias = noise(n, 5);
-    // Weight and bias as Params — the case CoopF32 always took when aligned.
     let build = || {
         let mut g = Graph::new("linear");
         let xi = g.input("x", Shape::new(&[m, k], F));
@@ -103,7 +95,7 @@ fn linear(m: usize, k: usize, n: usize, act: Option<Activation>) {
 
 #[test]
 fn unaligned_param_linear() {
-    if mahbot_rlx_ir::env::skip_unless_device("wgpu", true, mahbot_rlx_wgpu::is_available()) {
+    if common::no_device() {
         return;
     }
     for act in [None, Some(Activation::Gelu)] {

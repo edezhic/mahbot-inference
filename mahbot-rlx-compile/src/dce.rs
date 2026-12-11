@@ -2,16 +2,8 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Dead Code Elimination — drop nodes that aren't reachable from any output.
-//!
-//! Walks the graph backwards from `graph.outputs`, marks every transitively
-//! consumed node as live, then rebuilds the graph keeping only live nodes.
-//!
-//! Why it matters:
-//! - Frees arena memory for buffers nobody reads.
-//! - Avoids running kernels whose outputs are discarded.
-//! - Catches accidental dead code (e.g., the early Vision graph builder
-//!   emitted a patch projection that wasn't actually wired into the encoder).
+//! Dead code elimination: mark from the graph outputs, rebuild with live nodes
+//! only — dead buffers are never allocated and dead kernels never run.
 
 use mahbot_rlx_fusion::pass::Pass;
 use mahbot_rlx_ir::{Graph, NodeId};
@@ -25,7 +17,6 @@ impl Pass for DeadCodeElimination {
     }
 
     fn run(&self, graph: Graph) -> Graph {
-        // BFS backwards from outputs to find all reachable nodes.
         let mut live: HashSet<NodeId> = HashSet::new();
         let mut queue: VecDeque<NodeId> = graph.outputs.iter().copied().collect();
         while let Some(id) = queue.pop_front() {
@@ -44,7 +35,6 @@ impl Pass for DeadCodeElimination {
             if !live.contains(&node.id) {
                 continue;
             }
-            // Inputs and Params are kept as-is; everything else gets remapped inputs.
             let new_inputs: Vec<NodeId> = node.inputs.iter().map(|id| id_map[id]).collect();
             let new_id = new_graph.add_node(node.op.clone(), new_inputs, node.shape.clone());
             if node.name.is_some() || node.origin.is_some() {
@@ -66,31 +56,22 @@ mod tests {
     use mahbot_rlx_ir::*;
 
     #[test]
-    fn drops_unreferenced_nodes() {
+    fn drops_only_unreferenced_nodes() {
         let mut g = Graph::new("test");
         let x = g.input("x", Shape::new(&[2, 4], DType::F32));
         let w = g.param("w", Shape::new(&[4, 3], DType::F32));
-        let _dead = g.param("unused", Shape::new(&[8], DType::F32)); // never referenced
+        let _dead = g.param("unused", Shape::new(&[8], DType::F32));
         let mm = g.matmul(x, w, Shape::new(&[2, 3], DType::F32));
         g.set_outputs(vec![mm]);
-
-        // Original has 4 nodes (x, w, unused, mm)
         assert_eq!(g.len(), 4);
-        let after = DeadCodeElimination.run(g);
-        // After DCE: 3 nodes (x, w, mm) — `unused` is gone
-        assert_eq!(after.len(), 3);
-    }
+        assert_eq!(DeadCodeElimination.run(g).len(), 3);
 
-    #[test]
-    fn keeps_used_nodes() {
         let mut g = Graph::new("test");
         let x = g.input("x", Shape::new(&[4], DType::F32));
         let y = g.input("y", Shape::new(&[4], DType::F32));
         let z = g.binary(op::BinaryOp::Add, x, y, Shape::new(&[4], DType::F32));
         g.set_outputs(vec![z]);
-
         let before = g.len();
-        let after = DeadCodeElimination.run(g);
-        assert_eq!(after.len(), before); // nothing dead
+        assert_eq!(DeadCodeElimination.run(g).len(), before);
     }
 }

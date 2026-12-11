@@ -161,15 +161,7 @@ pub(crate) fn exec_conjugate_c64(t: &Thunk, base: *mut u8) {
     }
 }
 
-/// f32 counterpart of `execute_fft1d_f64`. Same 2N-real-block layout
-/// (first N real, second N imag per row), same unnormalized
-/// convention; only the element width differs. Twiddle factors are
-/// computed in f64 and cast to f32 to keep large-N error closer to
-/// the f64 path (the savings from f32 are in memory bandwidth, not in
-/// twiddle precision).
-/// Complex (C64) dense GEMM `C[m,n] = A[m,k] · B[k,n]`. Operands are
-/// interleaved `[re, im]` f32; `a_off`/`b_off`/`c_off` are byte offsets
-/// into `base`. Parallel over output rows (disjoint writes).
+/// f32 counterpart of `execute_fft1d_f64`.
 pub(crate) unsafe fn cgemm_c64(
     a_off: usize,
     b_off: usize,

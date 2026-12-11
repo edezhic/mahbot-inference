@@ -11,17 +11,11 @@ use mahbot_rlx_ir::op::*;
 use mahbot_rlx_ir::*;
 use std::collections::HashMap;
 
-// ── Helper: graph rewriter ──────────────────────────────────────────────
-
 use crate::graph_rewrite::Rewriter;
-
-// ── Pass 1: MatMul + Bias + Activation → FusedMatMulBiasAct ─────────────
 
 use super::*;
 
 pub struct UnfuseElementwiseRegions {
-    /// When false, `ElementwiseRegion` nodes with an FKL prologue are kept
-    /// for native GPU region kernels; when true (CPU), they decompose too.
     pub unfuse_prologue: bool,
     /// When `Some(subs)`, decompose a region only if its chain carries an activation
     /// code outside `subs` (`activation_sub` numbering); a region whose every code is
@@ -35,12 +29,10 @@ pub struct UnfuseElementwiseRegions {
 }
 
 impl UnfuseElementwiseRegions {
-    /// wgpu: unfuse plain regions, keep resize prologue.
     pub const FOR_GPU: UnfuseElementwiseRegions = UnfuseElementwiseRegions {
         unfuse_prologue: false,
         expand_unimplemented: None,
     };
-    /// CPU: decompose every region (no native region executor).
     pub const FOR_CPU: UnfuseElementwiseRegions = UnfuseElementwiseRegions {
         unfuse_prologue: true,
         expand_unimplemented: None,
@@ -48,8 +40,6 @@ impl UnfuseElementwiseRegions {
 }
 
 impl Pass for UnfuseElementwiseRegions {
-    // Lifted from the scan `run` already performs: without these kinds
-    // the pass rebuilds the graph node-for-node and returns it unchanged.
     fn trigger_kinds(&self) -> &[OpKind] {
         &[OpKind::ElementwiseRegion]
     }
@@ -82,10 +72,6 @@ impl Pass for UnfuseElementwiseRegions {
                 prologue_input,
             } = &node.op
             {
-                // Under the expansion form the judgement is the whole policy: exactly
-                // the regions the kernel in force cannot run are decomposed and every
-                // other one is copied through, prologue regions the contour keeps on
-                // the kernel included. Otherwise the prologue field decides, as before.
                 let decompose = match self.expand_unimplemented {
                     Some(subs) => {
                         !mahbot_rlx_ir::region_encode::activation_subs_cover_chain(subs, chain)
@@ -135,11 +121,6 @@ impl Pass for UnfuseElementwiseRegions {
                 let mut step_ids: Vec<NodeId> = Vec::with_capacity(chain.len());
                 let region_shape = node.shape.clone();
                 let region_dims: Vec<_> = region_shape.dims().to_vec();
-                // Per-step result dtype, indexed by step position.
-                // The chain may pass through Cast steps that change the
-                // dtype mid-chain; using `region_shape.dtype()` blindly
-                // would mis-tag intermediate Activation/Binary/Where
-                // shapes. Track the dtype propagated through each step.
                 let mut step_dtypes: Vec<mahbot_rlx_ir::DType> = Vec::with_capacity(chain.len());
                 let region_dtype = region_shape.dtype();
                 let dtype_of = |op: &ChainOperand,
@@ -152,16 +133,6 @@ impl Pass for UnfuseElementwiseRegions {
                         ChainOperand::Step(i) => step_dt[i as usize],
                     }
                 };
-                // Shape of an operand in the rewritten graph. Critical
-                // for broadcast inputs: a region whose final shape is
-                // `[8, 1]` can still have a scalar operand at some
-                // step; tagging that step with region_dims would lie
-                // about its element count and trip the binary/activation
-                // kernels (which size their reads/writes off the IR
-                // shape, not the broadcast-aware semantics the L2
-                // region kernel would have used). Use the actual node
-                // shape so the unfused pipeline matches what each op
-                // semantically produces.
                 let shape_of = |op: &ChainOperand,
                                 ins: &[NodeId],
                                 step_ids: &[NodeId],
@@ -210,7 +181,6 @@ impl Pass for UnfuseElementwiseRegions {
                             let l = resolve(lhs);
                             let r = resolve(rhs);
                             let dt = dtype_of(lhs, &region_inputs, &step_dtypes, &rw);
-                            // Binary: NumPy-style broadcast of operands.
                             let lhs_shape = shape_of(lhs, &region_inputs, &step_ids, &rw);
                             let rhs_shape = shape_of(rhs, &region_inputs, &step_ids, &rw);
                             let bcast = mahbot_rlx_ir::shape::broadcast(&lhs_shape, &rhs_shape)
@@ -251,7 +221,6 @@ impl Pass for UnfuseElementwiseRegions {
                             let xn = resolve(x);
                             let yn = resolve(y);
                             let dt = dtype_of(x, &region_inputs, &step_dtypes, &rw);
-                            // Where: broadcast across (cond, then, else).
                             let c_shape = shape_of(c, &region_inputs, &step_ids, &rw);
                             let x_shape = shape_of(x, &region_inputs, &step_ids, &rw);
                             let y_shape = shape_of(y, &region_inputs, &step_ids, &rw);
@@ -282,8 +251,6 @@ impl Pass for UnfuseElementwiseRegions {
                 }
                 let _ = region_dtype;
                 let _ = region_dims;
-                // The region's "output" (= last step) replaces the original
-                // ElementwiseRegion node id.
                 let last = *step_ids.last().expect("chain non-empty per pass invariant");
                 rw.replace(node.id, last);
                 continue;

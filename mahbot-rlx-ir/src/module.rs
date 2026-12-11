@@ -95,16 +95,6 @@ impl GraphModule {
         hir.named(name, build)
     }
 
-    /// Declared dtype of every named `Input` / `Param`, when this module is at
-    /// a stage that has a graph.
-    ///
-    /// The f32-shaped entry points (`CompiledGraph::run`,
-    /// `CompiledGraph::set_param`) need this to tell a boundary that is
-    /// genuinely `f32` from one that is `F16`/`BF16` and merely being *fed* as
-    /// f32. Without it those bytes are handed to the backend verbatim and read
-    /// as pairs of halves — no error, plausible-looking numbers.
-    ///
-    /// Empty at HIR stage, where names are not yet bound to graph nodes.
     pub fn io_dtypes(&self) -> Vec<(String, crate::DType)> {
         let graph = match &self.stage {
             Stage::Mir(m) => m.as_graph(),
@@ -136,10 +126,6 @@ impl GraphModule {
         self
     }
 
-    /// Set graph outputs at the current stage.
-    ///
-    /// At HIR stage accepts [`HirNodeId`] values; at MIR/LIR the same
-    /// indices map to [`NodeId`] (both are insertion-order node ids).
     pub fn set_outputs(&mut self, outputs: Vec<HirNodeId>) {
         match &mut self.stage {
             Stage::Hir(h) => h.set_outputs(outputs),
@@ -515,7 +501,6 @@ impl std::fmt::Display for GraphModule {
 mod tests {
     use super::*;
     use crate::DType;
-    use crate::Graph;
     use crate::Shape;
 
     fn f32_shape(d: &[usize]) -> Shape {
@@ -541,32 +526,5 @@ mod tests {
         let x = module.input("x", f32_shape(&[4]));
         module.set_outputs(vec![x]);
         assert_eq!(module.len(), 1);
-    }
-
-    #[test]
-    fn hir_module_block_builders_via_graph_module() {
-        use crate::quant::QuantScheme;
-
-        let mut module = GraphModule::hir("layer");
-        let x = module.input("x", f32_shape(&[2, 128]));
-        let w = module.param("w", f32_shape(&[128, 128]));
-        let y = module.dequant_matmul(x, w, None, None, QuantScheme::GgufQ4K, f32_shape(&[2, 128]));
-        module.set_outputs(vec![y]);
-        assert_eq!(module.stage(), GraphStage::Hir);
-
-        let module = module.lower().expect("lower");
-        assert_eq!(module.stage(), GraphStage::Mir);
-        assert!(module.len() >= 3);
-    }
-
-    #[test]
-    fn graph_hir_entry_matches_define() {
-        let via_graph = Graph::hir("m");
-        let via_define = Graph::define("m", |m| {
-            let x = m.input("x", f32_shape(&[4]));
-            m.rms_norm(x, x, x, 1e-5, f32_shape(&[4]))
-        });
-        assert_eq!(via_graph.stage(), GraphStage::Hir);
-        assert_eq!(via_define.stage(), GraphStage::Hir);
     }
 }

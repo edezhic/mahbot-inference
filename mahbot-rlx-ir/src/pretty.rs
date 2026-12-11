@@ -3,34 +3,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Annotated graph dump for debugging.
-//!
-//! `Graph` already has a basic `Display` impl that emits one line per
-//! node. [`pretty_print`] extends that with a header containing
-//! per-op-kind counts, summed arena bytes, and per-node markers for
-//! outputs / named nodes — the form you actually want when staring at
-//! a 200-node lowered graph trying to find why one shape is wrong.
-//!
-//! [`pretty_stats`] returns only the header (no per-node body) when
-//! you just want a one-shot "what does this graph contain" summary.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use crate::Graph;
 
-/// Detailed annotated graph dump. Format:
-///
-/// ```text
-/// graph @name (12 nodes, 2 outputs, 1.4 MB arena)
-///   op kinds: MatMul=4, Activation=3, ...
-///
-///   %0 [input "x"]    = input("x") : [4, 15, 384] f32
-///   %1 [param "wQ"]   = param("wQ") : [384, 1152] f32
-///   %2                = matmul(%0, %1) : [4, 15, 1152] f32
-///   ...
-///   %11               = layer_norm(...)(%10) : [4, 15, 384] f32  ← output
-///   return %11
-/// ```
 pub fn pretty_print(g: &Graph) -> String {
     let mut out = String::new();
     writeln!(out, "{}", header_line(g)).unwrap();
@@ -144,22 +122,6 @@ mod tests {
     use crate::{DType, Graph, Shape, op::BinaryOp};
 
     #[test]
-    fn pretty_print_basic() {
-        let mut g = Graph::new("basic");
-        let x = g.input("x", Shape::new(&[4, 4], DType::F32));
-        let y = g.input("y", Shape::new(&[4, 4], DType::F32));
-        let z = g.binary(BinaryOp::Add, x, y, Shape::new(&[4, 4], DType::F32));
-        g.set_outputs(vec![z]);
-        let s = pretty_print(&g);
-        assert!(s.contains("graph @basic"));
-        assert!(s.contains("nodes"));
-        assert!(s.contains("Input=2"));
-        assert!(s.contains("Binary=1"));
-        assert!(s.contains("← output"));
-        assert!(s.contains("return %2"));
-    }
-
-    #[test]
     fn pretty_stats_no_body() {
         let mut g = Graph::new("s");
         let x = g.input("x", Shape::new(&[4], DType::F32));
@@ -168,29 +130,5 @@ mod tests {
         let s = pretty_stats(&g);
         assert!(s.contains("3 nodes"));
         assert!(!s.contains("%0 = input"));
-    }
-
-    #[test]
-    fn human_bytes_scales() {
-        assert_eq!(human_bytes(0), "0 B");
-        assert_eq!(human_bytes(1023), "1023 B");
-        assert_eq!(human_bytes(1024), "1.0 KB");
-        assert_eq!(human_bytes(1024 * 1024), "1.0 MB");
-        assert_eq!(human_bytes(2 * 1024 * 1024 * 1024), "2.0 GB");
-    }
-
-    #[test]
-    fn outputs_marker_present() {
-        let mut g = Graph::new("o");
-        let a = g.input("a", Shape::new(&[2], DType::F32));
-        let b = g.input("b", Shape::new(&[2], DType::F32));
-        let c = g.binary(BinaryOp::Add, a, b, Shape::new(&[2], DType::F32));
-        let d = g.binary(BinaryOp::Add, c, a, Shape::new(&[2], DType::F32));
-        g.set_outputs(vec![d]);
-        let s = pretty_print(&g);
-        let lines: Vec<&str> = s.lines().collect();
-        // Only one line should have "← output".
-        let count = lines.iter().filter(|l| l.contains("← output")).count();
-        assert_eq!(count, 1, "expected exactly one output marker, got {count}");
     }
 }

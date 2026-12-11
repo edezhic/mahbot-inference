@@ -8,15 +8,6 @@ use crate::infer::GraphExt;
 use crate::{Graph, NodeId, Op, Shape};
 
 /// Causal depthwise Conv1d on `[batch, seq, channels]` (BSC) tensors.
-///
-/// Inputs:
-///   - `input`   `[B, S, C]`
-///   - `weight`  `[C, 1, 1, K]` — packed grouped Conv2d kernel (NCHW trick)
-///   - `left_pad` `[B, K-1, C]` — zero causal padding prepended along seq
-///
-/// Output: `[B, S, C]`
-///
-/// Lowers via left-pad concat → BSC→BCW→NCHW → grouped `Op::Conv` → BSC.
 pub fn lower_depthwise_conv1d_causal(
     g: &mut Graph,
     input: NodeId,

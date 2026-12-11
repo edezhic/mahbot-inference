@@ -1,25 +1,14 @@
 // RLX — versatile ML compiler + runtime.
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! `FusedSwiGLU`'s decomposition must read the half the op says is the gate.
-//! `gate_first` says the builder emitted gate before up, and the halves are
-//! swapped when it is set; reading up from the low half regardless (what this
-//! pass used to do) computes `silu(up) · gate`, which is not the operation and
-//! not a rounding of it. The device-side counterpart — the expanded node against
-//! the fused kernel's own numbers — lives in `mahbot-rlx-wgpu`'s integration tests;
-//! what this pins is which half the decomposition reads, on the graph alone.
+
+//! The decomposition must read the half `gate_first` names as the gate.
 
 use mahbot_rlx_ir::op::{Activation, BinaryOp};
 use mahbot_rlx_ir::{DType, Graph, NodeId, Op, Shape};
 
-/// The width of each half of the input row.
 const HALF: usize = 2;
 
-fn shape(dims: &[usize]) -> Shape {
-    Shape::new(dims, DType::F32)
-}
-
-/// One node the expansion emits, as its `Narrow`'s start and length.
 fn narrow(g: &Graph, id: NodeId) -> (usize, usize) {
     match g.node(id).op {
         Op::Narrow { start, len, .. } => (start, len),
@@ -31,14 +20,14 @@ fn narrow(g: &Graph, id: NodeId) -> (usize, usize) {
 fn the_decomposition_reads_the_half_gate_first_names() {
     for gate_first in [false, true] {
         let mut g = Graph::new("swiglu_unfuse");
-        let x = g.input("x", shape(&[1, 2 * HALF]));
+        let x = g.input("x", Shape::new(&[1, 2 * HALF], DType::F32));
         let y = g.add_node(
             Op::FusedSwiGLU {
                 cast_to: None,
                 gate_first,
             },
             vec![x],
-            shape(&[1, HALF]),
+            Shape::new(&[1, HALF], DType::F32),
         );
         g.set_outputs(vec![y]);
         let out = mahbot_rlx_fusion::unfuse::unfuse_fused_ops(g);
@@ -48,7 +37,6 @@ fn the_decomposition_reads_the_half_gate_first_names() {
             .iter()
             .find(|n| matches!(n.op, Op::Activation(Activation::Silu)))
             .expect("the expansion computes one silu");
-        // The gate half: the low one when `gate_first`, the high one otherwise.
         let gate_start = if gate_first { 0 } else { HALF };
         assert_eq!(
             narrow(&out, silu.inputs[0]),

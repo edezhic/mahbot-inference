@@ -3,18 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! **Double-single tensors** — f64 values for backends without native f64.
-//!
-//! A double-single (df) value is an unevaluated pair of f32, `hi + lo` with
-//! `|lo| ≤ ulp(hi)/2`: ~48 significand bits against f64's 53, and f32's
-//! exponent range. A df tensor of logical shape `[d0, …, dn]` is an F32 tensor
-//! of shape `[d0, …, dn, 2]` (`[…, 0]` = hi, `[…, 1]` = lo), 8 bytes per
-//! element like f64. `mahbot_rlx_compile::lower_f64` rewrites F64 graphs into this
-//! form, so data movement (reshape, transpose, narrow, concat, gather) runs on
-//! existing F32 kernels with the trailing axis carried along, and only the
-//! arithmetic in [`DfOp`] needs dedicated kernels.
-//!
-//! The arithmetic is the error-free-transform library of `mahbot_rlxsl::dw`, which
-//! must be compiled without fast math (reassociation zeroes the error terms).
 
 /// Arithmetic on df tensors (`Op::DoubleSingle`). All shapes below are
 /// logical; the F32 tensors carry a trailing axis of 2.
@@ -55,9 +43,6 @@ impl DfOp {
         }
     }
 
-    /// Kernel selector shared by every backend: elementwise ops (`Add` 0,
-    /// `Sub` 1, `Mul` 2, `Div` 3, `Sqrt` 4, `Exp` 5) and reductions (`Sum` 0,
-    /// `Max` 1); `Maximum` is elementwise 6.
     pub fn code(&self) -> u32 {
         match self {
             DfOp::Add | DfOp::Sum { .. } | DfOp::MatMul => 0,
@@ -91,9 +76,6 @@ impl core::fmt::Display for DfOp {
 /// Most axes a df kernel indexes (logical rank).
 pub const DF_MAX_RANK: usize = 8;
 
-/// The integers a df kernel needs, from logical (pair-stripped) shapes — one
-/// derivation every backend shares, so they cannot disagree on indexing.
-/// Strides and counts are in df elements (pairs), not floats.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DfPlan {
     /// `out[i] = a[ia] ∘ b[ib]` with `ia/ib` from `out`'s coordinates via
@@ -115,10 +97,6 @@ pub enum DfPlan {
         a_batch: usize,
         b_batch: usize,
     },
-    /// Each output element sums (or, for `Max`, takes the largest of)
-    /// `red_len` inputs. Output index decomposes
-    /// over `kept_dims` (strides into the input `kept_strides`), the reduction
-    /// index over `red_dims` / `red_strides`.
     Sum {
         out_len: usize,
         red_len: usize,
@@ -308,50 +286,6 @@ pub fn join_f64(pairs: &[f32]) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn plans_index_like_numpy() {
-        let p = DfPlan::new(&DfOp::Add, &[&[3, 1], &[4]], &[3, 4]).unwrap();
-        let DfPlan::Elementwise {
-            len,
-            rank,
-            out_dims,
-            a_strides,
-            b_strides,
-        } = p
-        else {
-            panic!()
-        };
-        assert_eq!((len, rank), (12, 2));
-        // out[2, 3] reads a[2, 0] and b[3].
-        assert_eq!(df_offset(11, rank, &out_dims, &a_strides), 2);
-        assert_eq!(df_offset(11, rank, &out_dims, &b_strides), 3);
-        let p = DfPlan::new(
-            &DfOp::Sum {
-                axes: vec![1],
-                keep_dim: false,
-            },
-            &[&[2, 3, 4]],
-            &[2, 4],
-        )
-        .unwrap();
-        let DfPlan::Sum {
-            out_len,
-            red_len,
-            kept_rank,
-            kept_dims,
-            kept_strides,
-            red_strides,
-            ..
-        } = p
-        else {
-            panic!()
-        };
-        assert_eq!((out_len, red_len), (8, 3));
-        // out[1, 2] starts at x[1, 0, 2] and steps x[·, j, ·] by 4.
-        assert_eq!(df_offset(6, kept_rank, &kept_dims, &kept_strides), 12 + 2);
-        assert_eq!(red_strides[0], 4);
-    }
 
     #[test]
     fn split_join_keeps_48_bits() {

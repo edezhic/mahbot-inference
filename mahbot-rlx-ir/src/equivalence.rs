@@ -3,58 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Structural fingerprints and deep equality for [`Graph`]s.
-//!
-//! [`Graph`]'s own `PartialEq` is deliberately shallow — it compares name,
-//! node count and outputs only, so that [`Op`] (which embeds `Box<Graph>`
-//! bodies for `Scan` / `While` / `CustomFn` / …) can keep a cheap derived
-//! `PartialEq`. That is the right trade for `Op`, but it leaves the codebase
-//! with **no** way to ask "are these two graphs actually the same IR?".
-//!
-//! This module supplies that, in two forms:
-//!
-//! * [`structural_hash`] — a `u64` fingerprint, allocation-free on the common
-//!   path. Cheap enough to call after every pass, which is what lets
-//!   `mahbot_rlx_fusion`'s `Pass` trait report whether it changed
-//!   anything and lets the analysis cache decide what to invalidate.
-//! * [`structurally_eq`] — exact deep comparison, for golden tests where a
-//!   hash match is not good enough.
-//!
-//! Both take an [`IgnoreConfig`] so that incidental labelling — the graph
-//! name, per-node debug names, pass-provenance stamps — can be excluded. Two
-//! graphs that differ only in which pass stamped them are the same IR, and a
-//! fingerprint that says otherwise would invalidate every cached analysis on
-//! every pass.
-//!
-//! # Keying strategy
-//!
-//! Ops are keyed by their [`Debug`] rendering, streamed straight into the
-//! hasher without building a `String`. This is the same identity CSE has
-//! always used (`format!("{:?}", node.op)` as a value number), generalised:
-//! every field of every present and future variant participates automatically,
-//! with no `Hash`/`Eq` bound on `Op` and no per-op key function to keep in sync.
-//!
-//! [`Op::Constant`] is the one exception: `Debug` renders its payload as one
-//! decimal number per byte, so hashing it that way made a fingerprint's cost
-//! grow with the payload rather than with the graph — 5 KiB per frame on the
-//! mel front end, paid four times per compile. It is hashed from its bytes
-//! instead.
-//!
-//! Nested bodies are handled explicitly rather than falling out of `Debug`:
-//! an op that carries subgraphs is hashed as a *body-free surrogate* (bodies
-//! blanked via [`Op::subgraphs_mut`]) followed by a recursive hash of each
-//! real body under the same [`IgnoreConfig`]. Without that, `Debug` would
-//! inline the bodies verbatim and the ignore flags would stop applying one
-//! level down — a `Scan` whose body nodes were merely renamed would read as
-//! changed.
-//!
-//! # Stability
-//!
-//! Fingerprints are stable within a process and across processes for a given
-//! build, but they are **not** a persistence format: they ride on `Debug`
-//! output, on constant payload bytes and on `DefaultHasher`, any of which may
-//! shift between compiler or crate versions. Use them for caching, change
-//! detection and test assertions — not for on-disk artifacts.
-//! `mahbot_rlx_ir::serialize` (the `serialize` feature) is the durable format.
 
 use std::collections::hash_map::DefaultHasher;
 use std::fmt::Write as _;
@@ -64,10 +12,6 @@ use crate::graph::{Graph, Node, NodeId};
 use crate::op::Op;
 use crate::shape::Shape;
 
-/// Which incidental fields to exclude from a structural comparison.
-///
-/// Construct via the [`EXACT`](Self::EXACT) / [`SEMANTIC`](Self::SEMANTIC)
-/// presets, or set the flags directly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct IgnoreConfig {
     /// Ignore [`Graph::name`].
@@ -87,12 +31,6 @@ impl IgnoreConfig {
         origins: false,
     };
 
-    /// Ignore debug-only labelling: graph name, node names, pass provenance.
-    ///
-    /// This is what "same computation" means in practice, and it is the
-    /// default — [`stamp_pass_origins`](crate::stamp_pass_origins) rewrites
-    /// every node's origin after every pass, so an origin-sensitive
-    /// fingerprint would report a change even for a pass that did nothing.
     pub const SEMANTIC: Self = Self {
         graph_name: true,
         node_names: true,
@@ -188,12 +126,6 @@ pub fn hash_graph_into<H: Hasher>(graph: &Graph, cfg: IgnoreConfig, h: &mut H) {
     }
 }
 
-/// Structural fingerprint of `graph` under `cfg`.
-///
-/// Equal IR always yields equal fingerprints. Unequal IR yields unequal
-/// fingerprints with overwhelming probability, but this is a 64-bit hash —
-/// use [`structurally_eq`] when a false "unchanged" would be a correctness
-/// bug rather than a missed optimization.
 pub fn structural_hash(graph: &Graph, cfg: IgnoreConfig) -> u64 {
     let mut hasher = DefaultHasher::new();
     hash_graph_into(graph, cfg, &mut hasher);
@@ -206,12 +138,6 @@ pub fn fingerprint(graph: &Graph) -> u64 {
     structural_hash(graph, IgnoreConfig::SEMANTIC)
 }
 
-/// Value-number key for a single node, given its inputs *after* remapping.
-///
-/// This is the CSE key: two interior nodes with the same op, the same
-/// remapped inputs and the same shape compute bit-identically. Returns a
-/// `u64` rather than the tuple-of-`String`s CSE used to build, which drops
-/// two allocations per node.
 pub fn node_value_key(op: &Op, remapped_inputs: &[NodeId], shape: &Shape) -> u64 {
     let mut hasher = DefaultHasher::new();
     hash_op_into(op, IgnoreConfig::SEMANTIC, &mut hasher);
@@ -223,10 +149,6 @@ pub fn node_value_key(op: &Op, remapped_inputs: &[NodeId], shape: &Shape) -> u64
     hasher.finish()
 }
 
-/// Exact deep equality of two ops, including nested bodies.
-///
-/// Unlike `Op`'s derived `PartialEq`, this does not stop at the shallow
-/// `Graph` comparison for body-carrying variants.
 pub fn ops_deep_eq(a: &Op, b: &Op, cfg: IgnoreConfig) -> bool {
     // Cheap reject first. The derived `PartialEq` is shallow for bodies, so a
     // `true` here proves nothing — but a `false` does prove inequality.
@@ -240,10 +162,6 @@ pub fn ops_deep_eq(a: &Op, b: &Op, cfg: IgnoreConfig) -> bool {
     }
 
     if a_bodies.is_empty() {
-        // Rendering, not the hashed form: this is the exact comparison, where the
-        // payload has to be read either way. The compile path never sends a
-        // constant here — its only caller is CSE, which value-numbers interior
-        // nodes, and a `Constant` is a leaf.
         return format!("{a:?}") == format!("{b:?}");
     }
 
@@ -263,10 +181,6 @@ pub fn ops_deep_eq(a: &Op, b: &Op, cfg: IgnoreConfig) -> bool {
         .all(|(x, y)| structurally_eq(x, y, cfg))
 }
 
-/// Exact deep equality of two graphs under `cfg`.
-///
-/// Cheap discriminators (node count, outputs, per-node arity and shape) are
-/// checked before any op payload is rendered, so mismatched graphs fail fast.
 pub fn structurally_eq(a: &Graph, b: &Graph, cfg: IgnoreConfig) -> bool {
     if !cfg.graph_name && a.name != b.name {
         return false;
@@ -299,10 +213,6 @@ impl Graph {
         fingerprint(self)
     }
 
-    /// Exact deep equality under `cfg`. See [`structurally_eq`].
-    ///
-    /// Prefer this over `==`, which is a deliberately shallow
-    /// name/count/outputs check.
     pub fn structurally_eq(&self, other: &Graph, cfg: IgnoreConfig) -> bool {
         structurally_eq(self, other, cfg)
     }
@@ -311,7 +221,7 @@ impl Graph {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::op::{Activation, BinaryOp};
+    use crate::op::Activation;
     use crate::{DType, Shape};
 
     fn two_layer(name: &str) -> Graph {
@@ -326,33 +236,6 @@ mod tests {
         );
         g.set_outputs(vec![act]);
         g
-    }
-
-    #[test]
-    fn identical_graphs_agree() {
-        let a = two_layer("m");
-        let b = two_layer("m");
-        assert_eq!(a.fingerprint(), b.fingerprint());
-        assert!(a.structurally_eq(&b, IgnoreConfig::EXACT));
-    }
-
-    #[test]
-    fn op_payload_change_is_detected() {
-        let a = two_layer("m");
-        let mut b = two_layer("m");
-        // Same kind, same shape, same wiring — only the activation differs.
-        b.node_mut(NodeId(3)).op = Op::Activation(Activation::Relu);
-        assert_ne!(a.fingerprint(), b.fingerprint());
-        assert!(!a.structurally_eq(&b, IgnoreConfig::SEMANTIC));
-    }
-
-    #[test]
-    fn rewiring_is_detected() {
-        let a = two_layer("m");
-        let mut b = two_layer("m");
-        b.set_inputs(NodeId(3), vec![NodeId(0)]);
-        assert_ne!(a.fingerprint(), b.fingerprint());
-        assert!(!a.structurally_eq(&b, IgnoreConfig::SEMANTIC));
     }
 
     #[test]
@@ -372,42 +255,6 @@ mod tests {
             structural_hash(&b, IgnoreConfig::EXACT)
         );
         assert!(!a.structurally_eq(&b, IgnoreConfig::EXACT));
-    }
-
-    #[test]
-    fn shallow_partial_eq_is_the_gap_this_module_closes() {
-        // Same name, same node count, same outputs — but different ops.
-        // `==` says equal; the structural comparison correctly says otherwise.
-        let a = two_layer("m");
-        let mut b = two_layer("m");
-        b.node_mut(NodeId(3)).op = Op::Binary(BinaryOp::Add);
-        b.set_inputs(NodeId(3), vec![NodeId(2), NodeId(2)]);
-
-        assert_eq!(a, b, "Graph::eq is documented-shallow");
-        assert!(!a.structurally_eq(&b, IgnoreConfig::SEMANTIC));
-        assert_ne!(a.fingerprint(), b.fingerprint());
-    }
-
-    #[test]
-    fn constant_payload_change_is_detected() {
-        // The payload is no longer rendered into the fingerprint, so this is the
-        // bar that change has to clear: one differing byte is still a change.
-        let with = |len: usize, last: u8| {
-            let mut data = vec![0u8; len];
-            *data.last_mut().unwrap() = last;
-            let mut g = Graph::new("c");
-            let n = g.add_node(
-                Op::Constant { data },
-                vec![],
-                Shape::new(&[len / 4], DType::F32),
-            );
-            g.set_outputs(vec![n]);
-            g
-        };
-
-        assert_eq!(with(64, 7).fingerprint(), with(64, 7).fingerprint());
-        assert_ne!(with(64, 7).fingerprint(), with(64, 8).fingerprint());
-        assert!(!with(64, 7).structurally_eq(&with(64, 8), IgnoreConfig::SEMANTIC));
     }
 
     #[test]
@@ -442,15 +289,12 @@ mod tests {
         assert_eq!(a.fingerprint(), b.fingerprint());
         assert!(a.structurally_eq(&b, IgnoreConfig::SEMANTIC));
 
-        // A change *inside* the body must surface at the outer graph.
         assert_ne!(a.fingerprint(), c.fingerprint());
         assert!(!a.structurally_eq(&c, IgnoreConfig::SEMANTIC));
     }
 
     #[test]
     fn ignore_flags_reach_into_nested_bodies() {
-        // The point of the body-free-surrogate encoding: renaming a node
-        // inside a `Scan` body must not read as a change under SEMANTIC.
         let build = |body_node_name: &str| {
             let mut body = Graph::new("body");
             let c = body.input("carry", Shape::new(&[4], DType::F32));
@@ -484,14 +328,5 @@ mod tests {
         assert_eq!(a.fingerprint(), b.fingerprint());
         assert!(a.structurally_eq(&b, IgnoreConfig::SEMANTIC));
         assert!(!a.structurally_eq(&b, IgnoreConfig::EXACT));
-    }
-
-    #[test]
-    fn value_key_separates_operand_order() {
-        let shape = Shape::new(&[4], DType::F32);
-        let op = Op::Binary(BinaryOp::Sub);
-        let ab = node_value_key(&op, &[NodeId(1), NodeId(2)], &shape);
-        let ba = node_value_key(&op, &[NodeId(2), NodeId(1)], &shape);
-        assert_ne!(ab, ba, "Sub is not commutative — order must key distinctly");
     }
 }

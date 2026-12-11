@@ -4,39 +4,18 @@
 
 //! IR-level "unfusion" pass for the wgpu backend and the processor.
 //!
-//! It decomposes the composed ops (FusedSwiGLU, FusedAttentionBlock,
-//! FusedTransformerLayer, DotGeneral, If, While) into primitive sequences, and
-//! gives Binary / Compare / Where a broadcast prologue when their input shapes
-//! mismatch. The divergence between the two devices is confined to a handful of
-//! policy decisions:
-//!
-//!   * whether biased projections fold into `FusedMatMulBiasAct` and
-//!     residual+norm pairs fold into `FusedResidualLN` (wgpu);
-//!   * whether the Attention kernel accepts rank-3 `[B, S, H·D]` inputs via
-//!     per-axis strides — eliding the reshape/transpose to `[B, H, S, D]`
-//!     and letting the mask ride along the strides (wgpu);
-//!   * whether `While` stays a loop at run time (wgpu's host loop);
-//!   * whether `FusedSwiGLU` keeps its native kernel (wgpu).
-//!
-//! Those decisions are captured by [`DecomposePolicy`]; wgpu supplies the impl
-//! and calls [`unfuse`] (plus [`collapse_reshapes`]). The default policy is the
-//! processor's: materialize everything to primitives, rank-4 attention, no
-//! native fused kernels.
+//! Decomposes composed ops into primitives and gives Binary / Compare / Where a
+//! broadcast prologue when input shapes mismatch. Device divergence is confined
+//! to [`DecomposePolicy`]; the default is the processor's (no native fused kernels).
 
 use std::collections::HashMap;
 
 use mahbot_rlx_ir::op::{Activation, BinaryOp, MaskKind};
 use mahbot_rlx_ir::{DType, Graph, NodeId, Op, Shape};
 
-/// Per-device knobs that steer the shared decompose pass.
-///
-/// Every method has a default that reproduces the plain "materialize
-/// everything to primitives, rank-4 attention, no native fused kernels"
-/// behavior — what the processor wants. wgpu overrides only the decisions
-/// where its lowering diverges.
+/// Per-device knobs that steer the shared decompose pass; wgpu overrides only
+/// the decisions where its lowering diverges.
 pub trait DecomposePolicy {
-    /// Ops the pass rewrites into primitive sequences.
-    ///
     /// `FusedAttentionBlock` is listed so the driver *visits* it and expands it.
     fn should_unfuse(&self, op: &Op) -> bool {
         match op {
@@ -50,54 +29,42 @@ pub trait DecomposePolicy {
         }
     }
 
-    /// Keep `Op::While` for a loop at run time (the one-op host fallback,
-    /// mahbot-rlx-cpu's `Thunk::While`), unbounded or not. Default: unroll it to
-    /// `max_iterations`.
+    /// Keep `Op::While` as a runtime loop; default is to unroll to `max_iterations`.
     fn while_native(&self) -> bool {
         false
     }
 
-    /// Keep `Op::FusedSwiGLU` intact for a native fused kernel.
-    /// Default: decompose to Narrow + Silu + Mul.
+    /// Keep `Op::FusedSwiGLU` for a native kernel; default decomposes to Narrow + Silu + Mul.
     fn swiglu_native(&self) -> bool {
         false
     }
 
-    /// True when the backend's `Op::Binary` kernel broadcasts its operands
-    /// itself via `(i/rep)%len`, so the pass should not materialise an
-    /// `Expand` prologue. See [`simple_broadcast`] for what it must handle.
+    /// True when the backend's `Op::Binary` kernel broadcasts via `(i/rep)%len`
+    /// itself, so no `Expand` prologue is needed. See [`simple_broadcast`].
     fn binary_broadcast_native(&self) -> bool {
         false
     }
 
-    /// True when biased projections should fold into `Op::FusedMatMulBiasAct`
-    /// (matmul + bias [+ activation] in one native kernel) instead of emitting
-    /// `matmul` + `BinaryOp::Add` [+ activation]. Default: false.
+    /// Fold biased projections into `Op::FusedMatMulBiasAct`. Default: false.
     fn fold_matmul_bias_act(&self) -> bool {
         false
     }
 
-    /// True when residual+norm pairs should fold into `Op::FusedResidualLN`
-    /// instead of emitting `BinaryOp::Add` + `layer_norm`. Default: false.
+    /// Fold residual+norm pairs into `Op::FusedResidualLN`. Default: false.
     fn fold_residual_ln(&self) -> bool {
         false
     }
 
-    /// True when the Attention kernel reads Q/K/V via per-axis strides and
-    /// accepts rank-3 `[B, S, H·D]` directly — so the pass skips the
-    /// reshape+transpose to `[B, H, S, D]` (and the inverse), and passes the
-    /// mask through on its native strides. Default: false ⇒ materialize
-    /// rank-4 and reshape+expand the mask.
+    /// True when the Attention kernel reads rank-3 `[B, S, H·D]` via per-axis
+    /// strides, skipping the rank-4 promotion. Default: false ⇒ materialize rank-4.
     fn attention_accepts_rank3(&self) -> bool {
         false
     }
 }
 
 pub fn unfuse(graph: Graph, policy: &dyn DecomposePolicy) -> Graph {
-    // Skip rebuild only if no fused/composed ops AND every Binary /
-    // Compare / Where already has matching input element counts. The
-    // element-wise kernels are strict-shape-matched; broadcast
-    // prologues get inserted during the rewrite.
+    // Rebuild only when some op needs rewriting: the element-wise kernels are
+    // strict-shape-matched, so a shape mismatch needs a broadcast prologue.
     let needs_rewrite = graph.nodes().iter().any(|n| {
         policy.should_unfuse(&n.op)
             || needs_broadcast_prologue(&graph, n, policy)
@@ -194,10 +161,8 @@ pub fn unfuse(graph: Graph, policy: &dyn DecomposePolicy) -> Graph {
                 *max_iterations,
                 &node.shape,
             ),
-            // Promote rank-3 [B, S, H*D] Attention inputs to rank-4
-            // [B, H, S, D] via Reshape + Transpose when the backend's
-            // Attention kernel expects rank-4 (policy.attention_accepts_rank3
-            // == false); otherwise pass rank-3 straight through.
+            // Promote rank-3 [B, S, H*D] Attention inputs to rank-4 unless the
+            // kernel accepts rank-3.
             Op::Attention {
                 num_heads,
                 head_dim,
@@ -208,11 +173,8 @@ pub fn unfuse(graph: Graph, policy: &dyn DecomposePolicy) -> Graph {
             } => {
                 let q_dims = graph.node(node.inputs[0]).shape.dims();
                 if q_dims.len() == 3 {
-                    // Asymmetric v_head_dim (DeepSeek/Kimi MLA): the rank-3
-                    // straight-through path forwards `v_head_dim` intact, but
-                    // the rank-4 promotion (`to_bhsd`) reshapes V with
-                    // `head_dim` and can't express an asymmetric V width. Only
-                    // guard the latter (backends whose kernel needs rank-4).
+                    // Trap: the rank-4 promotion reshapes V with `head_dim` and
+                    // cannot express an asymmetric (MLA) v_head_dim.
                     assert!(
                         v_head_dim.is_none_or(|v| v == *head_dim)
                             || policy.attention_accepts_rank3(),
@@ -237,15 +199,10 @@ pub fn unfuse(graph: Graph, policy: &dyn DecomposePolicy) -> Graph {
                     out.add_node(node.op.clone(), new_inputs, node.shape.clone())
                 }
             }
-            // Insert per-axis broadcast prologue for Binary / Compare / Where
-            // when input shapes differ — the element-wise kernels are
-            // strict-shape-matched. Other backends auto-broadcast in the
-            // op itself.
+            // Element-wise kernels are strict-shape-matched; others auto-broadcast.
             Op::Binary(_) | Op::Compare(_) | Op::Where => {
-                // Complex Binary broadcasts in complex-element units inside the
-                // backend's dedicated complex kernel; a lane-wise Expand
-                // prologue would corrupt the interleaved `[re, im]` lanes, so
-                // pass the mismatched-shape node straight through.
+                // A lane-wise Expand would corrupt the interleaved `[re, im]` lanes;
+                // the backend's complex kernel broadcasts in complex-element units.
                 if node.shape.dtype().is_complex() {
                     out.add_node(node.op.clone(), new_inputs, node.shape.clone())
                 } else {
@@ -262,7 +219,6 @@ pub fn unfuse(graph: Graph, policy: &dyn DecomposePolicy) -> Graph {
                     }
                 }
             }
-            // Pass through everything else.
             _ => out.add_node(node.op.clone(), new_inputs, node.shape.clone()),
         };
         id_map.insert(node.id, new_id);
@@ -272,15 +228,10 @@ pub fn unfuse(graph: Graph, policy: &dyn DecomposePolicy) -> Graph {
     elide_layout_preserving_transposes(out)
 }
 
-/// Rewrite layout-preserving `Transpose` nodes into zero-copy `Reshape`s.
+/// Rewrite layout-preserving `Transpose` nodes into zero-copy `Reshape`s: a
+/// permutation whose axes of size > 1 keep their relative order moves only
+/// row-major bytes, so the rewrite is bit-identical and drops a copy kernel.
 ///
-/// A permutation is a pure relabel — the row-major bytes are unchanged — when
-/// every axis of size > 1 keeps its original relative order (only size-1 axes
-/// move). This is the common DECODE case (`seq == 1`): the attention rank-4
-/// promotion's `[0,2,1,3]` swaps between `[B,S,H,D]` and `[B,H,S,D]` become
-/// no-ops. `Reshape` is a free arena alias on every backend (unlike `Transpose`,
-/// which always emits a copy kernel), so this is bit-identical and removes a real
-/// per-step op.
 /// `RLX_DISABLE_TRANSPOSE_ELISION=1` keeps the transposes (A/B + safety valve).
 pub fn elide_layout_preserving_transposes(mut graph: Graph) -> Graph {
     if mahbot_rlx_ir::env::flag("RLX_DISABLE_TRANSPOSE_ELISION") {
@@ -291,8 +242,8 @@ pub fn elide_layout_preserving_transposes(mut graph: Graph) -> Graph {
         let Op::Transpose { perm } = &node.op else {
             continue;
         };
-        // Complex tensors pack `[re, im]` lanes as innermost f32s; leave their
-        // transposes to the backend's lane-aware kernel.
+        // Complex tensors pack `[re, im]` lanes innermost; leave them to the
+        // backend's lane-aware kernel.
         if node.shape.dtype().is_complex() {
             continue;
         }
@@ -301,8 +252,7 @@ pub fn elide_layout_preserving_transposes(mut graph: Graph) -> Graph {
             continue;
         }
         let in_dims: Vec<usize> = in_shape.dims().iter().map(|d| d.unwrap_static()).collect();
-        // Layout-preserving ⇔ the axes of size > 1 keep ascending original order
-        // (only size-1 axes are permuted relative to them).
+        // Layout-preserving ⇔ the axes of size > 1 keep ascending original order.
         let non_unit: Vec<usize> = (0..in_dims.len()).filter(|&i| in_dims[i] != 1).collect();
         let permuted: Vec<usize> = perm.iter().copied().filter(|&i| in_dims[i] != 1).collect();
         if non_unit != permuted {
@@ -319,15 +269,8 @@ pub fn elide_layout_preserving_transposes(mut graph: Graph) -> Graph {
 
 /// Collapse redundant `Reshape`s and drop the ones that become dead.
 ///
-/// The qwen35 `unfuse` (and the DotGeneral/matmul lowering) emit tens of
-/// thousands of reshapes — many are pure no-ops (target shape already equals
-/// the input's) or reshape-of-reshape chains. wgpu aliases each view onto its
-/// parent's slot, so a long-lived view keeps its parent live and defeats the
-/// planner's slot reuse (Bonsai-27B: ~27k reshapes → the arena can't reuse
-/// activation slots → 28 GiB). Eliding the redundant reshapes shortens those
-/// alias chains → tighter liveness → real reuse → smaller arena, and fewer
-/// dispatches. Purely structural (semantics-preserving): a no-op reshape is the
-/// identity, and `reshape(reshape(x)) == reshape(x)`.
+/// wgpu aliases a view onto its parent's slot, so a long no-op reshape chain
+/// defeats slot reuse; eliding it tightens liveness and the arena.
 pub fn collapse_reshapes(graph: Graph) -> Graph {
     use std::collections::HashSet;
     let resolve = |redir: &HashMap<NodeId, NodeId>, mut id: NodeId| -> NodeId {
@@ -336,7 +279,6 @@ pub fn collapse_reshapes(graph: Graph) -> Graph {
         }
         id
     };
-    // Pass 1 (topo order): elide no-op reshapes onto their resolved source.
     let mut redir: HashMap<NodeId, NodeId> = HashMap::new();
     for node in graph.nodes() {
         if matches!(node.op, Op::Reshape { .. }) {
@@ -349,7 +291,7 @@ pub fn collapse_reshapes(graph: Graph) -> Graph {
     if redir.is_empty() {
         return graph;
     }
-    // Pass 2: reachability (through redirects) from the outputs for DCE.
+    // Reachability (through redirects) from the outputs, for DCE.
     let mut keep: HashSet<NodeId> = HashSet::new();
     let mut stack: Vec<NodeId> = graph.outputs.iter().map(|&o| resolve(&redir, o)).collect();
     while let Some(id) = stack.pop() {
@@ -360,7 +302,6 @@ pub fn collapse_reshapes(graph: Graph) -> Graph {
             stack.push(resolve(&redir, inp));
         }
     }
-    // Pass 3: rebuild the surviving nodes in topo order.
     let mut out = Graph::new(&graph.name);
     let mut map: HashMap<NodeId, NodeId> = HashMap::new();
     for node in graph.nodes() {
@@ -386,15 +327,10 @@ pub fn collapse_reshapes(graph: Graph) -> Graph {
 }
 
 /// A broadcast expressible as one contiguous run of `len` values, each repeated
-/// `rep` times over the flat output index: `idx = (i / rep) % len`.
+/// `rep` times: `idx = (i / rep) % len`.
 ///
-/// Returns `None` when the operand's non-unit axes are not a single contiguous
-/// block of the target, which no single `(rep, len)` pair can describe — the
-/// caller then falls back to materialising an `Expand`.
-///
-/// Note this is *not* the plain `i % n` some kernels use. For a `[1,C,1]` bias
-/// against `[1,C,T]`, `i % C` walks the channel with time and silently
-/// corrupts every per-channel bias. The divisor is what makes it channel-wise.
+/// Trap: this is not the plain `i % n` some kernels use — for a `[1,C,1]` bias
+/// against `[1,C,T]`, `i % C` walks the channel with time and corrupts it.
 pub fn simple_broadcast(target: &Shape, src: &Shape) -> Option<(u32, u32)> {
     let t: Vec<usize> = target.dims().iter().map(|d| d.unwrap_static()).collect();
     let s0: Vec<usize> = src.dims().iter().map(|d| d.unwrap_static()).collect();
@@ -421,9 +357,7 @@ pub fn simple_broadcast(target: &Shape, src: &Shape) -> Option<(u32, u32)> {
     Some((rep as u32, len as u32))
 }
 
-/// True if `node` is an element-wise op whose inputs don't all share
-/// the same element count — i.e. a strict-shape kernel will reject
-/// it and we need to insert a broadcast prologue.
+/// True if `node` is element-wise with mismatched input element counts.
 fn needs_broadcast_prologue(
     graph: &Graph,
     node: &mahbot_rlx_ir::Node,
@@ -433,11 +367,8 @@ fn needs_broadcast_prologue(
     if !is_elt {
         return false;
     }
-    // Complex element-wise ops broadcast in complex-element units INSIDE the
-    // backend's dedicated complex kernel (e.g. wgpu `binary_c64`): each element
-    // is 2 (C64) / 4 (C128) interleaved f32 lanes, so a lane-wise Expand
-    // prologue would corrupt the `[re, im]` pairing. Skip it — the kernel reads
-    // per-operand element counts and does the modulo broadcast itself.
+    // Complex ops broadcast in complex-element units inside the backend's
+    // complex kernel; a lane-wise Expand would corrupt the `[re, im]` pairing.
     if node.shape.dtype().is_complex() {
         return false;
     }
@@ -449,11 +380,8 @@ fn needs_broadcast_prologue(
     if !mismatched {
         return false;
     }
-    // A backend whose Binary kernel reads its operands through `(i/rep)%len`
-    // does not need the operand materialised. Skipping the prologue is the
-    // difference between a scalar and a full copy of the output tensor: on a
-    // 192^3 SynthStrip, 52 such Expands accounted for 5.57 GiB of a 7.05 GiB
-    // arena and pushed wgpu past its 4 GiB binding limit into striping.
+    // Skipping the prologue is the difference between a scalar and a full copy
+    // of the output tensor.
     if matches!(node.op, Op::Binary(_)) && policy.binary_broadcast_native() {
         let all_simple = node
             .inputs
@@ -466,8 +394,7 @@ fn needs_broadcast_prologue(
     true
 }
 
-/// True if the node is a rank-3 attention op that needs reshaping +
-/// transposing before a rank-4-only kernel can take it.
+/// True if the node is a rank-3 attention op a rank-4-only kernel can't take.
 fn needs_attn_rank3_promotion(graph: &Graph, node: &mahbot_rlx_ir::Node) -> bool {
     if !matches!(node.op, Op::Attention { .. }) {
         return false;
@@ -483,24 +410,18 @@ fn expand_swiglu(
     orig_src_id: NodeId,
     inputs: &[NodeId],
     out_shape: &Shape,
-    // Must be passed in by the caller: `orig_src_id` is the FusedSwiGLU's *input*
-    // (its shape is what the narrows are cut from), not the FusedSwiGLU node, so
-    // the flag cannot be recovered here.
+    // Passed in by the caller: `orig_src_id` is the FusedSwiGLU's input, not the
+    // node, so the flag cannot be recovered here.
     gate_first: bool,
 ) -> NodeId {
-    // Op::FusedSwiGLU input is concatenated [up, gate]; output last
-    // dim is half. y = up * silu(gate).
-    //
-    // `gate_first` flips that to [gate, up] — the layout a builder produces when
-    // it emits gate_proj before up_proj (DeepSeek / Bailing MoE narrow the fused
-    // expert output as gate=low, up=high). Honour it, or every backend that
-    // decomposes instead of using a native kernel computes `gate · silu(up)`.
+    // Input is concatenated [up, gate], last dim half: y = up * silu(gate).
+    // Trap: `gate_first` flips that to [gate, up]; ignoring it silently computes
+    // `gate · silu(up)`.
     let src_dims = src_graph.node(orig_src_id).shape.dims();
     let last_idx = src_dims.len() - 1;
     let last = src_dims[last_idx].unwrap_static();
     let half = last / 2;
 
-    // Narrow needs the full input shape with the narrow axis adjusted.
     let mut half_dims: Vec<usize> = src_dims.iter().map(|d| d.unwrap_static()).collect();
     half_dims[last_idx] = half;
     let half_shape = Shape::new(&half_dims, src_graph.node(orig_src_id).shape.dtype());
@@ -541,10 +462,8 @@ fn expand_fab(
     has_rope: bool,
     policy: &dyn DecomposePolicy,
 ) -> NodeId {
-    // Inputs (per IR doc):
-    //   hidden, qkv_w, out_w, mask,
-    //   [qkv_b, out_b]      if has_bias,
-    //   [rope_cos, rope_sin] if has_rope
+    // Inputs: hidden, qkv_w, out_w, mask, [qkv_b, out_b] if has_bias,
+    // [rope_cos, rope_sin] if has_rope.
     let h_shape = src_graph.node(orig_inputs[0]).shape.dims();
     let batch = h_shape[0].unwrap_static();
     let seq = h_shape[1].unwrap_static();
@@ -569,9 +488,7 @@ fn expand_fab(
         (usize::MAX, usize::MAX)
     };
 
-    // QKV projection. Fold bias into the matmul epilogue via
-    // FusedMatMulBiasAct when the backend lowers it natively; otherwise
-    // emit matmul + Add.
+    // Fold bias into the matmul epilogue when the backend lowers it natively.
     let qkv = if has_bias {
         if policy.fold_matmul_bias_act() {
             out.add_node(
@@ -615,9 +532,7 @@ fn expand_fab(
         proj_shape.clone(),
     );
 
-    // Rope requires the rank-4 [B, H, S, D] layout. Backends whose Attention
-    // kernel accepts rank-3 [B, S, H·D] directly skip the reshape+transpose
-    // (and the inverse) on the no-rope path; otherwise everything goes rank-4.
+    // Rope requires rank-4 [B, H, S, D]; only the no-rope path can stay rank-3.
     let attn = if has_rope || !policy.attention_accepts_rank3() {
         let to_bhsd = |out: &mut Graph, t: NodeId| -> NodeId {
             let r = out.reshape(
@@ -642,8 +557,6 @@ fn expand_fab(
                 Op::Rope {
                     head_dim,
                     n_rot: head_dim,
-                    // Unfusing fused attention — NeoX was the only style
-                    // pre-fusion; thread the source style once fused ops carry it.
                     style: mahbot_rlx_ir::op::RopeStyle::NeoX,
                 },
                 vec![q4, inputs[cos_idx], inputs[sin_idx]],
@@ -653,8 +566,6 @@ fn expand_fab(
                 Op::Rope {
                     head_dim,
                     n_rot: head_dim,
-                    // Unfusing fused attention — NeoX was the only style
-                    // pre-fusion; thread the source style once fused ops carry it.
                     style: mahbot_rlx_ir::op::RopeStyle::NeoX,
                 },
                 vec![k4, inputs[cos_idx], inputs[sin_idx]],
@@ -662,7 +573,6 @@ fn expand_fab(
             );
         }
 
-        // Attention with the mask passed straight through as Custom.
         let attn_4d = out.add_node(
             Op::Attention {
                 num_heads,
@@ -676,7 +586,7 @@ fn expand_fab(
             bhsd_shape.clone(),
         );
 
-        // [B, H, S, D] → [B, S, H, D] → [B, S, H*D]
+        // [B, H, S, D] → [B, S, H, D] → [B, S, H*D].
         let bsd = out.add_node(
             Op::Transpose {
                 perm: vec![0, 2, 1, 3],
@@ -690,7 +600,7 @@ fn expand_fab(
             proj_shape.clone(),
         )
     } else {
-        // Rank-3 [B, S, H·D] in → rank-3 [B, S, H·D] out (BERT-style, no rope).
+        // Rank-3 in, rank-3 out (BERT-style, no rope).
         out.add_node(
             Op::Attention {
                 num_heads,
@@ -705,7 +615,6 @@ fn expand_fab(
         )
     };
 
-    // Out projection, same bias-fold policy as the QKV projection.
     if has_bias {
         if policy.fold_matmul_bias_act() {
             out.add_node(
@@ -742,13 +651,9 @@ fn expand_ftl(
     has_bias: bool,
     policy: &dyn DecomposePolicy,
 ) -> NodeId {
-    // BERT-style post-norm transformer layer.
-    // Inputs (with bias, 14 entries):
-    //   0 hidden, 1 qkv_w, 2 qkv_b, 3 out_w, 4 out_b,
-    //   5 ln1_g, 6 ln1_b, 7 fc1_w, 8 fc1_b,
-    //   9 fc2_w, 10 fc2_b, 11 ln2_g, 12 ln2_b, 13 mask
-    // Without bias (8 entries): hidden, qkv_w, out_w, ln1_g, fc1_w,
-    //   fc2_w, ln2_g, mask
+    // BERT-style post-norm layer. Inputs with bias (14): hidden, qkv_w, qkv_b,
+    // out_w, out_b, ln1_g, ln1_b, fc1_w, fc1_b, fc2_w, fc2_b, ln2_g, ln2_b, mask;
+    // without bias (8): hidden, qkv_w, out_w, ln1_g, fc1_w, fc2_w, ln2_g, mask.
     let dtype = out_shape.dtype();
     let h_shape = src_graph.node(orig_inputs[0]).shape.dims();
     let batch = h_shape[0].unwrap_static();
@@ -787,8 +692,7 @@ fn expand_ftl(
             inputs[13],
         )
     } else {
-        // For no-bias case, the 0 NodeId is a placeholder; layer_norm
-        // requires a beta input — we synthesize a zero constant.
+        // layer_norm requires a beta input; synthesize a zero constant.
         let zero = make_zero_const(out, &[h_shape[2].unwrap_static()], dtype);
         (
             inputs[0],
@@ -808,14 +712,11 @@ fn expand_ftl(
         )
     };
 
-    // 1. attention block.
     let h_dim = h_shape[2].unwrap_static();
     let inner = num_heads * head_dim;
     let proj_shape = Shape::new(&[batch, seq, inner], dtype);
     let qkv_shape = Shape::new(&[batch, seq, 3 * inner], dtype);
 
-    // QKV projection — fold bias into the matmul epilogue when the backend
-    // lowers FusedMatMulBiasAct natively.
     let qkv = match qkv_b {
         Some(b) => {
             if policy.fold_matmul_bias_act() {
@@ -859,10 +760,7 @@ fn expand_ftl(
         proj_shape.clone(),
     );
 
-    // FTL is BERT-style — no Rope. When the Attention kernel accepts rank-3
-    // [B, S, H·D] directly (via per-axis strides) we skip the reshape+
-    // transpose to [B, H, S, D] AND the inverse on the output; otherwise
-    // materialize the rank-4 layout.
+    // BERT-style: no Rope, so rank-3 attention is possible.
     let attn = if policy.attention_accepts_rank3() {
         out.add_node(
             Op::Attention {
@@ -921,7 +819,6 @@ fn expand_ftl(
         )
     };
 
-    // Out projection, same bias-fold policy.
     let attn_out = match out_b {
         Some(b) => {
             if policy.fold_matmul_bias_act() {
@@ -938,7 +835,6 @@ fn expand_ftl(
         None => out.matmul(attn, out_w, out_shape.clone()),
     };
 
-    // 2. residual + LayerNorm 1.
     let h1 = if policy.fold_residual_ln() {
         out.add_node(
             Op::FusedResidualLN {
@@ -953,8 +849,7 @@ fn expand_ftl(
         out.layer_norm(pre1, ln1_g, ln1_b.unwrap(), -1, eps1, out_shape.clone())
     };
 
-    // 3. FFN: act(h1 @ fc1_w + fc1_b) @ fc2_w + fc2_b.
-    // Derive intermediate dim from fc1_w shape (which is [in, intermediate]).
+    // FFN: act(h1 @ fc1_w + fc1_b) @ fc2_w + fc2_b. fc1_w is [in, intermediate].
     let fc1_w_shape = src_graph
         .node(if has_bias {
             orig_inputs[7]
@@ -965,8 +860,7 @@ fn expand_ftl(
         .dims();
     let inter_dim = fc1_w_shape[1].unwrap_static();
     let inter_shape = Shape::new(&[batch, seq, inter_dim], dtype);
-    // Fold matmul + bias + activation into one dispatch when bias is present
-    // and the backend lowers it; the activation rides the matmul epilogue.
+    // The activation rides the matmul epilogue when it is folded.
     let fc1_act = match fc1_b {
         Some(b) => {
             if policy.fold_matmul_bias_act() {
@@ -1004,7 +898,6 @@ fn expand_ftl(
         None => out.matmul(fc1_act, fc2_w, out_shape.clone()),
     };
 
-    // 4. residual + LayerNorm 2.
     let _ = h_dim;
     if policy.fold_residual_ln() {
         out.add_node(
@@ -1021,10 +914,7 @@ fn expand_ftl(
     }
 }
 
-/// Broadcast every input of an element-wise op to `target_shape`,
-/// using `broadcast_to` per input. The Binary / Compare / Where
-/// kernels expect strict shape match across operands; other backends
-/// auto-broadcast inside the op.
+/// Broadcast every input of a strict-shape element-wise op to `target_shape`.
 fn broadcast_inputs(out: &mut Graph, inputs: &[NodeId], target: &Shape) -> Vec<NodeId> {
     inputs
         .iter()
@@ -1032,13 +922,7 @@ fn broadcast_inputs(out: &mut Graph, inputs: &[NodeId], target: &Shape) -> Vec<N
         .collect()
 }
 
-/// Broadcast `src` (the new-graph NodeId of a tensor) to `target_shape`.
-/// If src already matches target, returns src unchanged. Otherwise:
-///   1. Reshape src to match target's rank by left-padding with 1s.
-///   2. Expand the rank-matched intermediate to target_shape.
-///
-/// Used to attach a `[N]` bias to a `[..., N]` activation in backends
-/// which have no implicit broadcasting in Binary.
+/// Broadcast `src` to `target_shape` by left-padding with 1s, then `Expand`.
 fn broadcast_to(out: &mut Graph, src: NodeId, target: &Shape) -> NodeId {
     let src_dims_dim = out.node(src).shape.dims().to_vec();
     let target_dims: Vec<usize> = target.dims().iter().map(|d| d.unwrap_static()).collect();
@@ -1055,7 +939,6 @@ fn broadcast_to(out: &mut Graph, src: NodeId, target: &Shape) -> NodeId {
         "broadcast_to: src rank exceeds target"
     );
 
-    // Left-pad with 1s so src has the same rank as target.
     let padded: Vec<usize> = std::iter::repeat_n(1usize, target_rank - src_rank)
         .chain(src_dims.iter().copied())
         .collect();
@@ -1080,16 +963,10 @@ fn broadcast_to(out: &mut Graph, src: NodeId, target: &Shape) -> NodeId {
     )
 }
 
-/// Lower DotGeneral to (Transpose + Reshape +) batched MatMul + Reshape.
+/// Lower DotGeneral to (Transpose + Reshape +) batched MatMul + Reshape: LHS to
+/// `[B, M, K]`, RHS to `[B, K, N]`, then back to the declared output shape.
 ///
-/// Algorithm:
-///   • LHS  → permute to `[batch..., outer..., contracting...]`, flatten to `[B, M, K]`
-///   • RHS  → permute to `[batch..., contracting..., outer...]`, flatten to `[B, K, N]`
-///   • MatMul (true batched when B > 1, plain 2D when B = 1)
-///   • Reshape result back to `[batch_dims, lhs_outer..., rhs_outer...]`
-///
-/// Single-axis contracting per side; multi-axis contracting is handled
-/// implicitly by the flatten step (K = product of all contracting sizes).
+/// Multi-axis contracting needs no special case: K is their product.
 #[allow(clippy::too_many_arguments)]
 fn expand_dot_general(
     out: &mut Graph,
@@ -1130,7 +1007,6 @@ fn expand_dot_general(
         "DotGeneral: lhs and rhs contracting lengths must match"
     );
 
-    // Categorize axes.
     let lhs_outer: Vec<usize> = (0..lhs_dims.len())
         .filter(|i| !lhs_contracting.contains(i) && !lhs_batch.contains(i))
         .collect();
@@ -1138,7 +1014,6 @@ fn expand_dot_general(
         .filter(|i| !rhs_contracting.contains(i) && !rhs_batch.contains(i))
         .collect();
 
-    // Build perms.
     let lhs_perm: Vec<usize> = lhs_batch
         .iter()
         .chain(lhs_outer.iter())
@@ -1193,7 +1068,6 @@ fn expand_dot_general(
         .max(1);
 
     let mm_node = if lhs_batch.is_empty() {
-        // 2D × 2D path.
         let lhs_2d = if lhs_outer.len() == 1 && lhs_contracting.len() == 1 {
             lhs_t
         } else {
@@ -1220,7 +1094,6 @@ fn expand_dot_general(
         out.matmul(lhs_3d, rhs_3d, Shape::new(&[b, m, n], dtype))
     };
 
-    // Reshape result back to the declared output shape.
     let out_dims_i64: Vec<i64> = out_shape
         .dims()
         .iter()
@@ -1245,15 +1118,9 @@ fn mask_dims_dtype(src: &Graph, id: NodeId) -> DType {
 
 /// Promote (or pass through) a rank-3 `[B, S, H·D]` Attention call.
 ///
-/// When the backend's kernel is rank-4-only
-/// (`policy.attention_accepts_rank3() == false`): reshape + transpose Q/K/V
-/// into `[B, H, S, D]`, reshape+expand a `MaskKind::Custom` mask to
-/// `[B, H, S_q, S_k]`, then transpose + reshape the output back.
-///
-/// When the kernel reads Q/K/V (and the mask) via per-axis strides
-/// (`== true`): pass the rank-3 tensors straight through, forwarding a
-/// `MaskKind::Custom | MaskKind::Bias` mask on its native strides — no
-/// transposes, no explicit mask materialization for the common shapes.
+/// A rank-4-only kernel gets reshape+transpose to `[B, H, S, D]` and an
+/// expanded `[B, H, S_q, S_k]` mask; a stride-capable one takes the rank-3
+/// tensors and the mask on its native strides.
 #[allow(clippy::too_many_arguments)]
 fn expand_attention_rank3(
     out: &mut Graph,
@@ -1289,15 +1156,9 @@ fn expand_attention_rank3(
     let seq_k = k_dims[1];
 
     if policy.attention_accepts_rank3() {
-        // Rank-3 straight through. The kernel's per-axis stride params
-        // (q/k/v/o batch_stride, head_stride, seq_stride) handle either
-        // canonical [B, H, S, D] or the transpose-elided [B, S, H·D] layout
-        // uniformly, so we skip the 3 input + 1 output Transpose dispatches.
-        //
-        // The mask is likewise forwarded on its native strides
-        // (mask_batch_stride / mask_head_stride / seq_q_stride / seq_k_stride):
-        // a [B, S], [B, S_q, S_k] or [B, H, S_q, S_k] mask needs no explicit
-        // [B, H, S_q, S_k] expansion.
+        // The kernel's per-axis strides handle either canonical [B, H, S, D] or
+        // transpose-elided [B, S, H·D], so no Transpose dispatch is emitted; the
+        // mask rides its native strides too.
         let bsd_q = Shape::new(&[batch, seq_q, num_heads * head_dim], dtype);
         let bsd_k = Shape::new(&[batch, seq_k, num_heads * head_dim], dtype);
 
@@ -1319,8 +1180,7 @@ fn expand_attention_rank3(
                 // [B, H, S_q, S_k]: canonical layout, strides are full.
                 4 => mask_id,
                 _ => {
-                    // Unusual shape — fall back to the explicit expand path
-                    // that materializes a [B, H, S_q, S_k] tensor.
+                    // Unusual shape — materialize [B, H, S_q, S_k] instead.
                     let _ = mask_dims; // unused fallback path
                     let reshaped = mask_id;
                     let target_i64: Vec<i64> =
@@ -1336,11 +1196,10 @@ fn expand_attention_rank3(
             };
             attn_inputs.push(mask_b);
         }
-        let _ = bsd_k; // documentation aid
+        let _ = bsd_k;
         let _ = bsd_q;
 
-        // Attention output declared in the [B, S, H·D] layout matching the
-        // inputs — saves the inverse transpose + reshape pair.
+        // Output stays in the input's [B, S, H·D] layout, saving the inverse pair.
         out.add_node(
             Op::Attention {
                 num_heads,
@@ -1354,7 +1213,6 @@ fn expand_attention_rank3(
             out_shape.clone(),
         )
     } else {
-        // Rank-4-only kernel: reshape + transpose Q/K/V to [B, H, S, D].
         let to_bhsd = |out: &mut Graph, x: NodeId, seq: usize| -> NodeId {
             let r = out.reshape(
                 x,
@@ -1376,14 +1234,11 @@ fn expand_attention_rank3(
 
         let bhsd = Shape::new(&[batch, num_heads, seq_q, head_dim], dtype);
         let mut attn_inputs = vec![q4, k4, v4];
-        // A `Bias` mask too: dropping it left the kernel indexing a fourth
-        // input that was not there (a multi-token verify step's causal bias).
+        // Trap: a `Bias` mask must be forwarded too — dropping it leaves the
+        // kernel indexing a fourth input that is not there.
         if matches!(mask_kind, MaskKind::Custom | MaskKind::Bias) {
-            // BERT passes [B, S]; the kernel reads [B, H, S_q, S_k]. We reshape
-            // the mask through Reshape + Expand to broadcast across heads and
-            // queries (additive padding mask: same per (q, k) pair regardless
-            // of which head or which query position it gates). A `Bias` is
-            // usually that shape already.
+            // BERT passes [B, S], the kernel reads [B, H, S_q, S_k]: expand
+            // across heads and queries (an additive padding mask gates per (q, k)).
             let mask_id = new_inputs[3];
             let mask_dims: Vec<usize> = src
                 .node(orig_inputs[3])
@@ -1397,7 +1252,6 @@ fn expand_attention_rank3(
             let mask_b = if mask_dims == target_dims {
                 mask_id
             } else {
-                // Reshape [B, S] → [B, 1, 1, S] then expand.
                 let padded_dims = match mask_dims.len() {
                     2 => vec![mask_dims[0], 1, 1, mask_dims[1]],
                     3 => vec![mask_dims[0], mask_dims[1], 1, mask_dims[2]],
@@ -1453,21 +1307,15 @@ fn expand_attention_rank3(
     }
 }
 
-/// Inline a sub-graph into `out`, binding the sub-graph's `Op::Input`
-/// nodes positionally to `captures` (in the order they appear in the
-/// sub-graph). `Op::Param` nodes look up by name — if the parent
-/// already has a Param with that name we reuse it; otherwise a fresh
-/// Param is added (the eventual user of the compiled graph still needs
-/// to call set_param for it). `Op::Constant` nodes are cloned inline.
-///
-/// Returns the new NodeIds (in `out`) of the sub-graph's outputs.
+/// Inline a sub-graph into `out`, binding `Op::Input` nodes positionally to
+/// `captures` and `Op::Param` nodes by name (a fresh Param still needs
+/// `set_param` by the graph's eventual user).
 fn inline_subgraph(out: &mut Graph, subgraph: &Graph, captures: &[NodeId]) -> Vec<NodeId> {
     let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
     let mut input_idx: usize = 0;
     for sub_node in subgraph.nodes() {
         let new_id = match &sub_node.op {
             Op::Input { .. } => {
-                // Positional capture binding.
                 let cap = captures.get(input_idx).copied().unwrap_or_else(|| {
                     panic!(
                         "inline_subgraph: subgraph has more Op::Input nodes \
@@ -1480,7 +1328,6 @@ fn inline_subgraph(out: &mut Graph, subgraph: &Graph, captures: &[NodeId]) -> Ve
                 cap
             }
             Op::Param { name } => {
-                // Try to find an existing Param in `out` with the same name.
                 let existing = out.nodes().iter().find_map(|n| match &n.op {
                     Op::Param { name: n2 } if n2 == name => Some(n.id),
                     _ => None,
@@ -1501,8 +1348,7 @@ fn inline_subgraph(out: &mut Graph, subgraph: &Graph, captures: &[NodeId]) -> Ve
     subgraph.outputs.iter().map(|&id| id_map[&id]).collect()
 }
 
-/// Expand `Op::If`: inline both branches against the captures, then
-/// combine via Where(predicate, then_out, else_out).
+/// Expand `Op::If` to Where(predicate, then_out, else_out).
 fn expand_if(
     out: &mut Graph,
     inputs: &[NodeId],
@@ -1532,10 +1378,10 @@ fn expand_if(
     )
 }
 
-/// Expand `Op::While`: bounded unroll, gating updates with
-/// Where(active && cond, body_out, carried) so that once `cond` flips
-/// false the carried value freezes. Requires `max_iterations` —
-/// without a static bound the unroll has no terminating count.
+/// Expand `Op::While` to a bounded unroll, gating updates with
+/// Where(active && cond, body_out, carried) so the carried value freezes once
+/// `cond` flips. `max_iterations` is required: without a static bound the unroll
+/// has no terminating count.
 fn expand_while(
     out: &mut Graph,
     inputs: &[NodeId],
@@ -1555,7 +1401,6 @@ fn expand_while(
     }
 
     // Active mask starts at all-ones, same shape as the carried value.
-    // We use a Constant (f32 1.0) broadcast to the carried shape.
     let mut carried: Vec<NodeId> = inputs.to_vec();
     let active_shape = out.node(carried[0]).shape.clone();
     let n_elems: usize = active_shape
@@ -1581,8 +1426,7 @@ fn expand_while(
             );
         }
         let cond_f = cond_outs[0];
-        // active *= cond_f (cond's output dtype should already be f32 0.0/1.0
-        // in our f32-uniform arena where Bool is stored as f32).
+        // cond's output is already f32 0.0/1.0 in the f32-uniform arena.
         let cond_b = broadcast_to(out, cond_f, &active_shape);
         active = out.binary(BinaryOp::Mul, active, cond_b, active_shape.clone());
 
@@ -1607,9 +1451,8 @@ fn expand_while(
         carried = next;
     }
 
-    // Single-output convention: return carried[0]. If the declared
-    // output shape differs (e.g. caller wired through a Reshape), do a
-    // final Reshape to match.
+    // Single-output convention: return carried[0], reshaped if the declared
+    // output shape differs.
     let final_id = carried[0];
     let final_shape = out.node(final_id).shape.clone();
     let want_dims: Vec<usize> = out_shape.dims().iter().map(|d| d.unwrap_static()).collect();
@@ -1629,9 +1472,7 @@ fn expand_while(
 /// Allocate a zero Constant of the given shape (f32-uniform arena).
 fn make_zero_const(out: &mut Graph, dims: &[usize], dtype: DType) -> NodeId {
     let n: usize = dims.iter().product();
-    // F32-only constants in the GPU-family backends (f32-uniform arena);
-    // any other dtype here means an upstream graph error we'd want
-    // to surface explicitly — for now coerce.
+    // F32-only constants (f32-uniform arena); any other dtype is coerced.
     let _ = dtype;
     let bytes = vec![0u8; n * 4];
     out.add_node(
@@ -1644,13 +1485,10 @@ fn make_zero_const(out: &mut Graph, dims: &[usize], dtype: DType) -> NodeId {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mahbot_rlx_ir::DType;
 
     struct Defaults;
     impl DecomposePolicy for Defaults {}
 
-    /// A rank-3 attention with an additive `[B, H, S_q, S_k]` bias, promoted
-    /// to rank 4 for a kernel that takes nothing else, keeps its bias.
     #[test]
     fn rank4_promotion_keeps_a_bias_mask() {
         let f = |d: &[usize]| Shape::new(d, DType::F32);

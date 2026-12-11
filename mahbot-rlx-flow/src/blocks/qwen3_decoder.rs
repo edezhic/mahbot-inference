@@ -28,8 +28,7 @@ pub struct Qwen3DecoderSpec {
     pub qk_norm: bool,
     /// Explicit Q/K/V bias vectors (Qwen2); Qwen3 typically false.
     pub attention_bias: bool,
-    /// Attention mask — `Causal` for standard Qwen3, `SlidingWindow(w)` for
-    /// sliding-window models (Mistral / Gemma-style).
+    /// Attention mask — `Causal` for standard Qwen3, `SlidingWindow(w)` for sliding-window models (Mistral / Gemma-style).
     pub mask: MaskKind,
     /// A sparse MoE MLP in place of the dense one (this layer's experts).
     pub moe: Option<super::moe::Qwen3Moe>,
@@ -110,19 +109,14 @@ impl BlockStage for Qwen3DecoderStage {
             .rope_sin
             .ok_or_else(|| anyhow::anyhow!("Qwen3Decoder requires RopeTables"))?;
 
-        // Same opt-in `RLX_QWEN3_F16_WEIGHTS` as the decode block: F16-resident
-        // projection weights halve the prefill weight-read bytes. Matmuls still
-        // accumulate in f32, so
-        // KV/hidden outputs stay f32 — token-identical to bf16. Norms/biases F32.
+        // Same opt-in `RLX_QWEN3_F16_WEIGHTS` as the decode block: F16-resident projection weights halve the prefill weight-read bytes.
         let w_dt = if mahbot_rlx_ir::env::flag("RLX_QWEN3_F16_WEIGHTS") {
             mahbot_rlx_ir::DType::F16
         } else {
             mahbot_rlx_ir::DType::F32
         };
         let in_ln_g = ctx.load_param(&format!("{lp}.input_layernorm.weight"), false)?;
-        // Packed-aware projections (see the decode block): a K-quant GGUF source
-        // emits a fused `DequantMatMul` over the U8 blob (packed prefill, no F32
-        // residency); an F32 source falls back to a dense `mm` unchanged.
+        // Packed-aware projections (see the decode block): a K-quant GGUF source emits a fused `DequantMatMul` over the U8 blob (packed prefill, no F32 residency); an F32 source falls back to a dense `mm` unchanged.
         let q_w = ctx.resolve_linear(&format!("{lp}.self_attn.q_proj.weight"), true, w_dt)?;
         let k_w = ctx.resolve_linear(&format!("{lp}.self_attn.k_proj.weight"), true, w_dt)?;
         let v_w = ctx.resolve_linear(&format!("{lp}.self_attn.v_proj.weight"), true, w_dt)?;

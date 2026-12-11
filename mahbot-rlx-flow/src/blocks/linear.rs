@@ -25,9 +25,7 @@ impl LinearStage {
 
 impl BlockStage for LinearStage {
     fn emit(&self, ctx: &mut FlowCtx<'_>, input: FlowValue) -> Result<Option<FlowValue>> {
-        // Delegate to `FlowCtx::linear` so packed (GGUF/MLX) weights lower to a
-        // fused `DequantMatMul` and F32 weights to a plain matmul — one code
-        // path for every model that uses this stage.
+        // Delegate to `FlowCtx::linear` so packed (GGUF/MLX) weights lower to a fused `DequantMatMul` and F32 weights to a plain matmul — one code path for every model that uses this stage.
         Ok(Some(ctx.linear(
             &input,
             &self.weight_key,

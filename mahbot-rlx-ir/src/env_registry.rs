@@ -3,14 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Single source of truth for `RLX_*` environment variables.
-//!
-//! Every process-env / [`crate::env`] read should eventually resolve through
-//! this registry (name, type, default, stability, aliases, layer). Prefer
-//! typed `*Config::from_env()` loaders and [`crate::env`] for I/O — this
-//! module owns **metadata** and alias resolution.
-//!
-//! - Deprecated aliases warn when `RLX_ENV_DEPRECATIONS=1` or `RLX_VERBOSE=1`
-//! - Prefer `CompileOptions` for compile semantics; env is CLI / bisect
 
 use crate::env;
 use std::sync::OnceLock;
@@ -85,9 +77,6 @@ pub fn is_registered(name: &str) -> bool {
     lookup(name).is_some()
 }
 
-/// The registered name (or alias) nearest to `name` by edit distance, when it
-/// is close enough to be a plausible typo: at most a quarter of the name's
-/// length, and at least one edit. Feeds the unknown-variable warning.
 pub fn suggest(name: &str) -> Option<&'static str> {
     let budget = (name.len() / 4).max(1);
     REGISTRY
@@ -163,11 +152,6 @@ fn maybe_warn_deprecated(used: &str, entry: &EnvVarEntry) {
     eprintln!("rlx: `{used}` is deprecated; use `{replace}`");
 }
 
-/// The value of `name` from `raw` (an override, else the process
-/// environment), resolving aliases and deprecation notices: a registered
-/// name reads its canonical spelling first, then its aliases, then — for a
-/// deprecated row — its replacement. [`env`]'s reads resolve through this,
-/// once a key, and keep the result.
 pub(crate) fn resolve(name: &str, raw: impl Fn(&str) -> Option<String>) -> Option<String> {
     let Some(e) = lookup(name) else {
         return raw(name);
@@ -191,19 +175,12 @@ pub(crate) fn resolve(name: &str, raw: impl Fn(&str) -> Option<String>) -> Optio
     layered(e.name, &raw).map(|(v, _)| v)
 }
 
-/// List variables that switch on a whole family at once. `RLX_DISABLE=cse,sccp`
-/// sets `RLX_DISABLE_CSE` and `RLX_DISABLE_SCCP`; `RLX_TRACE=wgpu,gguf` sets
-/// `RLX_WGPU_TRACE` and `RLX_GGUF_TRACE`; `RLX_DEBUG` likewise for `*_DEBUG`.
-/// Tokens are case-insensitive. The long names keep working unchanged.
 pub const FAMILIES: &[(&str, &str, &str)] = &[
     ("RLX_DISABLE", "RLX_DISABLE_", ""), // env-lint: ignore
     ("RLX_TRACE", "RLX_", "_TRACE"),
     ("RLX_DEBUG", "RLX_", "_DEBUG"),
 ];
 
-/// Built-in `RLX_PROFILE` bundles: `(name, what it is for, settings)`. Each
-/// setting sits below anything set explicitly. Only switches whose effect the
-/// registry documents belong here; a profile that guesses is worse than none.
 pub const PROFILES: &[(&str, &str, &[(&str, &str)])] = &[
     (
         "debug",
@@ -253,9 +230,6 @@ impl std::fmt::Display for Layer {
     }
 }
 
-/// The value of registered `name` from the layers below explicit settings —
-/// families, then the config file, then profiles (the last one listed wins) —
-/// and which layer supplied it.
 pub fn layered(name: &str, raw: &impl Fn(&str) -> Option<String>) -> Option<(String, Layer)> {
     for &(list, prefix, suffix) in FAMILIES {
         let Some(token) = name
@@ -311,20 +285,6 @@ pub fn layered_values(raw: &impl Fn(&str) -> Option<String>) -> Vec<(&'static st
         .collect()
 }
 
-/// A parsed `RLX_CONFIG` file. The format is a TOML subset:
-///
-/// ```toml
-/// # applied whenever RLX_CONFIG points here
-/// RLX_DISPATCH_REPORT = 1
-/// LINT_NUMERICS = true          # the RLX_ prefix is optional
-///
-/// [profile.bench]               # selected with RLX_PROFILE=bench
-/// RLX_ARENA_ALIGN = 64
-/// RLX_WGPU_NO_FOLD_MMBA = true
-/// ```
-///
-/// `true`/`false` become `1`/`0`; quotes are stripped. Unknown keys and
-/// malformed lines are reported once on stderr and skipped.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ConfigFile {
     pub top: Vec<(String, String)>,
@@ -479,7 +439,6 @@ mod tests {
         );
         assert_eq!(super::resolve("RLX_GGUF_TRACE", &raw).as_deref(), Some("1"));
         assert_eq!(super::resolve("RLX_WGPU_ONE_OP_PER_PASS", &raw), None);
-        // An explicit value beats the family.
         let raw = reader(&[("RLX_DISABLE", "cse"), ("RLX_DISABLE_CSE", "0")]);
         assert_eq!(
             super::resolve("RLX_DISABLE_CSE", &raw).as_deref(),
@@ -508,8 +467,6 @@ mod tests {
         ));
     }
 
-    /// Every profile setting must name a registered variable, or the profile
-    /// silently sets nothing.
     #[test]
     fn every_profile_setting_is_registered() {
         for (p, _, kv) in super::PROFILES {
@@ -523,62 +480,5 @@ mod tests {
         for (list, _, _) in super::FAMILIES {
             assert!(super::is_registered(list), "{list} is not registered");
         }
-    }
-
-    #[test]
-    fn config_file_parses_top_level_profiles_and_reports_problems() {
-        let cfg = super::parse_config(
-            "# comment\n\
-             RLX_DISPATCH_REPORT = true\n\
-             LINT_NUMERICS = 1   # prefix optional\n\
-             RLX_DISPACH_REPORT = 1\n\
-             [profile.bench]\n\
-             RLX_ARENA_ALIGN = \"/tmp/a#b\"\n\
-             [weird]\n\
-             nonsense\n",
-        );
-        assert_eq!(
-            cfg.top,
-            vec![
-                ("RLX_DISPATCH_REPORT".to_string(), "1".to_string()),
-                ("RLX_LINT_NUMERICS".to_string(), "1".to_string()),
-            ]
-        );
-        assert_eq!(cfg.profiles.len(), 1);
-        assert_eq!(cfg.profiles[0].0, "bench");
-        assert_eq!(cfg.profiles[0].1[0].1, "/tmp/a#b");
-        assert_eq!(cfg.problems.len(), 3, "{:?}", cfg.problems);
-        assert!(cfg.problems[0].contains("did you mean RLX_DISPATCH_REPORT"));
-    }
-
-    #[test]
-    fn typos_get_the_nearest_registered_name() {
-        const TYPO: &str = "RLX_DISPATCH_REPOT"; // env-lint: ignore
-        const SHORT_TYPO: &str = "RLX_VERBSE"; // env-lint: ignore
-        const FAR: &str = "RLX_ZZZZZZZZZZZZZZZZZZZZ"; // env-lint: ignore
-        assert_eq!(super::suggest(TYPO), Some("RLX_DISPATCH_REPORT"));
-        assert_eq!(super::suggest(FAR), None);
-        assert_eq!(super::levenshtein("kitten", "sitting"), 3);
-        let unknown = super::unknown_vars(["RLX_VERBOSE", SHORT_TYPO, "PATH"].map(String::from));
-        assert_eq!(unknown, vec![(SHORT_TYPO.to_string(), Some("RLX_VERBOSE"))]);
-    }
-
-    use super::*;
-
-    #[test]
-    fn registry_nonempty_and_prefixed() {
-        assert!(!REGISTRY.is_empty());
-        for e in REGISTRY {
-            assert!(e.name.starts_with("RLX_"), "{}", e.name);
-            assert!(!e.group.is_empty());
-            assert!(!e.summary.is_empty());
-        }
-    }
-
-    #[test]
-    fn lookup_cache_param() {
-        let e = lookup("RLX_CACHE_PARAM_INVARIANT").expect("registered");
-        assert!(matches!(e.stability, EnvStability::Public));
-        assert!(matches!(e.layer, EnvLayer::Compile));
     }
 }

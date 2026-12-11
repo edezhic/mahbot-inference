@@ -2,10 +2,8 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! glibc's double `atan` (IBM Accurate Mathematical Library,
-//! `sysdeps/ieee754/dbl-64/s_atan.c`) as x86-64 runs it on an FMA CPU:
-//! `__atan_fma`, gcc fusing each product into the add that consumes it and
-//! `EMULV` an exact `fma` product.
+//! glibc's double `atan` / `atan2` (`__atan_fma`): each product fused into the
+//! add that consumes it, `EMULV` an exact `fma` product.
 
 #[path = "atan_data.rs"]
 mod data;
@@ -33,7 +31,6 @@ fn c(i: usize, j: usize) -> f64 {
     f64::from_bits(CIJ[i][j])
 }
 
-/// `d3·x³ + … + d13·x¹³` over `x·v`, `v = x²`: `yy·(x·v)`.
 #[inline(always)]
 fn odd_poly(v: f64) -> f64 {
     let mut yy = fma(v, D13, D11);
@@ -49,7 +46,6 @@ fn interval(u: f64) -> usize {
     (fma(256.0, u, TWO52) - TWO52) as i32 as usize - 16
 }
 
-/// glibc `atan`.
 pub fn atan(x: f64) -> f64 {
     let bits = x.to_bits();
     let (ux, dx) = ((bits >> 32) as u32, bits as u32);
@@ -63,7 +59,6 @@ pub fn atan(x: f64) -> f64 {
                 return x;
             }
             let v = x * x;
-            // `yy *= x * v; y = x + yy`: the product is fused into the add
             return fma(odd_poly(v), x * v, x);
         }
         let i = interval(u);
@@ -72,14 +67,12 @@ pub fn atan(x: f64) -> f64 {
         yy = fma(z, yy, c(i, 4));
         yy = fma(z, yy, c(i, 3));
         yy = fma(z, yy, c(i, 2));
-        // `yy *= z; y = t1 + yy`, fused
         return fma(yy, z, c(i, 1)).copysign(x);
     }
     if u < D {
         let w = 1.0 / u;
         let t1 = w * u;
         let t2 = fma(w, u, -t1);
-        // `ww = w·((1 − t1) − t2)` is only added, so fused into `z`
         let i = interval(w);
         let z = fma(w, (1.0 - t1) - t2, w - c(i, 0));
         let mut yy = fma(z, c(i, 6), c(i, 5));
@@ -95,10 +88,8 @@ pub fn atan(x: f64) -> f64 {
         let v = w * w;
         let t1 = w * u;
         let t2 = fma(w, u, -t1);
-        // ESUB(HPI, w): HPI > w here
         let t3 = HPI - w;
         let cor = (HPI - t3) - w;
-        // `((HPI1 + cor) − ww) − yy`, `ww` and `yy` products fused in turn
         let yy = fma(-w, (1.0 - t1) - t2, HPI1 + cor);
         let yy = fma(-odd_poly(v), w * v, yy);
         return (t3 + yy).copysign(x);
@@ -117,7 +108,6 @@ const MTQPI: f64 = f64::from_bits(0xc002d97c7f3321d2);
 const TWO500: f64 = f64::from_bits(0x5f30000000000000);
 const TWOM500: f64 = f64::from_bits(0x20b0000000000000);
 
-/// `c2 + v·(c3 + v·(c4 + v·(c5 + v·c6)))` of interval `i`, fused.
 #[inline(always)]
 fn tab_poly(i: usize, v: f64) -> f64 {
     let mut p = fma(v, c(i, 6), c(i, 5));
@@ -126,10 +116,8 @@ fn tab_poly(i: usize, v: f64) -> f64 {
     fma(v, p, c(i, 2))
 }
 
-/// glibc `atan2` (`e_atan2.c`, `__ieee754_atan2_fma`). In the small-ratio
-/// arms of (ii)–(iv) gcc leaves `zz = u·v·P` unfused at the end of the
-/// `t3 = ((c + cor) ± du) ± zz` chain (found against glibc 2.43: fusing it
-/// moved 7 in 6·10^7 results by an ULP).
+/// `atan2`; in the small-ratio arms of (ii)–(iv) gcc leaves `zz = u·v·P`
+/// unfused (fusing it moved 7 in 6·10^7 results by an ULP).
 pub fn atan2(y: f64, x: f64) -> f64 {
     const EP: i32 = 59768832; // 57·16^5
     let (bx, by) = (x.to_bits(), y.to_bits());
@@ -195,7 +183,7 @@ pub fn atan2(y: f64, x: f64) -> f64 {
         ax *= TWOM500;
         ay *= TWOM500;
     }
-    // u = min/max, du its correction (EMULV an exact `fma` product)
+    // u = min/max, du its correction
     let (u, du) = if ay < ax {
         let u = ay / ax;
         let v = ax * u;
@@ -213,14 +201,12 @@ pub fn atan2(y: f64, x: f64) -> f64 {
     };
     let z = if x > 0.0 {
         if ay < ax {
-            // (i) atan(ay/ax)
             if u < INV16 {
                 let (uv, p) = small(u);
                 u + fma(uv, p, du)
             } else {
                 let i = interval(u);
                 let t3 = u - c(i, 0);
-                // EADD(t3, du)
                 let v = t3 + du;
                 let dv = if t3.abs() > du.abs() {
                     (t3 - v) + du
@@ -233,7 +219,6 @@ pub fn atan2(y: f64, x: f64) -> f64 {
                 t1 + zz
             }
         } else if u < INV16 {
-            // (ii) π/2 − atan(ax/ay)
             let (uv, p) = small(u);
             let t2 = HPI - u;
             let cor = (HPI - t2) - u;
@@ -244,7 +229,6 @@ pub fn atan2(y: f64, x: f64) -> f64 {
             (HPI - c(i, 1)) + fma(-v, tab_poly(i, v), HPI1)
         }
     } else if ax < ay {
-        // (iii) π/2 + atan(ax/ay)
         if u < INV16 {
             let (uv, p) = small(u);
             let t2 = HPI + u;
@@ -256,7 +240,6 @@ pub fn atan2(y: f64, x: f64) -> f64 {
             (HPI + c(i, 1)) + fma(v, tab_poly(i, v), HPI1)
         }
     } else if u < INV16 {
-        // (iv) π − atan(ay/ax)
         let (uv, p) = small(u);
         let t2 = OPI - u;
         let cor = (OPI - t2) - u;

@@ -2,16 +2,10 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//
-// CoopF16Vk runtime routing: oscillating B → wide f32; N > 768 → wide f32
-// unless RLX_WGPU_COOP_F16_VK_LARGE_N opts back into coop tensor cores.
-
 use std::collections::{HashMap, HashSet};
 
 use crate::kernels::COOP_F16_VK_WIDEN_N;
 
-/// Mean absolute consecutive difference divided by mean absolute value.
-/// Gentle BERT-like weights stay below ~0.1; flat-index sin/cos stress is ~1+.
 pub fn weight_oscillation_score(data: &[f32]) -> f32 {
     if data.len() < 2 {
         return 0.0;
@@ -38,7 +32,6 @@ fn force_wide() -> bool {
     mahbot_rlx_ir::env::flag("RLX_WGPU_COOP_F16_VK_FORCE_WIDE")
 }
 
-/// Update `wide_b` from a Param payload uploaded via `set_param`.
 pub fn refresh_wide_b_flag(wide_b: &mut HashSet<String>, name: &str, data: &[f32]) {
     if param_triggers_oscillation_wide(data) {
         wide_b.insert(name.to_string());
@@ -57,9 +50,8 @@ fn param_triggers_oscillation_wide(data: &[f32]) -> bool {
     weight_oscillation_score(data) >= oscillation_threshold()
 }
 
-/// Whether a CoopF16Vk matmul should take the wide f32 fallback (the
-/// `wide_variant()` matmul, or `matmul_qkv` for the QKV variant) instead of
-/// the coop kernel.
+/// Whether a CoopF16Vk matmul should take the wide f32 fallback (the `wide_variant()` matmul, or
+/// `matmul_qkv` for the QKV variant) instead of the coop kernel.
 pub fn use_wide_matmul(
     b_off_f32: u32,
     n: u32,

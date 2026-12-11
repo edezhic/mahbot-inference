@@ -3,11 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Lower `Op::Pad` to primitives (`full`/`narrow`/`reverse`/`expand`/`concat`).
-//!
-//! This decomposition is the semantic oracle for [`PadMode`] on a backend that
-//! does not claim `OpKind::Pad`. It is applied per-axis on the progressively padded
-//! array, which matches NumPy `pad` / PyTorch `F.pad` corner behavior for the
-//! `Reflect`/`Replicate`/`Circular` modes.
 
 use crate::pass::Pass;
 use mahbot_rlx_ir::infer::GraphExt;
@@ -22,7 +17,6 @@ fn static_dims(g: &Graph, x: NodeId) -> Vec<usize> {
         .collect()
 }
 
-/// Flip element order along a single `axis` (shape unchanged).
 fn reverse_axis(g: &mut Graph, x: NodeId, axis: usize) -> NodeId {
     let shape = g.shape(x).clone();
     g.add_node(Op::Reverse { axes: vec![axis] }, vec![x], shape)
@@ -43,8 +37,6 @@ fn expand_axis(g: &mut Graph, x: NodeId, axis: usize, size: usize) -> NodeId {
     )
 }
 
-/// Decompose one padded axis into a concat of the before-block, `cur`, and the
-/// after-block, per `mode`. `cur` may already carry padding on earlier axes.
 fn pad_axis(
     g: &mut Graph,
     cur: NodeId,
@@ -79,13 +71,11 @@ fn pad_axis(
                 before < n && after < n,
                 "pad(reflect): pad ({before},{after}) must be < axis length {n} on axis {axis}"
             );
-            // before block, output order x[before], x[before-1], …, x[1].
             if before > 0 {
                 let head = g.narrow_(cur, axis, 1, before);
                 parts.push(reverse_axis(g, head, axis));
             }
             parts.push(cur);
-            // after block, output order x[n-2], x[n-3], …, x[n-1-after].
             if after > 0 {
                 let tail = g.narrow_(cur, axis, n - 1 - after, after);
                 parts.push(reverse_axis(g, tail, axis));
@@ -107,12 +97,10 @@ fn pad_axis(
                 before <= n && after <= n,
                 "pad(circular): pad ({before},{after}) must be ≤ axis length {n} on axis {axis}"
             );
-            // before block wraps the tail: x[n-before], …, x[n-1].
             if before > 0 {
                 parts.push(g.narrow_(cur, axis, n - before, before));
             }
             parts.push(cur);
-            // after block wraps the head: x[0], …, x[after-1].
             if after > 0 {
                 parts.push(g.narrow_(cur, axis, 0, after));
             }
@@ -125,7 +113,6 @@ fn pad_axis(
     g.concat_(parts, axis)
 }
 
-/// Lower a single `Op::Pad` (already remapped input `x`) to its decomposition.
 pub fn lower_pad(g: &mut Graph, mut cur: NodeId, pads: &[[usize; 2]], mode: PadMode) -> NodeId {
     for (axis, &[before, after]) in pads.iter().enumerate() {
         if before == 0 && after == 0 {
@@ -136,12 +123,9 @@ pub fn lower_pad(g: &mut Graph, mut cur: NodeId, pads: &[[usize; 2]], mode: PadM
     cur
 }
 
-/// Rewrite every `Op::Pad` node into primitives.
 pub struct LowerPad;
 
 impl Pass for LowerPad {
-    // Lifted from the scan `run` already performs: without these kinds
-    // the pass rebuilds the graph node-for-node and returns it unchanged.
     fn trigger_kinds(&self) -> &[OpKind] {
         &[OpKind::Pad]
     }

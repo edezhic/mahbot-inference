@@ -15,9 +15,8 @@
 //     4 elements each), which is why this arm's X window has to line up with a
 //     four-element group, i.e. `x_f32_off` be a multiple of 4; that one X read is
 //     then reused for both of the workgroup's columns. A row holds eight of these
-//     units per 256-element block, the same count the shape this arm replaced
-//     walked (one 32-element sub-block per lane), so the lane occupancy is
-//     unchanged at every contraction length.
+//     units per 256-element block, so the lane occupancy is unchanged at every
+//     contraction length.
 //
 //     What a unit *is* differs per scheme, because their nibble-to-element maps
 //     do:
@@ -31,21 +30,16 @@
 //         of that span's nibble sets — byte `t` of the span holds element `t` of
 //         quarter `q` in one nibble and of quarter `q ^ 2` in the other, so the
 //         unit's 32 elements are 16 from each and the lane requests each of that
-//         half's bytes exactly once — where the earlier shape had two lanes read
-//         the same span's two nibble sets separately. That is where this arm's
-//         halved packed-weight requests come from.
+//         half's bytes exactly once.
 //       - Q4_K: one 32-element sub-block, i.e. one nibble set of its block's
 //         32-byte `qs` group. A Q4_K group's byte `t` holds element `t` and
 //         element `32 + t`, so a unit built from half of one at both nibbles
 //         would take half of one sub-block and half of its sibling, whose 6-bit
-//         mins then cancel against partial sums belonging to different scales:
-//         that cover overshoots the one-row parity bar the k=256 cell of
-//         `tests/gguf_batch_join.rs` asserts (1e-2). The sub-block cover is kept
-//         for this scheme. Its header is one 16-byte read per unit (`read_w16`)
-//         instead of the six or seven one-byte loads it replaced: the block is
-//         144 bytes, so that read sits 4-aligned and requests the whole header —
-//         once per unit, eight times per block, header bytes requested up and
-//         loads down.
+//         mins then cancel against partial sums belonging to different scales.
+//         The sub-block cover is kept for this scheme. Its header is one 16-byte
+//         read per unit (`read_w16`): the block is 144 bytes, so that read sits
+//         4-aligned and requests the whole header — once per unit, eight times per
+//         block.
 //
 //     Each scheme's block header is read from that scheme's own layout: Q4_K's
 //     16-byte header (two f16s then 12 scale/min bytes) as four words parsed with
@@ -54,65 +48,9 @@
 //     two bytes.
 //
 //     Every 16-byte leg is assembled from whole `array<u32>` words by `read_w16`,
-//     whose doc carries the block strides and the word count. The 16-byte leg is
-//     the granularity that binding was measured at on this rig; the `token_ms`
-//     below is this change's.
+//     whose doc carries the block strides and the word count.
 //
-//     The device work a one-row multiply issues is the row's own
-//     `columns x contraction`: at the model widths (1024…6144 columns) the
-//     one-thread-per-column shape left only 16…96 workgroups, far below what
-//     those widths can occupy.
-//
-//     What the decode costs now, on the token figure of
-//     `mahbot-inference/tests/decode_token_rate.rs` — the whole 28-layer step
-//     at its shipped shape mix. Both legs are that harness's binary, which reads no
-//     model file, alternating from one directory in one session: `bda1d348` before (a
-//     `git worktree add <dir> bda1d348` reproduces it), this tree after — eight rounds,
-//     the order reversed every other round, one warm-up per binary discarded. The
-//     levels are the medians of the eight rounds per leg — **14.81 ms before, 13.35 ms
-//     after** — and the paired statistic is the median of the per-round differences,
-//     **−1.46 ms**, or **−9.8 %** as the median of the per-round ratios. The per-form
-//     stream rates, paired the same way over six rounds (levels are the medians of the
-//     runs' minima, the percentage the median of the per-round ratios): Q6_K's
-//     recognition head 118.8 → 133.9 GB/s (+12.6 %), the talker body's Q4_K gate+up
-//     98.6 → 108.6 (+9.8 %), every form faster (+0.9 % on the widened Q8_0 to +21.5 %
-//     on the predictor's narrow down), and the narrow attention k/v pair 61.6 → 63.2
-//     (+4.9 %) inside that form's own 23 % spread, so not a difference. The head is the
-//     widest dispatch the token issues (18 992 workgroups against the narrow
-//     multiplies' 128), so its level is a per-run best on the one form where dispatch
-//     width is not the limit — not a sustained rate, and not a level the narrow forms
-//     could reach by the same means.
-//
-//     Memory: the synthesis-typical row's peak moved 736.8 → 748.0 MiB system and
-//     1.99 → 2.06 GiB GPU, its resting pair did not (733.2 → 732.8 MiB, 1.50 GiB
-//     either side), and both peaks are inside the record's take-to-take spread — its
-//     eleven takes in the pair format read 736.8–836.2 MiB and 1.92–2.30 GiB, total
-//     2 722–3 181 MiB against this take's 2 857. Peak columns are sampled maxima that
-//     do not discriminate per take, so this is the
-//     sampler's movement, not an allocation the shader could add.
-//
-//     Two mechanisms are in play and this take does not separate them: the f16 scale
-//     decode, whose software form runs an `exp2` on the subnormal arm a Q6_K block's
-//     `d` almost always takes, and the vectorized spans, whose unpack-and-fma form is
-//     what the Q4_K and Q6_K inner loops now cost.
-//
-//     What still holds the narrow shapes in the old band is the dispatch width, not
-//     the decode. An intra-subgroup K-split is not the lever: it makes the
-//     already-narrow shapes
-//     narrower in the column direction while adding reduction work, and batching
-//     several of the token's narrow multiplies into one dispatch is what would move
-//     them. Preparing the packed weights for these models' fixed shape mix attacks the
-//     other half — a 2-byte-offset leg's word loads become one, and a block's
-//     header leaves the per-lane path, at the same byte count, for Q6_K and Q8_0 only
-//     (Q4_K's 144-byte stride is already 16-aligned) — and would move only the forms
-//     already in the band. It is deferred; its preparation is one pass over the models'
-//     1.05 GiB of packed weights, memcpy-bound so of the order of 0.3 s, which lands on
-//     the cold row unless cached to a derived file outside the read-only model root.
-//
-//     The wake path never reaches this arm: it scores the encoder and the tagger at
-//     more than one row on the grouped and cooperative routes, so the wake bench is
-//     not a gate on this kernel.
-//   * `dequant_gemv` (Q1_0): one thread per output column, as before. The 1-bit
+//   * `dequant_gemv` (Q1_0): one thread per output column. The 1-bit
 //     scheme's blocks are 128 elements with an 8-element sign byte, a different
 //     element/byte mapping than either K-quant, so it keeps this shape.
 //   * `dequant_gemv_wide` (Q4_K, Q6_K, Q8_0): the same 32-element unit and the
@@ -151,51 +89,13 @@
 // Why the figure follows the width, and why it is spliced rather than read from
 // `@builtin(subgroup_size)` here, is `gguf_gpu::gemv_wide_cols_per_wg_at`'s doc.
 //
-// On this machine (Apple M3 Pro, wgpu over Metal, 2026-10-21) the probe reads
-// subgroup_size=32 with four subgroups in a 128-invocation workgroup, so a wide
-// workgroup covers four output columns with 32 lanes each — half the workgroups
-// and twice the lanes per column the tiled arm issues, and one X read per column
-// instead of one per two. Measured on this rig in one session, five tiled runs
-// against four wide runs interleaved, min GB/s
-// (median of the runs' own minima; the per-form spread within a run is 1-30 %, so
-// a ±5 % cell is not a difference):
-//
-// | form (scheme, k, n)                     | tiled | wide  |
-// |-----------------------------------------|-------|-------|
-// | 8-bit predictor down (Q8_0 1024×1024)   | 40.8  | 45.3  |
-// | 8-bit predictor head (Q8_0 1024×2048)   | 57.6  | 61.1  |
-// | 8-bit predictor gate+up (Q8_0 1024×6144)| 81.6  | 83.3  |
-// | 8-bit predictor block (Q8_0 2048×2048)  | 74.7  | 78.3  |
-// | 4-bit predictor block (Q4_K 2048×2048)  | 56.0  | 57.1  |
-// | 4-bit FFN gate (Q4_K 2048×6144)         | 71.1  | 70.0  |
-// | 6-bit FFN down (Q6_K 6144×2048)         | 71.4  | 73.5  |
-// | 6-bit recognition head (Q6_K 2048×151936)| 82.7 | 86.0  |
-// | 4-bit predictor, n=8192                 | 74.9  | 72.0  |
-// | 4-bit FFN gate, n=49152                 | 83.7  | 80.3  |
-// | 8-bit predictor, n=49152                | 96.3  | 100.3 |
-//
-// So: ahead on every Q8_0 cell the code predictor issues (+2…+11 %, the narrowest
-// one most), ahead on the Q6_K cells, level on the Q4_K predictor block and the
-// Q4_K FFN gate, and behind at the two Q4_K widths no level of the model issues
-// (−4…−5 %). The cells this model runs are the Q8_0 and Q4_K narrow ones, and a
-// later paired cell A/B put the whole generation loop 2.3 % faster on this arm
-// (20 020.8 against 20 502.1 ms, predictor 38.98 against 40.39 ms a level), so it
-// is the default and `RLX_WGPU_GEMV_WIDE=shared` restores the tiled arm. What the
-// table does not establish: device time (the figure is wall time around one
-// submission and one readback), the cause of the Q4_K wide-n losses, or any
-// adapter but the one measured — the width is probed per device precisely because
-// this one's 32 is not the next one's.
-//
 // Binding scheme: each arena window is bound **once** — X at binding 0, the
 // weight at binding 2, the output at binding 3. Windowing is what keeps each
 // binding under `max_storage_buffer_binding_size` (4 GiB) on multi-GiB models,
 // where the whole-arena `as_entire_binding` path does not fit. All three windows
 // are declared read_write, including the two the entry points only read: the
 // one-row arm can bind them out of one buffer, whose windows are disjoint, and
-// the planner keeps the input live until the store. The previous layout bound X
-// and the weight twice (a scalar and a `vec4` view of each), so two writable
-// bindings shared a range; that only worked on a driver that does not enforce
-// WebGPU's rule against it, and a conforming one rejects the bind group.
+// the planner keeps the input live until the store.
 //
 // Block element order is identity (`out_i` == k-offset within the block), so
 // `x[k_base + out_i]`.
@@ -232,8 +132,7 @@ struct Params {
 // a block as a few contiguous 16-byte legs — Q4_K's header and its `qs` half,
 // Q6_K's `ql`/`qh` halves and its scale row, Q8_0's `d`-plus-quants — through
 // `read_w16`, which assembles a leg from whole words (its doc carries the block
-// strides and the word count). The header above carries the mechanism behind word
-// granularity and points at its measurement.
+// strides and the word count).
 @group(0) @binding(2) var<storage, read_write>  warr: array<u32>;
 @group(0) @binding(3) var<storage, read_write>  outarr: array<f32>;
 
@@ -301,10 +200,7 @@ fn wbyte_i8(v: vec4<u32>, i: u32) -> i32 {
 // intermediate, so a flushing target would decode a subnormal `d` as zero — for
 // Q6_K, a whole block at zero rather than a rounding — and `unpack2x16float` returns
 // a NaN payload as NaN where `dq_f16_bits` maps it to zero (a weight scale is never
-// one). Metal does not flush here, and the evidence stops at that adapter: the
-// one-row parity cell's drift (`gguf_gemv_wide_arm`, max abs 1.5e-5…7.6e-5 against
-// its 1e-2 bar) and the stand's and corpus's `equal=true` digests are both Metal
-// readings.
+// one).
 // <<< dq_f16
 // One binary16 bit pattern as f32, in software: exact for every finite value,
 // subnormals included, and free of any device capability. The normal arm is one
@@ -337,8 +233,7 @@ fn dq_read_f16(rel: u32) -> f32 {
 // of scale `i + 4`, byte `i` of `h2` says the same for min `i`, and byte `i` of
 // `h3` is scale `i + 4`'s low nibble with min `i + 4`'s in its high one. So the
 // three bytes a sub-block `j >= 4` needs are `h3`'s byte `j - 4` and the `h1`/
-// `h2` bytes `j - 4`, which is where the shifts below come from. The leg replaces
-// the six or seven one-byte loads this arm made before. The grouped route's
+// `h2` bytes `j - 4`, which is where the shifts below come from. The grouped route's
 // `q4k_scale_min` (`dequant_gemm_gguf.wgsl`) decodes
 // the same bytes and has to stay in step with this.
 fn dq_q4k_sc_min(h1: u32, h2: u32, h3: u32, j: u32) -> vec2<u32> {
@@ -821,10 +716,7 @@ fn dequant_gemv_tiled(
     // Fixed-order tree over the lane partials, one tree per column: the same
     // order on every lane and every run, so the sum is deterministic and needs
     // no f32 atomics. Column `c`'s slots are `c * LANES ..`, so the second tree's
-    // every step moves by one `LANES`-wide block. Written as a halving loop from
-    // `LANES / 2`: at `LANES == 32` it takes exactly the five steps this arm
-    // hand-wrote (16, 8, 4, 2, 1), so widening the workgroup does not change the
-    // order the width that was taken measures.
+    // every step moves by one `LANES`-wide block.
     red[lane] = acc0;
     red[LANES + lane] = acc1;
     var step = LANES / 2u;
@@ -958,14 +850,10 @@ fn dequant_gemv_wide(
 // ties the spellings.
 const WIDE_ILP: u32 = 2u;
 
-// The one-column-per-subgroup entry above leaves each lane one or two loads of
-// a row in flight (`k = 1024` at Q8_0 is one 34-byte block per lane), so its
-// rate is memory latency, not bandwidth: 39 GB/s against a 130 GB/s probe.
 // Here one subgroup takes `WIDE_ILP` contiguous columns with an independent
 // accumulator per column, the pair sharing its X read through the decode's
 // `second` argument — two columns' weight legs outstanding at once, and
-// `WIDE_COLS * WIDE_ILP` columns a workgroup. Why the width is two and what it
-// measured is `gguf_gpu::GEMV_WIDE_ILP`'s and the route record's.
+// `WIDE_COLS * WIDE_ILP` columns a workgroup.
 //
 // The host dispatches this entry only for a chunk whose column count is a whole
 // number of `WIDE_COLS * WIDE_ILP`; every other chunk keeps the entry above. The

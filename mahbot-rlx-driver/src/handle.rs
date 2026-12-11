@@ -4,34 +4,12 @@
 
 //! Persistent buffer handles — state that survives across forward passes.
 //!
-//! For inference of stateful models (KV-cache, beam search) and for
-//! training (gradient accumulators, optimizer state), the runtime needs
-//! buffers that persist beyond a single `compiled.run()`. The arena
-//! is rebuilt every compile, so it can't carry state.
-//!
-//! `BufferHandle` is an opaque, stable identifier the user creates once
-//! and binds at compile time. The backend allocates a separate "handles"
-//! region (independent of the arena) and routes reads/writes there.
-//!
-//! Workflow:
-//!
-//! ```rust,ignore
-//! let kv_cache = BufferHandle::new("kv", &[batch, max_seq, num_heads, head_dim]);
-//! let session = Session::new(Device::Gpu);
-//! let mut compiled = session.compile_with(graph, &CompileOptions::new()
-//!     .bind_handle(&kv_cache));
-//!
-//! for token in tokens {
-//!     compiled.bind_handle("kv", &kv_cache_data); // initial value
-//!     let logits = compiled.run(&[("token", &[token])]);
-//!     kv_cache_data = compiled.read_handle("kv").unwrap();
-//! }
-//! ```
+//! The arena is rebuilt every compile, so it cannot carry state; a handle lives
+//! in a separate region the backend routes reads and writes to.
 
 use mahbot_rlx_ir::{DType, Shape};
 
-/// External, persistent buffer reference. Created once, bound at compile,
-/// carried across many `compiled.run()` invocations.
+/// External, persistent buffer reference: created once, bound at compile.
 #[derive(Debug, Clone)]
 pub struct BufferHandle {
     pub name: String,

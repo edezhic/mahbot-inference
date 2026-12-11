@@ -106,15 +106,9 @@ workspace = true
 # transcription accuracy run are deliberate, never automatic: without this feature
 # none of them is built.
 bench = []
-# Targets gated behind this feature are the hand-run circle: the twenty-eight below, which
-# open the model tree or run a real pass. A routine `cargo test` does not build them. Most
-# are `#[ignore]`d outright; a few carry an ignored subject beside ones that run by default,
-# and a few have nothing ignored. The round that runs the circle therefore passes
-# `--include-ignored`: `cargo test --release -p mahbot-inference --features hand-run --tests
-# -- --include-ignored --test-threads=1`. The thread cap is not optional: nine targets hold
-# the process's one subject, three of them through `support::force_processor`, and a second
-# subject in the same binary is refused rather than serialised. Each file's own doc comment
-# carries the command that runs it.
+# Targets gated behind this feature open the model tree or run a real pass; a routine
+# `cargo test` does not build them. Run them with `--include-ignored --test-threads=1`: the
+# device is process-global, so a second subject in one binary is refused rather than serialised.
 hand-run = []
 
 [[bench]]
@@ -125,32 +119,9 @@ required-features = ["bench"]
 
 # The hand-run targets: `required-features` is what keeps a test target out of the
 # routine run while `cargo test --features hand-run --test <name>` still selects it.
-[[test]]
-name = "attention_arm"
-required-features = ["hand-run"]
 
 [[test]]
-name = "attention_decode_form"
-required-features = ["hand-run"]
-
-[[test]]
-name = "body_qk"
-required-features = ["hand-run"]
-
-[[test]]
-name = "cold_read"
-required-features = ["hand-run"]
-
-[[test]]
-name = "conv_panel_cost"
-required-features = ["hand-run"]
-
-[[test]]
-name = "decode_token_rate"
-required-features = ["hand-run"]
-
-[[test]]
-name = "encoder_qkv"
+name = "hand_run_gpu"
 required-features = ["hand-run"]
 
 [[test]]
@@ -158,35 +129,7 @@ name = "host_width"
 required-features = ["hand-run"]
 
 [[test]]
-name = "lane_decode"
-required-features = ["hand-run"]
-
-[[test]]
-name = "multiply_census"
-required-features = ["hand-run"]
-
-[[test]]
-name = "open_overlap"
-required-features = ["hand-run"]
-
-[[test]]
-name = "plane_rebuild"
-required-features = ["hand-run"]
-
-[[test]]
-name = "pool_width_reading"
-required-features = ["hand-run"]
-
-[[test]]
-name = "predictor_draft"
-required-features = ["hand-run"]
-
-[[test]]
 name = "processor_checks"
-required-features = ["hand-run"]
-
-[[test]]
-name = "product_checks"
 required-features = ["hand-run"]
 
 [[test]]
@@ -194,45 +137,9 @@ name = "q4k_decode"
 required-features = ["hand-run"]
 
 [[test]]
-name = "sound_decoder_cost"
-required-features = ["hand-run"]
-
-[[test]]
-name = "sound_decoder_scratch"
-required-features = ["hand-run"]
-
-[[test]]
-name = "speak_readback"
-required-features = ["hand-run"]
-
-[[test]]
-name = "synthesis_front_route"
-required-features = ["hand-run"]
-
-[[test]]
-name = "transcript_accuracy"
-required-features = ["hand-run"]
-
-[[test]]
-name = "wake_multiply_share"
-required-features = ["hand-run"]
-
-[[test]]
-name = "wake_pair_cost"
-required-features = ["hand-run"]
-
-[[test]]
-name = "ced_tagger"
-required-features = ["hand-run"]
-
-[[test]]
-name = "loop_shape"
-required-features = ["hand-run"]
-
-[[test]]
 name = "recording_language"
 required-features = ["hand-run"]
 
 [[test]]
-name = "transcribe_build"
+name = "transcript_accuracy"
 required-features = ["hand-run"]

@@ -8,8 +8,6 @@
 enable f16;
 
 // Full f16-compute matmul: f16 operands, f16 multiply, f32 accumulator.
-// EXPERIMENTAL — currently slower than the f32 baseline on Apple
-// Silicon via wgpu 29 / naga 29 (see EMPIRICAL FINDING below).
 //
 // A (activations) is f32 in the arena and gets DOWNCAST to f16 at the
 // shared-memory load. B (weights) is already f16 in the weight buffer
@@ -19,26 +17,6 @@ enable f16;
 // each f16 multiply has ~3 ulps of quantization noise, and over a
 // 768-element dot product an f16 acc would drift well past 1 % rel
 // error.
-//
-// EMPIRICAL FINDING (Apple M4 Pro, wgpu 29.0.3 / naga 29):
-//
-//     Even with full f16 compute (this kernel) and vec4<f16> reads,
-//     matmul is consistently 4–5× SLOWER than the f32 baseline on
-//     BERT shapes. Same direction as the storage-only `matmul_f16w`
-//     variant. The naga WGSL→MSL emission for `enable f16; let v: f16
-//     = ...; acc + f32(a*b)` does not appear to unlock Apple's f16 ALU
-//     fast path (or whatever it emits is slower than its f32 path due
-//     to widening overhead). To actually beat f32 on Apple via wgpu we
-//     would need either:
-//       (a) wgpu/naga to expose `simdgroup_matrix` intrinsics (not
-//           yet in the WGSL spec), or
-//       (b) a different code-gen path that triggers Metal's hardware
-//           f16 GEMM units explicitly (out of reach from portable WGSL).
-//
-// The kernel is correct (max|Δ|=2.78e-3 on BERT MiniLM-L6 vs CPU,
-// cosine ≥ 0.9999); it just isn't a perf win today. Kept in tree as
-// the dispatch foundation so a future wgpu/naga release that does
-// unlock the win lands here without architectural changes.
 //
 // Same 32×32 output tile / 4×4 register block as `matmul.wgsl` so
 // dispatch math is unchanged. Shared memory drops 2× vs the f32

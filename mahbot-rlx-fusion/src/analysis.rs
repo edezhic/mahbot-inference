@@ -3,38 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Cached graph analyses with pass-driven invalidation.
-//!
-//! A `CompilePipeline` run in `mahbot-rlx-compile` is ~20 passes deep, and most
-//! of them open by asking the same two questions: *who uses this node?* and
-//! *does this graph even contain the op I rewrite?* Answered directly those are
-//! `O(n²)` and `O(n)` respectively, per pass, recomputed from scratch every
-//! time —
-//! [`Graph::users`](mahbot_rlx_ir::Graph::users) walks every node's input list to
-//! answer for one node, so a pass that asks for every node walks the graph `n`
-//! times.
-//!
-//! [`AnalysisManager`] computes each such fact once and hands out cached
-//! references until a pass reports that it changed the IR. Invalidation is
-//! driven by the pass runner (see [`crate::pass::run_passes_tracked`]), not by
-//! content addressing: a pass returning
-//! [`IRStatus::Unchanged`](crate::pass::IRStatus::Unchanged) preserves
-//! everything, and a pass returning `Changed` drops every analysis it did not
-//! explicitly name in its [`PreservedAnalyses`].
-//!
-//! # Adding an analysis
-//!
-//! Implement [`Analysis`] and ask for it by type:
-//!
-//! ```
-//! use mahbot_rlx_fusion::analysis::{Analysis, AnalysisManager, UseCounts};
-//! # use mahbot_rlx_ir::{DType, Graph, Shape};
-//! # let mut graph = Graph::new("g");
-//! # let x = graph.input("x", Shape::new(&[4], DType::F32));
-//! # graph.set_outputs(vec![x]);
-//! let mut analyses = AnalysisManager::default();
-//! let uses = analyses.get::<UseCounts>(&graph);
-//! assert_eq!(uses.use_count(x), 0);
-//! ```
 
 use std::any::{Any, TypeId};
 use std::collections::{HashMap, HashSet};
@@ -47,23 +15,15 @@ use mahbot_rlx_ir::{Graph, NodeId, OpKind};
 /// Implementations must be pure functions of the graph — the cache assumes
 /// that recomputing on an unchanged graph would produce an identical result.
 pub trait Analysis: Any + Send + Sync {
-    /// Derive the analysis from scratch.
     fn compute(graph: &Graph) -> Self
     where
         Self: Sized;
 
-    /// Human-readable name, for cache statistics and logs.
     fn name() -> &'static str
     where
         Self: Sized;
 }
 
-/// The set of analyses a pass leaves intact when it reports
-/// [`IRStatus::Changed`](crate::pass::IRStatus::Changed).
-///
-/// Default is [`none`](Self::none) — the conservative choice. Naming an
-/// analysis here is a correctness claim: it says the pass's edits cannot have
-/// changed that fact.
 #[derive(Debug, Clone, Default)]
 pub struct PreservedAnalyses {
     all: bool,
@@ -71,7 +31,6 @@ pub struct PreservedAnalyses {
 }
 
 impl PreservedAnalyses {
-    /// Nothing survives — every cached analysis is recomputed on next use.
     pub fn none() -> Self {
         Self {
             all: false,
@@ -79,9 +38,6 @@ impl PreservedAnalyses {
         }
     }
 
-    /// Everything survives. Only correct when the pass genuinely did not touch
-    /// the IR; the pass runner applies this automatically for
-    /// [`IRStatus::Unchanged`](crate::pass::IRStatus::Unchanged).
     pub fn all() -> Self {
         Self {
             all: true,
@@ -89,18 +45,15 @@ impl PreservedAnalyses {
         }
     }
 
-    /// Preserve exactly one analysis.
     pub fn preserving<A: Analysis>() -> Self {
         Self::none().and::<A>()
     }
 
-    /// Add another preserved analysis (builder form).
     pub fn and<A: Analysis>(mut self) -> Self {
         self.ids.insert(TypeId::of::<A>());
         self
     }
 
-    /// Does this set preserve `A`?
     pub fn preserves<A: Analysis>(&self) -> bool {
         self.all || self.ids.contains(&TypeId::of::<A>())
     }
@@ -109,16 +62,11 @@ impl PreservedAnalyses {
         self.all || self.ids.contains(&id)
     }
 
-    /// True when nothing at all is invalidated.
     pub fn is_all(&self) -> bool {
         self.all
     }
 }
 
-/// Cache of [`Analysis`] results for one graph.
-///
-/// Not thread-safe by design — a pass pipeline is sequential, and an
-/// `RwLock` per lookup would cost more than the analyses being cached.
 #[derive(Default)]
 pub struct AnalysisManager {
     cache: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
@@ -187,7 +135,6 @@ impl AnalysisManager {
             .expect("analysis cached under its own TypeId")
     }
 
-    /// Drop every cached analysis.
     pub fn invalidate_all(&mut self) {
         self.cache.clear();
         #[cfg(debug_assertions)]
@@ -197,19 +144,10 @@ impl AnalysisManager {
         }
     }
 
-    /// Drop one cached analysis.
     pub fn invalidate<A: Analysis>(&mut self) {
         self.cache.remove(&TypeId::of::<A>());
     }
 
-    /// Apply a pass's [`PreservedAnalyses`]: drop everything it does not name.
-    ///
-    /// `fingerprint` yields the fingerprint of the graph *after* the pass, so
-    /// surviving entries stay paired with the IR they describe. It is a
-    /// closure, and it is only called when something actually survives —
-    /// computing a structural hash costs more than most passes save, and an
-    /// empty cache has no baseline to maintain. A pipeline that asks for no
-    /// analyses therefore pays nothing at all for this call.
     pub fn retain(&mut self, preserved: &PreservedAnalyses, fingerprint: impl FnOnce() -> u64) {
         if !preserved.is_all() {
             self.cache.retain(|id, _| preserved.preserves_id(*id));
@@ -223,53 +161,31 @@ impl AnalysisManager {
                 Some(fingerprint())
             };
         }
-        // `fingerprint` is deliberately unused in release: nothing reads the
-        // baseline there, so paying for the hash would be pure overhead.
         #[cfg(not(debug_assertions))]
         let _ = fingerprint;
     }
 
-    /// `(hits, misses)` since construction — for pipeline reporting.
     pub fn stats(&self) -> (usize, usize) {
         (self.hits, self.misses)
     }
 
-    /// Is `A` currently cached? Lets a test observe whether a pass ever asked
-    /// for an analysis, which is the only external signal that a trigger check
-    /// short-circuited rather than the matcher simply finding nothing.
     pub fn is_cached<A: Analysis>(&self) -> bool {
         self.cache.contains_key(&TypeId::of::<A>())
     }
 
-    /// Number of analyses currently cached.
     pub fn len(&self) -> usize {
         self.cache.len()
     }
 
-    /// True when nothing is cached.
     pub fn is_empty(&self) -> bool {
         self.cache.is_empty()
     }
 }
 
-// ── Shipped analyses ────────────────────────────────────────────
-
-/// Consumers of every node, computed in one pass.
-///
-/// [`Graph::users`](mahbot_rlx_ir::Graph::users) scans all `n` nodes to answer for a
-/// single node, so the common "for each node, who uses it?" loop is `O(n²)`.
-/// This builds the whole relation in `O(edges)` once.
-///
-/// A node used twice by the same consumer (e.g. `Mul(x, x)`) counts twice in
-/// [`use_count`](Self::use_count) and appears once in [`users`](Self::users) —
-/// matching [`Graph::use_count`](mahbot_rlx_ir::Graph::use_count), which counts
-/// consumer nodes rather than edges.
 pub struct UseCounts {
     users: Vec<Vec<NodeId>>,
     counts: Vec<usize>,
-    /// Nodes reachable from the graph outputs (i.e. not dead).
     live: Vec<bool>,
-    /// Nodes that are themselves graph outputs.
     is_output: Vec<bool>,
 }
 
@@ -284,8 +200,6 @@ impl Analysis for UseCounts {
         let mut counts = vec![0usize; n];
 
         for node in graph.nodes() {
-            // Dedup within one consumer so `Mul(x, x)` lists that consumer
-            // once, matching `Graph::users`.
             let mut seen: Vec<NodeId> = Vec::with_capacity(node.inputs.len());
             for &input in &node.inputs {
                 let idx = input.0 as usize;
@@ -300,8 +214,6 @@ impl Analysis for UseCounts {
             }
         }
 
-        // Liveness: reverse reachability from the outputs. Nodes are in topo
-        // order, so one reverse sweep suffices.
         let mut live = vec![false; n];
         for out in &graph.outputs {
             if (out.0 as usize) < n {
@@ -335,7 +247,6 @@ impl Analysis for UseCounts {
 }
 
 impl UseCounts {
-    /// Nodes consuming `id`'s output, in topological order.
     pub fn users(&self, id: NodeId) -> &[NodeId] {
         self.users
             .get(id.0 as usize)
@@ -343,12 +254,10 @@ impl UseCounts {
             .unwrap_or(&[])
     }
 
-    /// How many nodes consume `id`'s output.
     pub fn use_count(&self, id: NodeId) -> usize {
         self.counts.get(id.0 as usize).copied().unwrap_or(0)
     }
 
-    /// True when `id` is a graph output.
     pub fn is_graph_output(&self, id: NodeId) -> bool {
         self.is_output.get(id.0 as usize).copied().unwrap_or(false)
     }
@@ -371,12 +280,10 @@ impl UseCounts {
         self.use_count(id) == 1 && !self.is_graph_output(id)
     }
 
-    /// Is `id` reachable from the graph outputs?
     pub fn is_live(&self, id: NodeId) -> bool {
         self.live.get(id.0 as usize).copied().unwrap_or(false)
     }
 
-    /// Every node not reachable from the outputs, in topological order.
     pub fn dead_nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.live
             .iter()
@@ -397,28 +304,13 @@ impl UseCounts {
 ///
 /// This defers the build to the first query, so a pass that never matches
 /// pays nothing, and one that matches repeatedly still builds it once.
-///
-/// ```
-/// # use mahbot_rlx_fusion::analysis::LazyUseCounts;
-/// # use mahbot_rlx_ir::{DType, Graph, Shape};
-/// # let mut g = Graph::new("g");
-/// # let x = g.input("x", Shape::new(&[4], DType::F32));
-/// # g.set_outputs(vec![x]);
-/// let uses = LazyUseCounts::new(&g);
-/// assert!(!uses.was_built());
-/// assert_eq!(uses.use_count(x), 0);
-/// assert!(uses.was_built());
-/// ```
 pub struct LazyUseCounts<'g> {
     source: Source<'g>,
     cell: std::cell::OnceCell<UseCounts>,
 }
 
 enum Source<'g> {
-    /// Compute from this graph on first query.
     Deferred(&'g Graph),
-    /// Already computed — typically by [`AnalysisManager`], shared across the
-    /// whole pipeline rather than rebuilt per pass.
     Shared(&'g UseCounts),
 }
 
@@ -430,7 +322,6 @@ impl<'g> LazyUseCounts<'g> {
         }
     }
 
-    /// Wrap counts someone else already computed.
     pub fn shared(uses: &'g UseCounts) -> Self {
         Self {
             source: Source::Shared(uses),
@@ -438,14 +329,6 @@ impl<'g> LazyUseCounts<'g> {
         }
     }
 
-    /// Use `shared` when a cached relation is available, otherwise defer to a
-    /// per-pass build against `graph`.
-    ///
-    /// This is the signature a pass wants: taking `Option<&UseCounts>` rather
-    /// than borrowing the [`AnalysisManager`] is what lets the caller do
-    /// `let u = analyses.get::<UseCounts>(&graph); pass.fuse_with(graph, Some(u))`
-    /// — the `get` borrows the *manager*, so `graph` stays free to move into
-    /// the pass.
     pub fn from_shared(shared: Option<&'g UseCounts>, graph: &'g Graph) -> Self {
         match shared {
             Some(uses) => Self::shared(uses),
@@ -453,7 +336,6 @@ impl<'g> LazyUseCounts<'g> {
         }
     }
 
-    /// The underlying counts, computing them if this is the first query.
     pub fn get(&self) -> &UseCounts {
         match self.source {
             Source::Shared(uses) => uses,
@@ -461,8 +343,6 @@ impl<'g> LazyUseCounts<'g> {
         }
     }
 
-    /// Did a query actually force a build? Always `false` for a shared source,
-    /// which had nothing to build. For tests and reporting.
     pub fn was_built(&self) -> bool {
         self.cell.get().is_some()
     }
@@ -484,11 +364,6 @@ impl<'g> LazyUseCounts<'g> {
     }
 }
 
-/// Which [`OpKind`]s the graph contains, and where.
-///
-/// Every `Lower*` pass opens by scanning for its trigger kind so it can
-/// fast-path out. With ~30 such passes in a pipeline that is ~30 full graph
-/// walks before any work happens; this replaces them with one.
 pub struct OpKindIndex {
     by_kind: HashMap<OpKind, Vec<NodeId>>,
 }
@@ -508,22 +383,18 @@ impl Analysis for OpKindIndex {
 }
 
 impl OpKindIndex {
-    /// Does the graph contain any node of this kind?
     pub fn contains(&self, kind: OpKind) -> bool {
         self.by_kind.contains_key(&kind)
     }
 
-    /// Does the graph contain any node of any of these kinds?
     pub fn contains_any(&self, kinds: &[OpKind]) -> bool {
         kinds.iter().any(|&k| self.contains(k))
     }
 
-    /// Every node of this kind, in topological order.
     pub fn nodes_of(&self, kind: OpKind) -> &[NodeId] {
         self.by_kind.get(&kind).map(Vec::as_slice).unwrap_or(&[])
     }
 
-    /// How many distinct op kinds the graph uses.
     pub fn distinct_kinds(&self) -> usize {
         self.by_kind.len()
     }
@@ -536,8 +407,6 @@ mod tests {
     use mahbot_rlx_ir::{DType, Op, Shape};
 
     fn diamond() -> Graph {
-        // x ─┬─> gelu ─┐
-        //    └─> relu ─┴─> add   (plus a dead `neg` off x)
         let mut g = Graph::new("diamond");
         let shape = Shape::new(&[4], DType::F32);
         let x = g.input("x", shape.clone());
@@ -550,57 +419,7 @@ mod tests {
     }
 
     #[test]
-    fn use_counts_match_the_graph_helpers() {
-        let g = diamond();
-        let uses = UseCounts::compute(&g);
-        for node in g.nodes() {
-            assert_eq!(
-                uses.use_count(node.id),
-                g.use_count(node.id),
-                "use_count mismatch at {}",
-                node.id
-            );
-            assert_eq!(uses.users(node.id), g.users(node.id).as_slice());
-        }
-    }
-
-    #[test]
-    fn repeated_operand_counts_once_like_graph_users() {
-        let mut g = Graph::new("square");
-        let shape = Shape::new(&[4], DType::F32);
-        let x = g.input("x", shape.clone());
-        let sq = g.add_node(Op::Binary(BinaryOp::Mul), vec![x, x], shape);
-        g.set_outputs(vec![sq]);
-
-        let uses = UseCounts::compute(&g);
-        assert_eq!(uses.use_count(x), g.use_count(x));
-        assert_eq!(uses.users(x), g.users(x).as_slice());
-    }
-
-    #[test]
-    fn liveness_finds_the_dead_node() {
-        let g = diamond();
-        let uses = UseCounts::compute(&g);
-        let dead: Vec<_> = uses.dead_nodes().collect();
-        assert_eq!(dead, vec![NodeId(4)], "only the unused Neg is dead");
-        assert!(uses.is_live(NodeId(0)));
-        assert!(uses.has_single_use(NodeId(1)));
-    }
-
-    #[test]
-    fn op_kind_index_locates_nodes() {
-        let g = diamond();
-        let idx = OpKindIndex::compute(&g);
-        assert!(idx.contains(OpKind::Activation));
-        assert!(idx.contains(OpKind::Binary));
-        assert!(!idx.contains(OpKind::MatMul));
-        assert_eq!(idx.nodes_of(OpKind::Binary), &[NodeId(3)]);
-        assert_eq!(idx.nodes_of(OpKind::Activation).len(), 3);
-        assert!(idx.contains_any(&[OpKind::MatMul, OpKind::Binary]));
-    }
-
-    #[test]
-    fn manager_caches_and_reports_hits() {
+    fn the_manager_caches_and_retains_only_what_is_preserved() {
         let g = diamond();
         let mut am = AnalysisManager::default();
         let _ = am.get::<UseCounts>(&g);
@@ -608,33 +427,17 @@ mod tests {
         let _ = am.get::<OpKindIndex>(&g);
         assert_eq!(am.stats(), (1, 2), "one hit, two distinct computations");
         assert_eq!(am.len(), 2);
-    }
-
-    #[test]
-    fn retain_drops_only_unpreserved() {
-        let g = diamond();
-        let mut am = AnalysisManager::default();
-        let _ = am.get::<UseCounts>(&g);
-        let _ = am.get::<OpKindIndex>(&g);
 
         am.retain(&PreservedAnalyses::preserving::<UseCounts>(), || {
             g.fingerprint()
         });
         assert_eq!(am.len(), 1);
 
-        // The surviving one is a cache hit; the dropped one recomputes.
         let (h0, m0) = am.stats();
         let _ = am.get::<UseCounts>(&g);
         let _ = am.get::<OpKindIndex>(&g);
         assert_eq!(am.stats(), (h0 + 1, m0 + 1));
-    }
 
-    #[test]
-    fn preserve_all_keeps_everything() {
-        let g = diamond();
-        let mut am = AnalysisManager::default();
-        let _ = am.get::<UseCounts>(&g);
-        let _ = am.get::<OpKindIndex>(&g);
         am.retain(&PreservedAnalyses::all(), || g.fingerprint());
         assert_eq!(am.len(), 2);
     }

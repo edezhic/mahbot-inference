@@ -2,11 +2,6 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Which op in a transformer block loses precision on wgpu?
-//!
-//! A 12-head x 64-head_dim transformer's relative L2 is ~240x worse on wgpu than on the CPU
-//! while `cos = 1.000000` — no structural error, just accumulation. Matmul is
-//! bit-exact (see `matmul_accum_precision`), so this checks the rest of the
-//! block at the model's own 768 width.
 
 use mahbot_rlx_ir::{DType, Graph, GraphExt, Op, Shape};
 use mahbot_rlx_runtime::{Device, Session};
@@ -41,8 +36,6 @@ fn probe(
     let x = g.input("x", Shape::new(&[rows, d], DType::F32));
     let y = build(&mut g, x);
     g.set_outputs(vec![y]);
-    // A large DC offset is what makes a one-pass variance cancel, and pre-norm
-    // residual streams carry exactly that.
     let xs: Vec<f32> = (0..rows * d)
         .map(|i| ((i as f32) * 0.013).sin() * 3.0 + 12.0)
         .collect();
@@ -85,10 +78,8 @@ fn transformer_block_ops_keep_cpu_precision() {
     let mut bad = Vec::new();
     for (tag, f) in cases {
         let Some(r) = probe(tag, |g, x| f(g, x)) else {
-            eprintln!("skip: wgpu unavailable");
             return;
         };
-        eprintln!("{tag:<12} rel_l2 = {r:.3e}");
         if r > 1e-5 {
             bad.push((tag, r));
         }

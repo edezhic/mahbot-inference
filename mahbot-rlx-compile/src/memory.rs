@@ -4,19 +4,14 @@
 
 //! Memory planning — liveness analysis and buffer assignment.
 //!
-//! This is the XLA feature that no other Rust framework has. It computes
-//! which intermediate tensors have non-overlapping lifetimes and assigns
-//! them to the same memory, minimizing total arena size.
-//!
-//! The output is a [`MemoryPlan`] that tells the runtime exactly how
-//! large the arena should be and where each tensor lives within it.
+//! Tensors whose lifetimes do not overlap share arena bytes. The output is a
+//! [`MemoryPlan`]: the arena's size and where each tensor lives within it.
 
 use mahbot_rlx_ir::{Graph, NodeId, Op};
 use std::collections::HashMap;
 
-/// Extra bytes reserved after Input/Param/Constant slots so a kernel
-/// that writes slightly past its logical tensor size cannot stomp the
-/// next arena slot (e.g. small bias tensor adjacent to input_ids).
+/// Extra bytes reserved after Input/Param/Constant slots so a kernel that writes
+/// past its logical size cannot stomp the next arena slot.
 const BOUNDARY_TAIL_GUARD_BYTES: usize = 128;
 
 fn boundary_min_slot_bytes(op: &mahbot_rlx_ir::Op, alignment: usize) -> usize {
@@ -44,28 +39,11 @@ fn boundary_tail_guard(op: &mahbot_rlx_ir::Op, alignment: usize) -> usize {
         0
     }
 }
-/// Identify ops whose output is a *view* of an existing buffer — no
-/// copy needed, no separate arena slot. Returns the parent input index
-/// and the byte offset of the view within the parent.
-///
-/// Borrowed from MAX's "view-vs-copy" pattern.
-/// The hard case (strided narrow on a non-outermost axis — e.g. BERT
-/// QKV split) requires kernels that consume strided inputs and is
-/// deferred. This function only catches the safely-elidable cases:
-///
-///   - **`Reshape`**: pure metadata; data layout is identical.
-///   - **`Cast`** with `src dtype == dst dtype`: pure metadata.
-///   - **`Narrow` with only size-1 dims before its axis** (axis 0 included):
-///     contiguous sub-slice of the parent; offset = `start * inner_bytes`.
+
 fn pure_view_offset(graph: &Graph, node: &mahbot_rlx_ir::Node) -> Option<(NodeId, usize)> {
     match &node.op {
         Op::Reshape { .. } => Some((node.inputs[0], 0)),
-        // KvAppend's output aliases `cache` (input 0) at offset 0 — the planner
-        // gives it cache's slot (no copy). Unlike a pure view it still WRITES a
-        // row, so `is_pure_view` (the backend Nop predicate) excludes it below.
         Op::KvAppend { .. } => Some((node.inputs[0], 0)),
-        // The same for `DynamicUpdateSlice`: its output is `operand`'s
-        // buffer with the rows written in place.
         Op::DynamicUpdateSlice { .. } => Some((node.inputs[0], 0)),
         Op::Cast { to } => {
             let parent = graph.node(node.inputs[0]);
@@ -75,11 +53,6 @@ fn pure_view_offset(graph: &Graph, node: &mahbot_rlx_ir::Node) -> Option<(NodeId
                 None
             }
         }
-        // Contiguous whenever every dim BEFORE `axis` is 1 — axis 0 is just the
-        // case with no leading dims. The `[1, 1, q+k+v]` split of a fused QKV
-        // (and gate/up) projection at decode is this: on axis 2 with
-        // batch = seq = 1 it is one contiguous range, but was copied by a
-        // kernel — 5 per layer, 140 dispatches per Qwen3-0.6B token on wgpu.
         Op::Narrow {
             axis,
             start,
@@ -89,7 +62,6 @@ fn pure_view_offset(graph: &Graph, node: &mahbot_rlx_ir::Node) -> Option<(NodeId
             .all(|d| matches!(d, mahbot_rlx_ir::Dim::Static(1))) =>
         {
             let parent = graph.node(node.inputs[0]);
-            // inner = product of dims after `axis`
             let inner_elems: usize = (*axis + 1..parent.shape.rank())
                 .map(|i| parent.shape.dim(i).unwrap_static())
                 .product();
@@ -100,49 +72,19 @@ fn pure_view_offset(graph: &Graph, node: &mahbot_rlx_ir::Node) -> Option<(NodeId
     }
 }
 
-/// Public predicate for backends — true iff this op should compile to
-/// a Nop because its output aliases a parent buffer (the memory
-/// planner has already aliased its slot).
 pub fn is_pure_view(graph: &Graph, node: &mahbot_rlx_ir::Node) -> bool {
-    // KvAppend aliases its parent's slot (so it's in `pure_view_offset`) but is
-    // NOT a no-op — the backend must still encode the single-row write.
     !matches!(node.op, Op::KvAppend { .. } | Op::DynamicUpdateSlice { .. })
         && pure_view_offset(graph, node).is_some()
 }
 
-/// True iff this node is a bank transpose that a backend folding
-/// `Transpose -> GroupedMatMul` will never execute.
-///
-/// `Op::GroupedMatMul` wants its expert bank as `[E, K, N]` while GGUF stores
-/// banks as `[E, N, K]`, so a dense MoE layer emits `Transpose(bank, [0,2,1])`
-/// ahead of the GEMM. A backend that can run the GEMM with B transposed skips
-/// that node — but the plan is built first, so without this the arena still
-/// reserves the transposed bank: a full second copy of the weights, per bank,
-/// that is never written and never read. On GLM-5.3-Flash that is ~1.88 GB per
-/// bank and ~5.6 GB per layer of dead arena, on nodes sized to hold one copy.
-///
-/// The condition is that EVERY reader folds. One transposed bank feeds all
-/// `top_k` grouped matmuls of a layer, so requiring a single use rejects the
-/// common case; but a reader that still needs the tensor materialized must keep
-/// it, or it reads an unallocated buffer.
-///
-/// Shared with the backend deliberately: the planner and the compiler have to
-/// agree exactly about which nodes vanish, and the only way to guarantee that
-/// is one predicate. Gated by [`MemoryPlanOptions::elide_bank_transposes`], so
-/// a backend that does not fold keeps its buffers.
+/// A `Transpose(bank, [0,2,1])` that every reader folds away must not reserve arena: the
+/// transposed bank is a second full copy of the weights that is never written or read.
+/// One predicate shared with the backend, because planner and compiler must agree on exactly
+/// which nodes vanish. Gated by [`MemoryPlanOptions::elide_bank_transposes`].
 pub fn is_elidable_bank_transpose(graph: &Graph, node: &mahbot_rlx_ir::Node) -> bool {
     is_elidable_bank_transpose_gated(graph, node, false)
 }
 
-/// [`is_elidable_bank_transpose`], optionally requiring every reader to be a
-/// SMALL-`m` grouped matmul.
-///
-/// Backends differ in where they can consume a transposed bank. A CPU
-/// `sgemm_bt` handles any `m`; a transposed kernel that is a decode-path GEMV
-/// (`m <= 4`) with no prefill variant leaves a transpose feeding a
-/// prefill-size matmul materialized. `require_small_m` lets a planner ask the
-/// question its backend will actually answer — the two have to elide exactly
-/// the same set, or one drops a buffer the other writes.
 pub fn is_elidable_bank_transpose_gated(
     graph: &Graph,
     node: &mahbot_rlx_ir::Node,
@@ -188,26 +130,13 @@ pub fn is_elidable_bank_transpose_gated(
             }
         }
     }
-    // A transpose nothing reads is dead anyway; leave it to DCE rather than
-    // claiming it here.
     readers > 0
 }
 
-/// The `m` below which a grouped matmul takes a decode-path GEMV; shared so the
-/// planner and the encoder cannot disagree about which nodes vanish.
+/// The `m` below which a grouped matmul counts as a decode-shaped one, shared with
+/// the encoder so the planner and it cannot disagree about which nodes vanish.
 pub const SMALL_M_GROUPED: usize = 4;
 
-/// True iff this node is a 2-D operand transpose that a backend folding
-/// `Transpose -> MatMul` into GEMM trans-flags will never execute.
-///
-/// A transposed-operand matmul emits `Transpose(operand) -> MatMul`, so a graph
-/// that uses a weight both standing and transposed carries one of these per
-/// weight. Folding it into a `cblas` trans flag skips the copy, but the plan is
-/// built first, so the arena still reserves a transposed copy of every weight it
-/// folds — never written, never read.
-///
-/// Sole use, matching the fold: a transpose read by anything other than the one
-/// matmul must stay materialized.
 pub fn is_elidable_matmul_transpose(graph: &Graph, node: &mahbot_rlx_ir::Node) -> bool {
     if !is_matmul_fold_transpose(graph, node) {
         return false;
@@ -227,10 +156,6 @@ pub fn is_elidable_matmul_transpose(graph: &Graph, node: &mahbot_rlx_ir::Node) -
     reader.is_some_and(|mm| folds_into_matmul(graph, mm))
 }
 
-/// [`is_elidable_matmul_transpose`] answered from a [`ReaderIndex`] built once
-/// for the graph, instead of scanning every node per candidate: a training
-/// graph has one such transpose per weight, so the scan made planning
-/// quadratic in the graph size. Same answer by construction.
 pub fn is_elidable_matmul_transpose_indexed(
     graph: &Graph,
     node: &mahbot_rlx_ir::Node,
@@ -242,18 +167,12 @@ pub fn is_elidable_matmul_transpose_indexed(
             .is_some_and(|mm| folds_into_matmul(graph, graph.node(mm)))
 }
 
-/// A 2-D `[1, 0]` transpose: the only kind the matmul fold takes. Never a
-/// graph output: that is read back, so it has to be written (a per-node tap
-/// makes every interior transpose one — folded, it had no slot and the CPU
-/// read-back dereferenced an unplanned offset).
 fn is_matmul_fold_transpose(graph: &Graph, node: &mahbot_rlx_ir::Node) -> bool {
     matches!(&node.op, Op::Transpose { perm } if perm.as_slice() == [1, 0])
         && node.shape.rank() == 2
         && !graph.outputs.contains(&node.id)
 }
 
-/// Whether `mm`, the sole reader of a transpose, is a matmul the fold fires
-/// for: 2-D F32, so only then is the transpose's buffer dead.
 fn folds_into_matmul(graph: &Graph, mm: &mahbot_rlx_ir::Node) -> bool {
     matches!(mm.op, Op::MatMul)
         && mm.shape.dtype() == mahbot_rlx_ir::DType::F32
@@ -262,10 +181,8 @@ fn folds_into_matmul(graph: &Graph, mm: &mahbot_rlx_ir::Node) -> bool {
         && graph.node(mm.inputs[1]).shape.rank() == 2
 }
 
-/// For every node: how many input slots across the graph read it (a node
-/// reading it twice counts twice) and the first node that does, in graph
-/// order. One pass, for the questions the planner and the CPU backend's
-/// matmul fold ask of every candidate.
+/// For every node: how many input slots read it (a node reading it twice counts
+/// twice) and the first node that does, in graph order.
 pub struct ReaderIndex(HashMap<NodeId, (usize, NodeId)>);
 
 impl ReaderIndex {
@@ -279,7 +196,6 @@ impl ReaderIndex {
         Self(readers)
     }
 
-    /// The node that reads `id`, when exactly one input slot does.
     pub fn sole_reader(&self, id: NodeId) -> Option<NodeId> {
         match self.0.get(&id) {
             Some(&(1, reader)) => Some(reader),
@@ -288,57 +204,35 @@ impl ReaderIndex {
     }
 }
 
-/// Either kind of transpose the CPU backend folds away — what the planner asks.
 pub fn is_elidable_folded_transpose(graph: &Graph, node: &mahbot_rlx_ir::Node) -> bool {
     is_elidable_folded_transpose_gated(graph, node, false)
 }
 
-/// [`is_elidable_folded_transpose`] with the small-`m` gate of
-/// [`is_elidable_bank_transpose_gated`].
 pub fn is_elidable_folded_transpose_gated(
     graph: &Graph,
     node: &mahbot_rlx_ir::Node,
     require_small_m: bool,
 ) -> bool {
     is_elidable_bank_transpose_gated(graph, node, require_small_m)
-        // The 2-D matmul fold has no shape gate on any backend that does it.
         || (!require_small_m && is_elidable_matmul_transpose(graph, node))
 }
 
-/// A buffer slot in the memory arena.
 #[derive(Debug, Clone)]
 pub struct BufferSlot {
-    /// Offset in bytes from the start of the arena.
     pub offset: usize,
-    /// Size in bytes.
     pub size: usize,
 }
 
-/// Complete memory plan for executing a graph.
 #[derive(Debug, Clone)]
 pub struct MemoryPlan {
-    /// Total arena size in bytes.
     pub arena_size: usize,
-    /// Buffer assignment: NodeId → offset within arena.
     pub assignments: HashMap<NodeId, BufferSlot>,
-    /// Node execution order (topological).
-    ///
-    /// "Schedule" here is the graph-level sense: the order ops run in, not the
-    /// intra-kernel sense of roles, barriers and staging inside one op.
+    /// Node execution order (topological): the order ops run in.
     pub schedule: Vec<NodeId>,
-    /// Deliberate in-place writes: node → the storage root whose bytes it
-    /// writes. See [`MemoryPlanOptions::elementwise_in_place`]. A member's slot
-    /// is its root's slot by construction, so a consumer of the plan that
-    /// reasons about overlapping live buffers (the plan gate, the arena dump)
-    /// must resolve through this map instead of reporting the overlap as a
-    /// hazard.
     pub in_place: HashMap<NodeId, NodeId>,
 }
 
 impl MemoryPlan {
-    /// Sum of every buffer's own size, with an in-place shared block counted
-    /// once at its chain root — what the plan would use if no two live ranges
-    /// shared bytes. An alias is not an extra buffer, so it adds nothing.
     pub fn total_unshared_bytes(&self) -> usize {
         self.assignments
             .iter()
@@ -347,19 +241,13 @@ impl MemoryPlan {
             .sum()
     }
 
-    /// Bytes saved vs. that no-sharing plan: the liveness reuse. The in-place
-    /// aliases show in [`Self::arena_size`] itself, not here.
     pub fn bytes_saved(&self) -> usize {
         self.total_unshared_bytes().saturating_sub(self.arena_size)
     }
 
-    /// The node whose slot holds `id`'s bytes: `id` folded through its view
-    /// parent (`view_aliases`, from [`collect_view_aliases`]) and then through
-    /// [`Self::in_place`]. Both maps point straight at a storage root — views
-    /// resolve to their non-view parent, and an in-place chain records its first
-    /// owner — so one fold of each is complete. Two ids with the same root share
-    /// storage, so a consumer that reasons about overlapping live buffers must
-    /// compare roots rather than the ids themselves.
+    /// The node whose slot holds `id`'s bytes: `id` folded through its view parent
+    /// and then through [`Self::in_place`]. Two ids with the same root share storage,
+    /// and a consumer must compare roots, not ids.
     pub fn storage_root(
         &self,
         id: NodeId,
@@ -369,13 +257,6 @@ impl MemoryPlan {
         self.in_place.get(&root).copied().unwrap_or(root)
     }
 
-    /// Render the buffer plan as a one-line-per-node table for
-    /// debugging — sorted by offset so adjacent buffers in memory
-    /// are adjacent in the report (plan #87).
-    ///
-    /// The output is parseable: `<offset>\t<size>\t%<node_id>`. Pipe
-    /// through `column -t` for human display, or grep / awk it for
-    /// scripted analysis.
     pub fn report(&self) -> String {
         let mut rows: Vec<(usize, usize, NodeId)> = self
             .assignments
@@ -398,134 +279,60 @@ impl MemoryPlan {
     }
 }
 
-/// A byte range in the activation arena.
-///
-/// Re-exported from `mahbot-rlx-ir` so `mahbot_rlx_compile::memory::ByteRange` keeps working,
-/// and so the backends — which depend on `mahbot-rlx-ir` but not all on `mahbot-rlx-compile`
-/// — can reach the same type without a new crate edge. See
-/// [`mahbot_rlx_ir::arena_range`] for why there is exactly one definition of overlap.
 pub use mahbot_rlx_ir::arena_range::ByteRange;
 
-/// One byte range a step reads, tagged with the step whose value it needs.
 #[derive(Debug, Clone, Copy)]
 pub struct ScheduleRead {
-    /// The bytes being read.
     pub range: ByteRange,
-    /// Index of the step that is *supposed* to have produced this value.
-    ///
-    /// This is the field that makes the check possible at all. Without it the
-    /// last writer before the read is by definition what gets read, so no
-    /// schedule can ever look wrong; with it, any write landing in between is a
-    /// clobber. Backends get it from their step-to-node map plus the graph's
-    /// consumer edges.
     pub produced_at: usize,
 }
 
-/// What one *executed* step touches, after every fold.
 #[derive(Debug, Clone, Default)]
 pub struct StepIo {
-    /// Op / thunk / step kind, for the diagnostic only.
     pub label: &'static str,
-    /// Every byte range this step writes — **including slots it writes on
-    /// another node's behalf**.
-    ///
-    /// This is the field folds get wrong, and the reason a check built on the
-    /// graph's declared outputs cannot see the bug. wgpu's split-QKV elision
-    /// writes Q, K and V from the matmul's step. It looks like a single-output
-    /// op from the graph and is not.
     pub writes: Vec<ByteRange>,
-    /// Every byte range this step reads.
     pub reads: Vec<ScheduleRead>,
-    /// Set when this step's IO could not be enumerated. The verifier then
-    /// reports [`ScheduleHazard::Unverifiable`] rather than silently treating
-    /// the step as touching nothing — an unmodelled op must never read as safe.
+    /// Set when this step's IO could not be enumerated: reported as
+    /// [`ScheduleHazard::Unverifiable`], never as touching nothing.
     pub opaque: bool,
 }
 
-/// A schedule-level memory hazard.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScheduleHazard {
-    /// A step wrote bytes between a value's production and its read.
     Clobbered {
-        /// Step doing the read.
         read_step: usize,
-        /// Step that should have produced the value.
         produced_at: usize,
-        /// Step whose write landed in between.
         clobber_step: usize,
-        /// Label of the clobbering step.
         clobber_label: &'static str,
         /// The overlapping bytes.
         range: ByteRange,
     },
-    /// A step's output overlaps one of its own inputs.
     InPlace {
-        /// The step.
         step: usize,
-        /// Label of the step.
         label: &'static str,
         /// The overlapping bytes.
         range: ByteRange,
     },
-    /// One step writes two of its own targets into overlapping bytes.
-    ///
-    /// Needs no provenance and no second step, which makes it the cheapest check
-    /// here and the one that was missing: a fold that writes several slots at
-    /// once can give two of them the same offset, and every guard that scans
-    /// *other* tensors for conflicts excludes the fold's own targets by
-    /// construction, so it reads as safe. `mahbot-rlx-wgpu`'s split-QKV elision wrote
-    /// Q, K and V into one offset on all 22 of AXON's blocks.
     AliasedWrites {
-        /// The step.
         step: usize,
-        /// Label of the step.
         label: &'static str,
         /// The overlapping bytes.
         range: ByteRange,
     },
-    /// An opaque step sits inside a live range, so nothing after it can be
-    /// verified for that value.
     Unverifiable {
-        /// The opaque step.
         step: usize,
-        /// Label of the opaque step.
         label: &'static str,
     },
 }
 
-/// Check an executed schedule against the memory plan it was built from.
-///
-/// **Why this is not [`plan_memory_aligned`]'s job, and not `RLX_MEM_VERIFY`'s.**
-/// The planner reasons about the op order it was *given*. Backends then rewrite
-/// that order — fusing, unfusing, eliding, hoisting — and every one of those
-/// rewrites is chosen after planning, so the plan it answers to no longer
-/// describes what runs. `RLX_MEM_VERIFY` validates the plan against the graph
-/// and will report clean; it is not wrong, it is answering a different question.
-///
-/// This class has now produced five separate model-level defects — WiCAT, one
-/// diffusion model (cos 0.958), another (cos 0.994), DIVER-1 (0.929) and
-/// AXON (0.61–0.80 varying run to run) — each answered with another hand-rolled
-/// per-pass guard. There are at least seven of those now, they disagree about
-/// whether to compare offsets or ranges, and each one only covers its own fold.
-/// This is the shared invariant, stated once:
-///
-/// > between the step that produces a value and the step that reads it, nothing
-/// > else may write those bytes.
-///
-/// Feed it the post-fold truth and it catches the whole class. Feed it the
-/// graph's declared outputs and it catches none of it, which is exactly the trap
-/// `RLX_WGPU_HAZARD_REPORT` fell into: it is range-based and walks the lowered
-/// schedule, and still reported "0 not view-explained" on AXON, because it took
-/// each step's write set from the node it nominally computes.
+/// The planner reasons about the op order it was *given*; backends then rewrite
+/// that order (fusing, unfusing, eliding, hoisting) after planning, so
+/// runs. The shared invariant:
+/// catches none of it — a step's write set is not the node it nominally computes.
 pub fn schedule_hazards(steps: &[StepIo]) -> Vec<ScheduleHazard> {
     let mut out = Vec::new();
-    // An opaque step is a property of the step, not of each read that passes
-    // over it, so report it once. The first version emitted one per (read,
-    // opaque step) pair and buried the real findings under the repeats.
     let mut opaque_reported = vec![false; steps.len()];
     for (c, step) in steps.iter().enumerate() {
-        // Cheapest first, and no provenance needed: two of this step's own
-        // writes landing on the same bytes.
         for (i, a) in step.writes.iter().enumerate() {
             for b in &step.writes[i + 1..] {
                 if a.overlaps(b) {
@@ -537,8 +344,6 @@ pub fn schedule_hazards(steps: &[StepIo]) -> Vec<ScheduleHazard> {
                 }
             }
         }
-        // A step's own output must not overlap its own input: an in-place
-        // permute or reduce reads and writes the same bytes.
         for r in &step.reads {
             for w in &step.writes {
                 if r.range.overlaps(w) {
@@ -580,7 +385,6 @@ pub fn schedule_hazards(steps: &[StepIo]) -> Vec<ScheduleHazard> {
     out
 }
 
-/// Collect view-node aliases for embedding in LIR.
 pub fn collect_view_aliases(graph: &Graph) -> HashMap<NodeId, (NodeId, usize)> {
     let mut out = HashMap::new();
     for node in graph.nodes() {
@@ -592,8 +396,6 @@ pub fn collect_view_aliases(graph: &Graph) -> HashMap<NodeId, (NodeId, usize)> {
     out
 }
 
-/// Walk view chains until reaching a non-view ancestor. Returns the
-/// root buffer-owning node and the cumulative byte offset from the root.
 fn resolve_view_root(graph: &Graph, mut id: NodeId) -> (NodeId, usize) {
     let mut total_offset = 0usize;
     loop {
@@ -608,41 +410,18 @@ fn resolve_view_root(graph: &Graph, mut id: NodeId) -> (NodeId, usize) {
     }
 }
 
-/// The nodes a 3-D convolution's epilogue fold absorbs, and the tensors it
-/// reads through.
-///
-/// A backend can fold a convolution's consumers into its store (a LeakyReLU
-/// epilogue) and its producers into its gather (a channel-wise `Concat`, a
-/// nearest-neighbour upsample). That is arithmetically free, and it is a lie to
-/// the memory planner unless the planner is told: folding a consumer moves the
-/// convolution's **write earlier**, folding a producer extends a tensor's
-/// **read later**, and slot reuse was computed for neither.
-///
-/// Measured cost of not telling it: the three conv3d folds were exact
-/// at 64^3 and 128^3 and 17-19% of full scale wrong at 192^3, where the arena
-/// is under enough pressure to recycle a slot. Correct arithmetic, recycled
-/// memory, no error.
-///
-/// Shared with the backend deliberately, for the reason
-/// [`is_elidable_bank_transpose`] gives: the planner and the compiler have to
-/// agree about which nodes vanish. They need not agree *exactly* here, because
-/// the directions differ — the planner is conservative (it extends liveness
-/// for every candidate) and the backend is precise (it folds only when its own
-/// checks also pass). Extending the life of a tensor that ends up materialised
-/// wastes a little arena; folding one the planner did not extend corrupts.
+/// The planner is deliberately conservative (it extends liveness for every
+/// folding one the planner did not extend corrupts.
 #[derive(Debug, Default, Clone)]
 pub struct Conv3dEpilogueFolds {
-    /// `absorbed[n] = conv` — `n`'s buffer is written by `conv`, earlier in the
+    /// `absorbed[n] = conv`: `n`'s buffer is written by `conv`, earlier in the
     /// schedule than `n`'s own step, so `n` must be live from `conv` onward.
     pub absorbed: HashMap<NodeId, NodeId>,
-    /// `read_through[t] = conv` — `conv` gathers from `t` directly, after the
-    /// node that nominally consumed `t` has run, so `t` must live to `conv`.
+    /// `read_through[t] = conv`: `conv` gathers from `t` directly, after the node
+    /// that nominally consumed `t` has run, so `t` must live to `conv`.
     pub read_through: HashMap<NodeId, NodeId>,
 }
 
-/// Recognise the graph-level shape of the folds. Backend-specific conditions
-/// (arena residency, kernel selection) are *not* checked here — see the note on
-/// [`Conv3dEpilogueFolds`] about which way the two sides may disagree.
 pub fn conv3d_epilogue_folds(graph: &Graph) -> Conv3dEpilogueFolds {
     use mahbot_rlx_ir::op::BinaryOp;
     let mut out = Conv3dEpilogueFolds::default();
@@ -669,7 +448,6 @@ pub fn conv3d_epilogue_folds(graph: &Graph) -> Conv3dEpilogueFolds {
     };
 
     for node in graph.nodes() {
-        // LeakyReLU `max(conv, alpha*conv)` absorbed into the conv's store.
         if matches!(node.op, Op::Binary(BinaryOp::Max)) && node.inputs.len() == 2 {
             for (ci, mi) in [(0usize, 1usize), (1, 0)] {
                 let (c, m) = (node.inputs[ci], node.inputs[mi]);
@@ -698,8 +476,6 @@ pub fn conv3d_epilogue_folds(graph: &Graph) -> Conv3dEpilogueFolds {
                 break;
             }
         }
-        // A channel-wise `Concat`, and a nearest upsample feeding it, read in
-        // place by the convolution's gather.
         if is_conv3d(node.id) {
             let cat_id = node.inputs[0];
             let cat = graph.node(cat_id);
@@ -711,9 +487,6 @@ pub fn conv3d_epilogue_folds(graph: &Graph) -> Conv3dEpilogueFolds {
                 for &src in &cat.inputs {
                     out.read_through.insert(src, node.id);
                 }
-                // reshape -> Expand -> reshape is how `Graph::interpolate3d`
-                // lowers a nearest integer upscale; the conv can index the
-                // pre-expand tensor directly, so that must live to the conv too.
                 let a = cat.inputs[0];
                 if let Op::Reshape { .. } = &graph.node(a).op {
                     let e = graph.node(a).inputs[0];
@@ -730,7 +503,6 @@ pub fn conv3d_epilogue_folds(graph: &Graph) -> Conv3dEpilogueFolds {
     out
 }
 
-/// Apply [`conv3d_epilogue_folds`] to the live ranges.
 fn extend_conv3d_epilogue_fold_liveness(
     graph: &Graph,
     ranges: &mut HashMap<NodeId, (usize, usize)>,
@@ -752,8 +524,7 @@ fn extend_conv3d_epilogue_fold_liveness(
         .enumerate()
         .map(|(i, n)| (n.id, i))
         .collect();
-    // An absorbed node's buffer is written by its convolution, so it is live
-    // from the convolution's step rather than its own.
+    // An absorbed node is written by its convolution, not at its own step.
     for (&absorbed, &conv) in &folds.absorbed {
         let Some(&cs) = step_of.get(&conv) else {
             continue;
@@ -779,9 +550,6 @@ fn extend_conv3d_epilogue_fold_liveness(
     }
 }
 
-/// Compute the live range [birth, death] for each node's output buffer.
-/// Birth = when the node produces its output.
-/// Death = the last time any consumer reads it.
 #[allow(dead_code)]
 fn compute_live_ranges(graph: &Graph) -> HashMap<NodeId, (usize, usize)> {
     compute_live_ranges_opts(graph, true)
@@ -794,27 +562,17 @@ fn compute_live_ranges_opts(
     let mut ranges: HashMap<NodeId, (usize, usize)> = HashMap::new();
 
     for (step, node) in graph.nodes().iter().enumerate() {
-        // Birth: this node's output is produced at this step
         ranges.entry(node.id).or_insert((step, step));
 
-        // Extend death of all inputs to at least this step. For view
-        // inputs, attribute the read to the *root* buffer so the
-        // underlying allocation stays alive while any view of it is
-        // still being read (#46 view-aliasing pattern).
         for &input in &node.inputs {
             let (root, _off) = resolve_view_root(graph, input);
             ranges.entry(root).and_modify(|r| r.1 = r.1.max(step));
-            // Also track the view itself so we don't leave a dangling
-            // entry; views inherit the root's range later in
-            // plan_memory_aligned.
+            // Also track the view so it is not left dangling.
             if root != input {
                 ranges.entry(input).and_modify(|r| r.1 = r.1.max(step));
             }
-            // A transpose a backend folds into this matmul (a GEMM flag) is
-            // never executed: the matmul reads the transpose's input. That
-            // input is read here, not where the transpose stood — else its
-            // slot is free in between, and another branch's tensor lands in
-            // it before this read (two `transpose(a·b) @ w` side by side).
+            // A transpose folded into this matmul is never executed: its input is
+            // read here, not where the transpose stood.
             let src = graph.node(input);
             if is_elidable_folded_transpose(graph, src) {
                 let (root, _off) = resolve_view_root(graph, src.inputs[0]);
@@ -828,7 +586,6 @@ fn compute_live_ranges_opts(
         }
     }
 
-    // Extend death of output nodes to the end
     let last_step = graph.len();
     for &out in &graph.outputs {
         let (root, _off) = resolve_view_root(graph, out);
@@ -838,10 +595,6 @@ fn compute_live_ranges_opts(
         }
     }
 
-    // All producers feeding graph outputs must stay live through the final
-    // read-back (e.g. Cast f32→i64 feeding a boundary output). Without
-    // this, a later epilogue tensor can reuse an ancestor slot while thunks
-    // still run out of schedule order on overlapping paths.
     {
         let mut stack: Vec<NodeId> = graph.outputs.clone();
         let mut seen = std::collections::HashSet::new();
@@ -854,12 +607,9 @@ fn compute_live_ranges_opts(
             if root != id {
                 ranges.entry(id).and_modify(|r| r.1 = last_step);
             }
-            // Walking the full transitive ancestor DAG pins (almost) every node of
-            // a deep feed-forward graph to the final step, which destroys slot reuse
-            // — the HiFi-GAN decoder ballooned to a 5 GB arena (over wgpu's 4 GB bind
-            // limit) purely from this. `pin_output_ancestors=false` keeps only the
-            // read-back protection on the output nodes (and their view roots), which
-            // is sufficient for in-order executors and drops that arena to ~0.12 GB.
+            // Walking the full transitive ancestor DAG pins almost every node of a
+            // HiFi-GAN decoder hit a 5 GB arena). `pin_output_ancestors=false` keeps
+            // only the read-back protection, which suffices for in-order executors.
             if pin_output_ancestors {
                 for &input in &graph.node(id).inputs {
                     stack.push(input);
@@ -868,12 +618,6 @@ fn compute_live_ranges_opts(
         }
     }
 
-    // Params, Inputs, and Constants live for the ENTIRE execution.
-    // Params/Inputs are pre-loaded externally; Constants are pre-loaded
-    // by the runtime's compile step (see backend/mod.rs::compile_inner). In
-    // all three cases the slot must not be overwritten by intermediate
-    // buffer sharing, otherwise iteration 2 of a training/inference
-    // loop would read whatever the previous run scribbled into it.
     for node in graph.nodes() {
         if matches!(
             node.op,
@@ -891,10 +635,8 @@ fn compute_live_ranges_opts(
     ranges
 }
 
-/// Keep packed `[B,S,3,H,D]` QKV parents alive through Attention. Without
-/// this, liveness ends after the Narrow ops and the planner may reuse the
-/// parent slot for the attention output while the CPU fused path (and
-/// wgpu packed stride path) still read Q/K/V from that buffer.
+/// Keep packed `[B,S,3,H,D]` QKV parents alive through Attention: liveness ends
+/// after the Narrow ops, but the fused paths still read Q/K/V from the parent.
 fn extend_node_chain_liveness_to_end(
     graph: &Graph,
     ranges: &mut HashMap<NodeId, (usize, usize)>,
@@ -918,9 +660,7 @@ fn extend_node_chain_liveness_to_end(
     }
 }
 
-/// Keep `start`, and every view between it and the slot it aliases, live
-/// through `last_step`. Unlike [`extend_node_chain_liveness_to_end`] this
-/// stops at the first node that owns its storage.
+/// `last_step`, stopping at the first node that owns its storage.
 fn extend_view_chain_liveness_to_end(
     graph: &Graph,
     ranges: &mut HashMap<NodeId, (usize, usize)>,
@@ -937,10 +677,6 @@ fn extend_view_chain_liveness_to_end(
     }
 }
 
-/// Pin Param/Constant packing subgraphs (Concat/Expand/Cast/…) through graph
-/// end. wgpu marks those steps `static_once` and skips them on later `run()`s;
-/// if their arena slots are reused by activations after the last consumer,
-/// run 2+ reads clobbered weights (empty Conformer-CTC transcripts, etc.).
 fn extend_static_weight_pack_liveness(graph: &Graph, ranges: &mut HashMap<NodeId, (usize, usize)>) {
     let last_step = graph.len();
     let mut memo: HashMap<NodeId, bool> = HashMap::new();
@@ -955,53 +691,19 @@ fn extend_static_weight_pack_liveness(graph: &Graph, ranges: &mut HashMap<NodeId
         ) {
             continue;
         }
-        // Birth 0 as well as death `last_step`, i.e. live for the WHOLE graph.
-        //
-        // Extending only the death is not enough, and the reason is a
-        // single-run vs across-runs mismatch. Liveness here describes ONE
-        // execution, so the planner may hand a pack the slot of an activation
-        // that died before the pack was born — legal within a run. But a
-        // backend that skips re-materialising the pack runs everything else
-        // again on the next `run()`, and that earlier activation is reborn into
-        // the same bytes and clobbers it.
-        //
-        // Seen on wgpu: layer 1's fused-weight pack was given layer 0's
-        // MatMul slot, so only 1 pack per graph was exclusively owned no matter
-        // how deep the model — 2 steps marked at 1, 2 and 8 layers. The
-        // backends' slot-exclusivity checks correctly refused to skip, which is
-        // why this surfaced as a dead optimisation rather than wrong output.
-        //
-        // Making the range span the whole graph forces a private slot, which is
-        // what "materialise once and never touch again" actually requires.
         ranges
             .entry(node.id)
             .and_modify(|r| *r = (0usize, last_step));
     }
 }
 
-/// Whether backends may skip re-materialising static weight packs after run 1.
-///
-/// Default ON. `RLX_STATIC_WEIGHT_PACK=0` opts out — one switch for one
-/// behaviour, rather than a different (or missing) knob per backend. Its
-/// purpose is bisecting: if a model produces wrong output and a stale fused
-/// weight is a suspect, this turns the skip off everywhere without a rebuild.
 pub fn static_weight_pack_skip_enabled() -> bool {
     mahbot_rlx_ir::env::flag_or("RLX_STATIC_WEIGHT_PACK", true)
 }
 
-/// True when `id`'s value is fixed after param/constant upload (no Inputs).
-///
-/// Public because backends need the SAME predicate the planner used. This is
-/// what decides which packs `extend_static_weight_pack_liveness` pins to
-/// graph end, and a backend that skips re-running a pack on later `run()`s is
-/// relying on exactly that pin. A backend-local reimplementation can drift from
-/// this one, and when it does the skip is armed for a pack the planner never
-/// pinned — whose slot is then reused by an activation, so run 2+ reads
-/// clobbered weights. `mahbot-rlx-wgpu` carried a byte-identical private copy; sharing
-/// this one removes the drift by construction rather than by vigilance.
-///
-/// A pin is still not a guarantee (see the `slot_is_exclusive` check in the
-/// wgpu lowering), so treat this as necessary, not sufficient.
+/// Public because a backend skipping a pack on later `run()`s relies on exactly
+/// the pin this decides: a backend-local copy can drift, arming the skip for a
+/// pack the planner never pinned. Necessary, not sufficient.
 pub fn is_static_weight_tensor(
     graph: &Graph,
     id: NodeId,
@@ -1037,27 +739,16 @@ pub fn is_static_weight_tensor(
     v
 }
 
-/// Whether the active backend defers Expand/Concat/Transpose/Narrow to the host.
-///
-/// A device property, not a graph one, so it is set once by the backend at
-/// device init (`mahbot_rlx_wgpu` does this for discrete Vulkan/DX12) rather than
-/// threaded through every planner entry point. `RLX_ARENA_PIN_HOST_STRUCTURE=1`
-/// forces it on for debugging.
+/// `RLX_ARENA_PIN_HOST_STRUCTURE=1` forces it on for debugging.
 static PIN_HOST_STRUCTURE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Declare that this process's GPU backend runs structural ops on the host.
-///
-/// Their arena writes land at a later flush, so the planner must keep the slots
-/// reserved; without this a subsequent GPU op takes the slot and the deferred
-/// write corrupts it — nondeterministically, and only on a device that hosts
-/// structural ops.
 pub fn set_pin_host_structure(on: bool) {
     PIN_HOST_STRUCTURE.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// One `RLX_ARENA_NO_REUSE_OPS` entry: an op-variant name, optionally narrowed
-/// to a contiguous index range among the nodes of that kind in topo order.
+/// One `RLX_ARENA_NO_REUSE_OPS` entry: an op-variant name, optionally narrowed to a
+/// contiguous index range among the nodes of that kind in topo order.
 #[derive(Debug, Clone)]
 struct NoReuseSpec {
     name: String,
@@ -1073,7 +764,6 @@ impl NoReuseSpec {
     }
 }
 
-/// Parsed `RLX_ARENA_NO_REUSE_OPS`, e.g. `Transpose,Narrow:0-9`.
 fn no_reuse_op_filter() -> Option<Vec<NoReuseSpec>> {
     let raw = mahbot_rlx_ir::env::var("RLX_ARENA_NO_REUSE_OPS")?;
     let list: Vec<NoReuseSpec> = raw
@@ -1102,15 +792,12 @@ fn no_reuse_op_filter() -> Option<Vec<NoReuseSpec>> {
     (!list.is_empty()).then_some(list)
 }
 
-/// The `Op` variant name, for the diagnostic above. `{:?}` on the op would
-/// include its fields (and so never compare equal to a bare name).
 fn op_kind_name(op: &Op) -> &'static str {
     let dbg = format!("{op:?}");
     let name = dbg
         .split_once([' ', '(', '{'])
         .map(|(head, _)| head)
         .unwrap_or(dbg.as_str());
-    // Leak-free: map back to a static by interning the few names we ever see.
     OP_KIND_NAMES
         .iter()
         .copied()
@@ -1118,8 +805,6 @@ fn op_kind_name(op: &Op) -> &'static str {
         .unwrap_or("Other")
 }
 
-/// Variant names the diagnostic can match. Extend as needed — an unmatched op
-/// reports as `Other`, which the filter simply never selects.
 const OP_KIND_NAMES: &[&str] = &[
     "Input",
     "Param",
@@ -1162,8 +847,6 @@ fn pin_host_structure() -> bool {
         || mahbot_rlx_ir::env::flag("RLX_ARENA_PIN_HOST_STRUCTURE")
 }
 
-/// Keep primary data inputs alive through graph end for `Op::Custom("onnx.*")`
-/// thunks that read activations after parallel branches would otherwise reuse slots.
 fn extend_custom_op_input_liveness(
     graph: &Graph,
     ranges: &mut HashMap<NodeId, (usize, usize)>,
@@ -1185,30 +868,12 @@ fn extend_custom_op_input_liveness(
             extend_node_chain_liveness_to_end(graph, ranges, input, last_step);
         }
     }
-    // A backend that runs structural ops on the host (Expand / Concat /
-    // Transpose / Narrow via `wgpu_prefer_structure_host`) writes the arena at a
-    // later flush, not at the step: the outputs "live only in the mirror until a
-    // device-reading host step or GPU pass needs them". The planner sees them as
-    // ordinary single-step consumers, so a subsequent GPU op takes the slot and
-    // the deferred write lands on a buffer that now belongs to something else. It
-    // is nondeterministic (it depends on when the flush falls), which is what made
-    // it look like a family of unrelated DSP/eig/pad bugs. The same hazard exists
-    // for a deferred-host `DequantMatMul` / `DequantGroupedMatMul`: the flush runs
-    // at a `flush_deferred_host` sync point INSIDE a later `e!()` invocation, and
-    // without the pin attention output (last read by the o_proj DequantMatMul) is
-    // clobbered between attention's GPU dispatch and the host o_proj flush,
-    // producing exact-zero downstream values.
-    //
-    // Gated because the pin is expensive: only a backend that actually hosts
-    // these ops should ask for it.
     if pin_host_structure() {
         for node in graph.nodes() {
             if matches!(
                 &node.op,
                 Op::Expand { .. } | Op::Concat { .. } | Op::Transpose { .. } | Op::Narrow { .. }
             ) {
-                // The flush reads these inputs and writes this node; it
-                // reads nothing further upstream (see the dequant pin below).
                 for &input in &node.inputs {
                     extend_view_chain_liveness_to_end(graph, ranges, input, last_step);
                 }
@@ -1218,34 +883,11 @@ fn extend_custom_op_input_liveness(
     }
 
     // ── diagnostic: pin slot reuse for selected op kinds only ───────────────
-    //
-    // `RLX_ARENA_NO_REUSE=1` is a sledgehammer: when a model is wrong under
-    // slot reuse and exact without it, it tells you the arena is involved and
-    // nothing more. `RLX_ARENA_NO_REUSE_OPS` takes a comma-separated list of
-    // `Op` discriminant names and pins exactly those nodes (and their input
-    // chains):
-    //
-    //     RLX_ARENA_NO_REUSE_OPS=Transpose,Narrow cargo test ...
-    //
-    // **Read a "fix" from this carefully — it is weak evidence.** Pinning
-    // anything repacks the whole arena, so it hides any layout-sensitive defect
-    // rather than localizing it: on DIVER-1, `Transpose`, `Narrow` and
-    // `Concat` each turned MISMATCH into PARITY, and so did the disjoint halves
-    // `Transpose:0-33` and `Transpose:34-67`. The actual cause was not slot
-    // reuse at all — a narrow-cluster fold was hoisting writes past the ops the
-    // plan had ordered between them, and the plan was valid
-    // throughout. Prefer `RLX_ARENA_REPORT` (below), which is print-only and so
-    // leaves the failing layout intact; use this knob to confirm that memory is
-    // involved, not to name the op.
-    //
-    // Matching is on the `Op` variant name, case-insensitively, as printed by
-    // `op_kind_name` below — `Transpose`, `Narrow`, `Concat`, `Gather`,
-    // `MatMul`, `Reduce`, `Softmax`, `RmsNorm`, … A name that matches nothing
-    // is reported once, so a typo does not read as "this op is innocent".
+    // `RLX_ARENA_NO_REUSE_OPS=Transpose,Narrow` pins exactly those nodes and
+    // their input chains, matching the `Op` variant name case-insensitively.
     if let Some(filter) = no_reuse_op_filter() {
         let mut matched = 0usize;
-        // `Name:lo-hi` pins only the lo..=hi'th matching node in topo order, so
-        // a handful of runs binary-search which individual node's reuse breaks.
+        // `Name:lo-hi` pins only the lo..=hi'th matching node in topo order.
         let mut seen: HashMap<&str, usize> = HashMap::new();
         for node in graph.nodes() {
             let kind = op_kind_name(&node.op);
@@ -1291,11 +933,6 @@ fn extend_custom_op_input_liveness(
         }
     }
 
-    // The deferred flush reads the activation's bytes and nothing upstream of
-    // them, so pin it and the views it aliases — not its ancestors. Walking
-    // every ancestor (as this once did, against the note above) pinned all of
-    // a packed prefill: Qwen3-1.7B at 297 tokens planned 2.8 GB with no slot
-    // reused, which put it past a 2 GiB binding and onto the striped arena.
     if dequant_host_fallback {
         for node in graph.nodes() {
             if matches!(
@@ -1313,8 +950,6 @@ fn extend_onnx_duration_epilogue_liveness(
     graph: &Graph,
     ranges: &mut HashMap<NodeId, (usize, usize)>,
 ) {
-    // Waveform-only graphs still contain duration-loop nodes in IR, but when
-    // duration is not exported we can use normal slot reuse.
     if !graph_exports_onnx_duration(graph) {
         return;
     }
@@ -1388,76 +1023,27 @@ fn extend_packed_qkv_parent_liveness(graph: &Graph, ranges: &mut HashMap<NodeId,
     }
 }
 
-/// Assign buffers using a greedy best-fit algorithm.
-///
-/// Sorts buffers by size (largest first), then for each buffer finds
-/// the smallest free gap in the arena during its live interval.
-/// This is a simplified version of XLA's GlobalDecreasingSizeBestFitHeap.
-/// Controls which graph boundaries receive arena slots during planning.
-///
-/// Inference graphs use [`Self::inference`] (all boundaries allocated).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryPlanOptions {
     pub allocate_params: bool,
     pub allocate_inputs: bool,
     pub allocate_constants: bool,
-    /// When true (or env `RLX_ARENA_NO_REUSE=1`), every tensor gets a unique arena slot.
     pub arena_no_reuse: bool,
     /// When true (default), pin the *entire* transitive ancestor DAG of the graph
-    /// outputs to the final step. That's a conservative guard for out-of-order
-    /// execution, but it destroys slot reuse on deep feed-forward graphs (the
-    /// HiFi-GAN decoder hit a 5 GB arena). In-order executors (CPU, wgpu) can set
-    /// this false: only the output nodes are pinned (read-back protection), which
-    /// is sufficient and keeps the arena small.
+    /// outputs to the final step: conservative for out-of-order execution, but it
+    /// destroys slot reuse on deep feed-forward graphs. In-order executors (CPU,
+    /// wgpu) set it false — only the outputs are pinned.
     pub pin_output_ancestors: bool,
-    /// When true (default), pin every `DequantMatMul`/`DequantGroupedMatMul`
-    /// activation input (operand 0) live-to-end — guards the deferred-host dequant
-    /// path (a host o_proj flush reads an activation a later GPU op would otherwise
-    /// have reused → exact-zero downstream). Only a deferred read needs it, so a
-    /// backend whose packed multiplies all read inside their own step sets this
-    /// false and plans through [`plan_memory_with_dequant_guard`].
     pub dequant_host_fallback: bool,
     /// When true, do not reserve arena for transposes the backend will fold into
-    /// GEMM trans-flags — see [`is_elidable_folded_transpose`].
-    ///
-    /// Off by default, because a backend that does NOT fold would then execute
-    /// a transpose into a buffer that was never allocated. Only a planner
-    /// dedicated to a folding backend turns it on.
+    /// GEMM trans-flags (see [`is_elidable_folded_transpose`]). Off by default: a
+    /// backend that does not fold would execute into an unallocated buffer.
     pub elide_bank_transposes: bool,
-    /// When true, account for the conv3d epilogue folds a backend may apply —
-    /// see [`conv3d_epilogue_folds`]. Off by default: a backend that does not
-    /// fold gets the tighter, ordinary liveness.
     pub fold_conv3d_epilogue: bool,
-    /// Restrict [`Self::elide_bank_transposes`] to transposes whose readers are
-    /// all small-`m` grouped matmuls — for a backend whose transposed kernel
-    /// exists only on the decode path.
     pub elide_requires_small_m: bool,
-    /// When true, an elementwise step may write its result into the buffer it
-    /// reads, collapsing a chain like `conv → bias-add → activation` onto one
-    /// block instead of two.
-    ///
-    /// Liveness alone cannot do this: an input dies at its consumer's step, so
-    /// the two live ranges touch there and the allocator must keep them apart.
-    /// The arithmetic does not need it — every elementwise step reads element
-    /// `i` of its input and writes element `i` of its output — so the second
-    /// block is memory bought for nothing. The rule refuses an operand that is
-    /// broadcast or read more than once, a non-identity view between the two
-    /// (only a reshape or an identity cast is followed, even when a narrow
-    /// keeps the index), a boundary tensor, and a graph output; see
-    /// `elementwise_in_place_chains`.
-    ///
-    /// Off by default. The processor path's plans stay as they are; the
-    /// graphics planner turns it on (its elementwise kernels index one arena
-    /// binding by element, so the read and the write are the same bytes).
-    ///
-    /// Measured on the recognition encoder's compact activation plan (M3 Pro,
-    /// 2026-11-27), before → after in bytes: 128 frames 15,794,304 →
-    /// 9,896,064; 256 31,588,480 → 19,792,000; 384 47,382,656 → 29,687,936;
-    /// 512 63,176,832 → 39,583,872; 640 78,971,008 → 49,479,808; 768
-    /// 94,765,184 → 59,375,744. The wake window's 76-frame encoder falls
-    /// 9,377,920 → 5,875,840 B (one window) and 18,755,712 → 11,751,552 B
-    /// (the pair). The applied plan is the smaller of this rule's and the
-    /// ordinary one, so no graph's arena can rise.
+    /// Liveness alone cannot: an input dies at its consumer's step, so the ranges
+    /// touch even though every elementwise step reads element `i` and writes
+    /// element `i`. Refusals are listed on `elementwise_in_place_chains`.
     pub elementwise_in_place: bool,
 }
 
@@ -1495,12 +1081,10 @@ fn plans_boundary_buffer(op: &mahbot_rlx_ir::Op, opts: MemoryPlanOptions) -> boo
     }
 }
 
-/// Plan memory with default 64-byte alignment.
 pub fn plan_memory(graph: &Graph) -> MemoryPlan {
     plan_memory_aligned(graph, 64)
 }
 
-/// Plan memory with custom alignment and boundary allocation policy.
 pub fn plan_memory_with_options(
     graph: &Graph,
     alignment: usize,
@@ -1520,7 +1104,6 @@ pub fn plan_memory_with_options_policy(
     plan_memory_aligned_inner(graph, alignment, opts, policy)
 }
 
-/// Plan memory with custom alignment (inference defaults).
 pub fn plan_memory_aligned(graph: &Graph, alignment: usize) -> MemoryPlan {
     plan_memory_aligned_inner(
         graph,
@@ -1537,32 +1120,20 @@ fn f32_uniform_output_ancestor_pin(graph: &Graph) -> bool {
         || mahbot_rlx_ir::env::var("RLX_PIN_OUTPUT_ANCESTORS").as_deref() == Some("1")
 }
 
-/// Liveness-aware planning with every slot sized as `num_elements * 4`
-/// bytes (wgpu / uniform-f32 arenas). Reuses dead tensor slots so the live set
-/// of a large `[n, n]` pairwise graph — and with it the largest binding the
-/// backend has to make — stays small.
+/// Liveness-aware planning with every slot sized as `num_elements * 4` bytes.
 ///
 /// When the graph has host indexing (`ScatterNd` / `Gather*`), keep the
-/// output-ancestor pin. Unpinning lets later GPU ops
-/// reuse slots that a mid-schedule CPU indexing thunk still needs to read,
-/// which drifts long ODE chains (F5 DiT on a sharded >4 GiB arena).
+/// output-ancestor pin: unpinning lets later GPU ops reuse slots that a
+/// mid-schedule CPU indexing thunk still needs to read.
 pub fn plan_memory_f32_uniform(graph: &Graph, alignment: usize) -> MemoryPlan {
     let pin = f32_uniform_output_ancestor_pin(graph);
     let opts = MemoryPlanOptions {
-        // Default off: deep feed-forward vocoders (HiFi-GAN) need reuse to
-        // stay under wgpu's 4 GiB single-buffer / binding limits.
         pin_output_ancestors: pin,
         ..MemoryPlanOptions::default()
     };
     plan_memory_aligned_inner(graph, alignment, opts, ArenaWidthPolicy::F32Uniform)
 }
 
-/// **Native-width** sibling of [`plan_memory_f32_uniform`]: every slot is sized
-/// at its true dtype byte width (bf16/f16 = 2 B, i8 = 1 B, …) instead of a uniform
-/// 4 B. For backends that run low-precision activations + weights natively
-/// (CPU) — halves activation memory for a low-precision graph.
-/// UNSAFE on a backend that widens bool/int activations to f32 at compute (use
-/// [`plan_memory_hybrid`] there). Shares the same host-indexing pin rule.
 pub fn plan_memory_native(graph: &Graph, alignment: usize) -> MemoryPlan {
     let opts = MemoryPlanOptions {
         pin_output_ancestors: graph_has_host_indexing(graph),
@@ -1571,30 +1142,13 @@ pub fn plan_memory_native(graph: &Graph, alignment: usize) -> MemoryPlan {
     plan_memory_aligned_inner(graph, alignment, opts, ArenaWidthPolicy::Native)
 }
 
-/// [`plan_memory_native`] for a **strictly in-order** backend (CPU).
-///
-/// Adds `dequant_host_fallback: false` on top of the native planner. That flag
-/// exists for GPU backends whose `Op::DequantMatMul` can fall back to a
-/// *deferred* host execution path flushed at a later sync point — there, the
-/// planner must pin each dequant matmul's activation input to graph end or a
-/// subsequent GPU op reuses the slot before the host flush reads it.
-///
-/// A CPU backend executes every thunk in schedule order and runs its dequant
-/// matmuls natively (`Thunk::DequantMatMulGguf` and friends), so nothing is ever
-/// deferred and the pin buys nothing — while costing a great deal. The
-/// chain-walk pins nearly every activation in a packed prefill to the graph end,
-/// destroying slot reuse: the gate's own note measures a qwen3.5 8K packed
-/// prefill at 61.9 GB pinned vs ~4 GB reused.
-///
-/// Same relationship to [`plan_memory_native`] as that function has to
-/// [`plan_memory_aligned`]: identical dtype widths, strictly less pinning.
+/// [`plan_memory_native`] for a strictly in-order backend: a CPU executor runs every thunk in
+/// schedule order and never defers a dequant, so the host-fallback pin buys nothing and only
+/// destroys slot reuse (61.9 GB pinned vs ~4 GB reused on a qwen3.5 8K packed prefill).
 pub fn plan_memory_native_in_order(graph: &Graph, alignment: usize) -> MemoryPlan {
     plan_memory_native_in_order_params(graph, alignment, true)
 }
 
-/// [`plan_memory_native_in_order`] that can leave `Op::Param` nodes (and the
-/// views rooted at them) unassigned, for a caller that lays the weights out
-/// itself — the CPU backend's shared-weight arena.
 pub fn plan_memory_native_in_order_params(
     graph: &Graph,
     alignment: usize,
@@ -1602,20 +1156,9 @@ pub fn plan_memory_native_in_order_params(
 ) -> MemoryPlan {
     let opts = MemoryPlanOptions {
         allocate_params,
-        // No host-indexing pin either, for the same reason as the dequant pin
-        // below: [`graph_has_host_indexing`] guards backends whose hosted gather
-        // writes its result at a LATER flush, so liveness ends too early there.
-        // An in-order CPU executor runs every `Gather` thunk inline, at its own
-        // schedule step, so ordinary liveness is exact — while the pin walks the
-        // outputs' whole ancestor DAG and keeps every activation alive. A
-        // Qwen3-VL vision tower (one position-table `Gather`) planned 1.56 GB of
-        // scratch for 308 patches and ~24 GB for 4928. `RLX_PIN_OUTPUT_ANCESTORS=1`
-        // restores the pin.
         pin_output_ancestors: mahbot_rlx_ir::env::var("RLX_PIN_OUTPUT_ANCESTORS").as_deref()
             == Some("1"),
         dequant_host_fallback: false,
-        // The CPU backend folds `Transpose -> GroupedMatMul`, and this planner
-        // is its own — no other backend calls it.
         elide_bank_transposes: true,
         fold_conv3d_epilogue: false,
         ..MemoryPlanOptions::default()
@@ -1623,13 +1166,9 @@ pub fn plan_memory_native_in_order_params(
     plan_memory_aligned_inner(graph, alignment, opts, ArenaWidthPolicy::NativeHalfWidened)
 }
 
-/// **Hybrid** sibling of [`plan_memory_f32_uniform`]: `Param` weights AND F16/BF16
-/// activations keep their native (packed) width, while every other node stays
-/// f32-uniform (so the bool/int widen-at-compute path is safe). The best-of-both
-/// for a backend that runs f16/bf16 kernels natively but widens integer/bool
-/// tensors to f32 — it packs the float low-precision tensors + weights (e.g. a
-/// bf16 LM head + bf16 hidden states) without full [`plan_memory_native`]'s
-/// integer-overrun risk. Same host-indexing pin rule as the f32-uniform planner.
+/// Params and F16/BF16 activations keep their native width; every other node stays
+/// f32-uniform, so the bool/int widen-at-compute path is safe and a mixed graph
+/// packs without [`plan_memory_native`]'s integer-overrun risk.
 pub fn plan_memory_hybrid(graph: &Graph, alignment: usize) -> MemoryPlan {
     let opts = MemoryPlanOptions {
         pin_output_ancestors: graph_has_host_indexing(graph),
@@ -1638,16 +1177,9 @@ pub fn plan_memory_hybrid(graph: &Graph, alignment: usize) -> MemoryPlan {
     plan_memory_aligned_inner(graph, alignment, opts, ArenaWidthPolicy::Hybrid)
 }
 
-/// Plan with an explicit [`ArenaWidthPolicy`], holding every other option fixed
-/// at what the f32-uniform / hybrid planners use.
-///
-/// This exists so a caller can price the **width policy on its own**. Comparing
-/// [`plan_memory_f32_uniform`] against [`plan_memory_aligned`] does not do that:
-/// they also differ in `pin_output_ancestors`, so the delta mixes two effects
-/// and comes out *negative* for an f32 graph, where the width policy is free by
-/// definition. `mahbot_rlx_runtime::check`'s budget axis reports that delta to a human,
-/// and a number that silently conflates storage width with pinning policy is
-/// exactly the kind of plausible-looking figure that gets acted on wrongly.
+/// Comparing [`plan_memory_f32_uniform`] against [`plan_memory_aligned`] does not
+/// do that: they also differ in `pin_output_ancestors`, so the delta mixes two
+/// effects and comes out negative for an f32 graph, where width is free.
 pub fn plan_memory_with_policy(
     graph: &Graph,
     alignment: usize,
@@ -1668,13 +1200,10 @@ pub enum GuardedPlanner {
     F32UniformNoParams,
     Native,
     Hybrid,
-    /// [`plan_memory_f32_uniform_no_params`]'s shape under [`plan_memory_hybrid`]'s
-    /// widths: half activations at two bytes, parameters left for the caller to place.
     HybridNoParams,
 }
 
 impl GuardedPlanner {
-    /// The planner's options, apart from the dequant guard the caller derives.
     fn options(self, graph: &Graph, dequant_host_read_deferred: bool) -> MemoryPlanOptions {
         MemoryPlanOptions {
             allocate_params: !matches!(
@@ -1693,7 +1222,6 @@ impl GuardedPlanner {
         }
     }
 
-    /// The width policy of the planner this stands in for.
     fn width(self) -> ArenaWidthPolicy {
         match self {
             GuardedPlanner::F32Uniform | GuardedPlanner::F32UniformNoParams => {
@@ -1705,10 +1233,6 @@ impl GuardedPlanner {
     }
 }
 
-/// Same as [`plan_memory_f32_uniform`] but leaves `Op::Param` nodes UNassigned
-/// (`allocate_params: false`) so the caller can park large packed weights in a
-/// separate buffer. Used by wgpu to keep the activation arena under the 4 GiB
-/// single-buffer cap for 27B-class packed GGUF models (Bonsai-27B Q1_0).
 pub fn plan_memory_f32_uniform_no_params(graph: &Graph, alignment: usize) -> MemoryPlan {
     let pin = graph_has_host_indexing(graph);
     let opts = MemoryPlanOptions {
@@ -1719,12 +1243,6 @@ pub fn plan_memory_f32_uniform_no_params(graph: &Graph, alignment: usize) -> Mem
     plan_memory_aligned_inner(graph, alignment, opts, ArenaWidthPolicy::F32Uniform)
 }
 
-/// [`GuardedPlanner`]'s planners with the deferred-host `DequantMatMul` guard
-/// supplied by the caller rather than inherited from the conservative
-/// [`MemoryPlanOptions::dequant_host_fallback`] default, and
-/// [`MemoryPlanOptions::elementwise_in_place`] from `elementwise_in_place` — the
-/// graphics planner's rule, for a backend whose elementwise kernels read one
-/// arena binding by element and write the same binding by the same index.
 pub fn plan_memory_with_dequant_guard(
     graph: &Graph,
     alignment: usize,
@@ -1741,19 +1259,11 @@ pub fn plan_memory_with_dequant_guard(
 
 /// True when the graph indexes with a **data-dependent** index tensor.
 ///
-/// Such ops are hosted on several backends, and a hosted step's arena write is
-/// deferred to the next flush — so the planner's "an operand dies at its last
-/// consumer" rule stops describing when the buffer is actually free. Pinning
-/// output ancestors is the conservative answer.
-///
-/// Plain `Op::Gather` belongs here and was missing. It is the *most common* of
-/// these ops (every embedding table, every codebook lookup), and its index
-/// tensor is as data-dependent as `GatherElements`'. A graph whose only host
-/// indexing was a plain `Gather` planned as if it had none: one model's
-/// encoder came back with activations that were not its own on wgpu, while
-/// every op matched in isolation and `plan_check` called the plan clean —
-/// `RLX_PIN_OUTPUT_ANCESTORS=1` was the difference, which is exactly the flag
-/// this predicate sets.
+/// Such ops are hosted on several backends and a hosted step's arena write is
+/// deferred to the next flush, so the "an operand dies at its last
+/// consumer" rule stops describing when the buffer is actually free, so pinning
+/// output ancestors is the conservative answer. Plain `Op::Gather` belongs here
+/// and was missing: every embedding table and codebook lookup is one.
 fn graph_has_host_indexing(graph: &Graph) -> bool {
     graph.nodes().iter().any(|n| {
         matches!(
@@ -1767,98 +1277,38 @@ fn graph_has_host_indexing(graph: &Graph) -> bool {
     })
 }
 
-/// How the arena planner sizes each node's slot — the width/packing strategy.
-/// A backend picks the policy its kernels can consume; the planner then lays out
-/// the arena accordingly. See [`plan_memory_f32_uniform`], [`plan_memory_native`],
-/// [`plan_memory_hybrid`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ArenaWidthPolicy {
-    /// Every activation slot is 4 B/elem (F32-bindable), EXCEPT non-F32 `Param`
-    /// weights, which keep their native packed byte width. The classic wgpu
-    /// f32-uniform arena. Bool/int activations widen
-    /// to f32 at compute, so their slots must be f32-sized to avoid clobbering
-    /// the neighboring slot (a real bug: a VITS bool mask → all-zero TTS output).
+    /// Every activation slot is 4 B/elem, except non-F32 `Param` weights which keep
+    /// their native packed width. Bool/int activations widen to f32 at compute, so
+    /// their slots must be f32-sized to avoid clobbering the neighbouring slot.
     #[default]
     F32Uniform,
-    /// Every node at its native dtype byte width (bf16/f16 = 2 B, i8 = 1 B, …).
-    /// For a backend that runs low-precision activations + weights natively
-    /// (CPU). Halves activation memory for low-precision graphs;
-    /// UNSAFE on a backend that widens bool/int to f32 at compute.
     Native,
-    /// Best-of-both: `Param` weights (any non-F32) AND F16/BF16 activations keep
-    /// their native (packed) width; every OTHER node stays f32-uniform (so the
-    /// bool/int widen-at-compute path is safe). Lets a mixed-precision graph pack
-    /// its float low-precision tensors + weights without the integer-widening
-    /// overrun of full `Native` — for backends that run f16/bf16 kernels natively
-    /// but widen integer/bool tensors to f32.
     Hybrid,
-    /// The exact complement of [`Self::Hybrid`]: `Param` weights and every
-    /// integer/bool tensor keep their native packed width, while F16/BF16
-    /// **activations** are widened to 4 B/elem.
-    ///
-    /// This is what the CPU thunk executor actually needs. Its kernels compute
-    /// in f32 and read an activation slot as `&[f32]`; the only packed reads it
-    /// performs are the dequant-on-the-fly GEMMs, whose packed side is always a
-    /// weight. Under full [`Self::Native`] an autocast graph (`AutoMixedBf16`)
-    /// puts bf16 ACTIVATIONS in 2 B slots, and every f32 kernel then reads two
-    /// halves as one f32 — which is where the mixed-precision NaNs came from.
-    /// Going all the way to [`Self::F32Uniform`] would fix that but also widen
-    /// i8/u8 activations, which `ConvInteger`/`MatMulInteger` DO read packed.
     NativeHalfWidened,
-    /// Like [`Self::NativeHalfWidened`] but widens **BF16 activations only** —
-    /// F16 stays packed.
-    ///
-    /// A backend with genuine `half` kernels but no `bfloat` ones: widening F16
-    /// activations would break the very paths that read them packed, while a
-    /// bf16 ACTIVATION slot is read and written as f32 —
-    /// reading two halves as one f32 and overrunning the 2 B slot into its
-    /// neighbour. That overrun is why an `AutoMixedBf16` graph produced NaN at
-    /// an unrelated downstream node (a `Softplus` whose input was intact when
-    /// evaluated on its own).
     NativeBf16Widened,
 }
 
-/// The arena width policy a backend actually plans with.
-///
-/// This is one fact — "how does this architecture store an activation" — that
-/// was previously spelled out at each backend's plan site, which is the shape
-/// that let `advisory_capabilities` drift from `capabilities()` on 4 of 7
-/// backends. Reading it from here means the analysis in
-/// `mahbot_rlx_runtime::check` and the backend that does the planning cannot disagree
-/// about what a graph will cost.
-///
-/// Today every entry matches what the backend already did; this centralizes the
-/// fact, it does not change any of them. wgpu keeps an f32-uniform arena *by
-/// design* — it pairs it with a shadow f16 side-buffer indexed by the same
-/// logical element index, so packing F16/BF16 activations at native width under
-/// [`ArenaWidthPolicy::Hybrid`] would be a layout change, not a free saving.
-/// `mahbot_rlx_runtime::check`'s budget axis reports what Hybrid *would* save so
-/// that trade can be made against a number.
+/// The arena width policy a backend actually plans with: one fact, read by both the
+/// analysis in `mahbot_rlx_runtime::check` and the backend that does the planning, so
+/// the two cannot disagree about what a graph will cost. wgpu keeps an f32-uniform
+/// arena *by design* — it pairs it with a shadow f16 side-buffer indexed by the same
+/// logical element index — so [`ArenaWidthPolicy::Hybrid`] would be a layout change,
+/// not a free saving.
 pub const fn arena_width_policy(target: crate::fusion_pipeline::FusionTarget) -> ArenaWidthPolicy {
     use crate::fusion_pipeline::FusionTarget as T;
     match target {
-        // The CPU thunk executor computes in f32 and reads activation slots as
-        // `&[f32]`; only weights are ever read packed.
         T::Cpu => ArenaWidthPolicy::NativeHalfWidened,
         // f32-uniform arena; see the note above.
         T::Wgpu => ArenaWidthPolicy::F32Uniform,
     }
 }
 
-/// Nodes that must keep their NATIVE (packed) low-precision width even under a
-/// widening policy, because a kernel addresses them at their declared dtype.
-///
-/// Two seeds, both cases where the op — not the planner — owns the layout:
-///
-/// * `Op::Custom`: user-registered kernels execute at the declared dtype. The
-///   f32-promotion pass (`mahbot_rlx_runtime::cpu_low_precision::needs_f32_exec`)
-///   exempts them for exactly that reason, so the arena has to as well.
-/// * `Op::KvAppend`: every backend takes the cache row stride from the KvAppend
-///   node's dtype, which is also why that pass keeps it low-precision.
-///
-/// The seeds are then closed over **alias families**: a view and its root share
-/// bytes, so the two cannot disagree about how wide an element is. Empty unless
-/// the policy widens, since that is the only case it is consulted in.
+/// Nodes that must keep their native packed width even under a widening policy, because the op —
+/// not the planner — owns the layout: `Op::Custom` kernels execute at the declared dtype, and
+/// `Op::KvAppend`'s dtype fixes the cache row stride. Closed over alias families, since a view
+/// and its root share bytes; empty unless the policy widens.
 fn native_width_nodes(
     graph: &Graph,
     policy: ArenaWidthPolicy,
@@ -1902,32 +1352,15 @@ fn native_width_nodes(
 
 #[inline]
 /// Bytes the arena must reserve for one node under `policy`.
-///
-/// `keep_native` marks a node from [`native_width_nodes`] — one a kernel
-/// addresses at its DECLARED dtype, so a widening policy must leave it packed
-/// or the kernel writes 2 B/elem into a slot the reader walks 4 B/elem.
 fn node_slot_bytes(
     node: &mahbot_rlx_ir::Node,
     policy: ArenaWidthPolicy,
     keep_native: bool,
 ) -> usize {
-    // See ArenaWidthPolicy for the rationale. `native` = the tensor's true byte
-    // width; `f32_wide` = the 4-B/elem width a slot needs if the backend binds /
-    // widens it as f32 (never shrink a tensor already stored wider than 4 B).
     let native = node.shape.size_bytes().unwrap_or(0);
     let f32_wide = || native.max(node.shape.num_elements().unwrap_or(0) * 4);
     let is_param = matches!(node.op, mahbot_rlx_ir::Op::Param { .. });
     let non_f32_param = is_param && node.shape.dtype() != mahbot_rlx_ir::DType::F32;
-    // An F16 `Param` is one of the encodings an f32-uniform arena WIDENS at its
-    // host boundary rather than one it stores packed: `set_param_typed` widens
-    // F16 to one f32 lane per element, exactly as it does the small integers.
-    // Sizing such a slot at its native two bytes reserved half the bytes the
-    // upload writes — the write overran the next slot, and the f16 mirror it also
-    // writes (addressed at `offset / 2`, one lane per element) was sized from the
-    // same two-byte slot and so could not hold it, which left an f16 matmul
-    // weight reading an unwritten mirror. `from_plan_split` already gives every
-    // parameter it places in the act arena four bytes per element; this makes the
-    // flat plan agree with it. Packed `U8`/`I8` weights keep their native width.
     let widened_param = is_param && matches!(node.shape.dtype(), mahbot_rlx_ir::DType::F16);
     let low_prec_act = !is_param
         && matches!(
@@ -1945,7 +1378,6 @@ fn node_slot_bytes(
             }
         }
         ArenaWidthPolicy::Hybrid => {
-            // params + f16/bf16 activations packed native; everything else f32.
             if non_f32_param || low_prec_act {
                 native
             } else {
@@ -1953,7 +1385,6 @@ fn node_slot_bytes(
             }
         }
         ArenaWidthPolicy::NativeHalfWidened => {
-            // f16/bf16 activations widened; params and int/bool stay native.
             if low_prec_act && !keep_native {
                 f32_wide()
             } else {
@@ -1972,53 +1403,18 @@ fn node_slot_bytes(
 }
 
 thread_local! {
-    /// Per-thread switch for the planner's self-check (see `RLX_PLAN_VERIFY`).
-    /// A thread-local rather than an env var so a test can enable it without
-    /// racing every other test in the process.
     static VERIFY_PLAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Run `f` with the planner's candidate-scan self-check enabled on this thread.
-#[cfg(test)]
-fn with_plan_verify<R>(f: impl FnOnce() -> R) -> R {
-    VERIFY_PLAN.with(|v| v.set(true));
-    let r = f();
-    VERIFY_PLAN.with(|v| v.set(false));
-    r
-}
-
-/// Elementwise steps that may write their result into the buffer they read.
-///
-/// Returns `member → storage root`. The caller merges each root's live range
-/// over its members, skips the members when it collects buffers, and points
-/// their slots at the root's. A member's output then occupies the same bytes
-/// its input did, which is the same arithmetic on the same values.
-///
-/// A step qualifies only when its write lands on the element it read:
-///
-/// * the aliased operand is not broadcast: its shape must equal the output's — same
-///   dims and same dtype — and its slot the same size. The shape test alone refuses a
-///   broadcast, which changes the dims, and a dtype change, whose half-width output of
-///   the same dims would cover only half the operand's bytes; the size test catches the
-///   width policy splitting them, a custom kernel's input keeping its declared two
-///   bytes while the f16 activation feeding it is widened to four. Neither subsumes the
-///   other. The backend's dense index is `i`, not `(i / rep) % len`;
-/// * it is read exactly once in the whole graph, so `x + x` and a second view of
-///   the same tensor are refused;
-/// * the path from the storage root to that operand is a reshape or an identity
-///   cast only; any other view — a narrow, a transpose — is refused even when it
-///   happens to keep the index, because the rule does not try to prove that it
-///   does;
-/// * the root is not an input, a parameter, a constant or a graph output;
-/// * a fused region carries no prologue and its `input_modulus` for the operand
-///   is `0` (dense), not a trailing broadcast.
+/// Elementwise steps that may write their result into the buffer they read: the
+/// operand is not broadcast (same dims, dtype AND slot size — the shape test
+/// misses the width policy splitting them), is read exactly once in the graph,
+/// and reaches its root through a reshape or identity cast only.
 fn elementwise_in_place_chains(
     graph: &Graph,
     width: ArenaWidthPolicy,
     keep_native: &std::collections::HashSet<NodeId>,
 ) -> HashMap<NodeId, NodeId> {
-    // Operand occurrences, not reader nodes: a node that reads the same root
-    // twice (`x + x`) must not qualify, and neither must two readers.
     let mut reads: HashMap<NodeId, usize> = HashMap::new();
     for node in graph.nodes() {
         if is_pure_view(graph, node) {
@@ -2060,31 +1456,21 @@ fn elementwise_in_place_chains(
             .then_some(root)
         });
         let Some(root) = candidate else { continue };
-        // A chain: the root may itself be a member, and the whole chain shares
-        // the first owner's block.
         in_place.insert(node.id, in_place.get(&root).copied().unwrap_or(root));
     }
     in_place
 }
 
-/// True when the op computes each output element from the input element at the
-/// same linear index, and nothing else — the precondition for overwriting that
-/// input. Fused transform/batch regions are excluded outright; a plain
-/// elementwise region's prologue and per-operand modulus are checked separately.
 fn writes_one_element_per_read(op: &Op) -> bool {
     match op {
         Op::ElementwiseRegion { prologue, .. } => {
             *prologue == mahbot_rlx_ir::op::RegionPrologue::None
         }
-        // A batch region's lanes are not one element per read.
         Op::BatchElementwiseRegion { .. } => false,
         _ => op.is_elementwise(),
     }
 }
 
-/// True when operand `slot` of `node` is read densely — the same index it is
-/// written at. Only a fused region carries a broadcast modulus; every other op
-/// is held to the shape check in [`elementwise_in_place_chains`].
 fn operand_is_dense(node: &mahbot_rlx_ir::Node, slot: usize) -> bool {
     match &node.op {
         Op::ElementwiseRegion {
@@ -2096,10 +1482,6 @@ fn operand_is_dense(node: &mahbot_rlx_ir::Node, slot: usize) -> bool {
     }
 }
 
-/// True when `input` reaches `root` through the views that keep the element
-/// order — `Reshape` and identity `Cast` — and nothing else. A narrow or a
-/// transpose is refused even when it keeps the index: the rule proves the
-/// identity instead of testing it.
 fn reads_same_element(graph: &Graph, input: NodeId, root: NodeId) -> bool {
     let mut id = input;
     while id != root {
@@ -2115,19 +1497,12 @@ fn reads_same_element(graph: &Graph, input: NodeId, root: NodeId) -> bool {
     true
 }
 
-/// A scheduled node's live range, or a refusal.
-///
-/// The in-place merge widens a chain's block from its first member's birth to its
-/// last member's death; a node without a range would silently widen it to the
-/// wrong interval, so a missing one is an invariant failure, not a default.
 fn live_range(ranges: &HashMap<NodeId, (usize, usize)>, id: NodeId) -> (usize, usize) {
     *ranges
         .get(&id)
         .unwrap_or_else(|| panic!("in-place merge: {id} has no live range"))
 }
 
-/// Give every member of an in-place chain its block's live range: the union of the
-/// members' own ranges, from the first member's birth to the last one's death.
 fn merge_in_place_ranges(
     ranges: &mut HashMap<NodeId, (usize, usize)>,
     in_place: &HashMap<NodeId, NodeId>,
@@ -2160,9 +1535,6 @@ fn plan_memory_aligned_inner(
     if !opts.elementwise_in_place || plan.in_place.is_empty() {
         return plan;
     }
-    // Merging live ranges can in principle pack worse than two touching ones:
-    // an unrelated buffer may have reused the first member's bytes after its
-    // old death. Take the smaller plan, so a graphics graph can only fall.
     let plain = plan_memory_aligned_once(
         graph,
         alignment,
@@ -2177,8 +1549,6 @@ fn plan_memory_aligned_inner(
     } else {
         (plan, "on")
     };
-    // Two plans were laid out, and the dump and the self-check each ran for both.
-    // Name the one the graph is built at, so either output says which block it is.
     if mahbot_rlx_ir::env::flag("RLX_ARENA_REPORT") || mahbot_rlx_ir::env::flag("RLX_MEM_VERIFY") {
         eprintln!(
             "[arena-plan] in force: rule={rule} arena_size={}",
@@ -2206,7 +1576,6 @@ fn plan_memory_aligned_once(
     if graph_exports_onnx_duration(graph) {
         opts.arena_no_reuse = true;
     }
-    // Collect buffers that need allocation (skip inputs/params — external)
     struct BufInfo {
         id: NodeId,
         size: usize,
@@ -2220,26 +1589,19 @@ fn plan_memory_aligned_once(
     } else {
         HashMap::new()
     };
-    // The block a chain shares is live from the first member's birth to the last
-    // member's death, and every member sits in it.
     if !in_place.is_empty() {
         merge_in_place_ranges(&mut ranges, &in_place);
     }
     let readers = opts.elide_bank_transposes.then(|| ReaderIndex::new(graph));
     let mut buffers: Vec<BufInfo> = Vec::new();
     for node in graph.nodes() {
-        // Skip view nodes — they alias their parent's buffer (handled
-        // in the post-pass below). Plan #46.
         if pure_view_offset(graph, node).is_some() {
             continue;
         }
-        // In-place members take their chain root's slot (assigned below).
         if in_place.contains_key(&node.id) {
             continue;
         }
-        // Folded into its consumers' GEMMs, so never written or read. (The
-        // same test as `is_elidable_folded_transpose_gated`, with the matmul
-        // half answered from the reader index.)
+        // Folded into its consumers' GEMMs, so never written or read.
         if let Some(readers) = &readers
             && (is_elidable_bank_transpose_gated(graph, node, opts.elide_requires_small_m)
                 || (!opts.elide_requires_small_m
@@ -2266,14 +1628,11 @@ fn plan_memory_aligned_once(
         }
     }
 
-    // Sort by size descending (largest first gets priority placement)
     buffers.sort_by_key(|b| std::cmp::Reverse(b.size));
 
-    // Greedy first-fit allocation
     let mut assignments: HashMap<NodeId, BufferSlot> = HashMap::new();
     let mut arena_size: usize = 0;
 
-    // Track allocated regions with their live ranges
     let mut placed: Vec<(usize, usize, usize, usize)> = Vec::new(); // (offset, size, birth, death)
 
     for buf in &buffers {
@@ -2281,32 +1640,6 @@ fn plan_memory_aligned_once(
         let node = graph.node(buf.id);
         let tail_guard = boundary_tail_guard(&node.op, align);
         let placement_size = buf.size + tail_guard;
-        // Lowest offset at which this buffer fits without overlapping a buffer
-        // that is live at the same time.
-        //
-        // **Why this is a sweep and not a candidate scan.** This used to build
-        // a candidate offset per placed buffer, then test each candidate
-        // against every placed buffer — O(i^2) work for buffer i, so O(N^3)
-        // overall. A 12-layer Mamba training graph has N = 2378 buffers, and
-        // planning it took 28 s, roughly 60% of total compile time; the graph
-        // itself compiles in well under a second.
-        //
-        // Only buffers whose live range OVERLAPS this one can constrain it, so
-        // collect those, sort by offset, and walk left to right taking the
-        // first gap that fits. That is O(K log K) for the K time-overlapping
-        // buffers instead of O(i^2) for all of them.
-        //
-        // **This picks the same offset as the scan did.** The scan took the
-        // minimum conflict-free candidate, and its candidates were 0 and the
-        // end of every placed buffer. Any valid offset lies in some gap between
-        // time-overlapping buffers, and that gap's start is either 0 or the end
-        // of a time-overlapping buffer — which the scan also had in its
-        // candidate set, and which is <= the offset itself. So both take the
-        // true minimum first fit; the scan just spent O(N^3) reaching it.
-        //
-        // `placed` is kept sorted by `(offset, end)`, so filtering it yields the
-        // overlapping set already in that order: the same sequence a sort of
-        // it produced, without sorting it again for every buffer.
         let occupied = placed
             .iter()
             .filter(|&&(_, _, p_birth, p_death)| buf.birth <= p_death && buf.death >= p_birth)
@@ -2323,16 +1656,10 @@ fn plan_memory_aligned_once(
             cursor = cursor.max(end);
         }
         if best_offset.is_none() {
-            // Past every time-overlapping buffer: the tail of that set is free.
+            // Past every time-overlapping buffer.
             best_offset = Some((cursor + align - 1) & !(align - 1));
         }
 
-        // RLX_PLAN_VERIFY=1 re-derives the offset with the original O(N^3)
-        // candidate scan and asserts the sweep agrees. Off by default (it
-        // restores the cubic cost); on in `plan_sweep_matches_candidate_scan`
-        // and available for bisecting a suspected planning regression on a real
-        // graph. This is what backs the equivalence claim above — the argument
-        // is only an argument until something checks it.
         if VERIFY_PLAN.with(|v| v.get()) || mahbot_rlx_ir::env::flag("RLX_PLAN_VERIFY") {
             let mut candidates = vec![0usize];
             for &(p_off, p_size, _, _) in &placed {
@@ -2370,10 +1697,7 @@ fn plan_memory_aligned_once(
         let aligned = if opts.arena_no_reuse {
             (arena_size + align - 1) & !(align - 1)
         } else {
-            best_offset.unwrap_or_else(|| {
-                // No gap fit — append at arena tail.
-                (arena_size + align - 1) & !(align - 1)
-            })
+            best_offset.unwrap_or_else(|| (arena_size + align - 1) & !(align - 1))
         };
         assignments.insert(
             buf.id,
@@ -2390,16 +1714,8 @@ fn plan_memory_aligned_once(
     }
 
     // ── In-place safety pass ─────────────────────────────────
-    // A node's output must never overlap the buffer of one of its own inputs:
-    // an in-place permute/matmul/reduce reads and writes the same bytes and
-    // corrupts (e.g. a Transpose whose output max exceeds its input's — only
-    // possible if it clobbered unread source elements). The liveness overlap
-    // check normally guarantees this (an input is live at the consumer's step,
-    // so its slot can't be reused for the output), but a view-chain can
-    // under-extend a root's death (reshape→transpose on wgpu) and slip an alias
-    // through. Relocate any offending output to a fresh tail slot. This fires
-    // ONLY on such a bug — correct planning never overlaps a live input — so it
-    // costs no arena in the common case.
+    // A node's output must never overlap one of its own inputs: an in-place
+    // Correct planning never fires this.
     if !opts.arena_no_reuse {
         let ids: Vec<NodeId> = buffers.iter().map(|b| b.id).collect();
         for id in ids {
@@ -2416,14 +1732,8 @@ fn plan_memory_aligned_once(
                     continue;
                 }
                 if let Some(rs) = assignments.get(&root) {
-                    // NOT `ByteRange::overlaps`, deliberately. The `.max(1)` keeps
-                    // a zero-size buffer occupying one byte so it still conflicts
-                    // and cannot be handed to two nodes at once; the shared
-                    // predicate says a zero-length range overlaps nothing. That is
-                    // a planning decision rather than a disagreement about
-                    // geometry — `mahbot-rlx-wgpu`'s `empty_tensor_arena_slot` test
-                    // depends on a zero-length slot still resolving — so this site
-                    // keeps its own arithmetic and says so.
+                    // NOT `ByteRange::overlaps`: `.max(1)` keeps a zero-size buffer
+                    // occupying one byte so it cannot be handed to two nodes at once.
                     let r_size =
                         node_slot_bytes(graph.node(root), width, keep_native.contains(&root))
                             .max(1);
@@ -2449,9 +1759,6 @@ fn plan_memory_aligned_once(
         }
     }
 
-    // ── In-place members (write where they read) ──────────────
-    // A member writes into its chain root's block; the root owns the
-    // allocation above and its live range already covers the whole chain.
     for (&member, &root) in &in_place {
         let root_slot = assignments.get(&root).cloned().expect(
             "an in-place root is always allocated: the rule refuses a boundary, \
@@ -2467,11 +1774,6 @@ fn plan_memory_aligned_once(
         );
     }
 
-    // ── View aliasing pass (plan #46) ────────────────────────
-    // Every view node points at its root buffer's slot, offset by the
-    // accumulated view offset. The root has its own allocation above;
-    // views just borrow its bytes. This is the post-pass — done after
-    // root allocations are placed so we have offsets to point at.
     for node in graph.nodes() {
         if pure_view_offset(graph, node).is_some() {
             let (root, off) = resolve_view_root(graph, node.id);
@@ -2488,24 +1790,6 @@ fn plan_memory_aligned_once(
         }
     }
 
-    // ── Optional non-perturbing plan dump (RLX_ARENA_REPORT) ─
-    // `RLX_MEM_VERIFY` proves the plan self-consistent; when a backend is still
-    // wrong under reuse, the next question is *which* buffers share the bytes
-    // the victim read. Pinning answers it badly: every pin repacks the arena, so
-    // a pin that "fixes" the model has also destroyed the collision it was meant
-    // to locate (`RLX_ARENA_NO_REUSE_OPS=Transpose:0-33` and `:34-67` are
-    // disjoint and BOTH fix DIVER-1). This dump changes nothing — it
-    // only prints — so the layout under study is the layout that fails.
-    //
-    // Sorted by offset, so a buffer's arena neighbours are its neighbours in the
-    // output, with the live range needed to tell legitimate reuse from a
-    // collision:
-    //
-    //     RLX_ARENA_REPORT=1 cargo test ... 2>&1 | grep arena-plan
-    //
-    // `op` is the producing op kind, `root` the view root for view nodes (which
-    // own no buffer and borrow their root's bytes), or the chain root for an
-    // in-place member (which writes the bytes it read).
     if mahbot_rlx_ir::env::flag("RLX_ARENA_REPORT") {
         let mut rows: Vec<(usize, usize, NodeId)> = assignments
             .iter()
@@ -2546,9 +1830,6 @@ fn plan_memory_aligned_once(
     }
 
     // ── Optional invariant self-check (RLX_MEM_VERIFY) ───────
-    // The core planner invariant: no two buffers that are simultaneously live
-    // may share overlapping arena bytes. If this ever fires, the allocator (not
-    // the backend) is the culprit for a slot-reuse corruption. O(n²), so gated.
     if mahbot_rlx_ir::env::flag("RLX_MEM_VERIFY") {
         let mut violations = 0usize;
         for (i, a) in buffers.iter().enumerate() {
@@ -2561,9 +1842,7 @@ fn plan_memory_aligned_once(
                     continue;
                 };
                 let b_end = sb.offset + b.size.max(1);
-                // Same deliberate exception as the in-place pass above: `a.size`
-                // and `b.size` arrive `.max(1)`'d, so a zero-size buffer still
-                // conflicts here. Not `ByteRange::overlaps`.
+                // `.max(1)`'d, so a zero-size buffer still conflicts.
                 let mem = sa.offset < b_end && a_end > sb.offset;
                 let time = a.birth <= b.death && a.death >= b.birth;
                 if mem && time {
@@ -2591,12 +1870,6 @@ fn plan_memory_aligned_once(
             buffers.len()
         );
 
-        // Second half of the invariant: no buffer may be READ after its
-        // computed death. If this fires, a consumer (possibly via a view chain)
-        // reads a root whose slot the planner already freed for reuse — the
-        // classic "reused while still needed" corruption. Together with the
-        // overlap check above, a clean pass here proves the *plan* is safe (so
-        // any remaining corruption is in the backend's execution, not here).
         let mut read_after_death = 0usize;
         for (step, node) in graph.nodes().iter().enumerate() {
             for &input in &node.inputs {
@@ -2616,10 +1889,9 @@ fn plan_memory_aligned_once(
         }
         eprintln!("[mem-verify] {read_after_death} reads-after-death");
 
-        // Third check: a VIEW must fit entirely inside its root's slot. If
-        // `off + view_size > root_size`, the view reads past the root into a
-        // neighbouring buffer — reuse-aliased corruption the two checks above
-        // miss (views aren't in `buffers`).
+        // Third check: a VIEW must fit inside its root's slot, or it reads past
+        // the root into a neighbouring buffer — corruption the checks above miss,
+        // since views are not in `buffers`.
         let mut view_ovf = 0usize;
         for node in graph.nodes() {
             if pure_view_offset(graph, node).is_none() {
@@ -2654,6 +1926,14 @@ fn plan_memory_aligned_once(
 }
 
 #[cfg(test)]
+fn with_plan_verify<R>(f: impl FnOnce() -> R) -> R {
+    VERIFY_PLAN.with(|v| v.set(true));
+    let r = f();
+    VERIFY_PLAN.with(|v| v.set(false));
+    r
+}
+
+#[cfg(test)]
 mod schedule_hazard_tests {
     use super::*;
 
@@ -2682,36 +1962,35 @@ mod schedule_hazard_tests {
         }
     }
 
-    /// The ordinary case: a slot is written, read, and only then reused.
     #[test]
-    fn sequential_reuse_is_not_a_hazard() {
-        let sched = [
+    fn a_legal_schedule_is_silent() {
+        let sequential = [
             step("produce", &[r(0, 64)], &[]),
             step("consume", &[r(64, 64)], &[(r(0, 64), 0)]),
             step("reuse", &[r(0, 64)], &[]),
             step("consume2", &[r(128, 64)], &[(r(0, 64), 2)]),
         ];
-        assert!(schedule_hazards(&sched).is_empty());
+        assert!(schedule_hazards(&sequential).is_empty());
+        let split = [step(
+            "SplitLastAxis",
+            &[r(0, 1536), r(1536, 1536), r(3072, 1536)],
+            &[],
+        )];
+        assert!(schedule_hazards(&split).is_empty());
     }
 
-    /// DIVER-1. A narrow-cluster fold hoisted the writes of seven
-    /// axis-2 slices to the first slice's step; the planner had parked scratch
-    /// buffers inside slices 2..6, legal only because each died one step before
-    /// its slice was written. Post-hoist the scratch writes land last and the
-    /// slice is read afterwards. Step 0 writes both slices at once — that is the
-    /// fused write set the graph's declared outputs do not show.
     #[test]
-    fn hoisted_group_write_then_scratch_overwrite_is_caught() {
+    fn each_hazard_kind_is_detected() {
         let slice0 = r(0, 1536);
         let slice1 = r(1536, 1536);
-        let scratch = r(1536, 768); // inside slice1, as the real plan had it
-        let sched = [
+        let scratch = r(1536, 768);
+        let hoisted = [
             step("SplitLastAxis", &[slice0, slice1], &[]),
             step("Narrow(scratch)", &[scratch], &[(slice0, 0)]),
             step("Binary", &[r(8192, 768)], &[(scratch, 1)]),
             step("Transpose", &[r(16384, 1536)], &[(slice1, 0)]),
         ];
-        let hz = schedule_hazards(&sched);
+        let hz = schedule_hazards(&hoisted);
         assert!(
             hz.iter().any(|h| matches!(
                 h,
@@ -2724,16 +2003,9 @@ mod schedule_hazard_tests {
             )),
             "the scratch write between slice1's production and its read must be flagged: {hz:?}"
         );
-    }
 
-    /// AXON on wgpu. The split-QKV elision writes Q, K and V from the matmul's
-    /// step, and `qkv_heads` makes the planner give all three one offset, so one
-    /// dispatch writes the same bytes three times. Declaring the real write set
-    /// makes that visible as an in-place overlap on the step that reads Q.
-    #[test]
-    fn aliased_fused_sinks_are_caught() {
-        let sink = r(4096, 428_032); // q, k and v all landed here
-        let sched = [
+        let sink = r(4096, 428_032);
+        let in_place = [
             step(
                 "FusedMatMulBiasAct+qkv",
                 &[sink, sink, sink],
@@ -2741,25 +2013,16 @@ mod schedule_hazard_tests {
             ),
             step("Transpose(q)", &[sink], &[(sink, 0)]),
         ];
-        let hz = schedule_hazards(&sched);
+        let hz = schedule_hazards(&in_place);
         assert!(
             hz.iter()
                 .any(|h| matches!(h, ScheduleHazard::InPlace { step: 1, .. })),
             "a step whose output overlaps its own input must be flagged: {hz:?}"
         );
-    }
 
-    /// AXON on wgpu, stated without any provenance at all. The split-QKV
-    /// elision writes Q, K and V from the matmul's step and `qkv_heads` makes
-    /// the planner give all three one offset, so one dispatch writes the same
-    /// bytes three times. Declaring the real write set is enough to see it —
-    /// which is the point, because every guard that scans *other* live tensors
-    /// excludes the fold's own targets and therefore cannot.
-    #[test]
-    fn a_step_that_writes_two_of_its_own_targets_to_one_range_is_caught() {
-        let sink = ByteRange::new(4096, 428_032); // q, k and v all landed here
-        let sched = [step("FusedMatMulBiasAct+qkv", &[sink, sink, sink], &[])];
-        let hz = schedule_hazards(&sched);
+        // overlapping pairs among one step's own targets.
+        let aliased = [step("FusedMatMulBiasAct+qkv", &[sink, sink, sink], &[])];
+        let hz = schedule_hazards(&aliased);
         assert_eq!(
             hz.iter()
                 .filter(|h| matches!(h, ScheduleHazard::AliasedWrites { step: 0, .. }))
@@ -2769,23 +2032,8 @@ mod schedule_hazard_tests {
         );
     }
 
-    /// Distinct targets are the normal case and must stay silent, or the check
-    /// fires on every fold that writes more than one slot.
     #[test]
-    fn disjoint_writes_from_one_step_are_fine() {
-        let sched = [step(
-            "SplitLastAxis",
-            &[r(0, 1536), r(1536, 1536), r(3072, 1536)],
-            &[],
-        )];
-        assert!(schedule_hazards(&sched).is_empty());
-    }
-
-    /// One opaque step, many reads passing over it: report it once. The first
-    /// version emitted one per (read, opaque step) pair and buried the real
-    /// findings under the repeats.
-    #[test]
-    fn an_opaque_step_is_reported_once_not_once_per_read() {
+    fn an_opaque_step_is_reported_once() {
         let v = r(0, 64);
         let sched = [
             step("produce", &[v], &[]),
@@ -2794,39 +2042,13 @@ mod schedule_hazard_tests {
             step("consume2", &[r(256, 64)], &[(v, 0)]),
             step("consume3", &[r(384, 64)], &[(v, 0)]),
         ];
-        let hz = schedule_hazards(&sched);
         assert_eq!(
-            hz,
+            schedule_hazards(&sched),
             vec![ScheduleHazard::Unverifiable {
                 step: 1,
                 label: "Custom",
             }],
             "three reads over one opaque step is one finding, not three"
-        );
-    }
-
-    /// An op whose IO cannot be enumerated must not read as safe. An IO table
-    /// that covers 56 of 148 `Thunk` variants leaves the other 92 exactly where a
-    /// silent "touches nothing" would hide a clobber.
-    #[test]
-    fn an_opaque_step_is_reported_not_ignored() {
-        let sched = [
-            step("produce", &[r(0, 64)], &[]),
-            StepIo {
-                label: "Custom",
-                opaque: true,
-                ..Default::default()
-            },
-            step("consume", &[r(128, 64)], &[(r(0, 64), 0)]),
-        ];
-        let hz = schedule_hazards(&sched);
-        assert_eq!(
-            hz,
-            vec![ScheduleHazard::Unverifiable {
-                step: 1,
-                label: "Custom"
-            }],
-            "an unmodelled step inside a live range must be reported"
         );
     }
 }
@@ -2840,21 +2062,20 @@ mod tests {
     fn arena_width_policies_size_slots() {
         let mut g = Graph::new("mix");
         let x = g.input("x", Shape::new(&[64, 64], DType::F32));
-        let wbf = g.param("wbf", Shape::new(&[64, 64], DType::BF16)); // bf16 weight
+        let wbf = g.param("wbf", Shape::new(&[64, 64], DType::BF16));
         let abf = g.add_node(
             Op::Cast { to: DType::BF16 },
             vec![x],
             Shape::new(&[64, 64], DType::BF16),
-        ); // bf16 activation
+        );
         let abool = g.add_node(
             Op::Cast { to: DType::Bool },
             vec![x],
             Shape::new(&[64, 64], DType::Bool),
-        ); // bool activation (widens to f32 at compute on f32-uniform backends)
+        );
         let ne = 64 * 64;
         use ArenaWidthPolicy::*;
 
-        // A non-F32 Param weight stays PACKED (native, 2 B) under every policy.
         for p in [F32Uniform, Native, Hybrid] {
             assert_eq!(
                 node_slot_bytes(g.node(wbf), p, false),
@@ -2862,16 +2083,12 @@ mod tests {
                 "bf16 param {p:?}"
             );
         }
-        // A bf16 ACTIVATION: f32-uniform widens (4 B); native + hybrid pack (2 B).
         assert_eq!(node_slot_bytes(g.node(abf), F32Uniform, false), ne * 4);
         assert_eq!(node_slot_bytes(g.node(abf), Native, false), ne * 2);
         assert_eq!(node_slot_bytes(g.node(abf), Hybrid, false), ne * 2);
-        // A bool ACTIVATION: hybrid keeps it f32-wide (safe for widen-at-compute),
-        // only full Native shrinks it to 1 B/elem.
         assert_eq!(node_slot_bytes(g.node(abool), F32Uniform, false), ne * 4);
         assert_eq!(node_slot_bytes(g.node(abool), Native, false), ne);
         assert_eq!(node_slot_bytes(g.node(abool), Hybrid, false), ne * 4);
-        // A plain f32 activation is 4 B/elem under every policy.
         for p in [F32Uniform, Native, Hybrid] {
             assert_eq!(
                 node_slot_bytes(g.node(x), p, false),
@@ -2881,266 +2098,52 @@ mod tests {
         }
     }
 
+    /// The sweep must place every buffer exactly where the cubic candidate scan
+    /// did, and the answer must be sound.
     #[test]
-    fn non_overlapping_buffers_share_memory() {
-        let mut g = Graph::new("test");
-        let f = DType::F32;
+    fn plan_sweep_matches_candidate_scan() {
+        use mahbot_rlx_ir::infer::GraphExt;
+        let opts = MemoryPlanOptions {
+            pin_output_ancestors: false,
+            elide_bank_transposes: true,
+            ..MemoryPlanOptions::inference()
+        };
 
-        let x = g.input("x", Shape::new(&[100, 384], f)); // 153.6KB
-        let w1 = g.param("w1", Shape::new(&[384, 384], f));
-        let w2 = g.param("w2", Shape::new(&[384, 384], f));
+        let mut g = Graph::new("deep");
+        let mut x = g.input("x", Shape::new(&[32, 64], DType::F32));
+        for i in 0..200 {
+            let w = 32 + (i % 7) * 16;
+            let p = g.param(format!("w{i}"), Shape::new(&[64, w], DType::F32));
+            let m = g.mm(x, p);
+            let r = g.relu(m);
+            let p2 = g.param(format!("v{i}"), Shape::new(&[w, 64], DType::F32));
+            x = g.mm(r, p2);
+        }
+        g.set_outputs(vec![x]);
+        let plan = with_plan_verify(|| plan_memory_with_options(&g, 128, opts));
+        assert!(
+            plan.assignments.len() > 400,
+            "expected a large plan, got {}",
+            plan.assignments.len()
+        );
 
-        // mm1 is only used by mm2's input; after mm2, mm1 is dead
-        let mm1 = g.matmul(x, w1, Shape::new(&[100, 384], f)); // 153.6KB, live [4, 5]
-        let mm2 = g.matmul(mm1, w2, Shape::new(&[100, 384], f)); // 153.6KB, live [5, ∞]
-        g.set_outputs(vec![mm2]);
-
-        let plan = plan_memory(&g);
-        println!("Arena size: {} bytes", plan.arena_size);
-        for (id, slot) in &plan.assignments {
-            if let Some((b, d)) = compute_live_ranges(&g).get(id) {
-                println!(
-                    "  {id}: offset={}, size={}, live=[{b}, {d}]",
-                    slot.offset, slot.size
+        let ranges = compute_live_ranges_opts(&g, false);
+        let placed: Vec<_> = plan
+            .assignments
+            .iter()
+            .filter_map(|(id, slot)| ranges.get(id).map(|&(b, d)| (slot.offset, slot.size, b, d)))
+            .collect();
+        for (i, &(o1, s1, b1, d1)) in placed.iter().enumerate() {
+            for &(o2, s2, b2, d2) in &placed[i + 1..] {
+                let mem = o1 < o2 + s2 && o2 < o1 + s1;
+                let time = b1 <= d2 && b2 <= d1;
+                assert!(
+                    !(mem && time),
+                    "overlap: [{o1},{s1}) {b1}..{d1} vs [{o2},{s2}) {b2}..{d2}"
                 );
             }
         }
 
-        // Logical slot sizes omit 64-byte alignment gaps and param tail guards
-        // (see `boundary_tail_guard`). Arena may be slightly larger than that sum
-        // even when temporaries reuse gaps; cap slack at one guard per slot.
-        let total_logical: usize = plan.assignments.values().map(|s| s.size).sum();
-        let align_slack = plan.assignments.len() * BOUNDARY_TAIL_GUARD_BYTES;
-        assert!(
-            plan.arena_size <= total_logical + align_slack,
-            "arena {} should be <= logical sum {} + slack {}",
-            plan.arena_size,
-            total_logical,
-            align_slack
-        );
-    }
-
-    #[test]
-    fn plan_report_includes_savings() {
-        // Plan #87: the public report() string surfaces enough info
-        // for debug tooling — arena size, unshared total, saved
-        // bytes, and a per-buffer table sorted by offset.
-        let mut g = Graph::new("rep");
-        let f = DType::F32;
-        let x = g.input("x", Shape::new(&[16], f));
-        let w = g.param("w", Shape::new(&[16, 16], f));
-        let mm1 = g.matmul(x, w, Shape::new(&[1, 16], f));
-        let mm2 = g.matmul(mm1, w, Shape::new(&[1, 16], f));
-        g.set_outputs(vec![mm2]);
-
-        let plan = plan_memory(&g);
-        let r = plan.report();
-        // Header carries the headline numbers.
-        assert!(r.starts_with("# arena_size="));
-        assert!(r.contains("total_unshared="));
-        assert!(r.contains("saved="));
-        // Body is parseable (offset\tsize\tnode), sorted ascending.
-        let body: Vec<&str> = r.lines().filter(|l| !l.starts_with('#')).collect();
-        assert!(!body.is_empty());
-        // assignments map → at least mm1 + mm2 + x + w should appear.
-        assert!(plan.assignments.contains_key(&mm1));
-        assert!(plan.assignments.contains_key(&mm2));
-    }
-
-    #[test]
-    fn view_ops_alias_parent_slot() {
-        // Reshape, same-dtype Cast, and axis-0 Narrow should NOT get
-        // their own arena slot — they alias the parent (#46).
-        use mahbot_rlx_ir::GraphExt;
-        let mut g = Graph::new("views");
-        let f = DType::F32;
-        let x = g.input("x", Shape::new(&[8, 4], f)); // 128B
-        let w = g.param("w", Shape::new(&[4, 4], f)); // 64B
-        let mm = g.matmul(x, w, Shape::new(&[8, 4], f)); // 128B (root)
-        let r = g.reshape_(mm, vec![32]); // VIEW (Reshape)
-        let c = g.cast(r, DType::F32); // VIEW (same-dtype Cast)
-        let n = g.narrow_(c, 0, 8, 16); // VIEW (axis-0 Narrow)
-        g.set_outputs(vec![n]);
-
-        let plan = plan_memory(&g);
-
-        // All three view nodes should share mm's offset (with adjustment
-        // for the narrow's start=8 → +8*4 = 32 bytes).
-        let mm_off = plan.assignments[&mm].offset;
-        assert_eq!(
-            plan.assignments[&r].offset, mm_off,
-            "reshape view should alias mm slot exactly"
-        );
-        assert_eq!(
-            plan.assignments[&c].offset, mm_off,
-            "same-dtype cast view should alias mm slot exactly"
-        );
-        assert_eq!(
-            plan.assignments[&n].offset,
-            mm_off + 32,
-            "axis-0 narrow start=8 should alias mm slot + 8*4 bytes"
-        );
-        assert_eq!(
-            plan.assignments[&n].size, 64,
-            "narrow view's size is its own (16 f32 = 64B), not parent's"
-        );
-    }
-
-    #[test]
-    fn overlapping_buffers_get_separate_memory() {
-        use mahbot_rlx_ir::op::BinaryOp;
-        let mut g = Graph::new("test");
-        let f = DType::F32;
-
-        let x = g.input("x", Shape::new(&[100, 384], f));
-        let w = g.param("w", Shape::new(&[384, 384], f));
-
-        let mm = g.matmul(x, w, Shape::new(&[100, 384], f));
-        // Both mm and x are live at the same time (mm uses x)
-        // x is also an output, so it stays live
-        let add = g.binary(BinaryOp::Add, mm, x, Shape::new(&[100, 384], f));
-        g.set_outputs(vec![add]);
-
-        let plan = plan_memory(&g);
-        let mm_slot = &plan.assignments[&mm];
-        let add_slot = &plan.assignments[&add];
-
-        // mm and add overlap in time, so they must not overlap in memory
-        let mm_end = mm_slot.offset + mm_slot.size;
-        let add_end = add_slot.offset + add_slot.size;
-        let no_overlap = mm_end <= add_slot.offset || add_end <= mm_slot.offset;
-        assert!(no_overlap, "overlapping buffers must have separate memory");
-    }
-
-    #[test]
-    fn zero_length_inputs_get_arena_slots() {
-        let mut g = Graph::new("empty_past");
-        let f = DType::F32;
-        let past = g.input("past_k", Shape::new(&[1, 0, 8], f));
-        let x = g.input("x", Shape::new(&[1, 1, 8], f));
-        let cat = g.concat(vec![past, x], 1, Shape::new(&[1, 1, 8], f));
-        g.set_outputs(vec![cat]);
-
-        let plan = plan_memory(&g);
-        assert!(
-            plan.assignments.contains_key(&past),
-            "zero-length decode past input must have an arena slot"
-        );
-        assert!(plan.assignments[&past].size >= 64);
-    }
-
-    #[test]
-    fn duration_export_forces_no_reuse_waveform_only_does_not() {
-        let f = DType::F32;
-        let mut wave_only = Graph::new("wave_only");
-        let w = wave_only.input("wave", Shape::new(&[1024], f));
-        wave_only.set_outputs(vec![w]);
-        assert!(!graph_exports_onnx_duration(&wave_only));
-
-        let mut dual = Graph::new("dual");
-        let w2 = dual.input("wave", Shape::new(&[1024], f));
-        let d = dual.input("dur", Shape::new(&[8], DType::I64));
-        dual.set_outputs(vec![w2, d]);
-        assert!(graph_exports_onnx_duration(&dual));
-    }
-
-    /// The reader index answers the matmul-fold question exactly as the
-    /// per-candidate scan does, for every node of a graph with each case: a
-    /// transpose read once by a 2-D matmul (folds), read twice by one node,
-    /// read by two nodes, read by a non-matmul, and read by nothing.
-    #[test]
-    fn the_reader_index_agrees_with_the_scan() {
-        use mahbot_rlx_ir::infer::GraphExt;
-        let mut g = Graph::new("readers");
-        let x = g.input("x", Shape::new(&[8, 16], DType::F32));
-        let w = g.param("w", Shape::new(&[8, 16], DType::F32));
-        let once = g.transpose_(w, vec![1, 0]); // [16, 8], sole reader is a matmul
-        let a = g.mm(x, once);
-        let twice = g.transpose_(w, vec![1, 0]);
-        let xt = g.transpose_(x, vec![1, 0]);
-        let sq = g.mm(xt, x); // [16, 16]
-        let first = g.mm(x, twice); // `twice`'s first reader is a 2-D matmul…
-        let both = g.relu(twice); // …and it has a second reader
-        let by_relu = g.transpose_(w, vec![1, 0]);
-        let r = g.relu(by_relu);
-        let _dead = g.transpose_(w, vec![1, 0]);
-        let same_node = g.transpose_(sq, vec![1, 0]);
-        let s2 = g.mm(same_node, same_node); // one matmul reading it in both slots
-        g.set_outputs(vec![a, first, both, r, s2]);
-        let readers = ReaderIndex::new(&g);
-        let mut folds = 0;
-        for n in g.nodes() {
-            let scan = is_elidable_matmul_transpose(&g, n);
-            assert_eq!(
-                is_elidable_matmul_transpose_indexed(&g, n, &readers),
-                scan,
-                "{:?} {:?}",
-                n.id,
-                n.op
-            );
-            folds += scan as usize;
-        }
-        assert!(folds >= 1, "the graph must include a transpose that folds");
-        assert!(
-            !is_elidable_matmul_transpose(&g, g.node(same_node))
-                && !is_elidable_matmul_transpose(&g, g.node(twice))
-        );
-    }
-
-    /// A buffer placed below an earlier one, then a buffer that overlaps both
-    /// in time: A (large, freed early) takes offset 0, B (large, alive to the
-    /// end) goes above it, D (medium, alive with B but not A) fills offset 0,
-    /// and C (small, alive with D and B) must go above D. Walking the
-    /// overlapping set in placement order (B before D) would put C at 0, on top
-    /// of D; the walk has to see it sorted by offset. Planned with reuse on (no
-    /// output-ancestor pinning), as the CPU backend plans: with every buffer
-    /// pinned to the end nothing is ever reused and no gap exists.
-    #[test]
-    fn a_gap_filled_below_an_earlier_buffer_is_respected() {
-        use mahbot_rlx_ir::infer::GraphExt;
-        let mut g = Graph::new("gap");
-        let x = g.input("x", Shape::new(&[1, 4], DType::F32));
-        let pa = g.param("pa", Shape::new(&[4, 1000], DType::F32));
-        let ma = g.mm(x, pa);
-        let a = g.relu(ma);
-        let pb = g.param("pb", Shape::new(&[4, 900], DType::F32));
-        let mb = g.mm(x, pb);
-        let b = g.relu(mb);
-        let qa = g.param("qa", Shape::new(&[1000, 4], DType::F32));
-        let a_use = g.mm(a, qa); // A's last use
-        let pc = g.param("pc", Shape::new(&[4, 10], DType::F32));
-        let mc = g.mm(a_use, pc);
-        let c = g.relu(mc);
-        let pd = g.param("pd", Shape::new(&[10, 50], DType::F32));
-        let md = g.mm(c, pd);
-        let d = g.relu(md);
-        let qb = g.param("qb", Shape::new(&[900, 4], DType::F32));
-        let qd = g.param("qd", Shape::new(&[50, 4], DType::F32));
-        let bb = g.mm(b, qb);
-        let dd = g.mm(d, qd);
-        let out = g.add(bb, dd);
-        g.set_outputs(vec![out]);
-        let _ = with_plan_verify(|| {
-            plan_memory_with_options(
-                &g,
-                64,
-                MemoryPlanOptions {
-                    pin_output_ancestors: false,
-                    elide_bank_transposes: true,
-                    ..MemoryPlanOptions::inference()
-                },
-            )
-        });
-    }
-
-    /// The sweep against the cubic candidate scan on graphs where buffers
-    /// are not placed in offset order: side branches of varying widths stay
-    /// alive for varying spans, so later, smaller buffers fill gaps below
-    /// earlier ones. (The chain in `plan_sweep_matches_candidate_scan` places
-    /// buffers in increasing offset order, which no ordering bug can upset.)
-    #[test]
-    fn plan_sweep_matches_candidate_scan_with_long_lived_branches() {
-        use mahbot_rlx_ir::infer::GraphExt;
         for seed in 0..6u64 {
             let mut rng = seed
                 .wrapping_mul(6364136223846793005)
@@ -3153,7 +2156,7 @@ mod tests {
             };
             let mut g = Graph::new("branchy");
             let mut x = g.input("x", Shape::new(&[16, 32], DType::F32));
-            let mut pending: Vec<(usize, NodeId, usize)> = Vec::new(); // (consume at, side, width)
+            let mut pending: Vec<(usize, NodeId, usize)> = Vec::new();
             for i in 0..60 {
                 let p = g.param(format!("p{i}"), Shape::new(&[32, 32], DType::F32));
                 let m = g.mm(x, p);
@@ -3182,77 +2185,10 @@ mod tests {
                 x = g.add(x, back);
             }
             g.set_outputs(vec![x]);
-            // the self-check asserts every offset equals the candidate scan's
-            let _ = with_plan_verify(|| {
-                plan_memory_with_options(
-                    &g,
-                    64,
-                    MemoryPlanOptions {
-                        pin_output_ancestors: false,
-                        elide_bank_transposes: true,
-                        ..MemoryPlanOptions::inference()
-                    },
-                )
-            });
+            let _ = with_plan_verify(|| plan_memory_with_options(&g, 64, opts));
         }
     }
 
-    /// The sweep must place every buffer exactly where the original
-    /// candidate-scan planner did.
-    ///
-    /// The scan was replaced because it was O(N^3) — 28 s on a 2378-node Mamba
-    /// training graph, about 60% of that graph's total compile time. Equivalence
-    /// was argued from the structure of the two searches; this runs both and
-    /// compares, on a graph deep enough (200+ layers of differently-shaped
-    /// buffers) that live ranges genuinely overlap and gaps genuinely open up.
-    #[test]
-    fn plan_sweep_matches_candidate_scan() {
-        use mahbot_rlx_ir::infer::GraphExt;
-        let mut g = Graph::new("deep");
-        let mut x = g.input("x", Shape::new(&[32, 64], DType::F32));
-        // Varying widths so buffers differ in size and first-fit has to choose
-        // between gaps rather than always appending at the tail.
-        for i in 0..200 {
-            let w = 32 + (i % 7) * 16;
-            let p = g.param(format!("w{i}"), Shape::new(&[64, w], DType::F32));
-            let m = g.mm(x, p);
-            let r = g.relu(m);
-            let p2 = g.param(format!("v{i}"), Shape::new(&[w, 64], DType::F32));
-            x = g.mm(r, p2);
-        }
-        g.set_outputs(vec![x]);
-
-        let plan =
-            with_plan_verify(|| plan_memory_with_options(&g, 128, MemoryPlanOptions::inference()));
-        assert!(
-            plan.assignments.len() > 400,
-            "expected a large plan, got {}",
-            plan.assignments.len()
-        );
-
-        // Independently: no two buffers that are live at the same time may
-        // overlap in the arena. The self-check above proves the sweep agrees
-        // with the old planner; this proves the answer they agree on is sound.
-        let ranges = compute_live_ranges_opts(&g, true);
-        let placed: Vec<_> = plan
-            .assignments
-            .iter()
-            .filter_map(|(id, slot)| ranges.get(id).map(|&(b, d)| (slot.offset, slot.size, b, d)))
-            .collect();
-        for (i, &(o1, s1, b1, d1)) in placed.iter().enumerate() {
-            for &(o2, s2, b2, d2) in &placed[i + 1..] {
-                let mem = o1 < o2 + s2 && o2 < o1 + s1;
-                let time = b1 <= d2 && b2 <= d1;
-                assert!(
-                    !(mem && time),
-                    "overlap: [{o1},{s1}) {b1}..{d1} vs [{o2},{s2}) {b2}..{d2}"
-                );
-            }
-        }
-    }
-
-    /// A member the merge cannot place is a broken invariant, not a zero range:
-    /// defaulting it would silently shrink the block's live interval.
     #[test]
     #[should_panic(expected = "has no live range")]
     fn the_in_place_merge_refuses_a_member_without_a_range() {

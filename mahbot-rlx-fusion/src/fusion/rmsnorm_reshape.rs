@@ -12,29 +12,14 @@ use mahbot_rlx_ir::op::*;
 use mahbot_rlx_ir::*;
 use std::collections::HashMap;
 
-// ── Helper: graph rewriter ──────────────────────────────────────────────
-
 use crate::graph_rewrite::Rewriter;
-
-// ── Pass 1: MatMul + Bias + Activation → FusedMatMulBiasAct ─────────────
 
 use super::*;
 use mahbot_rlx_ir::OpKind;
 
-/// Fuses `rms_norm([…, H]) → reshape([∏leading, H])` into a single
-/// `RmsNorm` with the flattened output shape, eliminating a memcpy.
-///
-/// Matches the Qwen3.5 pre-norm pattern where normalized activations
-/// are immediately reshaped to 2-D for matmul.
 pub struct FuseRmsNormReshape;
 
 impl FuseRmsNormReshape {
-    /// The pass body, parameterised over where its use-counts come from.
-    ///
-    /// `shared` carries the pipeline-wide relation when one is cached, so a
-    /// run of ~20 fusion passes builds it once rather than once per pass.
-    /// `None` falls back to a deferred per-pass build, which is what a direct
-    /// `pass.run(graph)` call gets.
     fn fuse_with(&self, graph: Graph, shared: Option<&UseCounts>) -> PassResult {
         let uses = LazyUseCounts::from_shared(shared, &graph);
 
@@ -132,5 +117,3 @@ impl Pass for FuseRmsNormReshape {
         self.fuse_with(graph, Some(shared))
     }
 }
-
-// ── Pass 3b: Dual MatMul SwiGLU (gate+up before shared-input concat) ─────

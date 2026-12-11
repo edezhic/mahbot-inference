@@ -30,17 +30,10 @@ pub fn lir_from_json(s: &str) -> Result<LirModule, serde_json::Error> {
 }
 
 /// Magic + schema version for [`lir_to_bytes`] / [`lir_from_bytes`].
-/// Bump [`LIR_BIN_VERSION`] whenever a serialized `Op` / LIR field layout changes
-/// so stale AOT caches fail with a clear error instead of a serde variant panic.
 const LIR_BIN_MAGIC: &[u8; 8] = b"RLXLIR01";
 /// Monotonic schema id for the bincode body (not the magic string).
 pub const LIR_BIN_VERSION: u32 = 19;
 
-/// Serialize a [`LirModule`] to compact binary (the AOT-cache format). Far
-/// smaller and much faster to load than JSON — the big baked constants (STFT
-/// DFT matrices, mel filterbanks, resampler kernels) become raw f32 bytes
-/// instead of ASCII numbers-as-text, so a 74 MB JSON LIR shrinks to ~30 MB and
-/// deserialization drops from ~10 s to well under 1 s.
 pub fn lir_to_bytes(lir: &LirModule) -> Result<Vec<u8>, bincode::Error> {
     let body = bincode::serialize(lir)?;
     let mut out = Vec::with_capacity(12 + body.len());

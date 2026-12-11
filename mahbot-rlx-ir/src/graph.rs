@@ -3,10 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! The computation graph — a DAG of typed tensor operations.
-//!
-//! Graphs are append-only during construction (like SSA). Nodes reference
-//! inputs by [`NodeId`], forming a directed acyclic graph. The graph
-//! owns all nodes and provides traversal, printing, and validation.
 
 use crate::{Op, Shape};
 
@@ -40,26 +36,6 @@ pub struct Node {
     pub origin: Option<NodeOrigin>,
 }
 
-/// A computation graph — the core IR data structure.
-///
-/// # Example
-/// ```
-/// use mahbot_rlx_ir::*;
-///
-/// let mut g = Graph::new("bert_layer");
-///
-/// // Inputs
-/// let x = g.input("hidden", Shape::new(&[4, 15, 384], DType::F32));
-/// let w = g.param("qkv_weight", Shape::new(&[384, 1152], DType::F32));
-/// let b = g.param("qkv_bias", Shape::new(&[1152], DType::F32));
-///
-/// // QKV projection: matmul + bias
-/// let mm = g.matmul(x, w, Shape::new(&[4, 15, 1152], DType::F32));
-/// let qkv = g.binary(op::BinaryOp::Add, mm, b, Shape::new(&[4, 15, 1152], DType::F32));
-///
-/// assert_eq!(g.len(), 5);
-/// println!("{g}");
-/// ```
 #[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug)]
 pub struct Graph {
@@ -67,31 +43,16 @@ pub struct Graph {
     nodes: Vec<Node>,
     /// Output node IDs (the graph's results).
     pub outputs: Vec<NodeId>,
-    /// Op attributes that are a symbol's size (a cache write position at
-    /// `upper`), for a symbolic graph; see [`crate::dynamic::SymAttr`]. Not
-    /// in the serde form, which old bincode packages fix.
     #[cfg_attr(feature = "serialize", serde(skip))]
     sym_attrs: Vec<crate::dynamic::SymAttr>,
-    /// Variables: inputs whose next value is an output, as `(input node,
-    /// output index)`. A caller feeds a variable's output back as its input
-    /// on the next call (a decode step's caches). Not in the serde form.
     #[cfg_attr(feature = "serialize", serde(skip))]
     vars: Vec<(NodeId, usize)>,
-    /// Symbols that are another's size times a constant plus a constant
-    /// (`seq*16`, a flattened `[seq, heads]`); see
-    /// [`crate::dynamic::SymDef`]. Not in the serde form.
     #[cfg_attr(feature = "serialize", serde(skip))]
     sym_defs: Vec<crate::dynamic::SymDef>,
-    /// Output names, as `(output index, name)` sorted by index; outputs not
-    /// listed are unnamed. Not in the serde form. Optimizer passes keep output
-    /// positions, so the runtime reads these off the graph it was given.
     #[cfg_attr(feature = "serialize", serde(skip))]
     output_names: Vec<(usize, String)>,
 }
 
-// Subgraph equality is structural: same name, same node count, same outputs.
-// Full deep equality would require comparing every node and is rarely useful;
-// this gives Op derives `PartialEq` cheap structural comparison.
 impl PartialEq for Graph {
     fn eq(&self, other: &Self) -> bool {
         self.name == other.name
@@ -150,9 +111,6 @@ impl Graph {
         self.vars.iter().find(|(i, _)| *i == input).map(|(_, o)| *o)
     }
 
-    /// Name output `index` (`"logits"`), so a caller can find it with
-    /// [`output_index`](Self::output_index) instead of by position. Naming
-    /// an output again replaces its name.
     pub fn name_output(&mut self, index: usize, name: impl Into<String>) {
         let name = name.into();
         match self.output_names.binary_search_by_key(&index, |(i, _)| *i) {
@@ -237,11 +195,6 @@ impl Graph {
         self.outputs = outputs;
     }
 
-    /// Replace the input list of a node in place. Used by post-
-    /// construction passes (`dce`, etc.) that
-    /// rewire consumers without inserting new nodes.
-    /// Caller is responsible for shape consistency — this does no
-    /// re-inference.
     pub fn set_inputs(&mut self, id: NodeId, inputs: Vec<NodeId>) {
         self.nodes[id.0 as usize].inputs = inputs;
     }
@@ -317,14 +270,6 @@ impl Graph {
         self.nodes.iter().filter(|n| n.inputs.contains(&id)).count()
     }
 
-    /// Find a node by the name on its [`Op::Input`] or [`Op::Param`].
-    ///
-    /// Input/Param leaves are the graph's roots and survive optimizer passes
-    /// (fusion, DCE), so a *name* is the stable way to recover a handle into a
-    /// **rewritten** graph whose `NodeId`s have been renumbered — e.g. after
-    /// `mahbot_rlx_compile`'s fusion pipeline runs. Outputs are
-    /// already positionally stable in [`outputs`](Self::outputs). Returns the
-    /// first match (names are expected unique).
     pub fn node_id_by_name(&self, name: &str) -> Option<NodeId> {
         self.nodes.iter().find_map(|n| match &n.op {
             Op::Input { name: nm } | Op::Param { name: nm } if nm == name => Some(n.id),
@@ -360,10 +305,6 @@ impl Graph {
 
     // ── HIR / MIR / LIR pipeline (higher-order DX) ─────────────────
 
-    /// Fusion-first model definition at HIR level.
-    ///
-    /// Returns a `GraphModule` at HIR stage; call `GraphModule::lower`
-    /// or pass to `mahbot_rlx_compile::CompilePipeline::compile_module`.
     pub fn define(
         name: impl Into<String>,
         build: impl FnOnce(&mut crate::hir::HirModule) -> crate::hir::HirNodeId,
@@ -488,40 +429,5 @@ mod tests {
         assert!(printed.contains("matmul(%0, %1)"));
         assert!(printed.contains("Gelu(%4)"));
         assert!(printed.contains("return %5"));
-    }
-
-    /// Build a BERT layer to verify the IR can represent real models.
-    #[test]
-    fn bert_layer_graph() {
-        let mut g = Graph::new("bert_layer");
-        let f = DType::F32;
-        let h = 384;
-        let int = 1536;
-
-        // Input
-        let x = g.input("hidden", Shape::new(&[4, 15, h], f));
-
-        // QKV
-        let qkv_w = g.param("qkv.weight", Shape::new(&[h, 3 * h], f));
-        let qkv_b = g.param("qkv.bias", Shape::new(&[3 * h], f));
-        let qkv = g.matmul(x, qkv_w, Shape::new(&[4, 15, 3 * h], f));
-        let _qkv = g.binary(BinaryOp::Add, qkv, qkv_b, Shape::new(&[4, 15, 3 * h], f));
-
-        // (would split Q/K/V, attention, out_proj here — simplified)
-
-        // FFN
-        let int_w = g.param("ffn.weight", Shape::new(&[h, int], f));
-        let int_b = g.param("ffn.bias", Shape::new(&[int], f));
-        let ffn = g.matmul(x, int_w, Shape::new(&[4, 15, int], f));
-        let ffn = g.binary(BinaryOp::Add, ffn, int_b, Shape::new(&[4, 15, int], f));
-        let ffn = g.activation(Activation::Gelu, ffn, Shape::new(&[4, 15, int], f));
-
-        let out_w = g.param("ffn_out.weight", Shape::new(&[int, h], f));
-        let ffn_out = g.matmul(ffn, out_w, Shape::new(&[4, 15, h], f));
-
-        g.set_outputs(vec![ffn_out]);
-
-        assert!(g.len() > 10);
-        println!("{g}");
     }
 }

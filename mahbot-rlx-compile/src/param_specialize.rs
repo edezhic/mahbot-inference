@@ -2,11 +2,8 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Replace selected `Op::Param` nodes with `Op::Constant` before compile-time opts.
-//!
-//! Deploy graphs (e.g. pruned ternary FFT) often fix gate masks and zero twiddles
-//! at specialization time while still building the graph with `Graph::param`.
-//! Baking those values here lets constant folding and DCE remove dead paths.
+//! Bake bound parameter values into the graph as constants at specialization
+//! time, so constant folding and DCE can remove dead paths.
 
 use mahbot_rlx_fusion::pass::Pass;
 use mahbot_rlx_ir::{Graph, NodeId, Op};
@@ -63,7 +60,6 @@ pub fn specialize_params(graph: &Graph, bindings: &HashMap<String, Vec<f32>>) ->
     out
 }
 
-/// Pass wrapper for the fusion pipeline / runtime preprocess hook.
 pub struct SpecializeParams {
     pub bindings: HashMap<String, Vec<f32>>,
 }

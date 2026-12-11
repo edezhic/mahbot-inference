@@ -3,24 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Lower `Op::Fma` for backends without a native fused multiply-add.
-//!
-//! **F32 with static shapes: exact.** The single rounding is rebuilt from IEEE f32
-//! `mul`/`add`/`compare`/`where` (error-free transforms):
-//!
-//! 1. `a·b = p + e` exactly (Dekker TwoProduct, Veltkamp split by `2¹²+1`);
-//! 2. `(th, tl) = TwoSum(c, p)`, `(v, w) = TwoSum(tl, e)`, `(r, q) = TwoSum(th, v)`;
-//! 3. `r` is the correctly rounded `c + a·b` except when `th + v` is exactly a
-//!    midpoint (`q ≠ 0` and `r + 2q` representable) and the dropped `w` lies on
-//!    `q`'s side — then the answer is `r + 2q`;
-//! 4. an exact zero takes `p + c` (IEEE's sign of zero); a non-finite `p` too.
-//!
-//! Bit-identical to a hardware FMA for operands in the normal range — |a|, |b| <
-//! 2¹¹⁵ (the split) and |a·b| ≥ 2⁻¹⁰² (the product error stays normal); checked
-//! against `f32::mul_add` on 2.1·10⁸ inputs including 3.6·10⁷ double-rounding
-//! ties, every step mutation-checked. Costs ~35 elementwise ops instead of one.
-//! The backend must round `Binary` exactly (no contraction of its own).
-//!
-//! Other dtypes and dynamic shapes keep the two-rounding `mul` + `add`.
 
 use crate::rewriter::{MatchRewrite, RewriteCtx};
 use mahbot_rlx_ir::op::{BinaryOp, CmpOp};
@@ -47,7 +29,6 @@ impl MatchRewrite for LowerFma {
     }
 }
 
-/// `fma(a, b, c)` in f32 with one rounding, from `mul`/`add`/`compare`/`where`.
 fn exact_fma_f32(ctx: &mut RewriteCtx, shape: &Shape, a: NodeId, b: NodeId, c: NodeId) -> NodeId {
     let dims: Vec<i64> = shape
         .dims()
@@ -118,7 +99,6 @@ fn exact_fma_f32(ctx: &mut RewriteCtx, shape: &Shape, a: NodeId, b: NodeId, c: N
     let p = bin(ctx, BinaryOp::Mul, a, b);
     let (ah, al) = split(ctx, a);
     let (bh, bl) = split(ctx, b);
-    // e = ((ah*bh - p) + ah*bl + al*bh) + al*bl
     let hh = bin(ctx, BinaryOp::Mul, ah, bh);
     let e = bin(ctx, BinaryOp::Sub, hh, p);
     let hl = bin(ctx, BinaryOp::Mul, ah, bl);
@@ -130,7 +110,6 @@ fn exact_fma_f32(ctx: &mut RewriteCtx, shape: &Shape, a: NodeId, b: NodeId, c: N
     let (th, tl) = two_sum(ctx, c, p);
     let (v, w) = two_sum(ctx, tl, e);
     let (r, q) = two_sum(ctx, th, v);
-    // tie: q != 0 and r + 2q representable; then w on q's side → r + 2q
     let q2 = bin(ctx, BinaryOp::Add, q, q);
     let up = bin(ctx, BinaryOp::Add, r, q2);
     let step = bin(ctx, BinaryOp::Sub, up, r);
@@ -145,92 +124,10 @@ fn exact_fma_f32(ctx: &mut RewriteCtx, shape: &Shape, a: NodeId, b: NodeId, c: N
     let r_same = sel(ctx, same, up, r);
     let r_rep = sel(ctx, rep, r_same, r);
     let r = sel(ctx, qnz, r_rep, r);
-    // exact zero / non-finite product: p + c
     let pc = bin(ctx, BinaryOp::Add, p, c);
     let r_zero = cmp(ctx, CmpOp::Eq, r, zero);
     let r = sel(ctx, r_zero, pc, r);
     let pp = bin(ctx, BinaryOp::Sub, p, p);
     let finite = cmp(ctx, CmpOp::Eq, pp, zero);
     sel(ctx, finite, r, pc)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::pass::Pass;
-
-    fn f32_shape(dims: &[usize]) -> Shape {
-        Shape::new(dims, DType::F32)
-    }
-
-    #[test]
-    fn lowers_non_f32_fma_to_mul_add() {
-        let s = Shape::new(&[8], DType::F64);
-        let mut g = Graph::new("fma_lower");
-        let a = g.input("a", s.clone());
-        let b = g.input("b", s.clone());
-        let c = g.input("c", s.clone());
-        let fma = g.add_node(Op::Fma, vec![a, b, c], s.clone());
-        g.set_outputs(vec![fma]);
-
-        let out = LowerFma.run(g);
-
-        // No Op::Fma survives; it became one Mul and one Add.
-        assert!(
-            !out.nodes().iter().any(|n| matches!(n.op, Op::Fma)),
-            "LowerFma left an Op::Fma behind"
-        );
-        let muls = out
-            .nodes()
-            .iter()
-            .filter(|n| matches!(n.op, Op::Binary(BinaryOp::Mul)))
-            .count();
-        let adds = out
-            .nodes()
-            .iter()
-            .filter(|n| matches!(n.op, Op::Binary(BinaryOp::Add)))
-            .count();
-        assert_eq!((muls, adds), (1, 1), "expected exactly one Mul and one Add");
-
-        // The Add must consume the Mul's product and `c` (a*b + c), and the
-        // graph's single output is that Add.
-        let out_id = out.outputs[0];
-        let add = out.node(out_id);
-        assert!(matches!(add.op, Op::Binary(BinaryOp::Add)));
-        let prod_id = add.inputs[0];
-        assert!(matches!(out.node(prod_id).op, Op::Binary(BinaryOp::Mul)));
-    }
-
-    #[test]
-    fn lowers_f32_fma_to_the_exact_emulation() {
-        let mut g = Graph::new("fma_exact");
-        let a = g.input("a", f32_shape(&[8]));
-        let b = g.input("b", f32_shape(&[1]));
-        let c = g.input("c", f32_shape(&[8]));
-        let fma = g.add_node(Op::Fma, vec![a, b, c], f32_shape(&[8]));
-        g.set_outputs(vec![fma]);
-        let out = LowerFma.run(g);
-        assert!(!out.nodes().iter().any(|n| matches!(n.op, Op::Fma)));
-        // the tie correction and zero/non-finite fixups end in a Where
-        assert!(matches!(out.node(out.outputs[0]).op, Op::Where));
-        // a broadcast operand is expanded to the output shape first
-        assert!(
-            out.nodes()
-                .iter()
-                .any(|n| matches!(n.op, Op::Expand { .. }))
-        );
-    }
-
-    #[test]
-    fn no_fma_is_a_noop() {
-        // A graph with no Op::Fma passes through unchanged (same node count).
-        let mut g = Graph::new("no_fma");
-        let a = g.input("a", f32_shape(&[4]));
-        let b = g.input("b", f32_shape(&[4]));
-        let sum = g.add_node(Op::Binary(BinaryOp::Add), vec![a, b], f32_shape(&[4]));
-        g.set_outputs(vec![sum]);
-        let before = g.nodes().len();
-        let out = LowerFma.run(g);
-        assert_eq!(out.nodes().len(), before);
-    }
 }

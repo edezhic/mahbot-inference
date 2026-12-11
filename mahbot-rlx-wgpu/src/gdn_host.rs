@@ -2,15 +2,6 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Host-side `Op::GatedDeltaNet` for wgpu arenas (readback → CPU → writeback).
-//!
-//! Default path is the native WGSL kernel (`kernels/gated_delta_net.wgsl`).
-//! This host fallback is selected with `RLX_WGPU_GDN_HOST=1`, or when the
-//! GPU path cannot bind the working set (cross-shard without a viable pack).
-//!
-//! On sharded arenas the old “mirror `[0, hi)`” approach exceeded both RAM and
-//! the 4 GiB stripe size. We instead gather only the six (or seven) tensors
-//! into a compact host buffer, run the CPU thunk, and write `dst` (and carry
-//! state) back.
 
 use crate::buffer::Arena;
 
@@ -18,7 +9,6 @@ fn align256(n: usize) -> usize {
     n.div_ceil(256) * 256
 }
 
-/// Copy one arena tensor into `host` at `dst_off` (bytes).
 fn pull(
     arena: &Arena,
     device: &wgpu::Device,
@@ -63,7 +53,6 @@ pub fn run_gated_delta_net(
     let gate = batch * seq * heads * 4;
     let st = batch * heads * state_size * state_size * 4;
 
-    // Compact layout — offsets are independent of the arena stripe map.
     let mut cur = 0usize;
     let q_h = {
         let o = cur;

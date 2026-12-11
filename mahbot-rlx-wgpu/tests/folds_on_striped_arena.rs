@@ -2,19 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! **The activation folds still give the right answer when the arena is
-//! striped.** A striped arena (one larger than a storage binding: 1 GiB on
-//! some adapters) runs ops whose operands span two stripes on the host, by
-//! replaying the op through mahbot-rlx-cpu. The folded forms (a rank-5
-//! `FusedConvBiasAct` with an activation, `mahbot_rlx_wgpu.conv3d_leaky`,
-//! `.group_norm_act`, `.conv3d_argmax`) exist only in this backend's kernels:
-//! the host ran the first as a 2-D conv, and brainchop's subcortical model at
-//! a 1 GiB binding came back with a third of its voxels mislabelled.
-//! `compile` now notices and compiles again without the folds.
-//!
-//! A tiny stripe (`RLX_WGPU_SHARD_CAP_MIB`) stands in for the small binding.
-//! The switches are process-global, so this file is ONE test.
-
+mod common;
 use mahbot_rlx_ir::{DType, Graph, Op, Shape};
 use mahbot_rlx_wgpu::backend::WgpuExecutable;
 
@@ -26,8 +14,7 @@ fn ramp(n: usize, seed: usize) -> Vec<f32> {
 
 #[test]
 fn folded_nodes_are_right_on_a_striped_arena() {
-    if mahbot_rlx_ir::env::skip_unless_device("wgpu", true, mahbot_rlx_wgpu::is_available()) {
-        eprintln!("no wgpu adapter — skipping");
+    if common::no_device() {
         return;
     }
     let (c, k, dims) = (6, 3, [24, 40, 40]);
@@ -49,8 +36,6 @@ fn folded_nodes_are_right_on_a_striped_arena() {
             vol.clone(),
         )
     };
-    // conv → ELU → conv → ELU → 1×1×1 conv → argmax: two activation folds
-    // and the argmax fold, each tensor ~3.7 MiB
     let build = || {
         let mut g = Graph::new("striped_folds");
         let x = g.input("x", sh(&[1, c, dims[0], dims[1], dims[2]]));
@@ -78,23 +63,17 @@ fn folded_nodes_are_right_on_a_striped_arena() {
         ("w2", &w2),
     ];
     let run = || WgpuExecutable::compile(build()).run(&ins).remove(0);
-
-    // whole: folded, on the GPU
     let whole = run();
     mahbot_rlx_ir::env::set("RLX_WGPU_SHARD_CAP_MIB", "4");
     mahbot_rlx_ir::env::set("RLX_WGPU_ALLOW_SHARD", "1");
     let striped = run();
-    // striped with the folds off from the start: the plain ops, hosted
     for f in ["CONV_ACT", "NORM_ACT", "CONV_ARGMAX"] {
         mahbot_rlx_ir::env::set(format!("RLX_WGPU_NO_FOLD_{f}"), "1");
     }
     let plain = run();
     mahbot_rlx_ir::env::clear_overrides();
-
     assert_eq!(striped, plain, "striped with folds vs without");
-    // the host's sums are not the GPU's, so a near tie may differ
     let differ = striped.iter().zip(&whole).filter(|(a, b)| a != b).count();
-    eprintln!("  striped vs whole: {differ} of {per} labels differ");
     assert!(
         differ * 1000 <= per,
         "{differ} of {per} labels differ from the unstriped run"

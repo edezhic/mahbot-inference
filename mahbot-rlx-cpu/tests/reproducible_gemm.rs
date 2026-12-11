@@ -2,11 +2,9 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Under `mahbot_rlx_ir::reproducible` the CPU GEMM dispatch takes one kernel per
-//! shape whatever the host: `sgemm_auto` / `sgemm_bias` are a single `sgemm`
-//! call, bit for bit — not the NEON small-GEMM the calibrated cost model picks
-//! for tiny `m`, nor the per-thread split a large product gets.
-//! (Own test binary: the switch is process-wide.)
+//! Under `mahbot_rlx_ir::reproducible` the CPU GEMM dispatch takes one kernel per shape whatever the
+//! host: `sgemm_auto` / `sgemm_bias` are a single `sgemm` call, bit for bit — not the NEON small-GEMM
+//! the calibrated cost model picks for tiny `m`, nor the per-thread split a large product gets.
 
 fn data(n: usize, seed: f32) -> Vec<f32> {
     (0..n)

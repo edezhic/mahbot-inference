@@ -2,11 +2,8 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! glibc's double `expm1` / `log1p` (fdlibm-derived, `sysdeps/ieee754/dbl-64/
-//! s_expm1.c`, `s_log1p.c`) as x86-64 runs them on an FMA CPU (`__expm1_fma`,
-//! `__log1p_fma`): gcc fuses a product into its add/subtract when every use of the
-//! product is one, in the product's own basic block — so a product reaching a
-//! join (`lo` in `expm1`) or used across branches (`hfsq` in `log1p`) stays plain.
+//! glibc's double `expm1` / `log1p` (`__expm1_fma`, `__log1p_fma`): a product
+//! reaching a join (`lo`) or used across branches (`hfsq`) stays plain.
 
 use crate::fma;
 
@@ -75,7 +72,6 @@ pub fn expm1(x: f64) -> f64 {
             k = fma(INVLN2, x, if xsb == 0 { 0.5 } else { -0.5 }) as i32;
             let t = k as f64;
             hi = fma(-t, LN2_HI, x);
-            // reaches the join (a phi): not fused into its uses
             lo = t * LN2_LO;
         }
         x = hi - lo;
@@ -195,7 +191,6 @@ pub fn log1p(x: f64) -> f64 {
         }
         f = u - 1.0;
     }
-    // used across branches (its blocks differ): plain products
     let hfsq = 0.5 * f * f;
     let kf = k as f64;
     if hu == 0 {
@@ -220,10 +215,9 @@ pub fn log1p(x: f64) -> f64 {
     let r3 = fma(z, LP[5], LP[4]);
     let z6 = z4 * z2;
     let r4 = fma(z, LP[7], LP[6]);
-    // `R1 = z·Lp[1]` is the first product of `R1 + z2·R2`: it fuses, z2·R2 stays
+    // `R1 = z·Lp[1]` fuses; z2·R2 stays plain
     let r = fma(z6, r4, fma(z4, r3, fma(z, LP[1], z2 * r2)));
-    // `s·(hfsq + R)` is common to both returns: gcc hoists it above the branch, out
-    // of its uses' blocks, so it is not fused (measured: fusing it misses 0.7 %)
+    // `s·(hfsq + R)` is hoisted above the branch, so it is not fused.
     let sr = s * (hfsq + r);
     if k == 0 {
         return f - (hfsq - sr);

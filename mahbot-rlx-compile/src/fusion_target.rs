@@ -13,7 +13,6 @@ thread_local! {
     static ACTIVE_OPTS: Cell<Option<FusionOptions>> = const { Cell::new(None) };
 }
 
-/// Fusion target for the current compile (set by `CompilePipeline`).
 pub fn active_fusion_target() -> Option<FusionTarget> {
     ACTIVE_TARGET.with(|c| c.get())
 }
@@ -29,7 +28,6 @@ pub fn with_fusion_target<T>(target: FusionTarget, f: impl FnOnce() -> T) -> T {
 }
 
 /// Run `f` with target + options installed for IO-gated passes, and with the
-/// kernel-keyed region-activation judgement `opts` carries (see
 /// [`mahbot_rlx_fusion::with_region_kernel_activation_subs`]).
 pub fn with_fusion_context<T>(
     target: FusionTarget,

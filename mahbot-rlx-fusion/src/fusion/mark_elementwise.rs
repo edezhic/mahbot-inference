@@ -11,11 +11,7 @@ use mahbot_rlx_ir::op::*;
 use mahbot_rlx_ir::*;
 use std::collections::HashMap;
 
-// ── Helper: graph rewriter ──────────────────────────────────────────────
-
 use crate::graph_rewrite::Rewriter;
-
-// ── Pass 1: MatMul + Bias + Activation → FusedMatMulBiasAct ─────────────
 
 use super::*;
 
@@ -31,7 +27,6 @@ impl Pass for MarkElementwiseRegions {
     }
 
     fn run_with_status(&self, graph: Graph) -> PassResult {
-        // Tally consumer counts for every node id.
         let mut consumers: HashMap<NodeId, usize> = HashMap::new();
         for node in graph.nodes() {
             for &input in &node.inputs {
@@ -59,14 +54,6 @@ impl Pass for MarkElementwiseRegions {
             }
         };
 
-        // Per-node refinement: a `Cast { to }` only qualifies when the
-        // destination dtype matches the operand's dtype. The chain
-        // kernel runs entirely in f32 register scratch and writes the
-        // tail back to the output node's arena slot — which is sized
-        // for the tail dtype. A cross-dtype Cast inside the chain would
-        // lose precision (no actual conversion happens in scratch) AND
-        // mis-size the final write (an F16 output slot is half the
-        // bytes of f32). Same-dtype Casts are trivially propagated.
         let chain_step_safe = |graph: &Graph, node: &mahbot_rlx_ir::Node| -> bool {
             // Complex ops (C64/C128) can never join an element-wise region: the
             // region kernel processes one f32 lane per thread and cannot re-pair
@@ -90,14 +77,6 @@ impl Pass for MarkElementwiseRegions {
             }
         };
 
-        // For each node, compute which "chain root" it belongs to.
-        // A chain consists of a sequence of single-consumer chain-eligible
-        // nodes leading to a chain "tail" (last node before a multi-consumer
-        // or non-eligible boundary). We assign each node a `region_id`
-        // (= the tail's NodeId) iff it's part of a region with ≥2 ops.
-        // Walk in topological (forward) order; for each chain-eligible
-        // node whose every input is either non-region OR a single-consumer
-        // region member, extend its parent chain.
         let mut region_of: HashMap<NodeId, NodeId> = HashMap::new();
         let mut chain_step_idx: HashMap<NodeId, u32> = HashMap::new();
 
@@ -131,7 +110,6 @@ impl Pass for MarkElementwiseRegions {
             let mut parent_root: Option<NodeId> = None;
             let mut all_inputs_single_consumer = true;
             for &input in &node.inputs {
-                // BLAS ops are explicit fusion boundaries.
                 if graph.node(input).op.is_fusion_boundary() {
                     parent_root = None;
                     all_inputs_single_consumer = false;
@@ -154,13 +132,11 @@ impl Pass for MarkElementwiseRegions {
                 }
             }
             if !all_inputs_single_consumer {
-                // Start a fresh chain rooted at this node.
                 region_of.insert(node.id, node.id);
                 chain_step_idx.insert(node.id, 0);
                 continue;
             }
             let root = parent_root.unwrap_or(node.id);
-            // step idx = max(parents' idx in same chain) + 1
             let next_idx = node
                 .inputs
                 .iter()
@@ -184,8 +160,6 @@ impl Pass for MarkElementwiseRegions {
             chain_step_idx.insert(node.id, next_idx);
         }
 
-        // Group nodes by region_id; only regions with ≥2 nodes are worth fusing.
-        // The "region tail" (= last node) becomes the new ElementwiseRegion node.
         let mut by_region: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
         for node in graph.nodes() {
             if let Some(&root) = region_of.get(&node.id) {
@@ -237,9 +211,6 @@ impl Pass for MarkElementwiseRegions {
             if members.len() as u32 > limits.max_elementwise_steps {
                 return true;
             }
-            // External inputs = operands of members that are not themselves
-            // members. Counted the same way the rewrite does, so the two
-            // phases cannot disagree about which regions are admissible.
             let member_set: std::collections::HashSet<NodeId> = members.iter().copied().collect();
             let mut external: std::collections::HashSet<NodeId> = Default::default();
             for m in members {
@@ -261,8 +232,6 @@ impl Pass for MarkElementwiseRegions {
             })
         };
 
-        // Drop "regions" that aren't worth fusing (size < 2 or non-unique tail)
-        // or that no kernel could express.
         let by_region: HashMap<NodeId, Vec<NodeId>> = by_region
             .into_iter()
             .filter(|(root, members)| {
@@ -274,11 +243,7 @@ impl Pass for MarkElementwiseRegions {
             return PassResult::unchanged(graph);
         }
 
-        // Rewrite the graph: copy non-region nodes verbatim; for each region,
-        // emit a single ElementwiseRegion at the tail's position (in topo order)
-        // and replace each region member's NodeId in the id map with that.
         let mut rw = Rewriter::new(&graph.name);
-        // Track region nodes already emitted (we emit at tail's topo position).
         let mut emitted_region: HashMap<NodeId, NodeId> = HashMap::new();
 
         for node in graph.nodes() {
@@ -296,14 +261,10 @@ impl Pass for MarkElementwiseRegions {
                     continue;
                 }
                 if node.id == tail {
-                    // Sort region members in topological (= chain step) order.
                     let members = &by_region[&root];
                     let mut ordered: Vec<NodeId> = members.clone();
                     ordered.sort_by_key(|id| chain_step_idx[id]);
 
-                    // Collect external inputs (chain inputs that aren't members).
-                    // SSA: each chain step refers to either an external input
-                    // or a previous step. Build the chain.
                     let mut external_inputs: Vec<NodeId> = Vec::new();
                     let mut input_idx_of: HashMap<NodeId, u32> = HashMap::new();
                     let mut step_idx_of: HashMap<NodeId, u32> = HashMap::new();
@@ -414,8 +375,6 @@ impl Pass for MarkElementwiseRegions {
                     rw.replace(node.id, region_new);
                     continue;
                 } else {
-                    // Region member but not tail; skip (will be replaced
-                    // when the tail is processed).
                     rw.replace(node.id, NodeId(u32::MAX)); // sentinel
                     continue;
                 }

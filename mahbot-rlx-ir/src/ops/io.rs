@@ -25,8 +25,6 @@ impl Graph {
     }
 
     /// Materialize a row-major f32 `Op::Constant` tensor of the given shape.
-    /// The `conv3d` builder's axis resampler bakes its interpolation matrix
-    /// with it.
     pub(crate) fn const_f32_tensor(&mut self, data: Vec<f32>, dims: &[usize]) -> NodeId {
         debug_assert_eq!(
             data.len(),
@@ -44,16 +42,6 @@ impl Graph {
         )
     }
 
-    /// Build an `Op::Custom` node, dispatching shape inference through
-    /// the global op registry. The named op must already be registered
-    /// via [`crate::register_op`]; `attrs` is forwarded verbatim to
-    /// the impl's `infer_shape` (and later, at execution time, to its
-    /// per-backend kernel).
-    ///
-    /// Panics if `name` is not registered or if `inputs.len()` does
-    /// not match the registered `num_inputs()` — both are programmer
-    /// errors that should fail loudly at graph-build time, not silently
-    /// at execution.
     pub fn custom_op(
         &mut self,
         name: impl Into<String>,
@@ -85,29 +73,6 @@ impl Graph {
         )
     }
 
-    /// Build an `Op::Custom` node with a caller-supplied output shape,
-    /// **bypassing** the registry's `infer_shape`. Use this for ops
-    /// whose output shape can't be determined by static input shapes
-    /// alone — most importantly, ops with multiple logical outputs
-    /// packed into one buffer.
-    ///
-    /// The canonical multi-output pattern:
-    ///
-    /// ```ignore
-    /// // Sparse-LU returns L_values + U_values packed end-to-end.
-    /// // Caller knows nnz_L and nnz_U from the symbolic factor.
-    /// let lu = g.custom_op_packed(
-    ///     "sparse_lu",
-    ///     attrs,
-    ///     vec![A, b],
-    ///     Shape::new(&[nnz_L + nnz_U], DType::F64),
-    /// );
-    /// let l_vals = g.narrow_(lu, 0, 0, nnz_L);
-    /// let u_vals = g.narrow_(lu, 0, nnz_L, nnz_U);
-    /// ```
-    ///
-    /// The op must still be registered (so `num_inputs` validation
-    /// and the custom-op routing still work); only the shape is overridden.
     pub fn custom_op_packed(
         &mut self,
         name: impl Into<String>,
@@ -139,14 +104,6 @@ impl Graph {
         )
     }
 
-    /// 1D FFT along the last axis.
-    ///
-    /// * **F32 / F64** — 2N real-block layout: last axis is `[re…, im…]`.
-    /// * **C64** — interleaved `[re, im]` pairs per complex element.
-    ///
-    /// Output shape matches input. Radix-2 when `N` is a power of two,
-    /// Bluestein otherwise. Default normalization is unnormalized
-    /// (`FftNorm::Backward`; `ifft(fft(x)) = N·x`).
     pub fn fft(&mut self, x: NodeId, inverse: bool) -> NodeId {
         self.fft_norm(x, inverse, crate::fft::FftNorm::Backward)
     }
@@ -179,12 +136,6 @@ impl Graph {
         )
     }
 
-    /// Fixed-point 1D FFT along the last axis (`Op::FftQ`).
-    ///
-    /// `I32` data in the 2N real-block layout, radix-2 only. `scale` decides
-    /// how the datapath stays in range and is a precision decision — see
-    /// [`crate::fft::FftQScale`], whose `bits_lost` and `headroom_needed`
-    /// spell out the trade for a given length.
     pub fn fft_q(
         &mut self,
         x: NodeId,

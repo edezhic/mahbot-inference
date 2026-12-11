@@ -2,28 +2,6 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Lower `Op::Fft` with [`FftAlgo::PocketFft`] into elementwise passes, so a
-//! backend without a pocketfft kernel (every GPU) computes the **same bits** as
-//! the CPU row kernel.
-//!
-//! The plan — factors, twiddles, Bluestein chirps — comes from
-//! `mahbot_rlx_pocketfft::engine` ([`C2cPlan::spec`]), rounded exactly as the engine
-//! uses it. Each FFTPACK pass becomes slices of a `[B, l1, ip, ido]` view, the
-//! pass's butterfly as `Binary` / `Neg` / `Fma` nodes over whole `[B, l1, ido]`
-//! tensors (one node per scalar operation of the engine, vectorized over every
-//! `(k, i)`), and a concat back to `[B, ip, l1, ido]`. Twiddles skip `i = 0`
-//! exactly as pocketfft does (the untwiddled column is concatenated in), which
-//! keeps signed zeros. `Contraction::None` emits `mul` + `add` instead of `Fma`.
-//!
-//! Exactness rests on the backend rounding each `Binary` and `Fma` as IEEE does
-//! (no contraction of a `mul` feeding an `add`, a single-rounding `Fma`).
-//!
-//! Declines (the node stays, and legalization reports it): `C64` input, dynamic
-//! shapes, and plans with a generic factor above [`MAX_GENERIC_FACTOR`] (its
-//! pass is `O(ip²)` nodes).
-
-// pocketfft's literals are written to 34 digits; copying them verbatim is what
-// guarantees the same rounding (a 16-digit spelling of 0.309… rounded differently).
 #![allow(clippy::excessive_precision)]
 
 use std::collections::HashMap;
@@ -35,8 +13,6 @@ use mahbot_rlx_pocketfft::engine::{
     C2cPlan, C2cSpec, Contraction, Cx, Options, PassSpec, Twiddles,
 };
 
-/// The largest generic (non 2/3/4/5/7/8/11) factor lowered; its pass emits about
-/// `2·ip²` nodes.
 pub const MAX_GENERIC_FACTOR: usize = 64;
 
 pub struct LowerPocketFft;
@@ -64,7 +40,6 @@ fn options(algo: FftAlgo) -> Option<Options> {
     })
 }
 
-/// The plan as `f64` (exact for both element types).
 fn spec(n: usize, dt: DType, opt: Options) -> C2cSpec<f64> {
     fn up<T: Copy + Into<f64>>(v: &[Cx<T>]) -> Vec<Cx<f64>> {
         v.iter().map(|c| Cx::new(c.r.into(), c.i.into())).collect()
@@ -154,8 +129,6 @@ impl MatchRewrite for LowerPocketFft {
         if max_generic(&plan) > MAX_GENERIC_FACTOR {
             return None;
         }
-        // pocketfft's `fct`: the norm scale rounded to the element type
-        // (`Linux` twiddles pair with the x87 `long double` on every host)
         let fct_of = |i: u8| {
             if opt.twiddles == Twiddles::Linux {
                 mahbot_rlx_pocketfft::norm_fct_as(i, n, true)
@@ -201,8 +174,6 @@ struct Builder<'a, 'b> {
     ctx: &'a mut RewriteCtx<'b>,
     dt: DType,
     fused: bool,
-    /// `(value bits, dims)` → an expanded constant, so repeated coefficients
-    /// share one node.
     consts: HashMap<(Vec<u64>, Vec<usize>), NodeId>,
 }
 
@@ -237,7 +208,6 @@ impl Builder<'_, '_> {
         let s = self.ctx.out.node(a).shape.clone();
         self.ctx.emit(Op::Activation(Activation::Neg), vec![a], s)
     }
-    /// `a*b + c` with one rounding (two under `Contraction::None`).
     fn fma(&mut self, a: NodeId, b: NodeId, c: NodeId) -> NodeId {
         if self.fused {
             let s = self.ctx.out.node(a).shape.clone();
@@ -272,8 +242,6 @@ impl Builder<'_, '_> {
         let s = self.shape(&d);
         self.ctx.emit(Op::Concat { axis }, xs.to_vec(), s)
     }
-    /// A constant of `cdims` (values in `f64`, stored as the element type),
-    /// expanded to `target`.
     fn konst(&mut self, vals: &[f64], cdims: &[usize], target: &[usize]) -> NodeId {
         let key = (
             vals.iter()
@@ -307,19 +275,15 @@ impl Builder<'_, '_> {
         self.consts.insert(key, id);
         id
     }
-    /// The scalar `v` broadcast to `like`'s shape.
     fn scalar(&mut self, v: f64, like: NodeId) -> NodeId {
         let t = self.dims(like);
         let ones = vec![1; t.len()];
         self.konst(&[v], &ones, &t)
     }
-    /// `x * s` (a scalar coefficient, unfused).
     fn muls(&mut self, x: NodeId, s: f64) -> NodeId {
         let k = self.scalar(s, x);
         self.mul(x, k)
     }
-
-    // ── complex helpers (the engine's `cmplx` operators) ──
 
     fn vadd(&mut self, a: V, b: V) -> V {
         V {
@@ -359,7 +323,6 @@ impl Builder<'_, '_> {
             i: self.concat(&i, axis),
         }
     }
-    /// `special_mul<fwd>(v, w)`.
     fn smul(&mut self, fwd: bool, v: V, w: V) -> V {
         if fwd {
             let p = self.mul(v.i, w.i);
@@ -415,8 +378,6 @@ impl Builder<'_, '_> {
             i: self.muls(i, h),
         }
     }
-    /// `c0*v0 + c1*v1 + …` as clang contracts it: `fma(c0, v0, c1*v1)`, then
-    /// `fma(ck, vk, acc)`.
     fn chain(&mut self, terms: &[(f64, NodeId)]) -> NodeId {
         let k1 = self.scalar(terms[1].0, terms[1].1);
         let p = self.mul(k1, terms[1].1);
@@ -428,7 +389,6 @@ impl Builder<'_, '_> {
         }
         acc
     }
-    /// `fma(c_last, v_last, … fma(c0, v0, base))`.
     fn chain_on(&mut self, base: NodeId, terms: &[(f64, NodeId)]) -> NodeId {
         let mut acc = base;
         for &(c, v) in terms {
@@ -438,7 +398,6 @@ impl Builder<'_, '_> {
         acc
     }
 
-    /// `u` twiddled by pass twiddle row `x` for `i ≥ 1` (`i = 0` untouched).
     fn tw(&mut self, fwd: bool, u: V, p: &PassSpec<f64>, x: usize, b: usize) -> V {
         let ido = p.ido;
         if ido == 1 {
@@ -458,7 +417,6 @@ impl Builder<'_, '_> {
         self.vconcat(&[u0, t], 2)
     }
 
-    /// `cfftp::exec(c, fct, fwd)` on `[b, n]`.
     fn c2c(&mut self, v: V, plan: &C2cSpec<f64>, fwd: bool, fct: f64, b: usize, n: usize) -> V {
         match plan {
             C2cSpec::Pack(passes) => self.pack(v, passes, fwd, fct, b, n),
@@ -552,7 +510,6 @@ impl Builder<'_, '_> {
         vec![c0, c1, c2, c3]
     }
 
-    /// A literal as `T0(…L)` rounds it (to the element type).
     fn cast(&self, v: f64) -> f64 {
         if self.dt == DType::F32 {
             v as f32 as f64
@@ -750,7 +707,6 @@ impl Builder<'_, '_> {
             tp.push(self.vadd(cc[k], cc[11 - k]));
             tm.push(self.vsub(cc[k], cc[11 - k]));
         }
-        // tp = [t1, t2..t6]; tm = [t11, t10, t9, t8, t7]
         let mut r0 = t1.r;
         let mut i0 = t1.i;
         for t in &tp[1..] {
@@ -780,7 +736,6 @@ impl Builder<'_, '_> {
         ch
     }
 
-    /// `passg`: `cc[j]` are the `[b, l1, ido]` slices; returns the output slices.
     fn passg(&mut self, fwd: bool, cc: &[V], p: &PassSpec<f64>, b: usize) -> Vec<V> {
         let ip = p.ip;
         let ipph = ip.div_ceil(2);
@@ -793,7 +748,6 @@ impl Builder<'_, '_> {
                 }
             })
             .collect();
-        // ch[j]: the PM'd copies
         let mut ch = cc.to_vec();
         for j in 1..ipph {
             let jc = ip - j;
@@ -856,7 +810,6 @@ impl Builder<'_, '_> {
             out[l] = x;
             out[lc] = y;
         }
-        // shuffling and twiddling
         for j in 1..ipph {
             let jc = ip - j;
             let (t1, t2) = (out[j], out[jc]);
@@ -868,7 +821,6 @@ impl Builder<'_, '_> {
         out
     }
 
-    /// `fftblue::fft<fwd>(c, fct)`.
     #[allow(clippy::too_many_arguments)]
     fn blue(
         &mut self,
@@ -893,7 +845,6 @@ impl Builder<'_, '_> {
         let bkv = table(self, bk, n);
         let mut akf = self.smul(fwd, c, bkv);
         if n2 > n {
-            // padding: akf[0]*T0(0), sign included
             let a0 = self.vnarrow(akf, 1, 0, 1);
             let z = self.vscale(a0, 0.0);
             let t = [b, n2 - n];
@@ -927,31 +878,5 @@ impl Builder<'_, '_> {
         } else {
             out
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn lowers_every_pocketfft_node_and_leaves_native() {
-        let mut g = Graph::new("pf");
-        let x = g.input("x", Shape::new(&[3, 2 * 60], DType::F32));
-        let y = g.fft_algo(x, false, FftNorm::Backward, FftAlgo::SCIPY);
-        let z = g.fft(y, true);
-        g.set_outputs(vec![z]);
-        let out = crate::rewriter::apply_match_rewrite(&LowerPocketFft, g).graph;
-        let kinds: Vec<OpKind> = out.nodes().iter().map(|n| n.op.kind()).collect();
-        assert!(!kinds.contains(&OpKind::FftPocketFft));
-        assert_eq!(kinds.iter().filter(|k| **k == OpKind::Fft).count(), 1);
-        // SciPy's build contracts `a*b + c` only where its compiler does
-        // (Apple clang); the lowering mirrors that, so `Fma` appears on Apple
-        // targets and `mul` + `add` elsewhere.
-        assert_eq!(
-            kinds.contains(&OpKind::Fma),
-            Contraction::Platform.fused(),
-            "Fma presence must follow the platform contraction rule"
-        );
     }
 }

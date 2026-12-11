@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use mahbot_rlx_ir::HirNodeId;
 
-/// Collects extra graph outputs emitted by side-effect stages (e.g. KV taps).
+/// Collects extra graph outputs emitted by side-effect stages.
 #[derive(Debug, Clone, Default)]
 pub struct SideOutputs {
     inner: Arc<Mutex<Vec<HirNodeId>>>,

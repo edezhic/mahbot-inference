@@ -2,10 +2,8 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! glibc 2.43's `tgamma`: CORE-MATH's correctly rounded binary64 `tgamma`
-//! (`sysdeps/ieee754/dbl-64/e_gamma_r.c`, MIT), statement for statement.
-//! glibc's `tgamma` returns `__ieee754_gamma_r`'s value as is (the sign is in
-//! it), which is [`tgamma`].
+//! glibc 2.43's `tgamma`: CORE-MATH's, statement for statement (the sign is in
+//! the value).
 
 #[path = "tgamma_data.rs"]
 mod data;
@@ -186,7 +184,7 @@ fn tgamma_accurate(x: f64) -> f64 {
     d(res)
 }
 
-/// glibc `tgamma` (`__ieee754_gamma_r`; CORE-MATH, correctly rounded).
+/// `tgamma`: CORE-MATH's, correctly rounded.
 pub fn tgamma(x: f64) -> f64 {
     let t = x.to_bits();
     let ax = t << 1;

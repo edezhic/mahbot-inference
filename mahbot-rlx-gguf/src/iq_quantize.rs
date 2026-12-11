@@ -290,7 +290,10 @@ block_quantize_iq!(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::iq_dequant::{dequant_iq2_xxs, dequant_iq4_nl, dequant_iq4_xs};
+    use crate::iq_dequant::{
+        dequant_iq1_m, dequant_iq1_s, dequant_iq2_xxs, dequant_iq3_xxs, dequant_iq4_nl,
+        dequant_iq4_xs,
+    };
 
     fn cosine(a: &[f32], b: &[f32]) -> f32 {
         let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
@@ -304,53 +307,26 @@ mod tests {
     }
 
     #[test]
-    fn iq4_nl_roundtrip() {
-        let x: Vec<f32> = (0..64).map(|i| (i as f32 * 0.05).sin()).collect();
-        let q = quantize_iq4_nl(&x).unwrap();
-        let out = dequant_iq4_nl(&q, 64).unwrap();
-        assert!(cosine(&x, &out) > 0.98, "cos={}", cosine(&x, &out));
-    }
-
-    #[test]
-    fn iq4_xs_roundtrip() {
-        let x: Vec<f32> = (0..256).map(|i| (i as f32 * 0.04).cos()).collect();
-        let q = quantize_iq4_xs(&x).unwrap();
-        let out = dequant_iq4_xs(&q, 256).unwrap();
-        assert!(cosine(&x, &out) > 0.95, "cos={}", cosine(&x, &out));
-    }
-
-    #[test]
-    fn iq2_xxs_roundtrip_smoke() {
-        let x: Vec<f32> = (0..256).map(|i| (i as f32 * 0.03).sin() * 0.5).collect();
-        let q = quantize_iq2_xxs(&x).unwrap();
-        let out = dequant_iq2_xxs(&q, 256).unwrap();
-        assert!(cosine(&x, &out) > 0.83, "cos={}", cosine(&x, &out));
-    }
-
-    #[test]
-    fn iq3_xxs_roundtrip_smoke() {
-        use crate::iq_dequant::dequant_iq3_xxs;
-        let x: Vec<f32> = (0..256).map(|i| (i as f32 * 0.025).cos() * 0.4).collect();
-        let q = quantize_iq3_xxs(&x).unwrap();
-        let out = dequant_iq3_xxs(&q, 256).unwrap();
-        assert!(cosine(&x, &out) > 0.80, "cos={}", cosine(&x, &out));
-    }
-
-    #[test]
-    fn iq1_m_roundtrip_smoke() {
-        use crate::iq_dequant::dequant_iq1_m;
-        let x: Vec<f32> = (0..256).map(|i| (i as f32 * 0.02).sin() * 0.3).collect();
-        let q = quantize_iq1_m(&x).unwrap();
-        let out = dequant_iq1_m(&q, 256).unwrap();
-        assert!(cosine(&x, &out) > 0.75, "cos={}", cosine(&x, &out));
-    }
-
-    #[test]
-    fn iq1_s_roundtrip_smoke() {
-        use crate::iq_dequant::dequant_iq1_s;
-        let x: Vec<f32> = (0..256).map(|i| (i as f32 * 0.02).sin() * 0.3).collect();
-        let q = quantize_iq1_s(&x).unwrap();
-        let out = dequant_iq1_s(&q, 256).unwrap();
-        assert!(cosine(&x, &out) > 0.80, "cos={}", cosine(&x, &out));
+    fn roundtrip_keeps_cosine() {
+        let cases: [(
+            fn(&[f32]) -> Result<Vec<u8>>,
+            fn(&[u8], usize) -> Result<Vec<f32>>,
+            f32,
+            f32,
+        ); 6] = [
+            (quantize_iq4_nl, dequant_iq4_nl, 0.05, 0.98),
+            (quantize_iq4_xs, dequant_iq4_xs, 0.04, 0.95),
+            (quantize_iq2_xxs, dequant_iq2_xxs, 0.03, 0.83),
+            (quantize_iq3_xxs, dequant_iq3_xxs, 0.025, 0.80),
+            (quantize_iq1_m, dequant_iq1_m, 0.02, 0.75),
+            (quantize_iq1_s, dequant_iq1_s, 0.02, 0.80),
+        ];
+        for (quantize, dequant, step, floor) in cases {
+            let n = if step > 0.04 { 64 } else { 256 };
+            let x: Vec<f32> = (0..n).map(|i| (i as f32 * step).sin() * 0.5).collect();
+            let out = dequant(&quantize(&x).unwrap(), n).unwrap();
+            let cos = cosine(&x, &out);
+            assert!(cos > floor, "step {step}: cos={cos}");
+        }
     }
 }

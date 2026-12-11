@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Bucketed decode SDPA on wgpu vs CPU (`MaskKind::Custom`, Lq=1).
 
+mod common;
 use mahbot_rlx_ir::op::MaskKind;
 use mahbot_rlx_ir::{DType, Graph, Shape};
 use mahbot_rlx_runtime::{Device, Session};
@@ -40,30 +41,22 @@ fn max_abs(a: &[f32], b: &[f32]) -> f32 {
 
 #[test]
 fn wgpu_bucketed_decode_custom_mask_matches_cpu() {
-    if mahbot_rlx_ir::env::skip_unless_device(
-        "wgpu",
-        true,
-        mahbot_rlx_runtime::is_available(Device::Gpu),
-    ) {
-        eprintln!("skip: wgpu unavailable");
+    if common::no_gpu_device() {
         return;
     }
     let (b, lq, lk, nh, dh) = (1, 1, 33, 4, 256);
     let hs = nh * dh;
     let nq = b * lq * hs;
     let nk = b * lk * hs;
-
     let q: Vec<f32> = (0..nq).map(|i| ((i as f32) * 0.017).sin()).collect();
     let k: Vec<f32> = (0..nk).map(|i| ((i as f32) * 0.013).cos()).collect();
     let v: Vec<f32> = (0..nk).map(|i| ((i as f32) * 0.011).sin()).collect();
-
     let past_seq = 17usize;
     let upper = 32usize;
     let mut mask = vec![0f32; lk];
     for (i, slot) in mask.iter_mut().enumerate() {
         *slot = if i < past_seq || i == upper { 1.0 } else { 0.0 };
     }
-
     let g = build_decode_attn(b, lq, lk, nh, dh);
     let run = |device: Device| -> Vec<f32> {
         let mut c = Session::new(device).compile(g.clone());
@@ -73,6 +66,5 @@ fn wgpu_bucketed_decode_custom_mask_matches_cpu() {
     let cpu = run(Device::Cpu);
     let gpu = run(Device::Gpu);
     let d = max_abs(&cpu, &gpu);
-    eprintln!("wgpu decode custom-mask attn max_abs={d:.6e}");
     assert!(d < 1e-2, "wgpu decode attention max_abs {d}");
 }

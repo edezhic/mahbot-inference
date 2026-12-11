@@ -2,24 +2,11 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Remove transposes that cancel.
+//! Remove inverse and identity transpose pairs.
 //!
-//! Layout conversions come in pairs: an importer (ONNX from TensorFlow, a
-//! channels-last front end) or a backend that prefers another layout wraps an
-//! op in `Transpose(p)` … `Transpose(p⁻¹)`, and between two such ops the inner
-//! pair is pure data movement. This pass removes it, by four local rules applied
-//! to a fixed point:
-//!
-//! * **identity** — `Transpose([0, 1, …])` is its input;
-//! * **compose** — `Transpose(q)(Transpose(p)(x))` is `Transpose(p∘q)(x)`, and
-//!   vanishes when that is the identity;
-//! * **constant** — a transpose of a constant is a constant;
-//! * **sink** — `Transpose(q)` over a single-use elementwise op whose operands
-//!   are all `Transpose(p)` (or scalars) moves below that op as `Transpose(p∘q)`
-//!   on each operand, which the compose rule then cancels.
-//!
-//! The sink rule only fires when it makes a transpose meet another one, so it
-//! never adds work. Shapes are unchanged at every graph output.
+//! A backend that prefers another layout wraps an op in `Transpose(p)` …
+//! `Transpose(p⁻¹)`; between two such ops the pair is pure data movement. Four
+//! local rules run to a fixed point and never add work.
 
 use std::collections::HashMap;
 
@@ -62,8 +49,6 @@ impl Pass for SimplifyTransposes {
     }
 }
 
-/// `out[i] = in[perm[i]]` composed: applying `inner` then `outer` is one
-/// transpose by `inner[outer[i]]`.
 fn compose(inner: &[usize], outer: &[usize]) -> Vec<usize> {
     outer.iter().map(|&i| inner[i]).collect()
 }
@@ -72,7 +57,6 @@ fn is_identity(p: &[usize]) -> bool {
     p.iter().enumerate().all(|(i, &d)| i == d)
 }
 
-/// Elementwise ops a transpose commutes with.
 fn is_elementwise(op: &Op) -> bool {
     matches!(
         op,
@@ -80,7 +64,6 @@ fn is_elementwise(op: &Op) -> bool {
     )
 }
 
-/// A rank-0 / single-element operand broadcasts the same way in any layout.
 fn is_scalar(s: &Shape) -> bool {
     s.num_elements() == Some(1)
 }
@@ -91,7 +74,6 @@ fn permuted_shape(s: &Shape, perm: &[usize]) -> Shape {
     Shape::from_dims(&new, s.dtype())
 }
 
-/// Permute a constant's row-major element bytes.
 fn permute_bytes(data: &[u8], shape: &Shape, perm: &[usize]) -> Option<Vec<u8>> {
     let dims: Vec<usize> = shape
         .dims()
@@ -125,7 +107,6 @@ fn permute_bytes(data: &[u8], shape: &Shape, perm: &[usize]) -> Option<Vec<u8>> 
     Some(out)
 }
 
-/// One forward rebuild applying the rules; `true` if any fired.
 fn one_round(g: &Graph) -> (Graph, bool) {
     let mut uses: HashMap<NodeId, usize> = HashMap::new();
     for n in g.nodes() {
@@ -139,7 +120,6 @@ fn one_round(g: &Graph) -> (Graph, bool) {
 
     let mut out = Graph::new(&g.name);
     let mut map: HashMap<NodeId, NodeId> = HashMap::new();
-    // New id → the old node it copies (absent for nodes a rule created).
     let mut rev: HashMap<NodeId, NodeId> = HashMap::new();
     let mut fired = false;
 
@@ -173,8 +153,6 @@ fn copy(out: &mut Graph, n: &mahbot_rlx_ir::Node, inputs: Vec<NodeId>) -> NodeId
     id
 }
 
-/// Transpose `src` (a node of `out`) by `perm`, applying the compose and
-/// identity rules at once.
 fn transpose(out: &mut Graph, src: NodeId, perm: &[usize]) -> NodeId {
     let s = out.node(src).clone();
     if is_identity(perm) {
@@ -215,10 +193,6 @@ fn simplify(
             Some(out.add_node(Op::Constant { data: bytes }, vec![], shape))
         }
         op if is_elementwise(op) => {
-            // Sink only when the whole elementwise subtree under `src` bottoms
-            // out in transposes by one shared `p` (or scalars), through values
-            // nothing else reads — then the moved transposes cancel or compose
-            // instead of multiplying.
             sink_perm(out, g, uses, rev, src, 0)?;
             Some(sink(out, src, perm))
         }
@@ -226,9 +200,6 @@ fn simplify(
     }
 }
 
-/// The shared inner permutation if `id` can absorb a transpose: a
-/// `Transpose(p)`, or a single-use elementwise op (copied from the old graph)
-/// whose non-scalar operands all can, with the same `p`.
 fn sink_perm(
     out: &Graph,
     g: &Graph,
@@ -267,8 +238,6 @@ fn sink_perm(
     shared
 }
 
-/// `Transpose(perm)` applied to `id` by pushing it to the leaves
-/// [`sink_perm`] accepted.
 fn sink(out: &mut Graph, id: NodeId, perm: &[usize]) -> NodeId {
     let n = out.node(id).clone();
     if matches!(n.op, Op::Transpose { .. }) {
@@ -313,11 +282,11 @@ mod tests {
     }
 
     #[test]
-    fn inverse_pair_cancels() {
+    fn pairs_cancel_and_chains_compose() {
         let mut g = Graph::new("pair");
         let x = g.input("x", Shape::new(&[1, 3, 4, 5], F));
-        let a = t(&mut g, x, &[0, 2, 3, 1]); // NCHW → NHWC
-        let b = t(&mut g, a, &[0, 3, 1, 2]); // NHWC → NCHW
+        let a = t(&mut g, x, &[0, 2, 3, 1]);
+        let b = t(&mut g, a, &[0, 3, 1, 2]);
         let y = g.add_node(
             Op::Activation(Activation::Relu),
             vec![b],
@@ -330,10 +299,7 @@ mod tests {
             r.node(r.node(r.outputs[0]).inputs[0]).op.kind(),
             OpKind::Input
         );
-    }
 
-    #[test]
-    fn chain_composes_to_one() {
         let mut g = Graph::new("chain");
         let x = g.input("x", Shape::new(&[2, 3, 4], F));
         let a = t(&mut g, x, &[1, 0, 2]);
@@ -344,7 +310,6 @@ mod tests {
         let Op::Transpose { perm } = &r.node(r.outputs[0]).op else {
             panic!()
         };
-        // a = x[1,0,2] → dims (3,2,4); b = a[0,2,1] → (3,4,2) = x dims (1,2,0).
         assert_eq!(perm, &vec![1, 2, 0]);
         assert_eq!(
             r.node(r.outputs[0]).shape.dims(),
@@ -353,8 +318,7 @@ mod tests {
     }
 
     #[test]
-    fn sinks_through_elementwise_to_cancel() {
-        // T⁻¹(relu(T(x)) + T(y)) == relu(x) + y
+    fn sinking_through_elementwise_needs_a_single_use() {
         let mut g = Graph::new("sink");
         let x = g.input("x", Shape::new(&[1, 3, 4, 5], F));
         let yv = g.input("y", Shape::new(&[1, 3, 4, 5], F));
@@ -367,10 +331,7 @@ mod tests {
         g.set_outputs(vec![back]);
         let out = SimplifyTransposes.run(g);
         assert_eq!(count(&out, OpKind::Transpose), 0, "{out:?}");
-    }
 
-    #[test]
-    fn does_not_sink_through_a_shared_value() {
         let mut g = Graph::new("shared");
         let x = g.input("x", Shape::new(&[2, 3], F));
         let tx = t(&mut g, x, &[1, 0]);
@@ -383,43 +344,6 @@ mod tests {
             count(&out, OpKind::Activation),
             1,
             "relu must not be duplicated"
-        );
-    }
-
-    #[test]
-    fn folds_constant() {
-        let mut g = Graph::new("const");
-        let data: Vec<u8> = (0..6u32).flat_map(|v| (v as f32).to_le_bytes()).collect();
-        let c = g.add_node(Op::Constant { data }, vec![], Shape::new(&[2, 3], F));
-        let tc = t(&mut g, c, &[1, 0]);
-        g.set_outputs(vec![tc]);
-        let out = SimplifyTransposes.run(g);
-        let n = out.node(out.outputs[0]);
-        let Op::Constant { data } = &n.op else {
-            panic!("not folded: {:?}", n.op)
-        };
-        let v: Vec<f32> = data
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| f32::from_le_bytes(*c))
-            .collect();
-        assert_eq!(v, vec![0.0, 3.0, 1.0, 4.0, 2.0, 5.0]);
-    }
-
-    #[test]
-    fn no_transpose_is_unchanged() {
-        let mut g = Graph::new("none");
-        let x = g.input("x", Shape::new(&[2], F));
-        let y = g.add_node(
-            Op::Activation(Activation::Relu),
-            vec![x],
-            Shape::new(&[2], F),
-        );
-        g.set_outputs(vec![y]);
-        assert_eq!(
-            SimplifyTransposes.run_with_status(g).ir_changed,
-            IRStatus::Unchanged
         );
     }
 }

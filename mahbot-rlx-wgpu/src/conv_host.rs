@@ -3,10 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Host-side NCHW Conv2d for discrete wgpu (Vulkan/DX12).
-//!
-//! Stages only the three touched tensors (not the whole multi-GiB arena).
-//! Weight tensors are cached across calls (Kitten reuses the same kernels
-//! many times per chunk).
 
 use crate::buffer::{Arena, is_weight_off};
 use crate::host_stage::WgpuArena;
@@ -61,7 +57,6 @@ fn dtoh_f32_cached(
     dtoh_f32(a, byte_off, n)
 }
 
-/// Host NCHW Conv2d: stage touched tensors, run CPU forward, write `out` back.
 #[allow(clippy::too_many_arguments)]
 pub fn run_conv2d(
     arena: &Arena,
@@ -114,8 +109,8 @@ pub fn run_conv2d(
     );
 }
 
-/// Like [`run_conv2d`], with optional activation [`HostTensorCache`] and a
-/// process-wide weight D2H cache keyed by arena byte offset.
+/// Like [`run_conv2d`], with optional activation [`HostTensorCache`] and a process-wide weight D2H
+/// cache keyed by arena byte offset.
 #[allow(clippy::too_many_arguments)]
 pub fn run_conv2d_cached(
     arena: &Arena,

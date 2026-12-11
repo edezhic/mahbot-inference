@@ -2,20 +2,9 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Command-stream abstraction.
-//!
-//! Every GPU-shaped backend has the same shape: enqueue work, submit, wait.
-//!   - wgpu: `CommandEncoder.finish()` → `Queue.submit()` → `Device.poll(Wait)`
-//!   - CPU (synchronous): no-op (work runs eagerly)
-//!
-//! Hoisting this into one trait means the runtime can drive any backend via
-//! the same submit-and-wait API, and test infrastructure works against the
-//! trait rather than per-backend types.
+//! Command-stream abstraction: enqueue work, submit, wait.
 
-/// Per-backend command stream.
-///
-/// Implementations are free to be no-ops on synchronous backends (host CPU):
-/// `submit` runs work eagerly, `wait` returns immediately.
+/// Per-backend command stream; a no-op on synchronous backends.
 pub trait CommandStream {
     /// Submit any pending work to the device (non-blocking).
     fn submit(&mut self);
@@ -31,8 +20,7 @@ pub trait CommandStream {
     }
 }
 
-/// Default implementation for synchronous backends — work has already
-/// happened by the time `submit` is called.
+/// Default implementation for synchronous backends — work already happened.
 pub struct SyncStream;
 
 impl CommandStream for SyncStream {

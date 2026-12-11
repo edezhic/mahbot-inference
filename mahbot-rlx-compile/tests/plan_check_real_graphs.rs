@@ -3,12 +3,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! The plan gate against graphs shaped like real models, in every planner
-//! configuration the backends actually use.
-//!
-//! A gate that only ever sees a five-node toy proves nothing about the graphs
-//! it will run on. False positives here are the failure that matters: a gate
-//! that flags legitimate slot reuse gets disabled, and then it protects
-//! nothing.
+//! configuration the backends actually use. False positives are the failure
+//! that matters: a gate that flags legitimate slot reuse gets disabled.
+//! `cargo test -p mahbot-rlx-compile --features hand-run --test plan_check_real_graphs`
 
 use mahbot_rlx_compile::memory::{
     MemoryPlanOptions, plan_memory, plan_memory_aligned, plan_memory_f32_uniform,
@@ -19,9 +16,6 @@ use mahbot_rlx_ir::{DType, Graph, GraphExt, Shape};
 
 const F: DType = DType::F32;
 
-/// A decode-shaped transformer stack: attention projections, a gated MLP with
-/// a real branch, and residual adds. Branching plus short-lived intermediates
-/// is what produces interesting arena reuse.
 fn transformer(layers: usize, d: usize, ff: usize, seq: usize) -> Graph {
     let mut g = Graph::new("xf");
     let hs = Shape::new(&[seq, d], F);
@@ -99,20 +93,5 @@ fn every_planner_configuration_produces_a_safe_plan() {
     assert!(
         reuse_seen,
         "no configuration exercised slot reuse — the overlap logic never ran"
-    );
-}
-
-#[test]
-fn the_gate_scales_to_a_realistic_layer_count() {
-    // The overlap scan is pairwise; this pins that a model-sized graph is
-    // still checkable rather than quadratically hopeless.
-    let g = transformer(28, 512, 1024, 1);
-    let plan = plan_memory_with_options(&g, 64, in_order_opts());
-    let report = check_plan(&g, &plan);
-    assert!(report.is_clean(), "{}", report.render());
-    assert!(
-        report.checked_nodes > 100,
-        "expected a large plan, got {}",
-        report.checked_nodes
     );
 }

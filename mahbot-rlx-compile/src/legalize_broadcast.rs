@@ -2,37 +2,12 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Broadcast legalization pass.
+//! Rewrite a non-trailing broadcast into an explicit `Op::Expand`, so every
+//! `Op::Binary` is element-wise over identically-shaped operands.
 //!
-//! `mahbot-rlx-cpu`'s `Op::Binary` lowering uses `out[i] = lhs[i % lhs_len] OP
-//! rhs[i % rhs_len]` (the `BiasAdd` / `BinaryFull` thunks). That's
-//! correct iff each operand's shape is either:
-//!
-//! * identical to the output shape, or
-//! * a scalar (single element), or
-//! * a *trailing* slice of the output's shape, with no leading
-//!   broadcast 1s — e.g. `[N, C] + [C]` where `C` is the trailing axis.
-//!
-//! Anything else — particularly the canonical conv-bias pattern
-//! `[N, C, H, W] + [1, C, 1, 1]` — would interleave bias values across
-//! all positions instead of channel-broadcasting them. Rather than
-//! grow the thunks into a stride-aware kernel for every backend, this
-//! pass rewrites the IR ahead of lowering: inserts a real `Op::Expand`
-//! before each problem operand, materializing the broadcast in a
-//! dedicated kernel that *does* understand axis strides. The output of
-//! the pass is a graph whose `Op::Binary` nodes are all element-wise
-//! over identically-shaped operands, so every backend's modulo-style
-//! binary lowering becomes correct.
-//!
-//! This costs an extra arena buffer per legalized binary, but the
-//! correctness win dominates — and the buffer's lifetime is tight
-//! (single consumer), so memory planning recycles it aggressively.
-//!
-//! A backend whose elementwise kernel *is* stride-aware does not have to pay
-//! that: it peels these copies back at lowering (wgpu's
-//! `unfuse::elide_binary_broadcast_expands`) instead of relaxing this pass —
-//! what this pass leaves alone is what keeps the lowering's dense-read
-//! fallback unreachable.
+//! A modulo-style binary kernel (`rhs[i % rhs_len]`) is correct only when the
+//! operand's shape is identical to the output's, a scalar, or a *trailing* slice
+//! of it.
 
 use mahbot_rlx_ir::shape::Dim;
 use mahbot_rlx_ir::{Graph, Node, NodeId, Op, Shape};
@@ -40,7 +15,6 @@ use std::collections::HashMap;
 
 use mahbot_rlx_fusion::pass::Pass;
 
-/// Pass that materializes non-trailing broadcasts via `Op::Expand`.
 pub struct LegalizeBroadcast;
 
 impl LegalizeBroadcast {
@@ -64,15 +38,10 @@ impl Pass for LegalizeBroadcast {
     }
 }
 
-/// Free-function form for callers that don't go through the `Pass`
-/// trait machinery (most backends).
 pub fn run(graph: Graph) -> Graph {
     legalize_custom_attention_mask(run_with_remap(graph).0)
 }
 
-/// Run the pass and additionally return a `NodeId` remap from old →
-/// new graph. Useful when callers need to translate references
-/// (inputs, params, outputs) they captured before legalization.
 pub fn run_with_remap(graph: Graph) -> (Graph, HashMap<NodeId, NodeId>) {
     let mut out = Graph::new(&graph.name);
     let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
@@ -95,10 +64,6 @@ fn legalize_node(
 ) -> NodeId {
     let new_inputs: Vec<NodeId> = node.inputs.iter().map(|id| id_map[id]).collect();
 
-    // For Op::Binary, expand each operand to the output shape if it's
-    // mid-broadcast (i.e., shape differs and isn't a clean trailing
-    // bias). Equal-shape, scalar, and trailing-broadcast operands are
-    // left alone — those paths are already correct.
     if matches!(node.op, Op::Binary(_)) && node.inputs.len() == 2 {
         let out_shape = &node.shape;
         let lhs_shape = fwd_graph.node(node.inputs[0]).shape.clone();
@@ -109,28 +74,11 @@ fn legalize_node(
         return out.add_node(node.op.clone(), vec![lhs_id, rhs_id], node.shape.clone());
     }
 
-    // Pass-through for everything else: copy node verbatim (with input
-    // remapping).
     out.add_node(node.op.clone(), new_inputs, node.shape.clone())
 }
 
-/// Materialize a batch-broadcast `MaskKind::Custom` attention mask.
-///
-/// The mask is documented as `[B, S_k]`, and the CPU kernel reads it at a
-/// hard-coded `mask[b * S_k + k]` — it has no mask strides to zero. So a
-/// legitimate `[1, S_k]` mask (one key-padding row broadcast over the batch)
-/// makes every batch above 0 read PAST THE END of the tensor, into whatever the
-/// arena happened to place next to it.
-///
-/// Same trade as [`LegalizeBroadcast`] itself: materialize the broadcast in the
-/// IR rather than teach the kernel about strides. `[B, S_k]` is a handful of
-/// floats, so the copy is free next to the attention it feeds.
-///
-/// wgpu gets this right on its own via
-/// [`mahbot_rlx_ir::mask_strides_for_shape`]; expanding first is harmless there.
-///
-/// Split out from [`LegalizeBroadcast`] so it can run alone — the stride-aware
-/// path deliberately skips the rest of that pass.
+/// Rewrite a custom attention mask so the dense-read path skips the rest of
+/// that pass.
 pub fn legalize_custom_attention_mask(graph: Graph) -> Graph {
     let needs = graph.nodes().iter().any(|n| {
         matches!(
@@ -156,8 +104,6 @@ pub fn legalize_custom_attention_mask(graph: Graph) -> Graph {
     out
 }
 
-/// `Some(new_id)` when `node` is an attention whose custom mask had to be
-/// widened; `None` to copy the node through unchanged.
 fn widen_custom_mask(
     node: &Node,
     fwd_graph: &Graph,
@@ -184,9 +130,6 @@ fn widen_custom_mask(
     }
     let m_elems = m_shape.num_elements()?;
     let geom = mahbot_rlx_ir::attention_geom(q_shape, k_shape, *num_heads, *head_dim);
-    // Exactly one key row present where the kernel will index `batch` of them.
-    // Anything else is either already correct or a shape this mask kind does not
-    // define (a per-query mask — that is what `MaskKind::Bias` is for).
     if geom.batch <= 1 || m_elems != geom.seq_k {
         return None;
     }
@@ -219,7 +162,6 @@ fn maybe_expand(id: NodeId, src: &Shape, target: &Shape, out: &mut Graph) -> Nod
         return id;
     }
 
-    // Non-trivial broadcast: materialize via Op::Expand.
     let target_dims_i64: Vec<i64> = target
         .dims()
         .iter()
@@ -253,10 +195,6 @@ fn is_scalar(s: &Shape) -> bool {
     n == 1
 }
 
-/// Returns `true` when `src` is a "clean trailing slice" of `target`:
-/// every dim of `src` matches the corresponding right-aligned dim of
-/// `target` exactly (no broadcast-via-1 within `src`). This is the
-/// pattern the modulo-indexed `BinaryFull` kernel handles correctly.
 fn is_clean_trailing_broadcast(src: &Shape, target: &Shape) -> bool {
     let s_dims = src.dims();
     let t_dims = target.dims();
@@ -267,10 +205,7 @@ fn is_clean_trailing_broadcast(src: &Shape, target: &Shape) -> bool {
     for i in 0..s_dims.len() {
         match (s_dims[i], t_dims[off + i]) {
             (Dim::Static(a), Dim::Static(b)) if a == b => {}
-            // Matching dynamic dims (same symbol) — treat as equal.
             (Dim::Dynamic(a), Dim::Dynamic(b)) if a == b => {}
-            // Anything else (including 1 vs N) — not a clean trailing
-            // pattern; needs Expand.
             _ => return false,
         }
     }
@@ -284,33 +219,20 @@ mod tests {
     use mahbot_rlx_ir::*;
 
     #[test]
-    fn passthrough_for_equal_shapes() {
+    fn expands_only_where_the_index_does_not_repeat() {
         let f = DType::F32;
-        let mut g = Graph::new("eq");
-        let a = g.input("a", Shape::new(&[4, 8], f));
-        let b = g.input("b", Shape::new(&[4, 8], f));
-        let c = g.binary(BinaryOp::Add, a, b, Shape::new(&[4, 8], f));
-        g.set_outputs(vec![c]);
-        let n_before = g.len();
-        let g2 = run(g);
-        assert_eq!(g2.len(), n_before, "no Expand inserted for equal shapes");
-    }
-
-    #[test]
-    fn passthrough_for_trailing_bias() {
-        let f = DType::F32;
-        let mut g = Graph::new("trail");
-        let a = g.input("a", Shape::new(&[4, 8], f));
-        let b = g.input("b", Shape::new(&[8], f));
-        let c = g.binary(BinaryOp::Add, a, b, Shape::new(&[4, 8], f));
-        g.set_outputs(vec![c]);
-        let n_before = g.len();
-        let g2 = run(g);
-        assert_eq!(
-            g2.len(),
-            n_before,
-            "no Expand inserted for trailing-bias broadcast"
-        );
+        for (name, a_shape, b_shape) in [
+            ("eq", vec![4, 8], vec![4, 8]),
+            ("trail", vec![4, 8], vec![8]),
+        ] {
+            let mut g = Graph::new(name);
+            let a = g.input("a", Shape::new(&a_shape, f));
+            let b = g.input("b", Shape::new(&b_shape, f));
+            let c = g.binary(BinaryOp::Add, a, b, Shape::new(&a_shape, f));
+            g.set_outputs(vec![c]);
+            let n_before = g.len();
+            assert_eq!(run(g).len(), n_before, "{name}: no Expand expected");
+        }
     }
 
     #[test]
@@ -321,14 +243,10 @@ mod tests {
         let b = g.input("b", Shape::new(&[1, 2, 1, 1], f));
         let c = g.binary(BinaryOp::Add, a, b, Shape::new(&[1, 2, 3, 3], f));
         g.set_outputs(vec![c]);
-        let n_before = g.len();
         let g2 = run(g);
         assert!(
-            g2.len() > n_before,
+            g2.nodes().iter().any(|n| matches!(n.op, Op::Expand { .. })),
             "Expand should be inserted for [1,2,1,1] → [1,2,3,3]"
         );
-        // Find the Expand node.
-        let has_expand = g2.nodes().iter().any(|n| matches!(n.op, Op::Expand { .. }));
-        assert!(has_expand);
     }
 }

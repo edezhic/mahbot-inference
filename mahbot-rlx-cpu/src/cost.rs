@@ -3,18 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Cost model — estimates execution time for kernel dispatch decisions.
-//!
-//! Kernel choices made here go through the model rather than through thresholds
-//! scattered across the thunk module; the ones still decided elsewhere (SDPA's
-//! `sdpa_seq_threshold`) are shape thresholds with no width in them. The model considers:
-//! - Hardware: cache sizes, AMX availability, NEON throughput
-//! - Workload: matrix dimensions, batch size, sequence length
-//! - Strategy: BLAS vs NEON, fused vs individual
-//!
-//! The model is per-arch compile-time constants — nothing is probed at runtime, and
-//! nothing here reads the pool width: a choice between two kernels that sum differently
-//! must not turn on how many workers the pool has, or a one-worker machine would answer
-//! differently from a full one.
 
 /// Estimated cost in nanoseconds for a kernel execution strategy.
 #[derive(Debug, Clone, Copy)]
@@ -34,8 +22,8 @@ pub struct HwModel {
     pub blas_flops: f64,
     /// BLAS call overhead in nanoseconds (function call + AMX sync)
     pub blas_overhead_ns: f64,
-    /// par_for dispatch overhead in nanoseconds — the runtime's cost model reads it as a
-    /// task roundtrip's fixed cost
+    /// par_for dispatch overhead in nanoseconds — the runtime's cost model reads it as a task roundtrip's
+    /// fixed cost
     pub par_for_overhead_ns: f64,
     /// L1 data cache size in bytes
     pub l1_bytes: usize,
@@ -46,9 +34,7 @@ pub struct HwModel {
 }
 
 impl HwModel {
-    /// The constants for this target: chosen by `cfg`, nothing measured. A
-    /// portable run takes the model a portable build compiles in, so the kernel
-    /// choices (and with them the arithmetic) are its too.
+    /// The constants for this target: chosen by `cfg`, nothing measured.
     pub fn platform() -> Self {
         #[cfg(all(rlx_cpu_neon, target_vendor = "apple"))]
         if !crate::config::portable() {
@@ -75,10 +61,8 @@ impl HwModel {
 
     // ── Dispatch decisions ──────────────────────────────────────────
 
-    /// Should we use NEON sgemm instead of BLAS for this matrix multiply?
-    /// Returns true when BLAS overhead dominates the compute.
-    /// Never under [`mahbot_rlx_ir::reproducible`]: the calibrated estimate is
-    /// the host's, so which kernel (and summation order) a shape gets would be.
+    /// Should we use NEON sgemm instead of BLAS for this matrix multiply? Returns true when BLAS overhead
+    /// dominates the compute.
     pub fn prefer_neon_sgemm(&self, m: usize, k: usize, n: usize) -> bool {
         if mahbot_rlx_ir::reproducible::reproducible() {
             return false;
@@ -89,8 +73,8 @@ impl HwModel {
         neon_time < blas_time
     }
 
-    /// Should we fuse the entire transformer layer into one thunk?
-    /// True when intermediates fit in L1 and per-thunk overhead dominates.
+    /// Should we fuse the entire transformer layer into one thunk? True when intermediates fit in L1 and
+    /// per-thunk overhead dominates.
     pub fn prefer_fused_layer(
         &self,
         batch: usize,

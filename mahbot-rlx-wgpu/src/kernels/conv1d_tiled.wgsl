@@ -11,8 +11,7 @@
 // per-lane `(ho, wo)` div/mod decode, a ragged-tile `lanes` loop, and an inner
 // `kc` loop over the singleton width. This kernel drops all of it — one thread
 // per output element, a tight `(ci, kr)` reduction with a single bounds test on
-// the length axis — which lifts occupancy enough to run ~4-5× faster on the
-// Apple GPU for the decoder's shapes.
+// the length axis — which lifts occupancy enough.
 //
 // The reduction nests `ci` (outer) then `kr` (inner) exactly as `conv2d.wgsl`
 // and mahbot-rlx-cpu, so the accumulator sums in the same order → bit-identical f32.

@@ -3,15 +3,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Host conv input-gradient for wgpu (D2H → CPU → H2D).
-//!
-//! A thin adapter over [`mahbot_rlx_gpu_host`]'s compact-scratch staging. The
-//! kernel is `col2im`, which is what `Op::ConvTranspose2d`'s forward needs too,
-//! so this is also its host route.
 
 use crate::buffer::Arena;
 use crate::host_stage::WgpuArena;
 
-/// Host conv input-gradient (D2H → CPU → H2D).
 #[allow(clippy::too_many_arguments)]
 pub fn run_conv2d_backward_input(
     arena: &Arena,

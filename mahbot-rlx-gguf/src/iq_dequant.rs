@@ -2,15 +2,10 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! IQ-family dequant kernels — `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`,
-//! `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`.
-//!
-//! These formats compress sub-byte weights via grid lookup. The grid
-//! tables ([`crate::iq_grids`]) are taken verbatim from llama.cpp's
-//! `ggml-common.h`. The dequant routines below transliterate the
-//! reference `dequantize_row_iq*` functions in `ggml-quants.c`; each
-//! `u64`/`u32` grid entry is a packed 8-byte (or 4-byte) i8 vector
-//! interpreted by viewing the integer in little-endian byte order.
+//! IQ-family dequant kernels — `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`,
+//! `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`: sub-byte weights compressed via grid
+//! lookup. Each `u64`/`u32` grid entry is a packed i8 vector, read
+//! little-endian, from llama.cpp's `ggml-common.h`.
 
 use anyhow::{Result, bail};
 
@@ -20,11 +15,9 @@ use crate::iq_grids::{
 };
 use crate::{QK_K, read_f16_le};
 
-/// IQ1S / IQ1M nudge constant — matches `IQ1S_DELTA` / `IQ1M_DELTA` in
-/// llama.cpp.
+/// Matches `IQ1S_DELTA` / `IQ1M_DELTA` in llama.cpp.
 const IQ1S_DELTA: f32 = 0.125;
 
-/// 32-element block size for `IQ4_NL`.
 pub const QK4_NL: usize = 32;
 
 const IQ4_NL_BLOCK_BYTES: usize = 2 + QK4_NL / 2; // 18
@@ -38,7 +31,7 @@ const IQ3S_BLOCK_BYTES: usize = 2 + QK_K / 4 + QK_K / 32 + QK_K / 8 + IQ3S_N_SCA
 const IQ1S_BLOCK_BYTES: usize = 2 + QK_K / 8 + (QK_K / 32) * 2; // 50
 const IQ1M_BLOCK_BYTES: usize = QK_K / 8 + QK_K / 16 + QK_K / 32; // 56
 
-// ─── byte-count helpers ─────────────────────────────────────────────
+// ── byte-count helpers ──
 
 pub fn iq4_nl_bytes(n: usize) -> Option<usize> {
     if !n.is_multiple_of(QK4_NL) {
@@ -103,7 +96,7 @@ pub fn iq1_m_bytes(n: usize) -> Option<usize> {
     Some((n / QK_K) * IQ1M_BLOCK_BYTES)
 }
 
-// ─── shared helpers ─────────────────────────────────────────────────
+// ── shared helpers ──
 
 #[inline]
 fn grid_u64_to_i8x8(entry: u64) -> [i8; 8] {
@@ -130,7 +123,7 @@ fn read_u32_le(b: &[u8]) -> u32 {
     u32::from_le_bytes([b[0], b[1], b[2], b[3]])
 }
 
-// ─── IQ4_NL ──────────────────────────────────────────────────────────
+// ── IQ4_NL ──
 
 pub fn dequant_iq4_nl(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     if !n.is_multiple_of(QK4_NL) {
@@ -158,7 +151,7 @@ pub fn dequant_iq4_nl(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     Ok(out)
 }
 
-// ─── IQ4_XS ──────────────────────────────────────────────────────────
+// ── IQ4_XS ──
 
 pub fn dequant_iq4_xs(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     if !n.is_multiple_of(QK_K) {
@@ -200,7 +193,7 @@ pub fn dequant_iq4_xs(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     Ok(out)
 }
 
-// ─── IQ2_XXS ─────────────────────────────────────────────────────────
+// ── IQ2_XXS ──
 
 pub fn dequant_iq2_xxs(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     if !n.is_multiple_of(QK_K) {
@@ -246,7 +239,7 @@ pub fn dequant_iq2_xxs(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     Ok(out)
 }
 
-// ─── IQ2_XS ──────────────────────────────────────────────────────────
+// ── IQ2_XS ──
 
 pub fn dequant_iq2_xs(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     if !n.is_multiple_of(QK_K) {
@@ -293,12 +286,11 @@ pub fn dequant_iq2_xs(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     Ok(out)
 }
 
-// ─── IQ2_S ───────────────────────────────────────────────────────────
+// ── IQ2_S ──
 //
 // Block layout: f16 d (2) | qs[QK_K/4 = 64] | qh[QK_K/32 = 8] |
-// scales[QK_K/32 = 8]. qs is split internally: the first QK_K/8 = 32
-// bytes hold grid indices; the next 32 bytes hold sign masks (one byte
-// per 8-element group).
+// scales[QK_K/32 = 8]. The first 32 bytes of `qs` hold grid indices, the next 32
+// sign masks (one byte per 8-element group).
 
 pub fn dequant_iq2_s(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     if !n.is_multiple_of(QK_K) {
@@ -352,7 +344,7 @@ pub fn dequant_iq2_s(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     Ok(out)
 }
 
-// ─── IQ3_XXS ─────────────────────────────────────────────────────────
+// ── IQ3_XXS ──
 
 pub fn dequant_iq3_xxs(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     if !n.is_multiple_of(QK_K) {
@@ -404,7 +396,7 @@ pub fn dequant_iq3_xxs(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     Ok(out)
 }
 
-// ─── IQ3_S ───────────────────────────────────────────────────────────
+// ── IQ3_S ──
 
 pub fn dequant_iq3_s(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     if !n.is_multiple_of(QK_K) {
@@ -498,7 +490,7 @@ pub fn dequant_iq3_s(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     Ok(out)
 }
 
-// ─── IQ1_S ───────────────────────────────────────────────────────────
+// ── IQ1_S ──
 
 pub fn dequant_iq1_s(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     if !n.is_multiple_of(QK_K) {
@@ -543,7 +535,7 @@ pub fn dequant_iq1_s(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     Ok(out)
 }
 
-// ─── IQ1_M ───────────────────────────────────────────────────────────
+// ── IQ1_M ──
 
 pub fn dequant_iq1_m(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     if !n.is_multiple_of(QK_K) {
@@ -637,7 +629,7 @@ mod tests {
             bytes.push(i);
         }
         let out = dequant_iq4_nl(&bytes, QK4_NL).unwrap();
-        // Low nibbles → first half: kvalues_iq4nl[i]. High nibble = 0 → second half: kvalues_iq4nl[0].
+        // Low nibbles → first half; the zero high nibbles → kvalues_iq4nl[0].
         for i in 0..16 {
             assert!((out[i] - KVALUES_IQ4NL[i] as f32).abs() < 1e-5);
             assert!((out[i + 16] - KVALUES_IQ4NL[0] as f32).abs() < 1e-5);
@@ -645,73 +637,26 @@ mod tests {
     }
 
     #[test]
-    fn iq4_xs_zero_block_is_zero() {
-        let bytes = vec![0u8; IQ4XS_BLOCK_BYTES];
-        let out = dequant_iq4_xs(&bytes, QK_K).unwrap();
-        assert_eq!(out.len(), QK_K);
-        for v in out {
-            assert_eq!(v, 0.0);
+    fn zero_block_is_zero() {
+        let zeros: [(fn(&[u8], usize) -> Result<Vec<f32>>, usize); 7] = [
+            (dequant_iq4_xs, IQ4XS_BLOCK_BYTES),
+            (dequant_iq2_xxs, IQ2XXS_BLOCK_BYTES),
+            (dequant_iq2_xs, IQ2XS_BLOCK_BYTES),
+            (dequant_iq2_s, IQ2S_BLOCK_BYTES),
+            (dequant_iq3_xxs, IQ3XXS_BLOCK_BYTES),
+            (dequant_iq3_s, IQ3S_BLOCK_BYTES),
+            (dequant_iq1_s, IQ1S_BLOCK_BYTES),
+        ];
+        for (dequant, block_bytes) in zeros {
+            let block = vec![0u8; block_bytes];
+            let out = dequant(&block, QK_K).unwrap();
+            assert_eq!(out.len(), QK_K);
+            for v in out {
+                assert_eq!(v, 0.0);
+            }
         }
-    }
-
-    #[test]
-    fn iq2_xxs_zero_block_is_zero() {
-        let bytes = vec![0u8; IQ2XXS_BLOCK_BYTES];
-        let out = dequant_iq2_xxs(&bytes, QK_K).unwrap();
-        for v in out {
-            assert_eq!(v, 0.0);
-        }
-    }
-
-    #[test]
-    fn iq2_xs_zero_block_is_zero() {
-        let bytes = vec![0u8; IQ2XS_BLOCK_BYTES];
-        let out = dequant_iq2_xs(&bytes, QK_K).unwrap();
-        for v in out {
-            assert_eq!(v, 0.0);
-        }
-    }
-
-    #[test]
-    fn iq2_s_zero_block_is_zero() {
-        let bytes = vec![0u8; IQ2S_BLOCK_BYTES];
-        let out = dequant_iq2_s(&bytes, QK_K).unwrap();
-        for v in out {
-            assert_eq!(v, 0.0);
-        }
-    }
-
-    #[test]
-    fn iq3_xxs_zero_block_is_zero() {
-        let bytes = vec![0u8; IQ3XXS_BLOCK_BYTES];
-        let out = dequant_iq3_xxs(&bytes, QK_K).unwrap();
-        for v in out {
-            assert_eq!(v, 0.0);
-        }
-    }
-
-    #[test]
-    fn iq3_s_zero_block_is_zero() {
-        let bytes = vec![0u8; IQ3S_BLOCK_BYTES];
-        let out = dequant_iq3_s(&bytes, QK_K).unwrap();
-        for v in out {
-            assert_eq!(v, 0.0);
-        }
-    }
-
-    #[test]
-    fn iq1_s_zero_block_is_zero() {
-        let bytes = vec![0u8; IQ1S_BLOCK_BYTES];
-        let out = dequant_iq1_s(&bytes, QK_K).unwrap();
-        for v in out {
-            assert_eq!(v, 0.0);
-        }
-    }
-
-    #[test]
-    fn iq1_m_zero_block_is_finite() {
-        let bytes = vec![0u8; IQ1M_BLOCK_BYTES];
-        let out = dequant_iq1_m(&bytes, QK_K).unwrap();
+        let block = vec![0u8; IQ1M_BLOCK_BYTES];
+        let out = dequant_iq1_m(&block, QK_K).unwrap();
         for v in out {
             assert!(v.is_finite());
         }

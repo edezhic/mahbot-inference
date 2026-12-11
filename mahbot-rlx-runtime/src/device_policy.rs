@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Backend allowlists, env-driven defaults, and selection introspection.
+//! Backend allowlists, env-driven defaults and selection introspection; a policy resolves per compile and never switches mid-run.
 
 use mahbot_rlx_driver::Device;
 use mahbot_rlx_ir::Graph;
@@ -22,8 +22,6 @@ pub enum DevicePickStrategy {
     Benchmark { runs: usize },
 }
 
-/// Which backends a process may use — intersected with compile-time features
-/// and runtime availability.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DevicePolicy {
     allow: Option<Vec<Device>>,
@@ -166,13 +164,10 @@ pub struct DeviceCandidate {
     pub supports_graph: bool,
     pub recommended: bool,
     pub blocker: Option<String>,
-    /// Advisory feature names this device's executables typically expose
-    /// (see [`crate::ExecutableCapabilities`]). Confirmed after compile via
     /// [`crate::ExecutableGraph::capabilities`].
     pub capabilities: Vec<&'static str>,
 }
 
-/// Advisory capability bits matching what each backend's
 /// [`crate::ExecutableGraph::capabilities`] override usually reports.
 pub fn advisory_capabilities(device: Device) -> crate::ExecutableCapabilities {
     use crate::ExecutableCapabilities as C;
@@ -190,8 +185,6 @@ pub fn advisory_capabilities(device: Device) -> crate::ExecutableCapabilities {
         Device::Gpu => C {
             clone: true,
             gpu_handles: true,
-            // Both halves of the resident contract — the row feed and the row
-            // read — are implemented; see `backend/wgpu_backend.rs`.
             kv_resident: true,
             typed_io: true,
             active_extent: true,

@@ -2,21 +2,9 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Param-invariant subgraph hoisting.
-//!
-//! Splits a graph into a **prepare** graph (the "param-invariant closure" —
-//! everything that depends only on `Op::Param` weights + `Op::Constant`, never on
-//! an `Op::Input` activation) and a **main** graph (the rest). The runtime runs
-//! `prepare` ONCE and feeds its outputs into `main` as persistent bound inputs,
-//! so weight-derived tensors (transposed / dequantized / merged weights, RoPE
-//! tables, …) are computed once instead of every forward.
-//!
-//! This is the runtime-side complement to compile-time `specialize_params` +
-//! [`crate::ConstantFolding`]: that folds weight-derived compute away when the
-//! weight VALUES are known at compile (`param_bindings`); this hoists it when
-//! they are only known at run time. When `param_bindings` already folded the
-//! invariant compute away, [`split_param_invariant`] finds no boundary and
-//! returns `None`, so the two never conflict.
+//! Split a graph into a `prepare` graph — everything depending only on params and
+//! constants — and a `main` graph, so weight-derived tensors are computed once
+//! instead of every forward.
 
 use crate::DeadCodeElimination;
 use mahbot_rlx_fusion::analysis::{Analysis, UseCounts};
@@ -36,23 +24,15 @@ fn is_leaf(op: &Op) -> bool {
 
 /// Result of a param-invariant split.
 pub struct HoistSplit {
-    /// Weight-only graph; its outputs are the boundary tensors. Runs once.
     pub prepare: Graph,
-    /// The rest; each boundary tensor is a named `Op::Input` fed from `prepare`.
     pub main: Graph,
     /// Names of the boundary inputs, in `prepare`-output order.
     pub boundary: Vec<String>,
-    /// `Op::Param` names present in `prepare` (for set_param routing).
     pub prepare_params: HashSet<String>,
-    /// `Op::Param` names present in `main`.
     pub main_params: HashSet<String>,
 }
 
-/// Split `graph` so its param-invariant closure runs once. Returns `None` when
-/// there is nothing worth hoisting (no COMPUTED weight-only tensor is consumed
-/// by the dynamic part) — the common case for already-const-folded graphs.
 pub fn split_param_invariant(graph: &Graph) -> Option<HoistSplit> {
-    // 1. Mark dynamic nodes = reachable from an Input or a nondeterministic op.
     //    (graph.nodes() is topologically ordered, so a single forward pass.)
     let mut dynamic: HashSet<NodeId> = HashSet::new();
     for node in graph.nodes() {
@@ -64,11 +44,7 @@ pub fn split_param_invariant(graph: &Graph) -> Option<HoistSplit> {
         }
     }
 
-    // 2. Boundary = COMPUTED invariant node (not a leaf) consumed by a dynamic
-    //    node, or that is itself a graph output.
     let out_set: HashSet<NodeId> = graph.outputs.iter().copied().collect();
-    // `Graph::users` scans every node to answer for one node, and this filter
-    // asks for *every* node — O(n²). Build the relation once instead.
     let uses = UseCounts::compute(graph);
     let boundary_ids: Vec<NodeId> = graph
         .nodes()
@@ -84,13 +60,10 @@ pub fn split_param_invariant(graph: &Graph) -> Option<HoistSplit> {
         .map(|i| format!("__rlx_prep_{i}"))
         .collect();
 
-    // 3. prepare = graph with outputs replaced by the boundary; DCE drops the
-    //    entire dynamic cone (and all Inputs), leaving a weight-only graph.
     let mut prepare = graph.clone();
     prepare.set_outputs(boundary_ids.clone());
     let prepare = DeadCodeElimination.run(prepare);
 
-    // 4. main = graph with each boundary node replaced by a same-shape Input;
     //    DCE drops the now-dead invariant cone feeding those nodes.
     let boundary_name: HashMap<NodeId, &String> =
         boundary_ids.iter().copied().zip(boundary.iter()).collect();

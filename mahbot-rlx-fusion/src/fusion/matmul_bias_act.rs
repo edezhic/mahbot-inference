@@ -12,11 +12,7 @@ use mahbot_rlx_ir::op::*;
 use mahbot_rlx_ir::*;
 use std::collections::HashMap;
 
-// ── Helper: graph rewriter ──────────────────────────────────────────────
-
 use crate::graph_rewrite::Rewriter;
-
-// ── Pass 1: MatMul + Bias + Activation → FusedMatMulBiasAct ─────────────
 
 use super::*;
 use mahbot_rlx_ir::OpKind;
@@ -36,19 +32,9 @@ use mahbot_rlx_ir::OpKind;
 pub struct FuseMatMulBiasAct;
 
 impl FuseMatMulBiasAct {
-    /// The pass body, parameterised over where its use-counts come from.
-    ///
-    /// `shared` carries the pipeline-wide relation when one is cached, so a
-    /// run of ~20 fusion passes builds it once rather than once per pass.
-    /// `None` falls back to a deferred per-pass build, which is what a direct
-    /// `pass.run(graph)` call gets.
     fn fuse_with(&self, graph: Graph, shared: Option<&UseCounts>) -> PassResult {
         let uses = LazyUseCounts::from_shared(shared, &graph);
 
-        // Phase 1 — scan only. Measured on a real Qwen3-0.6B prefill graph,
-        // this pass attempts 112 fusions and misses every one (the biases are
-        // rank-3, not the rank-1 the epilogue kernel needs), then rebuilt all
-        // 1104 nodes into an identical copy. Deciding first costs one scan.
         let mut matches: HashMap<NodeId, Fusion> = HashMap::new();
         let mut fused_away: HashMap<NodeId, ()> = HashMap::new();
         for node in graph.nodes() {
@@ -68,16 +54,12 @@ impl FuseMatMulBiasAct {
             return PassResult::unchanged(graph);
         }
 
-        // Phase 2 — rebuild.
         let mut rw = Rewriter::new(&graph.name);
         for node in graph.nodes() {
             if fused_away.contains_key(&node.id) {
                 continue;
             }
             if let Some(m) = matches.get(&node.id) {
-                // Bias may be declared after the matmul in the source graph —
-                // copy it early instead of requiring builders to order params
-                // first.
                 rw.ensure_mapped(&graph, &m.operands);
                 let fused_id = rw.add_fused(
                     Op::FusedMatMulBiasAct {
@@ -101,7 +83,6 @@ impl FuseMatMulBiasAct {
 }
 
 impl Pass for FuseMatMulBiasAct {
-    // Required by construction: the pattern starts at a MatMul.
     fn trigger_kinds(&self) -> &[OpKind] {
         &[OpKind::MatMul]
     }
@@ -133,9 +114,6 @@ impl Pass for FuseMatMulBiasAct {
     }
 }
 
-// ── Pass 2: Add(residual) + LayerNorm → FusedResidualLN ─────────────────
-
-/// A matched `MatMul → Add(bias) → [Activation]` chain.
 struct Fusion {
     operands: [NodeId; 3],
     activation: Option<Activation>,
@@ -205,7 +183,6 @@ fn match_matmul_bias_act(
         return None;
     }
 
-    // Optional single-use activation epilogue.
     let mut activation = None;
     let mut act_id = None;
     let add_users = uses.users(add_node.id);

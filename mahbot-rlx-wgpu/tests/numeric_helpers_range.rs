@@ -2,19 +2,11 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! mahbot_rlxsl's WGSL helpers on the GPU against IEEE f32, where the operands make
-//! their intermediates small: native wgpu compiles Metal in fast math, which
-//! flushes subnormals to zero, so a correction term that lands below `2^-126`
-//! is lost there and kept by a browser. `rlx_div_rn` and `rlx_sqrt_rn` must be
-//! correctly rounded whenever the result is normal; `rlx_exp` (into its
-//! subnormal results) and `rlx_log` (of subnormal inputs too) within one ULP of
-//! the f64 value, `rlx_tanh` within two.
-
+mod common;
 use wgpu::util::DeviceExt;
 
 const OPS: [&str; 6] = ["div", "sqrt", "rsqrt", "exp", "log", "tanh"];
 
-/// `rlx_<op>(a[i], b[i])` for every `i`, on the GPU.
 fn gpu(op: usize, a: &[f32], b: &[f32]) -> Vec<f32> {
     let dev = mahbot_rlx_wgpu::device::wgpu_device().unwrap();
     let call = [
@@ -100,7 +92,6 @@ fn gpu(op: usize, a: &[f32], b: &[f32]) -> Vec<f32> {
     bytemuck::cast_slice(&rb.slice(..).get_mapped_range().unwrap()).to_vec()
 }
 
-/// Deterministic spread of f32s with exponents in `[lo, hi]`.
 fn spread(n: usize, lo: i32, hi: i32, seed: u64) -> Vec<f32> {
     let mut s = seed;
     (0..n)
@@ -121,16 +112,13 @@ fn ulps(a: f32, b: f32) -> u32 {
 
 #[test]
 fn helpers_are_exact_over_small_intermediates() {
-    if mahbot_rlx_ir::env::skip_unless_device("wgpu", true, mahbot_rlx_wgpu::is_available()) {
-        eprintln!("no wgpu adapter — skipping");
+    if common::no_device() {
         return;
     }
     let n = 1 << 16;
     let mut report = Vec::new();
     for (op, name) in OPS.iter().enumerate() {
-        // (a, b, the reference, allowed ULPs)
         let (a, b): (Vec<f32>, Vec<f32>) = match *name {
-            // small dividends with normal quotients, the other half anywhere
             "div" => {
                 let mut a = spread(n / 2, -126, -60, 1);
                 let mut b = spread(n / 2, -60, -1, 2);
@@ -151,7 +139,6 @@ fn helpers_are_exact_over_small_intermediates() {
                 a.extend((0..n / 2).map(|i| -12.0 + 24.0 * i as f32 / (n / 2) as f32));
                 (a, vec![0.0; n])
             }
-            // normal inputs, and subnormal ones (bits 1 ..= 0x7fffff)
             _ => {
                 let mut a = spread(n - 4096, -126, 127, 6);
                 a.extend((0..4096u32).map(|i| f32::from_bits(1 + i * 2047)));

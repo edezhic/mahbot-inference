@@ -3,20 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! How dense (non-quantized) weight matrices are stored once uploaded.
-//!
-//! Loaders hand builders f32, so a bf16 checkpoint used to land in the arena
-//! at 4 B/param — twice its file size, for nothing: widening bf16 to f32 is
-//! exact, and every backend's matmul reads an f16 / bf16 weight and computes
-//! in f32. Storing the matrix at its own width gives the same products at half
-//! the memory.
-//!
-//! A flow opts in with [`crate::ModelFlow::with_weight_storage`]; a process
-//! can opt every flow in with `RLX_WEIGHT_STORAGE=auto|f32|f16|bf16`. With
-//! neither, flows keep f32 — the behaviour every model was validated with.
-//! The policy applies to rank-2 matmul weights loaded through
-//! [`crate::FlowCtx::linear`] / [`crate::FlowCtx::load_matrix`] /
-//! [`crate::Emit::load_matrix`]; packed quantized weights stay packed, and
-//! norms, biases, embeddings and conv kernels stay f32.
 
 use anyhow::{Result, bail};
 use mahbot_rlx_ir::DType;
@@ -24,20 +10,14 @@ use mahbot_rlx_ir::DType;
 /// Storage format for dense weight matrices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WeightStorage {
-    /// Keep each tensor's stored float width: a bf16 / f16 tensor stays bf16 /
-    /// f16 (lossless), an f32 tensor stays f32. Needs a weight source that
-    /// reports [`crate::WeightSource::stored_dtype`]; one that cannot is
-    /// treated as f32.
+    /// Keep each tensor's stored float width: a bf16 / f16 tensor stays bf16 / f16 (lossless), an f32 tensor stays f32.
     #[default]
     Auto,
-    /// Widen everything to f32 (2x the memory of a half-precision checkpoint,
-    /// identical results).
+    /// Widen everything to f32 (2x the memory of a half-precision checkpoint, identical results).
     F32,
-    /// Store as IEEE f16. Lossless for f16 checkpoints; for bf16 ones it keeps
-    /// 3 more mantissa bits but clips magnitudes above 65504.
+    /// Store as IEEE f16.
     F16,
-    /// Store as bf16. Lossless for bf16 checkpoints; rounds f32 / f16 ones to
-    /// 8 mantissa bits.
+    /// Store as bf16.
     Bf16,
 }
 
@@ -56,8 +36,7 @@ impl WeightStorage {
         })
     }
 
-    /// `RLX_WEIGHT_STORAGE`, if set (an unparseable value is reported, then
-    /// ignored rather than silently guessed).
+    /// `RLX_WEIGHT_STORAGE`, if set (an unparseable value is reported, then ignored rather than silently guessed).
     pub fn from_env() -> Option<Self> {
         let v = mahbot_rlx_ir::env::var(WEIGHT_STORAGE_ENV)?;
         match Self::parse(&v) {
@@ -78,8 +57,7 @@ impl WeightStorage {
         }
     }
 
-    /// The dtype to store a tensor in, given the dtype it has on disk
-    /// (`None` = unknown, treated as f32).
+    /// The dtype to store a tensor in, given the dtype it has on disk (`None` = unknown, treated as f32).
     pub fn resolve(self, stored: Option<DType>) -> DType {
         match self {
             Self::F32 => DType::F32,
@@ -114,8 +92,7 @@ impl std::str::FromStr for WeightStorage {
     }
 }
 
-/// `data` in `dtype` as little-endian bytes (f16 / bf16 round to nearest
-/// even; any other dtype keeps f32).
+/// `data` in `dtype` as little-endian bytes (f16 / bf16 round to nearest even; any other dtype keeps f32).
 pub fn encode_f32(data: &[f32], dtype: DType) -> Vec<u8> {
     match dtype {
         DType::F16 => data

@@ -2,9 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// GroupNorm on NCHW. Replaces the `GroupNormHost` staging step, which mirrored
-// the WHOLE arena to the CPU and back for every norm — on a 35-norm MobileNet
-// that is gigabytes of round-trip per forward.
+// GroupNorm on NCHW.
 //
 //   y = (x - mean_g) / sqrt(var_g + eps) * gamma[c] + beta[c]
 //
@@ -44,10 +42,8 @@ struct Params {
 
 // 256 threads, not 64: an instance norm over a volume (15 groups of 6M
 // voxels) is a handful of workgroups streaming hundreds of MB each, and at
-// 64 threads each was latency-bound — 270 ms a norm on MindGrab, 41% of its
-// GPU time. WebGPU's default limit is 256 invocations per workgroup. The
-// reductions also keep four loads in flight per thread: 270 ms → 49 ms →
-// 27 ms a norm over the two changes.
+// 64 threads each was latency-bound. WebGPU's default limit is 256 invocations
+// per workgroup. The reductions also keep four loads in flight per thread.
 const WG: u32 = 256u;
 var<workgroup> scratch: array<f32, 256>;
 

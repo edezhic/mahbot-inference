@@ -6,8 +6,7 @@
 // `kernel_module` (`with_numeric_helpers`).
 
 // Numerically-stable softmax along the last axis, ONE WORKGROUP PER ROW (64
-// threads) with a shared-memory reduction — replaces the prior scalar
-// one-thread-per-row three-pass loop.
+// threads) with a shared-memory reduction.
 //
 // Precision: the row max is a plain parallel tree (max is exact). The exp-sum
 // preserves the compensated (Kahan) accumulation the scalar path used for F5

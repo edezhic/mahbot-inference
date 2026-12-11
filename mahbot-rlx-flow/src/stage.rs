@@ -23,13 +23,10 @@ use crate::context::FlowCtx;
 use crate::stage_contract::{DynStage, LayerStage};
 use crate::stream::{DualStreamStage, LoadStreamStage, StoreStreamStage};
 use crate::value::FlowValue;
-/// One stage in a model flow. Model authors compose these — not HIR ops.
+/// One stage in a model flow.
 #[derive(Debug, Clone)]
 pub enum FlowStage {
     /// Downstream-defined [`LayerStage`] (extension seam — no core edit needed).
-    ///
-    /// Lets a crate outside `mahbot-rlx-flow` inject its own composable block into a
-    /// flow via [`ModelFlow::layer`](crate::ModelFlow::layer). See [`LayerStage`].
     Dynamic(DynStage),
     /// Token embedding lookup.
     Embed(EmbedStage),
@@ -127,11 +124,6 @@ pub enum FlowStage {
 
 impl FlowStage {
     /// Wrap a downstream [`LayerStage`] as a flow stage (extension seam).
-    ///
-    /// Prefer the `.layer(..)` builder methods on
-    /// [`ModelFlow`](crate::ModelFlow) / [`LayerStack`](crate::LayerStack); this
-    /// is the underlying constructor for callers that build `FlowStage` values
-    /// directly (e.g. inside a [`RepeatStage`] closure).
     pub fn dynamic(stage: impl LayerStage + 'static) -> Self {
         FlowStage::Dynamic(DynStage::new(stage))
     }
@@ -145,9 +137,7 @@ impl FlowStage {
             FlowStage::Dynamic(s) => {
                 let input =
                     input.ok_or_else(|| anyhow::anyhow!("dynamic layer stage requires input"))?;
-                // Side-output shapes in `StageArtifacts` are a declared contract;
-                // the stage itself registers any side node ids through `ctx`
-                // (state / `SideOutputs`), mirroring the built-in KV-tap stages.
+                // Side-output shapes in `StageArtifacts` are a declared contract; the stage itself registers any side node ids through `ctx` (state / `SideOutputs`), mirroring the built-in KV-tap stages.
                 let (value, _artifacts) = s.0.emit_layer(ctx, input)?;
                 Ok(Some(value))
             }

@@ -4,25 +4,10 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::thunk::*;
 
-/// Instrumentation: count of `FusedNomicLayer` thunks emitted by the full-layer
-/// fusion in this process. The fusion is otherwise invisible through the
-/// `Session` API, so a parity test loads this to confirm the fusion actually
-/// fired (non-vacuous parity). Reset by storing 0 before a compile.
+/// Instrumentation: count of `FusedNomicLayer` thunks emitted by the full-layer fusion in this process.
 pub static FUSED_NOMIC_LAYER_COUNT: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 /// Storage width of one lane of a fused region operand.
-///
-/// A region computes in `f32` scratch, but its operands are not always stored
-/// as `f32`: `plan_memory_native*` packs an F16/BF16 tensor at 2 bytes and an
-/// F64 one at 8, while `plan_memory_f32_uniform` widens everything to 4. The
-/// declared dtype alone therefore cannot say how to address a lane — a 4-byte
-/// slot holding an `F16`-typed node contains a widened `f32`. Resolved at
-/// compile time from `Arena::byte_size`, which knows what the plan actually
-/// did.
-///
-/// Only widths that are unambiguous are distinguished. Every 4-byte lane stays
-/// `F32`, including integer-typed ones: under the f32-uniform plan those slots
-/// really do hold floats, and the region has always written them that way.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LaneKind {
     F32,
@@ -78,23 +63,12 @@ impl LaneKind {
 }
 
 /// A pre-compiled kernel call with all args resolved to arena offsets.
-///
-/// `IntoStaticStr` gives every variant a zero-alloc `&'static str` name (its
-/// identifier) via `<&'static str>::from(&thunk)`, used by the profiler and
-/// tracer (`thunk_kind_name`). Deriving it means a newly added variant is
-/// labeled automatically instead of silently landing in an `"Other"` bucket.
 #[derive(Clone, strum_macros::IntoStaticStr)]
 pub enum Thunk {
     /// Skip (Input/Param already in arena)
     Nop,
-    /// Fused element-wise region: ONE pass applies the whole `chain` of scalar
-    /// steps per output element (bias-add → relu → … collapse into a single
-    /// kernel, no intermediate tensors). This is RLX's XLA-style auto-fusion
-    /// path on CPU — the GPU backends already run the same `ElementwiseRegion`
-    /// IR via a generated kernel; this is the scalar interpreter twin so any
-    /// fused chain runs without a hand-written per-op kernel.
-    /// `dst`/`input_offs` are byte offsets; `input_modulus[i]` is input i's
-    /// broadcast period (0 ⇒ read element `gid`; scalar inputs read element 0).
+    /// Fused element-wise region: ONE pass applies the whole `chain` of scalar steps per output element
+    /// (bias-add → relu → … collapse into a single kernel, no intermediate tensors).
     ElementwiseRegion {
         dst: usize,
         len: u32,
@@ -116,14 +90,8 @@ pub enum Thunk {
         k: u32,
         n: u32,
     },
-    /// `C[m,n] = A[m,k](f32) @ B[k,n](BF16)` — dequant-on-the-fly GEMM with a
-    /// BF16 right-hand (half the weight memory traffic; used for a bf16-resident
-    /// LM head). `b` is a BF16 arena buffer (`k*n` `u16`), `a`/`c` are f32.
-    /// `C[m,n] = A[m,k] @ B[k,n]` where any operand may live in the arena
-    /// PACKED at 2 B/elem. Packed sides are widened to f32, the GEMM runs in
-    /// f32, and a packed `c` is rounded back. This is the general fallback for
-    /// autocast graphs, where a half tensor is often a plain activation rather
-    /// than a weight and the planner may or may not have widened its slot.
+    /// `C[m,n] = A[m,k](f32) @ B[k,n](BF16)` — dequant-on-the-fly GEMM with a BF16 right-hand (half the
+    /// weight memory traffic; used for a bf16-resident LM head).
     SgemmHalf {
         a: usize,
         b: usize,
@@ -144,8 +112,6 @@ pub enum Thunk {
         n: u32,
     },
     /// `C[m,n] = A[m,k](f32) @ B[k,n](F16)` — IEEE-half twin of [`Self::SgemmBf16`].
-    /// `b` is an F16 arena buffer (`k*n` `u16`), `a`/`c` are f32. Without this a
-    /// generic `Op::MatMul` with an F16 weight read the half bytes as f32 garbage.
     SgemmF16 {
         a: usize,
         b: usize,
@@ -154,11 +120,8 @@ pub enum Thunk {
         k: u32,
         n: u32,
     },
-    /// `C[m,n] = op(A) @ op(B)` with optional transpose of each operand,
-    /// done via cblas trans flags (no materialized transpose). Emitted when
-    /// the thunk compiler folds a last-two-axis `Op::Transpose` feeding a
-    /// matmul (the dominant cost in matmul backprop). `a`/`b` are the
-    /// *pre-transpose* operands. lda/ldb are derived from the trans flags.
+    /// `C[m,n] = op(A) @ op(B)` with optional transpose of each operand, done via cblas trans flags (no
+    /// materialized transpose).
     SgemmT {
         a: usize,
         b: usize,
@@ -170,12 +133,6 @@ pub enum Thunk {
         tb: bool,
     },
     /// Fused SGD-with-momentum parameter update, one pass per param.
-    /// Computes `v' = mom·v + g ; p' = p − lr·v'` reading `param`/`vel`/
-    /// `grad` and writing `p_out`/`v_out`. Emitted when the thunk compiler
-    /// folds the in-graph SGD chain `Sub(p, Mul(Add(Mul(v,mom),g), lr))`
-    /// (4 `BinaryFull` ops + 2 full-size constants per param) into a single
-    /// kernel — the dominant cost of the fully-fused training step. All
-    /// fields are arena byte offsets except the scalar hyperparameters.
     SgdMomentum {
         param: usize,
         vel: usize,
@@ -186,9 +143,7 @@ pub enum Thunk {
         mom: f32,
         len: u32,
     },
-    /// Complex (C64) dense GEMM `C = A·B`. Operands are interleaved
-    /// `[re, im]` f32; `a`/`b`/`c` are byte offsets, `m`/`k`/`n` are
-    /// complex-element matrix dims (`A` `[m,k]`, `B` `[k,n]`, `C` `[m,n]`).
+    /// Complex (C64) dense GEMM `C = A·B`.
     CgemmC64 {
         a: usize,
         b: usize,
@@ -197,12 +152,7 @@ pub enum Thunk {
         k: u32,
         n: u32,
     },
-    /// Batched f64 matmul. Both inputs and output have a leading
-    /// batch axis of size `batch`. Per-batch independent dgemm:
-    /// `C[i] = A[i] @ B[i]` for `i in 0..batch`. Emitted for any batched
-    /// (rank ≥ 3) F64 matmul, including one whose operand is broadcast
-    /// across the output batch. The unbatched `Dgemm` thunk handles the
-    /// rank-2 case.
+    /// Batched f64 matmul. Both inputs and output have a leading batch axis of size `batch`.
     BatchedDgemmF64 {
         a: usize,
         b: usize,
@@ -211,19 +161,12 @@ pub enum Thunk {
         m: u32,
         k: u32,
         n: u32,
-        /// `true` when operand `a`/`b` has batch dim 1 and is BROADCAST across
-        /// every output batch (per-matrix stride 0 — reuse matrix 0). Mirrors
-        /// [`Thunk::BatchedSgemm`]; without it the loop over-reads a batch-1
-        /// operand for `bi > 0`.
+        /// `true` when operand `a`/`b` has batch dim 1 and is BROADCAST across every output batch (per-matrix
+        /// stride 0 — reuse matrix 0).
         a_bcast: bool,
         b_bcast: bool,
     },
-    /// Batched f32 matmul — same loop-per-batch shape as
-    /// `BatchedDgemmF64` but calling `sgemm`. Needed for attention
-    /// patterns where both operands carry a batch dim (e.g. q@k^T
-    /// and attn@v in decomposed self-attention). The 2-D `Sgemm`
-    /// flatten trick is wrong in that case because it treats `b` as
-    /// a single shared RHS across every batch.
+    /// Batched f32 matmul — same loop-per-batch shape as `BatchedDgemmF64` but calling `sgemm`.
     BatchedSgemm {
         a: usize,
         b: usize,
@@ -232,9 +175,8 @@ pub enum Thunk {
         m: u32,
         k: u32,
         n: u32,
-        /// `true` when operand `a`/`b` has batch dim 1 and is BROADCAST across
-        /// every output batch (its per-matrix stride is 0 — reuse matrix 0).
-        /// Without this the loop over-reads a batch-1 operand for `bi>0`.
+        /// `true` when operand `a`/`b` has batch dim 1 and is BROADCAST across every output batch (its
+        /// per-matrix stride is 0 — reuse matrix 0).
         a_bcast: bool,
         b_bcast: bool,
     },
@@ -248,8 +190,6 @@ pub enum Thunk {
         n: u32,
     },
     /// f64 N-D index walk used for both `Op::Transpose` and `Op::Expand`.
-    /// `in_strides` carries 0s on broadcast axes (Expand) or permuted
-    /// strides (Transpose). Mirror of `Thunk::Transpose` at f64.
     TransposeF64 {
         src: usize,
         dst: usize,
@@ -257,9 +197,7 @@ pub enum Thunk {
         out_dims: Vec<u32>,
         in_strides: Vec<u32>,
     },
-    /// f64 element-wise activation. Single-input, single-output. The
-    /// kernel always reads from `src` and writes to `dst`, so it works
-    /// whether or not the planner aliased the two slots.
+    /// f64 element-wise activation. Single-input, single-output.
     ActivationF64 {
         src: usize,
         dst: usize,
@@ -267,8 +205,6 @@ pub enum Thunk {
         kind: Activation,
     },
     /// Element-wise complex squared-magnitude: `|z|² = re² + im²`.
-    /// Reads the C64 input at `src` as `2·len` f32 (`re,im` pairs),
-    /// writes `len` f32 to `dst`.
     ComplexNormSqF32 {
         src: usize,
         dst: usize,
@@ -276,27 +212,20 @@ pub enum Thunk {
         len: u32,
     },
     /// Element-wise C64 conjugate: writes `[re_i, -im_i]` per element.
-    /// Layout matches the rest of C64 here (`re,im` interleaved f32).
     ConjugateC64 {
         src: usize,
         dst: usize,
         len: u32,
     },
-    /// C64 element-wise activation. Only kinds with well-defined
-    /// complex extensions are supported: Neg, Exp, Log, Sqrt.
-    /// Everything else (Sigmoid, Tanh, Relu, Abs, Sin/Cos/Tan/Atan,
-    /// Round, GeLU family) is rejected at lowering — those don't have
-    /// single natural complex definitions. `len` is the **complex
-    /// element count** (the f32 buffer holds `2·len` floats).
+    /// C64 element-wise activation. Only kinds with well-defined complex extensions are supported: Neg,
+    /// Exp, Log, Sqrt.
     ActivationC64 {
         src: usize,
         dst: usize,
         len: u32,
         kind: Activation,
     },
-    /// f64 contiguous reduction along a single axis range. Layout
-    /// `[outer, reduced, inner]` in memory; output is `[outer, inner]`.
-    /// Sum, or Mean when `mean` (the sum divided by `reduced`).
+    /// f64 contiguous reduction along a single axis range.
     ReduceSumF64 {
         src: usize,
         dst: usize,
@@ -305,8 +234,7 @@ pub enum Thunk {
         inner: u32,
         mean: bool,
     },
-    /// f64 plain copy (Reshape / Cast at the same dtype). Mirrors `Copy`
-    /// but at 8 bytes per element.
+    /// f64 plain copy (Reshape / Cast at the same dtype).
     CopyF64 {
         src: usize,
         dst: usize,
@@ -329,85 +257,69 @@ pub enum Thunk {
         dst: usize,
         len: u32,
     },
-    /// Narrowing f64 → f32 (`x as f32`, round-to-nearest). Without this the
-    /// generic Copy fallback byte-copies `len` f32-width elements out of the
-    /// 8-byte-per-element f64 buffer, so it reads each f64's two 4-byte halves
-    /// as two garbage f32s (round-trip F32→F64→F32 returned garbage).
+    /// Narrowing f64 → f32 (`x as f32`, round-to-nearest).
     CastF64ToF32 {
         src: usize,
         dst: usize,
         len: u32,
     },
-    /// Truncating f64 → i64 (ONNX Cast; toward zero). The generic 4-byte Copy
-    /// fallback reads/writes the wrong lane width against the 8-byte f64/i64
-    /// buffers (and would be a bit-copy, not a numeric convert).
+    /// Truncating f64 → i64 (ONNX Cast; toward zero).
     CastF64ToI64 {
         src: usize,
         dst: usize,
         len: u32,
     },
-    /// Truncating f64 → i32 (ONNX Cast; toward zero). f64 is 8 bytes, i32 is 4;
-    /// the generic Copy reads only the low 4 bytes of each f64 as garbage.
+    /// Truncating f64 → i32 (ONNX Cast; toward zero).
     CastF64ToI32 {
         src: usize,
         dst: usize,
         len: u32,
     },
-    /// f64 → Bool (`x != 0.0`). f64 is 8 bytes, Bool is 1; the generic Copy
-    /// misreads widths entirely.
+    /// f64 → Bool (`x != 0.0`). f64 is 8 bytes, Bool is 1; the generic Copy misreads widths entirely.
     CastF64ToBool {
         src: usize,
         dst: usize,
         len: u32,
     },
-    /// Narrowing i64 → i32 (`x as i32`, wrapping). 8-byte → 4-byte; the generic
-    /// Copy would keep only the low 4 bytes of each i64 (correct only for the
-    /// bit-truncation case, wrong as a Copy of `len` 4-byte lanes off an 8-byte
-    /// buffer). Mirror of the existing `CastI32ToI64` widening.
+    /// Narrowing i64 → i32 (`x as i32`, wrapping).
     CastI64ToI32 {
         src: usize,
         dst: usize,
         len: u32,
     },
-    /// i64 → f64 (`x as f64`). Both are 8 bytes, but the generic 4-byte Copy
-    /// would move only half of each element AND bit-reinterpret (not a numeric
-    /// convert). Uses the existing i64/f64 accessors.
+    /// i64 → f64 (`x as f64`). Both are 8 bytes, but the generic 4-byte Copy would move only half of each
+    /// element AND bit-reinterpret (not a numeric convert).
     CastI64ToF64 {
         src: usize,
         dst: usize,
         len: u32,
     },
-    /// i32 → f64 (`x as f64`). 4-byte src → 8-byte dst; the generic Copy reads
-    /// too few source bytes and writes the wrong width.
+    /// i32 → f64 (`x as f64`). 4-byte src → 8-byte dst; the generic Copy reads too few source bytes and
+    /// writes the wrong width.
     CastI32ToF64 {
         src: usize,
         dst: usize,
         len: u32,
     },
-    /// f32 → f16 (`half::f16::from_f32`, round-to-nearest-even). Output is
-    /// 2-byte f16; there is no `sl_f16` accessor so the kernel writes the
-    /// little-endian f16 bytes straight into the arena.
+    /// f32 → f16 (`half::f16::from_f32`, round-to-nearest-even).
     CastF32ToF16 {
         src: usize,
         dst: usize,
         len: u32,
     },
-    /// f16 → f32 (`half::f16::to_f32`, exact). Input is 2-byte f16 read from the
-    /// arena bytes; output is native f32.
+    /// f16 → f32 (`half::f16::to_f32`, exact).
     CastF16ToF32 {
         src: usize,
         dst: usize,
         len: u32,
     },
-    /// f32 → bf16 (`half::bf16::from_f32`, round-to-nearest-even). 2-byte bf16
-    /// output written as little-endian arena bytes.
+    /// f32 → bf16 (`half::bf16::from_f32`, round-to-nearest-even).
     CastF32ToBf16 {
         src: usize,
         dst: usize,
         len: u32,
     },
-    /// bf16 → f32 (`half::bf16::to_f32`, exact). 2-byte bf16 input read from the
-    /// arena bytes; output is native f32.
+    /// bf16 → f32 (`half::bf16::to_f32`, exact).
     CastBf16ToF32 {
         src: usize,
         dst: usize,
@@ -436,10 +348,9 @@ pub enum Thunk {
         dst: usize,
         len: u32,
     },
-    /// f32 → Bool (`x != 0.0`). Lets logical And/Or lower their {0,1} f32
-    /// arithmetic result straight back to a 1-byte Bool without a scalar
-    /// `Compare` (whose thunk has no broadcast and would read a scalar rhs
-    /// out of bounds).
+    /// f32 → Bool (`x != 0.0`). Lets logical And/Or lower their {0,1} f32 arithmetic result straight back
+    /// to a 1-byte Bool without a scalar `Compare` (whose thunk has no broadcast and would read a scalar
+    /// rhs out of bounds).
     CastF32ToBool {
         src: usize,
         dst: usize,
@@ -451,24 +362,20 @@ pub enum Thunk {
         dst: usize,
         len: u32,
     },
-    /// i32 → i64 (widen integer indices/ids; e.g. an ONNX graph with I32
-    /// `context_tokens` feeding a codebook Gather whose kernel wants i64).
+    /// i32 → i64 (widen integer indices/ids; e.g. an ONNX graph with I32 `context_tokens` feeding a
+    /// codebook Gather whose kernel wants i64).
     CastI32ToI64 {
         src: usize,
         dst: usize,
         len: u32,
     },
-    /// i32 → bool: `out[i] = (in[i] != 0) as u8`. Element-wise; the generic Copy
-    /// fallback byte-copies (4-byte i32 → 1-byte bool) and reads garbage. Needed by
-    /// MOSS-TTS's `Cast(attention_mask i32 → bool)` in the RoPE-position cumsum.
+    /// i32 → bool: `out[i] = (in[i] != 0) as u8`.
     CastI32ToBool {
         src: usize,
         dst: usize,
         len: u32,
     },
-    /// i64 → bool: `out[i] = (in[i] != 0) as u8`. Element-wise; Copy would treat
-    /// 8-byte lanes as 1-byte bools. Soprano KV-backbone casts `attention_mask`
-    /// (I64 ones) to Bool before the causal Where(-inf) mask.
+    /// i64 → bool: `out[i] = (in[i] != 0) as u8`.
     CastI64ToBool {
         src: usize,
         dst: usize,
@@ -480,13 +387,8 @@ pub enum Thunk {
         dst: usize,
         len: u32,
     },
-    /// Generic scalar cast for any numeric dtype pair not covered by a
-    /// hand-written fast-path arm above (exotic widths: I8/I16/U8/U32, and
-    /// F16/BF16 against any non-F32 dtype). Converts element-by-element with
-    /// correct numeric semantics (float→int saturates, int→int wraps,
-    /// round-to-nearest for F16/BF16) instead of the corrupting generic 4-byte
-    /// `Copy` that silently mis-strides / bit-reinterprets. C64 is never routed
-    /// here (no scalar conversion is defined for complex).
+    /// Generic scalar cast for any numeric dtype pair not covered by a hand-written fast-path arm above
+    /// (exotic widths: I8/I16/U8/U32, and F16/BF16 against any non-F32 dtype).
     CastGeneric {
         src: usize,
         dst: usize,
@@ -494,9 +396,7 @@ pub enum Thunk {
         src_dtype: mahbot_rlx_ir::DType,
         dst_dtype: mahbot_rlx_ir::DType,
     },
-    /// f64 element-wise binary with broadcast. `len`/`lhs_len`/`rhs_len`
-    /// are element counts; kernel does `out[i] = lhs[i % lhs_len] OP rhs[i % rhs_len]`.
-    /// Mirror of `BinaryFull` at 8 bytes per element.
+    /// f64 element-wise binary with broadcast.
     BinaryFullF64 {
         lhs: usize,
         rhs: usize,
@@ -505,15 +405,12 @@ pub enum Thunk {
         lhs_len: u32,
         rhs_len: u32,
         op: BinaryOp,
-        /// Output shape dims (row-major). Empty in the fast path. See
-        /// `BinaryFull` doc for the broadcast convention.
+        /// Output shape dims (row-major). Empty in the fast path.
         out_dims_bcast: Vec<u32>,
         bcast_lhs_strides: Vec<u32>,
         bcast_rhs_strides: Vec<u32>,
     },
-    /// f64 concat — byte-for-byte mirror of `Concat` but copies
-    /// 8 bytes per element. Element-counted offsets/strides match
-    /// the f32 variant; the executor scales by elem_size internally.
+    /// f64 concat — byte-for-byte mirror of `Concat` but copies 8 bytes per element.
     ConcatF64 {
         dst: usize,
         outer: u32,
@@ -521,19 +418,12 @@ pub enum Thunk {
         total_axis: u32,
         inputs: Vec<(usize, u32, u32)>,
     },
-    /// C64 element-wise binary with broadcast. Same `len` /
-    /// `lhs_len` / `rhs_len` semantics as `BinaryFull` but each
-    /// "element" is one complex value (8 bytes = `[re, im]` as two
-    /// f32s). The executor reads the underlying f32 buffer at
-    /// `2·len` floats and walks element pairs. Supports Add / Sub /
-    /// Mul / Div; Max / Min / Pow have no single natural complex
-    /// definition and panic at lowering.
+    /// C64 element-wise binary with broadcast.
     BinaryFullC64 {
         lhs: usize,
         rhs: usize,
         dst: usize,
-        /// Complex element count (NOT f32 count). f32 buffer length
-        /// is `2·len`.
+        /// Complex element count (NOT f32 count).
         len: u32,
         lhs_len: u32,
         rhs_len: u32,
@@ -542,16 +432,8 @@ pub enum Thunk {
         bcast_lhs_strides: Vec<u32>,
         bcast_rhs_strides: Vec<u32>,
     },
-    /// Bounded scan. Holds a recursively-compiled body schedule + a
-    /// pre-initialized body arena snapshot (constants filled). Each
-    /// outer execution clones the snapshot, copies the carry-in slot
-    /// from the outer arena, runs the body schedule `length` times,
-    /// then writes the final carry to the outer arena.
-    ///
-    /// Single-carry MVP — body has exactly one Input and one output,
-    /// both same shape and dtype.
-    /// `Op::While`, looped at run time ([`super::execute_while`]): the
-    /// carried values at `inputs`, the first after the loop at `output`.
+    /// Bounded scan. Holds a recursively-compiled body schedule + a pre-initialized body arena snapshot
+    /// (constants filled).
     While {
         plan: Arc<super::WhilePlan>,
         inputs: Arc<Vec<usize>>,
@@ -566,28 +448,16 @@ pub enum Thunk {
         outer_final_off: usize,  // outer-arena offset of the final carry / trajectory base
         length: u32,
         carry_bytes: u32, // carry size in bytes
-        /// When true, write each step's carry to the outer arena at
-        /// offset `outer_final_off + t * carry_bytes`, producing a
-        /// `[length, *carry]` stacked trajectory. When false, only the
-        /// final carry lands at `outer_final_off`.
+        /// When true, write each step's carry to the outer arena at offset `outer_final_off + t * carry_bytes`,
+        /// producing a `[length, *carry]` stacked trajectory.
         save_trajectory: bool,
-        /// Per-step `xs` inputs. For each: (body_x_input_off,
-        /// outer_xs_base_off, per_step_bytes). Per iteration `t`, the
-        /// executor copies `outer_xs_base_off + t * per_step_bytes`
-        /// into `body_x_input_off`. Empty when the scan has no xs.
+        /// Per-step `xs` inputs. For each: (body_x_input_off, outer_xs_base_off, per_step_bytes).
         xs_inputs: Arc<Vec<(usize, usize, u32)>>,
-        /// Broadcast inputs — values constant across iterations. For
-        /// each: (body_bcast_input_off, outer_bcast_off, total_bytes).
-        /// Filled into `body_buf` ONCE before the scan loop starts
-        /// (xs in contrast are re-filled every iteration). Empty when
-        /// the scan has no bcasts.
+        /// Broadcast inputs — values constant across iterations.
         bcast_inputs: Arc<Vec<(usize, usize, u32)>>,
     },
 
     /// User-defined sub-graph (`Op::CustomFn`) — runs `fwd_body` once.
-    /// Per execution: clone `body_init`, copy each primal input from the
-    /// outer arena into its body Input slot, run the body schedule,
-    /// copy the body's single output back to the outer arena.
     CustomFn {
         body: Arc<ThunkSchedule>,
         body_init: Arc<Vec<u8>>,
@@ -607,14 +477,9 @@ pub enum Thunk {
         k: u32,
         n: u32,
         act: Option<Activation>,
-        /// How each operand's slot is stored, off the slot rather than the declared
-        /// dtype: the planner keeps a half **param** packed at 2 B/elem while widening
-        /// half **activations**, so a declared dtype does not say how the bytes lie.
-        /// `HalfKind::F32` is the f32 lane the epilogue was written for; a packed half
-        /// operand is widened (or, for the weight, dequantised on the fly) before the
-        /// multiply and rounded back afterwards. Without this the epilogue read the half
-        /// bytes as f32 — the tagger's 49 f16 matrices, whose 527-way head then saturated
-        /// at 1.0 and withheld most of the speech from the recogniser.
+        /// How each operand's slot is stored, off the slot rather than the declared dtype: the planner keeps a
+        /// half **param** packed at 2 B/elem while widening half **activations**, so a declared dtype does not
+        /// say how the bytes lie.
         a_kind: HalfKind,
         w_kind: HalfKind,
         c_kind: HalfKind,
@@ -654,19 +519,6 @@ pub enum Thunk {
         n: u32,
     },
     /// Element-wise binary op with NumPy-style broadcast.
-    ///
-    /// Fast path (`lhs_len == rhs_len == len`): plain element-wise loop,
-    /// SIMD-vectorized on aarch64 for `Add`/`Mul`. `bcast_*` fields
-    /// are unused.
-    ///
-    /// Broadcast path: uses `out_dims_bcast` + `bcast_lhs_strides` +
-    /// `bcast_rhs_strides` to compute per-cell indices into each
-    /// operand. The strides are precomputed at thunk-construction
-    /// time from the operands' true shapes (with stride 0 on any axis
-    /// where the operand has size 1). This is the only correct way
-    /// to handle bidirectional broadcasts like `[N, 1] op [1, S]
-    /// → [N, S]`, which simple `i % lhs_len` modulo indexing maps to
-    /// wrong cells.
     BinaryFull {
         lhs: usize,
         rhs: usize,
@@ -702,9 +554,8 @@ pub enum Thunk {
         idx_i64: u8,
         /// Element size of table/output (4 = f32, 8 = i64).
         table_bytes: u8,
-        /// A table packed at 2 B/elem (1 = f16, 2 = bf16; 0 = not), its rows
-        /// widened to the f32 output as they are gathered: a half embedding
-        /// table stays half in the arena.
+        /// A table packed at 2 B/elem (1 = f16, 2 = bf16; 0 = not), its rows widened to the f32 output as they
+        /// are gathered: a half embedding table stays half in the arena.
         table_half: u8,
     },
     /// Narrow: copy slice (`elem_bytes` = source element size: 4 for f32, 8 for f64).
@@ -717,9 +568,7 @@ pub enum Thunk {
         inner: u32,
         elem_bytes: u8,
     },
-    /// Reverse (flip) element order along the axes in `rev_mask`. `dims` is the
-    /// row-major input shape; output shape is identical. Dtype-agnostic
-    /// (byte-copy of `elem_bytes` per element).
+    /// Reverse (flip) element order along the axes in `rev_mask`.
     Reverse {
         src: usize,
         dst: usize,
@@ -734,13 +583,6 @@ pub enum Thunk {
         len: u32,
     },
     /// Round f32 values to half precision **in f32 storage**.
-    ///
-    /// A half-typed *activation* gets a 4-byte slot holding f32
-    /// (`plan_memory_native_in_order` widens them because the thunks compute
-    /// in f32); only half *params* stay packed at 2 B. So a `Cast` to BF16/F16
-    /// whose destination is an activation must round the value and keep the
-    /// f32 layout — writing packed halves into a widened slot reads back as
-    /// pairs of halves and corrupts everything downstream.
     RoundHalf {
         src: usize,
         dst: usize,
@@ -817,15 +659,14 @@ pub enum Thunk {
         dw: u32,
         groups: u32,
     },
-    /// 3D convolution on NCDHW. Input [N, C_in, D, H, W], weight
-    /// [C_out, C_in/groups, kD, kH, kW], output [N, C_out, D_out, H_out, W_out].
-    /// Naive direct convolution; the depth-axis analogue of `Thunk::Conv2D`.
+    /// 3D convolution on NCDHW. Input [N, C_in, D, H, W], weight [C_out, C_in/groups, kD, kH, kW], output
+    /// [N, C_out, D_out, H_out, W_out].
     Conv3d {
         src: usize,
         weight: usize,
         dst: usize,
-        /// a per-channel bias added in the store: a `FusedConvBiasAct` the
-        /// CPU expand folded into the conv (`expand::fold_conv3d_bias`)
+        /// a per-channel bias added in the store: a `FusedConvBiasAct` the CPU expand folded into the conv
+        /// (`expand::fold_conv3d_bias`)
         bias: Option<usize>,
         n: u32,
         c_in: u32,
@@ -851,7 +692,6 @@ pub enum Thunk {
         groups: u32,
     },
     /// ConvTranspose3d on NCDHW. Weight [C_in, C_out/groups, kD, kH, kW].
-    /// `output_padding` is already folded into `d_out/h_out/w_out`.
     ConvTranspose3d {
         src: usize,
         weight: usize,
@@ -902,8 +742,7 @@ pub enum Thunk {
         theta: f32,
         repeat_factor: u32,
     },
-    /// RMSNorm: out = (x / sqrt(mean(x^2) + eps)) * gamma + beta. No mean
-    /// subtraction, hence cheaper than LayerNorm. Used by Llama-class models.
+    /// RMSNorm: out = (x / sqrt(mean(x^2) + eps)) * gamma + beta.
     RmsNorm {
         src: usize,
         g: usize,
@@ -913,11 +752,8 @@ pub enum Thunk {
         h: u32,
         eps: f32,
     },
-    /// DiT adaLN-Zero modulation: `out = norm(x)·(1+scale)+shift`, one pass —
-    /// mean/var (or RMS) and the per-conditioning affine fused, the pre-norm
-    /// activation never materialized. `scale`/`shift` share the modulation
-    /// shape (`[B,1,D]`); `mod_off[row]` is the element offset into each for
-    /// output `row` (the built-in broadcast that avoids an `Op::Expand`).
+    /// DiT adaLN-Zero modulation: `out = norm(x)·(1+scale)+shift`, one pass — mean/var (or RMS) and the
+    /// per-conditioning affine fused, the pre-norm activation never materialized.
     AdaLayerNorm {
         src: usize,
         scale: usize,
@@ -933,9 +769,7 @@ pub enum Thunk {
         /// Per-row element offset into `scale`/`shift` (broadcast map).
         mod_off: Vec<u32>,
     },
-    /// DiT gated residual: `out = x + gate·y`. `gate` carries the modulation
-    /// shape (`[B,1,D]`); `gate_off[row]` is the element offset into `gate` for
-    /// output `row`.
+    /// DiT gated residual: `out = x + gate·y`.
     GatedResidual {
         x: usize,
         y: usize,
@@ -954,29 +788,22 @@ pub enum Thunk {
         rows: u32,
         cols: u32,
         /// Distance between successive elements along the softmax axis.
-        ///
-        /// `1` for the usual last-axis softmax, where a row is contiguous.
-        /// Anything else means the axis is *not* last — `[N,C,D,H,W]` with
-        /// `axis=1` gives `inner = D·H·W` — and the contiguous kernels would
-        /// silently normalise over the wrong elements.
         inner: u32,
     },
-    /// Inclusive (or exclusive) cumulative sum along the last axis
-    /// (callers pre-flatten higher-dim cumsums via reshape views).
+    /// Inclusive (or exclusive) cumulative sum along the last axis (callers pre-flatten higher-dim cumsums
+    /// via reshape views).
     Cumsum {
         src: usize,
         dst: usize,
         rows: u32,
         cols: u32,
         exclusive: bool,
-        /// Element dtype — the scan runs in f32 or i64 (integer position ids /
-        /// ragged offsets, e.g. MOSS-TTS's `cumsum(attention_mask)-1` RoPE positions
-        /// must NOT go through the f32 path, which reads the i64 buffer as garbage).
+        /// Element dtype — the scan runs in f32 or i64 (integer position ids / ragged offsets, e.g. MOSS-TTS's
+        /// `cumsum(attention_mask)-1` RoPE positions must NOT go through the f32 path, which reads the i64
+        /// buffer as garbage).
         dtype: mahbot_rlx_ir::DType,
     },
-    /// Inclusive (or exclusive) cumulative product / maximum along the last
-    /// axis (f32). `is_max` selects max over product. Mirrors [`Thunk::Cumsum`]'s
-    /// row/col flattening; the reference O(L) scan behind `Op::{CumProd, CumMax}`.
+    /// Inclusive (or exclusive) cumulative product / maximum along the last axis (f32).
     CumScan {
         src: usize,
         dst: usize,
@@ -986,8 +813,6 @@ pub enum Thunk {
         is_max: bool,
     },
     /// Mamba-style selective scan (plan #15).
-    /// Inputs: x, delta \[b,s,h\], a \[h,n\], b \[b,s,n\], c \[b,s,n\].
-    /// Output: y \[b,s,h\]. State h carries through the seq.
     SelectiveScan {
         x: usize,
         delta: usize,
@@ -1007,9 +832,8 @@ pub enum Thunk {
         v: usize,
         g: usize,
         beta: usize,
-        /// Arena offset of the initial `[b, h, n, n]` state (valid only when
-        /// `carry_state`; may legitimately be 0). When carrying, the initial
-        /// state is loaded from here and the final state written back in place.
+        /// Arena offset of the initial `[b, h, n, n]` state (valid only when `carry_state`; may legitimately be
+        /// 0).
         state: usize,
         dst: usize,
         batch: u32,
@@ -1019,13 +843,10 @@ pub enum Thunk {
         /// When true (Kimi-K3 KDA), `g` is `[b, s, h, n]` (per key channel).
         gate_per_channel: bool,
         /// When true, resume from / write back the external `state` (decode).
-        /// An explicit flag — NOT `state != 0`, since offset 0 is a valid slot.
         carry_state: bool,
     },
 
-    /// Multi-layer (optionally bidirectional, optional carry) LSTM with
-    /// packed weights. See `Op::Lstm`. `h0`/`c0` are valid only when
-    /// `carry`; `dst` is `[b, s, D*h]`.
+    /// Multi-layer (optionally bidirectional, optional carry) LSTM with packed weights.
     Lstm {
         x: usize,
         w_ih: usize,
@@ -1091,15 +912,9 @@ pub enum Thunk {
         state_size: u32,
     },
 
-    /// 1×1 conv fast path (plan #26). The general Conv2D thunk
-    /// runs the textbook 7-deep loop; a 1×1 stride-1 padding-0
-    /// groups-1 conv is mathematically a per-batch matmul, and
-    /// dispatching it through BLAS is 3-10× faster than the
-    /// scalar nest. Common case: ViT patch-projection follow-on,
-    /// transformer "expert" reductions in some MoE designs.
-    ///
-    /// Per batch: weight `[c_out, c_in]` × input `[c_in, h*w]`
-    ///         = output `[c_out, h*w]`.
+    /// 1×1 conv fast path (plan #26). The general Conv2D thunk runs the textbook 7-deep loop; a 1×1
+    /// stride-1 padding-0 groups-1 conv is mathematically a per-batch matmul, and dispatching it through
+    /// BLAS is 3-10× faster than the scalar nest.
     Conv2D1x1 {
         src: usize,
         weight: usize,
@@ -1110,9 +925,8 @@ pub enum Thunk {
         hw: u32,
     },
 
-    /// Fused dequant + matmul (plan #5). Today supports
-    /// `QuantScheme::Int8Block` (symmetric); other schemes panic
-    /// at lowering time with a clear message until kernels are added.
+    /// Fused dequant + matmul (plan #5). Today supports `QuantScheme::Int8Block` (symmetric); other schemes
+    /// panic at lowering time with a clear message until kernels are added.
     DequantMatMul {
         x: usize,
         w_q: usize,   // packed i8 bytes for Int8 schemes
@@ -1126,15 +940,8 @@ pub enum Thunk {
         is_asymmetric: bool,
     },
 
-    /// GGUF-format dequant + matmul. Weight is a packed byte tensor
-    /// in one of the K-quant super-block layouts (Q4_K, Q5_K, Q6_K,
-    /// Q8_K). Scales / mins live inside the packed bytes — no
-    /// side-channel scale tensor.
-    ///
-    /// Today this is a "dequant-to-scratch then sgemm" kernel — it
-    /// keeps the *arena* memory footprint down (weights stay packed)
-    /// but the dequant itself happens per matmul. A future fully
-    /// fused tile-streaming kernel would close the compute gap.
+    /// GGUF-format dequant + matmul. Weight is a packed byte tensor in one of the K-quant super-block
+    /// layouts (Q4_K, Q5_K, Q6_K, Q8_K).
     DequantMatMulGguf {
         x: usize,   // f32 activations [m, k]
         w_q: usize, // packed weight bytes (k*n elements packed)
@@ -1183,8 +990,7 @@ pub enum Thunk {
         n: u32,
     },
 
-    /// MxFp4x2 two-level residual E2M1 DequantMatMul. `w_q` = `[plane0|plane1]`
-    /// nibbles, `scale` = `[s0|s1]` f32 per (k/`group`, n) block.
+    /// MxFp4x2 two-level residual E2M1 DequantMatMul.
     DequantMatMulMxFp4x2 {
         x: usize,
         w_q: usize,
@@ -1210,7 +1016,6 @@ pub enum Thunk {
     },
 
     /// Native low-precision scaled GEMM (FP8/FP6/FP4) — CPU reference oracle.
-    /// TN layout: lhs `m,k`, rhs `n,k` codes, out `m,n` f32.
     ScaledMatMul {
         lhs: usize,
         rhs: usize,
@@ -1247,8 +1052,6 @@ pub enum Thunk {
     },
 
     /// Fused sample: logits [batch, vocab] → token ids \[batch\].
-    /// See Op::Sample. Output values are f32-encoded usize indices
-    /// (matches the rest of the IR's "ids as f32" convention).
     Sample {
         logits: usize,
         dst: usize,
@@ -1277,16 +1080,8 @@ pub enum Thunk {
         key: u64,
         op_seed: Option<f32>,
     },
-    /// Attention SDPA. `mask` is the offset of the optional mask tensor
-    /// (only meaningful when `mask_kind == MaskKind::Custom`); other
-    /// kinds synthesize the mask in-kernel.
-    ///
-    /// Q/K/V each carry a `_row_stride` (elements per source row).
-    /// Defaults to `heads * head_dim` — matches the standalone
-    /// "Q/K/V are their own contiguous buffers" case. The Narrow→
-    /// Attention fusion below rewrites these to the parent QKV stride
-    /// (typically `3 * heads * head_dim`) so the kernel reads QKV
-    /// directly without materializing the per-head buffers (plan #46).
+    /// Attention SDPA. `mask` is the offset of the optional mask tensor (only meaningful when `mask_kind ==
+    /// MaskKind::Custom`); other kinds synthesize the mask in-kernel.
     Attention {
         q: usize,
         k: usize,
@@ -1300,39 +1095,26 @@ pub enum Thunk {
         kv_seq: u32,
         heads: u32,
         /// GQA/MQA: number of key/value heads that the query heads share.
-        /// Equals `heads` for plain MHA (the common case); only `< heads` on
-        /// the non-fused standalone `Op::Attention` path.
         kv_heads: u32,
         head_dim: u32,
-        /// V/output per-head width. Equals `head_dim` for symmetric SDPA; only
-        /// `!= head_dim` for MLA-style asymmetric attention (V read + output
-        /// write use this; Q/K scores still use `head_dim`).
+        /// V/output per-head width. Equals `head_dim` for symmetric SDPA; only `!= head_dim` for MLA-style
+        /// asymmetric attention (V read + output write use this; Q/K scores still use `head_dim`).
         v_head_dim: u32,
         mask_kind: mahbot_rlx_ir::op::MaskKind,
-        /// Softmax score scale (`Op::Attention::score_scale`). `head_dim^-0.5`
-        /// when the op left it unset. Must be honored — Gemma 4 uses `1.0`
-        /// (Q/K are per-head RMS-normed, so no `1/sqrt(d)` pre-scale).
+        /// Softmax score scale (`Op::Attention::score_scale`).
         scale: f32,
         /// Attention logit soft-cap (`Op::Attention::attn_logit_softcap`).
-        /// `cap*tanh(score/cap)` applied pre-softmax; 0 = disabled. Gemma 2
-        /// uses 50.0 — must be honored to match HF.
         softcap: f32,
         q_row_stride: u32,
         k_row_stride: u32,
         v_row_stride: u32,
-        /// Memory layout flag. `false` (the historical default) →
-        /// `[B, S, H, D]` row-major: per-head offset is
-        /// `bi*S*H*D + si*H*D + hi*D`. `true` → `[B, H, S, D]`
-        /// (head-major): per-head offset is
-        /// `bi*H*S*D + hi*S*D + si*D`. Detected at lowering time
-        /// from the input shape vs `num_heads` / `head_dim`.
+        /// Memory layout flag. `false` (the historical default) → `[B, S, H, D]` row-major: per-head offset is
+        /// `bi*S*H*D + si*H*D + hi*D`.
         bhsd: bool,
     },
-    /// RoPE (rotary position embeddings).
-    /// `src_row_stride` is elements per source row (defaults to `hidden`
-    /// for the standalone case; set to `qkv_axis * inner` when the
-    /// thunk fusion pass below rewires Rope to read directly from the
-    /// fused QKV buffer — plan #45).
+    /// RoPE (rotary position embeddings). `src_row_stride` is elements per source row (defaults to `hidden`
+    /// for the standalone case; set to `qkv_axis * inner` when the thunk fusion pass below rewires Rope to
+    /// read directly from the fused QKV buffer — plan #45).
     Rope {
         src: usize,
         cos: usize,
@@ -1344,35 +1126,22 @@ pub enum Thunk {
         head_dim: u32,
         n_rot: u32,
         cos_len: u32,
-        /// Elements per position in the cos/sin tables — the table's own last
-        /// dimension, NOT something derived from `head_dim` or `n_rot`.
-        ///
-        /// The two are not the same under partial rotation and the layout is a
-        /// per-model choice: Qwen3.5 allocates `[max_pos, head_dim/2]` and uses
-        /// the leading `n_rot/2` columns of each row, while DeepSeek-V4 MLA
-        /// packs `[.., n_rot/2]` with no slack. Assuming either one reads the
-        /// wrong row for every position past the first on the other, so take it
-        /// from the shape instead of guessing.
+        /// Elements per position in the cos/sin tables — the table's own last dimension, NOT something derived
+        /// from `head_dim` or `n_rot`.
         cos_row_stride: u32,
         src_row_stride: u32,
-        /// `true` = GPT-J / llama.cpp-NORM interleaved pairs `(2i, 2i+1)`;
-        /// `false` = HF / NeoX rotate-half pairs `(i, i+n_rot/2)`.
+        /// `true` = GPT-J / llama.cpp-NORM interleaved pairs `(2i, 2i+1)`; `false` = HF / NeoX rotate-half
+        /// pairs `(i, i+n_rot/2)`.
         interleaved: bool,
     },
     /// Fused attention block: QKV proj → split → \[RoPE\] → SDPA → output proj.
-    /// All intermediates stay in L1 cache. Zero arena writes between ops.
     FusedAttnBlock {
         hidden: usize,
         qkv_w: usize,
         out_w: usize,
         mask: usize,
-        /// How to mask attention scores. `Custom` reads the per-key `mask`
-        /// buffer (BERT-style padding); `Causal` / `SlidingWindow` are
-        /// synthesized in-kernel with no buffer; `None` applies no mask.
-        /// Mirrors [`Thunk::Attention`]'s `mask_kind` — the attention-block
-        /// fusion MUST carry it through, otherwise a causal decoder silently
-        /// attends to future tokens (the fused kernel would only ever apply
-        /// the per-key padding mask).
+        /// How to mask attention scores. `Custom` reads the per-key `mask` buffer (BERT-style padding);
+        /// `Causal` / `SlidingWindow` are synthesized in-kernel with no buffer; `None` applies no mask.
         mask_kind: mahbot_rlx_ir::op::MaskKind,
         out: usize,
         qkv_b: usize,
@@ -1385,24 +1154,15 @@ pub enum Thunk {
         hs: u32,
         nh: u32,
         dh: u32,
-        /// QKV-projection input width (`in_dim`) and output-projection output
-        /// width (`out_dim`). Both equal `hs` in the BERT case; MoonViT-style
-        /// attention has `in_dim != hs` (input hidden ≠ nh·dh) and/or
-        /// `out_dim != hs`. The kernel reads the input as `m·in_dim`, runs the
-        /// QKV GEMM with K=in_dim, the out GEMM with N=out_dim, and writes
-        /// `m·out_dim`; the attention core still works on the `hs`-wide qkv.
+        /// QKV-projection input width (`in_dim`) and output-projection output width (`out_dim`).
         in_dim: u32,
         out_dim: u32,
         has_bias: bool,
         has_rope: bool,
-        /// RoPE pairing: `true` = GPT-J interleaved `(2i,2i+1)`, `false` = NeoX
-        /// rotate-half `(i,i+d/2)`. Captured from the fused `Op::Rope` so the
-        /// inline rope matches the standalone kernel (a GptJ model must not be
-        /// silently rotated NeoX-style by the fused path).
+        /// RoPE pairing: `true` = GPT-J interleaved `(2i,2i+1)`, `false` = NeoX rotate-half `(i,i+d/2)`.
         interleaved: bool,
     },
     /// Fused ENTIRE transformer layer: attention + residual + LN + FFN + residual + LN.
-    /// Combines ~10 thunks into 1. All intermediates on stack. Zero arena traffic.
     FusedBertLayer {
         // attention
         hidden: usize,
@@ -1459,13 +1219,11 @@ pub enum Thunk {
         nh: u32,
         dh: u32,
         int_dim: u32,
-        /// RoPE pairing, threaded from the consumed `FusedAttnBlock`
-        /// (`true` = GPT-J interleaved, `false` = NeoX rotate-half).
+        /// RoPE pairing, threaded from the consumed `FusedAttnBlock` (`true` = GPT-J interleaved, `false` =
+        /// NeoX rotate-half).
         interleaved: bool,
     },
     /// Fused SwiGLU: out\[r,i\] = x\[r,i\] * silu(x[r, n_half+i]).
-    /// Input: [outer, 2*n_half] — concatenated up||gate per row.
-    /// Output: [outer, n_half].
     FusedSwiGLU {
         src: usize,
         dst: usize,
@@ -1473,20 +1231,7 @@ pub enum Thunk {
         total: u32,
         gate_first: bool,
     },
-    /// In-place KV-cache append: write one row into `dst` at sequence index
-    /// `pos`. `dst` is the cache buffer (the op's output aliases it), so this
-    /// touches `outer * inner` elements regardless of how long the context is,
-    /// where the `concat(past, row)` it replaces re-copies the whole cache
-    /// every step.
-    ///
-    /// Layout mirrors the GPU backends' thunk of the same name: byte-slice
-    /// `o` of the row lands at `o * seq_cap * inner_bytes + pos * inner_bytes`.
-    /// `outer == 1` (the usual `[1, seq, heads*dim]` cache with `axis = 1`)
-    /// makes it a single contiguous `memcpy`.
-    ///
-    /// Sized in BYTES, not elements, and copied as raw bytes: an append moves
-    /// data without touching its values, so it needs no dtype-specific variant
-    /// the way `Concat`/`ConcatF64` do — and a `memcpy` beats an element loop.
+    /// In-place KV-cache append: write one row into `dst` at sequence index `pos`.
     KvAppend {
         src: usize,
         dst: usize,
@@ -1495,10 +1240,9 @@ pub enum Thunk {
         pos: u32,
         inner_bytes: u32,
     },
-    /// `Op::DynamicUpdateSlice`: `rows` rows of `row_bytes` from `src` into
-    /// `dst` (the operand's own slot, `extent` rows a slice) at the offset
-    /// the one-element `start` holds when it runs, clamped to
-    /// `[0, extent - rows]`; `outer` slices.
+    /// `Op::DynamicUpdateSlice`: `rows` rows of `row_bytes` from `src` into `dst` (the operand's own slot,
+    /// `extent` rows a slice) at the offset the one-element `start` holds when it runs, clamped to `[0,
+    /// extent - rows]`; `outer` slices.
     DynamicUpdateSlice {
         src: usize,
         dst: usize,
@@ -1510,22 +1254,18 @@ pub enum Thunk {
         row_bytes: u32,
     },
     /// Concat along an axis: output[outer, axis, inner] = inputs concatenated.
-    /// Each entry of `inputs` is (src_offset, axis_len_for_that_input) in u32
-    /// elements. `outer`, `inner`, and `total_axis_len` are pre-computed
-    /// at compile time to avoid per-run shape work.
     Concat {
         dst: usize,
         outer: u32,
         inner: u32,
         total_axis: u32,
-        /// `(src_offset, axis_extent, input_numel)` — `input_numel` enables
-        /// outer-dim broadcast when rank-deficient inputs are concatenated.
+        /// `(src_offset, axis_extent, input_numel)` — `input_numel` enables outer-dim broadcast when
+        /// rank-deficient inputs are concatenated.
         inputs: Vec<(usize, u32, u32)>,
     },
-    /// [`Self::Concat`] for 1- and 2-byte element types that are copied as
-    /// they are (u8 / i8 / bool, u16 / i16 …): `Concat` moves 4-byte words, so
-    /// these came out with half the elements missing and rows interleaved.
-    /// Offsets are bytes; extents and counts are elements of `elem_bytes`.
+    /// [`Self::Concat`] for 1- and 2-byte element types that are copied as they are (u8 / i8 / bool, u16 /
+    /// i16 …): `Concat` moves 4-byte words, so these came out with half the elements missing and rows
+    /// interleaved.
     ConcatBytes {
         dst: usize,
         elem_bytes: u8,
@@ -1534,13 +1274,7 @@ pub enum Thunk {
         total_axis: u32,
         inputs: Vec<(usize, u32, u32)>,
     },
-    /// [`Self::Concat`] where an input or the output lives PACKED at 2 B/elem
-    /// (f16 / bf16). `Concat` moves 4-byte words, so packed halves came out as
-    /// pairs of values fused into one f32 word — a bf16 `Concat` of two
-    /// weights read back as `[x1, x3, x5, …]` with the tail zero. Packed inputs
-    /// are widened to f32, the rows assembled in f32, and a packed output is
-    /// rounded back; widened inputs are copied as they are. Each input carries
-    /// its own layout because params stay packed while activations are widened.
+    /// [`Self::Concat`] where an input or the output lives PACKED at 2 B/elem (f16 / bf16).
     ConcatHalf {
         dst: usize,
         dst_kind: HalfKind,
@@ -1551,8 +1285,6 @@ pub enum Thunk {
         inputs: Vec<(usize, u32, u32, HalfKind)>,
     },
     /// Element-wise comparison: out = (lhs CMP rhs) ? 1 : 0 (Bool u8 or F32 0/1).
-    /// `lhs_scalar` / `rhs_scalar` broadcast a 1-element operand across `len`
-    /// (ONNX Less/Greater with a scalar Constant).
     Compare {
         lhs: usize,
         rhs: usize,
@@ -1567,28 +1299,15 @@ pub enum Thunk {
         dst_elem_bytes: u8,
         lhs_scalar: bool,
         rhs_scalar: bool,
-        /// TRUE element counts of each operand. Needed when an operand is a
-        /// *partial* broadcast (`[.,L,1]` into `[.,L,L]`): its numel is neither
-        /// 1 (scalar) nor `len` (full), so the flat fast path would read past
-        /// it into adjacent arena memory.
+        /// TRUE element counts of each operand.
         lhs_len: u32,
         rhs_len: u32,
-        /// Shape-aware broadcast metadata (mirrors `BinaryFull`). Empty
-        /// `out_dims_bcast` selects the flat scalar/full fast path; when
-        /// non-empty, each output element indexes its operands via row-major
-        /// coords · strides — the ONLY correct path for a trailing/partial
-        /// size-1 broadcast, which the flat path silently miscomputes.
+        /// Shape-aware broadcast metadata (mirrors `BinaryFull`).
         out_dims_bcast: Vec<u32>,
         bcast_lhs_strides: Vec<u32>,
         bcast_rhs_strides: Vec<u32>,
     },
-    /// Reduction along a contiguous range of axes. Input layout (after
-    /// shape decomposition) is `[outer, reduced, inner]`; output is
-    /// `[outer, inner]`. The single-axis cases (axis=0 → outer=1;
-    /// axis=last → inner=1) and contiguous multi-axis (e.g. reduce over
-    /// [0, 1] of an [N, C, H, W] tensor → outer=1, reduced=N*C, inner=H*W)
-    /// all map onto this triplet. Non-contiguous axes are not supported
-    /// and bail to Nop in the compile pass.
+    /// Reduction along a contiguous range of axes.
     Reduce {
         src: usize,
         dst: usize,
@@ -1597,9 +1316,8 @@ pub enum Thunk {
         inner: u32,
         op: ReduceOp,
     },
-    /// Histogram: bucket `n` input elements into `bins` equal-width buckets over
-    /// `[min, max]` and write f32 counts into `dst[bins]`. Out-of-range elements
-    /// are dropped; `x == max` lands in the last bin. See `Op::Histogram`.
+    /// Histogram: bucket `n` input elements into `bins` equal-width buckets over `[min, max]` and write f32
+    /// counts into `dst[bins]`.
     Histogram {
         src: usize,
         dst: usize,
@@ -1608,8 +1326,8 @@ pub enum Thunk {
         min: f32,
         max: f32,
     },
-    /// Index of the max (`is_max`) or min along the reduced axis; writes the
-    /// winning index as an f32 into `dst`.
+    /// Index of the max (`is_max`) or min along the reduced axis; writes the winning index as an f32 into
+    /// `dst`.
     ArgReduce {
         src: usize,
         dst: usize,
@@ -1618,9 +1336,7 @@ pub enum Thunk {
         inner: u32,
         is_max: bool,
     },
-    /// Top-K **indices** along the last axis. Input shape `[outer, axis_dim]`,
-    /// output `[outer, k]` (f32 or i64 per `indices_i64`). Ties broken by
-    /// smaller index. Used by MoE gating + beam search.
+    /// Top-K **indices** along the last axis.
     TopK {
         src: usize,
         dst: usize,
@@ -1630,8 +1346,6 @@ pub enum Thunk {
         indices_i64: u8,
     },
     /// Indexed batched matmul: out\[i\] = input\[i\] @ weight[expert_idx\[i\]].
-    /// Naive impl per token; for real MoE workloads, sort-by-expert + run
-    /// segmented GEMM would amortize. Done when there's a workload.
     GroupedMatMul {
         input: usize,
         weight: usize,
@@ -1641,14 +1355,8 @@ pub enum Thunk {
         k_dim: u32,
         n: u32,
         num_experts: u32,
-        /// `weight` holds `[E, N, K]` rather than `[E, K, N]`, so each expert's
-        /// GEMM runs with B transposed instead of materializing the swap.
-        ///
-        /// Set when the compiler folds a last-two-axis `Transpose` feeding this
-        /// node. See `compile_dispatch`'s fold pass for why it matters: GGUF
-        /// stores expert banks as `[E, out, in]` and this op wants
-        /// `[E, in, out]`, so a dense MoE layer transposes every bank on every
-        /// forward — measured as ~99% of a paged GLM-5.3-Flash layer.
+        /// `weight` holds `[E, N, K]` rather than `[E, K, N]`, so each expert's GEMM runs with B transposed
+        /// instead of materializing the swap.
         w_transposed: bool,
     },
     /// GGUF K-quant packed expert stack + grouped matmul (MoE FFN).
@@ -1663,8 +1371,8 @@ pub enum Thunk {
         num_experts: u32,
         scheme: mahbot_rlx_ir::quant::QuantScheme,
     },
-    /// MLX-affine grouped expert matmul: per row, dequant expert `idx[row]`'s
-    /// affine slab (codes+scales+biases) and matmul. `[M,K]×dequant([N,K])→[M,N]`.
+    /// MLX-affine grouped expert matmul: per row, dequant expert `idx[row]`'s affine slab
+    /// (codes+scales+biases) and matmul.
     DequantGroupedMatMulMlx {
         input: usize,
         w_q: usize,
@@ -1679,9 +1387,8 @@ pub enum Thunk {
         /// Packed-code bytes per expert (`total_w_q_bytes / num_experts`).
         slab_bytes: u32,
         scheme: mahbot_rlx_ir::quant::QuantScheme,
-        /// Scales/biases stored as BF16 (2 bytes) instead of F32 — halves the
-        /// resident scale memory (the MoE scale slabs rival the packed codes at
-        /// 2-bit). Decoded to f32 per-expert on the fly.
+        /// Scales/biases stored as BF16 (2 bytes) instead of F32 — halves the resident scale memory (the MoE
+        /// scale slabs rival the packed codes at 2-bit).
         scale_bf16: bool,
     },
     /// Materialize packed MoE weights to F32 `[E, K, N]`.
@@ -1694,7 +1401,6 @@ pub enum Thunk {
         scheme: mahbot_rlx_ir::quant::QuantScheme,
     },
     /// Scatter-add: dst[indices\[i\] * trailing + j] += updates[i * trailing + j].
-    /// Output is zeroed first; multiple updates to the same row accumulate.
     ScatterAdd {
         updates: usize,
         indices: usize,
@@ -1704,7 +1410,6 @@ pub enum Thunk {
         trailing: u32,
     },
     /// ONNX ScatterND: copy `data`, write `updates` at multi-index locations.
-    /// Inputs `[data, indices, updates]`; `indices_i64` selects I64 vs F32 index storage.
     ScatterNd {
         data: usize,
         indices: usize,
@@ -1725,9 +1430,8 @@ pub enum Thunk {
         updates: usize,
         dst: usize,
         data_shape: Vec<u32>,
-        /// Shape of `indices`. ONNX lets it be *smaller* than `data` along any
-        /// axis, and then the flat position of an index decomposes by the
-        /// indices' strides, not the data's — without this the kernel has to
+        /// Shape of `indices`. ONNX lets it be *smaller* than `data` along any axis, and then the flat position
+        /// of an index decomposes by the indices' strides, not the data's — without this the kernel has to
         /// guess and gets every row but the first wrong.
         indices_shape: Vec<u32>,
         data_len: u32,
@@ -1762,12 +1466,10 @@ pub enum Thunk {
         out_len: u32,
         indices_i64: u8,
         /// Byte width of a data/output element (GatherElements preserves dtype).
-        /// Non-f32 data (e.g. int64 token ids) must be gathered at its true width.
         data_elem_bytes: u8,
         axis: i32,
     },
     /// Ternary select: out = cond != 0 ? on_true : on_false.
-    /// `*_scalar` broadcast a 1-element operand across `len`.
     Where {
         cond: usize,
         on_true: usize,
@@ -1781,8 +1483,8 @@ pub enum Thunk {
         true_scalar: bool,
         false_scalar: bool,
     },
-    /// Single-rounded fused multiply-add: `dst = a*b + c` (one rounding —
-    /// enables error-free transforms / compensated arithmetic).
+    /// Single-rounded fused multiply-add: `dst = a*b + c` (one rounding — enables error-free transforms /
+    /// compensated arithmetic).
     Fma {
         a: usize,
         b: usize,
@@ -1791,11 +1493,8 @@ pub enum Thunk {
         len: u32,
         elem_bytes: u8,
     },
-    /// General N-D transpose / broadcast. `out_dims[i]` is the output's dim
-    /// i length; `in_strides[i]` is the input stride (in elements) used to
-    /// index that dim — 0 for broadcast dims (Expand). `in_total` is the
-    /// total element count in the source buffer (≤ output total when
-    /// broadcasting). Strides are pre-computed at compile time.
+    /// General N-D transpose / broadcast. `out_dims[i]` is the output's dim i length; `in_strides[i]` is
+    /// the input stride (in elements) used to index that dim — 0 for broadcast dims (Expand).
     Transpose {
         src: usize,
         dst: usize,
@@ -1804,10 +1503,8 @@ pub enum Thunk {
         in_strides: Vec<u32>,
         elem_bytes: u8,
     },
-    /// Gather along an arbitrary axis. `outer = product(dims[..axis])`,
-    /// `trailing = product(dims[axis+1..])`, `axis_dim` = the dimension
-    /// being indexed into. Output: outer × num_idx × trailing.
-    /// (axis=0 still routes to the simpler Thunk::Gather fast path.)
+    /// Gather along an arbitrary axis. `outer = product(dims[..axis])`, `trailing =
+    /// product(dims[axis+1..])`, `axis_dim` = the dimension being indexed into.
     GatherAxis {
         table: usize,
         idx: usize,
@@ -1819,9 +1516,7 @@ pub enum Thunk {
         idx_i64: u8,
         table_bytes: u8,
     },
-    /// 2D pooling (Max or Mean). Input layout [N, C, H, W], output
-    /// [N, C, H_out, W_out]. Padding is implicit-zero; Mean divides by
-    /// the full kernel area (matches torch's `count_include_pad=True`).
+    /// 2D pooling (Max or Mean). Input layout [N, C, H, W], output [N, C, H_out, W_out].
     Pool2D {
         src: usize,
         dst: usize,
@@ -1839,9 +1534,7 @@ pub enum Thunk {
         pw: u32,
         kind: ReduceOp,
     },
-    /// 3D pooling (Max or Mean). Input `[N, C, D, H, W]`, output
-    /// `[N, C, D_out, H_out, W_out]`. Mean divides by the full kernel volume
-    /// (`count_include_pad=True`).
+    /// 3D pooling (Max or Mean). Input `[N, C, D, H, W]`, output `[N, C, D_out, H_out, W_out]`.
     Pool3D {
         src: usize,
         dst: usize,
@@ -1864,10 +1557,8 @@ pub enum Thunk {
         pw: u32,
         kind: ReduceOp,
     },
-    /// 2D convolution. Input [N, C_in, H, W], weight [C_out, C_in_per_group, kH, kW],
-    /// output [N, C_out, H_out, W_out]. Bias is a separate Op::Binary::Add
-    /// after the conv (matching the IR's input layout — Op::Conv has 2 inputs).
-    /// Naive direct convolution; sufficient for correctness, not optimised.
+    /// 2D convolution. Input [N, C_in, H, W], weight [C_out, C_in_per_group, kH, kW], output [N, C_out,
+    /// H_out, W_out].
     Conv2D {
         src: usize,
         weight: usize,
@@ -1891,11 +1582,6 @@ pub enum Thunk {
     },
 
     /// INT8 quantize. Reads `x` as f32, writes `q` as i8.
-    /// `chan = (i / inner) % chan_dim` selects the per-channel
-    /// scale/zp; `chan_axis` is informational only (the kernel uses
-    /// `chan_dim` and `inner` directly).
-    /// For per-tensor, `chan_dim = 1` and `inner = len` so `chan` is
-    /// always 0.
     Quantize {
         x: usize,
         q: usize,
@@ -1919,8 +1605,7 @@ pub enum Thunk {
         zero_points: Vec<i32>,
     },
 
-    /// `Op::DoubleSingle`: f64 emulated as `(hi, lo)` f32 pairs. Lengths are
-    /// in df elements (pairs); `b_len == 0` for one-input ops.
+    /// `Op::DoubleSingle`: f64 emulated as `(hi, lo)` f32 pairs.
     DoubleSingle {
         op: mahbot_rlx_ir::double_single::DfOp,
         plan: mahbot_rlx_ir::double_single::DfPlan,
@@ -1932,9 +1617,8 @@ pub enum Thunk {
         out_len: usize,
     },
 
-    /// `Op::RoundToFormat`: round to a float format emulated on f32, with an
-    /// optional power-of-two scale (see `mahbot_rlx_ir::FloatFormat`). `amax` is the
-    /// scalar max-magnitude input of per-tensor scaling.
+    /// `Op::RoundToFormat`: round to a float format emulated on f32, with an optional power-of-two scale
+    /// (see `mahbot_rlx_ir::FloatFormat`).
     RoundToFormat {
         x: usize,
         out: usize,
@@ -1945,8 +1629,7 @@ pub enum Thunk {
         scaling: mahbot_rlx_ir::FormatScaling,
     },
 
-    /// NCHW im2col, the `Op::Im2Col` form a 2-D conv lowers to. Output `[M, C·kH·kW]`
-    /// with `M = N · H_out · W_out`. `n == 0` means infer batch from `x`.
+    /// NCHW im2col, the `Op::Im2Col` form a 2-D conv lowers to.
     Im2Col {
         x: usize,
         col: usize,
@@ -1966,11 +1649,7 @@ pub enum Thunk {
         dw_dil: u32,
     },
 
-    /// User-registered custom op (CPU side). Lowered from `Op::Custom`.
-    /// `kernel` is resolved against the global CPU kernel registry at
-    /// compile time and stored as `Arc<dyn CpuKernel>` so execution
-    /// avoids per-call lookups. v1: f32 contiguous only — see
-    /// `op_registry::CpuKernel::execute_f32`.
+    /// User-registered custom op (CPU side).
     CustomOp {
         kernel: Arc<dyn CpuKernel>,
         inputs: Vec<(usize, u32, Shape)>, // (offset, len_elements, shape)
@@ -1978,14 +1657,8 @@ pub enum Thunk {
         attrs: Vec<u8>,
     },
 
-    /// 1D FFT along the last axis. Input/output are `[..., 2N]`
-    /// real-block layout (first N real, second N imag along the
-    /// transformed axis). `outer` is the product of all leading axes;
-    /// `n_complex` is N (the number of complex points). Both halves
-    /// of the real-block layout are read together by the kernel.
-    /// `dtype` selects the f32 or f64 path; the two share structure
-    /// but not buffers, so a flag at compile time avoids per-row
-    /// dispatch.
+    /// 1D FFT along the last axis. Input/output are `[..., 2N]` real-block layout (first N real, second N
+    /// imag along the transformed axis).
     Fft1d {
         src: usize,
         dst: usize,
@@ -2038,7 +1711,6 @@ pub enum Thunk {
 }
 
 /// Compiled thunk schedule — the runtime hot path.
-/// Nop thunks are filtered out at compile time for zero iteration overhead.
 #[derive(Clone)]
 pub struct ThunkSchedule {
     pub thunks: Vec<Thunk>,
@@ -2052,11 +1724,7 @@ pub struct ThunkSchedule {
     pub mask_threshold: f32,
     pub mask_neg_inf: f32,
     pub score_skip: f32,
-    /// Pre-compiled closure dispatch (zero match overhead). `Arc` (not
-    /// `Box`) so the schedule can be `Clone` — multiple parallel
-    /// executors share the same compiled closures (they're read-only
-    /// `Fn(*mut u8)` so concurrent dispatch is safe; the arena pointer
-    /// they receive is the only mutable state and is per-executor).
+    /// Pre-compiled closure dispatch (zero match overhead).
     pub compiled_fns: Vec<Arc<dyn Fn(*mut u8) + Send + Sync>>,
     /// Runtime-mutable RNG policy for [`Thunk::RngNormal`] / [`Thunk::RngUniform`].
     pub rng: Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
@@ -2065,8 +1733,8 @@ pub struct ThunkSchedule {
 impl ThunkSchedule {
     pub fn strip_nops(&mut self) {
         self.thunks.retain(|t| !matches!(t, Thunk::Nop));
-        // compiled_fns must be rebuilt after stripping — caller should
-        // call strip_nops() before compile_closures().
+        // compiled_fns must be rebuilt after stripping — caller should call strip_nops() before
+        // compile_closures().
         self.compiled_fns.clear();
     }
 }
@@ -2080,11 +1748,7 @@ pub(crate) fn node_offset(arena: &Arena, id: NodeId) -> usize {
     }
 }
 
-/// Every byte-offset that a thunk reads from. Used by the Narrow→Rope
-/// fusion (#45) to verify a Narrow's dst has exactly one consumer
-/// before eliding it. Conservative: when in doubt about reads (an op
-/// not yet listed here), the fusion will skip — correctness over
-/// completeness.
+/// Every byte-offset that a thunk reads from.
 pub(crate) fn thunk_read_offsets(t: &Thunk) -> Vec<usize> {
     match t {
         Thunk::Sgemm { a, b, .. } => vec![*a, *b],
@@ -2221,18 +1885,13 @@ pub(crate) fn thunk_read_offsets(t: &Thunk) -> Vec<usize> {
         Thunk::RoundHalf { src, .. } => vec![*src],
         Thunk::Gather { table, idx, .. } => vec![*table, *idx],
         Thunk::Histogram { src, .. } => vec![*src],
-        // Anything not enumerated → return the dst as a "read" too,
-        // forcing the fusion to bail (read_count >= 2 → skip). Keeps
-        // this list safe to be incomplete.
+        // Anything not enumerated → return the dst as a "read" too, forcing the fusion to bail (read_count >=
+        // 2 → skip).
         _ => vec![],
     }
 }
 
-/// A scan body compiled into a self-contained CPU schedule plus the byte
-/// offsets needed to drive it. Backends without a native `Op::Scan` kernel
-/// (e.g. the unified-memory host fallback) build this once at compile
-/// time and hand it to [`execute_scan_host`] at run time. Mirrors the inline
-/// `Op::Scan` compilation used by the CPU executor.
+/// A scan body compiled into a self-contained CPU schedule plus the byte offsets needed to drive it.
 pub struct ScanBodyPlan {
     pub body: ThunkSchedule,
     pub body_init: Vec<u8>,

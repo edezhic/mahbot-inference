@@ -562,7 +562,6 @@ dependencies = [
  "mahbot-rlx-fastmath",
  "mahbot-rlx-fusion",
  "mahbot-rlx-gguf",
- "mahbot-rlx-gpu-dispatch",
  "mahbot-rlx-ir",
  "mahbot-rlx-libm",
  "mahbot-rlx-mlx-io",

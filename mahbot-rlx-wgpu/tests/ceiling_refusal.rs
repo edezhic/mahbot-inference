@@ -2,38 +2,24 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The refusing half of the per-binding-ceiling work: a configuration the
-//! engine cannot model correctly is refused loudly at plan time, before
-//! anything executes, with a message a caller can tell apart from a crash.
-//!
-//! `RLX_WGPU_ALLOW_SHARD` is deliberately NOT set here — and removed from the
-//! ambient environment — because it is that opt-in which turns the refusal into
-//! a warn-and-continue. `RLX_WGPU_SHARD_CAP_MIB` is the lever that reaches the
-//! geometry without a multi-gigabyte allocation.
-
+mod common;
 use mahbot_rlx_ir::{DType, Graph, GraphExt, Shape};
 use mahbot_rlx_wgpu::backend::WgpuExecutable;
 
 const F: DType = DType::F32;
-/// Small enough that a few megabyte-scale tensors cannot share one stripe — the
-/// same pinned cap the other striping tests use.
 const SHARD_MIB: usize = 4;
 const STAGE_MIB: usize = 1;
 
 #[test]
 fn striping_is_refused_loudly_at_plan_time_before_anything_executes() {
-    if mahbot_rlx_ir::env::skip_unless_device("wgpu", true, mahbot_rlx_wgpu::is_available()) {
-        eprintln!("no wgpu adapter — skipping");
+    if common::no_device() {
         return;
     }
-    // SAFETY: one test per file, so no other thread reads these; the knobs
-    // clamp toward smaller and cannot ask an adapter for more than it supports.
     unsafe {
         std::env::set_var("RLX_WGPU_SHARD_CAP_MIB", SHARD_MIB.to_string());
         std::env::set_var("RLX_WGPU_SHARD_STAGE_MIB", STAGE_MIB.to_string());
         std::env::remove_var("RLX_WGPU_ALLOW_SHARD");
     }
-
     const COLS: usize = 256;
     const F_ROWS: usize = 3 * 1024 * 1024 / 4 / COLS;
     const A_ROWS: usize = 1024 * 1024 / 4 / COLS;
@@ -44,10 +30,6 @@ fn striping_is_refused_loudly_at_plan_time_before_anything_executes() {
     let cs = g.cumsum(a, -1, false, Shape::new(&[A_ROWS, COLS], F));
     let s2 = g.sum(f, vec![0], false);
     g.set_outputs(vec![cs, s1, s2]);
-
-    // `compile` is where the arena is planned and the refusal fires, so a
-    // returned executor would mean the graph was accepted with nothing executed
-    // — the refusal must come first.
     let caught =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| WgpuExecutable::compile(g)));
     let Err(payload) = caught else {

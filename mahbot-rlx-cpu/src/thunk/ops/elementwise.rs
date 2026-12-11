@@ -152,9 +152,8 @@ pub(crate) fn compile_cast(
                 len: len as u32,
             }
         } else if in_dtype == mahbot_rlx_ir::DType::F64 && out_dtype == mahbot_rlx_ir::DType::F32 {
-            // f64 → f32 narrowing. Input is 8 bytes/element; the generic Copy
-            // below would misread the f64 buffer as 4-byte f32 lanes (two
-            // garbage f32s per f64).
+            // f64 → f32 narrowing. Input is 8 bytes/element; the generic Copy below would misread the f64 buffer
+            // as 4-byte f32 lanes (two garbage f32s per f64).
             Thunk::CastF64ToF32 {
                 src,
                 dst,
@@ -183,7 +182,6 @@ pub(crate) fn compile_cast(
             }
         } else if in_dtype == mahbot_rlx_ir::DType::I64 && out_dtype == mahbot_rlx_ir::DType::I32 {
             // i64 → i32 narrowing (mirror of the CastI32ToI64 widening below).
-            // 8-byte src → 4-byte dst; generic Copy keeps only low 4 bytes.
             Thunk::CastI64ToI32 {
                 src,
                 dst,
@@ -203,11 +201,8 @@ pub(crate) fn compile_cast(
                 dst,
                 len: len as u32,
             }
-        // A half-typed **activation** is stored widened to f32 (4 B/elem);
-        // only half **params** stay packed at 2 B. So route the cast by the
-        // slot's real width, not by the declared dtype — packing halves into a
-        // widened slot reads back as pairs of halves, which is how bf16
-        // autocast produced NaN before this.
+        // A half-typed **activation** is stored widened to f32 (4 B/elem); only half **params** stay packed at
+        // 2 B.
         } else if slot_is_widened(graph, arena, node.id)
             && matches!(
                 out_dtype,
@@ -280,16 +275,14 @@ pub(crate) fn compile_cast(
                 len: len as u32,
             }
         } else if in_dtype == mahbot_rlx_ir::DType::Bool && out_dtype == mahbot_rlx_ir::DType::F32 {
-            // Bool is 1 byte; the generic f32 Copy below would misread it as
-            // 4-byte f32. VITS sequence masks are `Cast(Less(...), f32)`.
+            // Bool is 1 byte; the generic f32 Copy below would misread it as 4-byte f32.
             Thunk::CastBoolToF32 {
                 src,
                 dst,
                 len: len as u32,
             }
         } else if in_dtype == mahbot_rlx_ir::DType::F32 && out_dtype == mahbot_rlx_ir::DType::Bool {
-            // f32 → 1-byte Bool. Output is native-width Bool (1 byte); the
-            // generic Copy would write 4 bytes. Used by logical And/Or.
+            // f32 → 1-byte Bool. Output is native-width Bool (1 byte); the generic Copy would write 4 bytes.
             Thunk::CastF32ToBool {
                 src,
                 dst,
@@ -337,10 +330,8 @@ pub(crate) fn compile_cast(
                     dst,
                     len: len as u32,
                 },
-                // C128 is 16 bytes/element; the generic `Copy` (4-byte
-                // f32 lanes) would move only a quarter of each element.
-                // Route through the element-wise cast kernel — a
-                // C128→C128 decode/write is bit-identical.
+                // C128 is 16 bytes/element; the generic `Copy` (4-byte f32 lanes) would move only a quarter of each
+                // element.
                 mahbot_rlx_ir::DType::C128 => Thunk::CastGeneric {
                     src,
                     dst,
@@ -355,11 +346,8 @@ pub(crate) fn compile_cast(
                 },
             }
         } else {
-            // Any remaining dtype pair (exotic widths I8/I16/U8/U32, F16/BF16
-            // against non-F32, and C64 real↔complex). The generic 4-byte Copy
-            // that used to live here silently corrupted these (wrong element
-            // width and/or a raw bit-reinterpret instead of a numeric convert);
-            // route them through the correct element-by-element kernel instead.
+            // Any remaining dtype pair (exotic widths I8/I16/U8/U32, F16/BF16 against non-F32, and C64
+            // real↔complex).
             Thunk::CastGeneric {
                 src,
                 dst,
@@ -371,11 +359,8 @@ pub(crate) fn compile_cast(
     }
 }
 
-/// Intermediate scalar for [`exec_cast_generic`]: a source element decoded into
-/// a backend-neutral form, then re-encoded to the destination dtype. Floats
-/// (incl. F16/BF16) decode to `F`; ints/bool to `I` (preserving full integer
-/// precision — the only lossy step is `i64 → f64` when the DEST is a float);
-/// complex to `C(re, im)`.
+/// Intermediate scalar for [`exec_cast_generic`]: a source element decoded into a backend-neutral form,
+/// then re-encoded to the destination dtype.
 #[derive(Clone, Copy)]
 enum CastScalar {
     F(f64),
@@ -384,8 +369,8 @@ enum CastScalar {
 }
 
 impl CastScalar {
-    /// Real magnitude for a real (float/int) destination — complex takes the
-    /// real part (numpy/torch convention).
+    /// Real magnitude for a real (float/int) destination — complex takes the real part (numpy/torch
+    /// convention).
     #[inline]
     fn real(self) -> f64 {
         match self {
@@ -395,8 +380,8 @@ impl CastScalar {
         }
     }
 
-    /// Truthiness for a Bool destination. Complex is nonzero if EITHER
-    /// component is nonzero (numpy convention).
+    /// Truthiness for a Bool destination. Complex is nonzero if EITHER component is nonzero (numpy
+    /// convention).
     #[inline]
     fn truthy(self) -> bool {
         match self {
@@ -406,8 +391,7 @@ impl CastScalar {
         }
     }
 
-    /// `(re, im)` for a C64 (f32-component) destination. Non-complex sources
-    /// map to `(value, 0.0)`.
+    /// `(re, im)` for a C64 (f32-component) destination.
     #[inline]
     fn complex(self) -> (f32, f32) {
         match self {
@@ -417,9 +401,7 @@ impl CastScalar {
         }
     }
 
-    /// `(re, im)` for a C128 (f64-component) destination. Non-complex sources
-    /// map to `(value, 0.0)`; C64/C128 sources keep full f64 precision (a
-    /// C64→C128 widen is exact, a C128→C128 copy is bit-identical).
+    /// `(re, im)` for a C128 (f64-component) destination.
     #[inline]
     fn complex_f64(self) -> (f64, f64) {
         match self {
@@ -430,23 +412,7 @@ impl CastScalar {
     }
 }
 
-/// Generic element-wise scalar cast for any dtype pair (see
-/// [`Thunk::CastGeneric`]). Decodes each source element into a `CastScalar`,
-/// then re-encodes into the destination dtype with correct numeric semantics:
-///   * float dest (F16/BF16/F32/F64): value-as-f64 rounded to the target
-///     (round-to-nearest for F16/BF16).
-///   * int dest (I8/I16/I32/I64/U8/U32): from a float use `as` (Rust SATURATES
-///     on overflow — the ONNX/torch behavior); from an int use `as`
-///     (wrapping/narrowing).
-///   * Bool dest: `!= 0` (int) / `!= 0.0` (float) / `re||im != 0` (complex).
-///   * C64 dest: `(value as f32, 0.0)` from a scalar, `(re, im)` from complex.
-///   * C128 dest: same as C64 but f64 components (C64→C128 widens exactly,
-///     C128→C64 narrows f64→f32, C128→C128 is bit-identical).
-///
-/// Reused by the wgpu host fallback (`mahbot_rlx_cpu::thunk::exec_cast_generic`):
-/// a unified-memory arena pointer can be handed straight to this host kernel, so
-/// every `Op::Cast` dtype pair converts with identical numeric semantics on the
-/// device and on the CPU — hence `pub`.
+/// Generic element-wise scalar cast for any dtype pair (see [`Thunk::CastGeneric`]).
 #[allow(clippy::not_unsafe_ptr_arg_deref)] // arena `base`; the host fallback shares this kernel
 pub fn exec_cast_generic(
     src: usize,
@@ -460,9 +426,9 @@ pub fn exec_cast_generic(
     if len == 0 {
         return;
     }
-    // Decode all source elements into an owned buffer FIRST so the source and
-    // destination arena views never alias during the write pass (they are
-    // disjoint arena buffers, but this also keeps the borrow trivially sound).
+    // Decode all source elements into an owned buffer FIRST so the source and destination arena views
+    // never alias during the write pass (they are disjoint arena buffers, but this also keeps the borrow
+    // trivially sound).
     let mut vals: Vec<CastScalar> = Vec::with_capacity(len);
     unsafe {
         match src_dtype {
@@ -548,8 +514,8 @@ pub fn exec_cast_generic(
             }
         }
 
-        // Int destinations: from a float source `as` SATURATES (ONNX/torch);
-        // from an int source `as` wraps/narrows. Complex takes the real part.
+        // Int destinations: from a float source `as` SATURATES (ONNX/torch); from an int source `as`
+        // wraps/narrows.
         macro_rules! write_int {
             ($accessor:ident, $t:ty) => {{
                 let o = $accessor(dst, base, len);
@@ -634,10 +600,8 @@ pub(crate) fn compile_expand(
         unreachable!()
     };
     {
-        // Broadcast: build per-output-dim strides where any input dim
-        // of size 1 has stride 0 (read the same element repeatedly).
-        // Reuses the Thunk::Transpose runtime — N-D walk with strides
-        // is identical; only the strides differ.
+        // Broadcast: build per-output-dim strides where any input dim of size 1 has stride 0 (read the same
+        // element repeatedly).
         let in_shape = &graph.node(node.inputs[0]).shape;
         let out_shape = &node.shape;
         let in_rank = in_shape.rank();
@@ -708,8 +672,8 @@ pub(crate) fn compile_transpose(
         unreachable!()
     };
     {
-        // Pre-compute (out_dims, in_strides_for_each_out_dim) so the
-        // runtime loop is just an N-D index walk + scatter.
+        // Pre-compute (out_dims, in_strides_for_each_out_dim) so the runtime loop is just an N-D index walk +
+        // scatter.
         let in_shape = &graph.node(node.inputs[0]).shape;
         let in_rank = in_shape.rank();
         if perm.iter().any(|&p| p >= in_rank) {
@@ -762,17 +726,13 @@ pub(crate) fn compile_scatter_add(
     let Op::ScatterAdd { axis } = &node.op else {
         unreachable!()
     };
-    // Kernels implement the axis-0 form only. `mahbot_rlx_fusion::LowerScatterAddAxis`
-    // rewrites every other axis to transpose/scatter/transpose before a backend
-    // sees it, so reaching here with axis != 0 means that pass did not run —
-    // which would otherwise scatter along the wrong dimension in silence.
+    // Kernels implement the axis-0 form only.
     assert_eq!(
         *axis, 0,
         "mahbot-rlx-cpu: ScatterAdd axis {axis} reached the backend; run LowerScatterAddAxis first"
     );
     {
-        // updates: [num_updates, ...trailing], indices: [num_updates],
-        // output: [out_dim, ...trailing]
+        // updates: [num_updates, ...trailing], indices: [num_updates], output: [out_dim, ...trailing]
         let upd_shape = &graph.node(node.inputs[0]).shape;
         let out_shape = &node.shape;
         let num_updates = upd_shape.dim(0).unwrap_static();
@@ -944,13 +904,9 @@ pub(crate) fn compile_compare(
         let rhs_scalar = rhs_n == 1 && len > 1;
         let in_dtype = graph.node(node.inputs[0]).shape.dtype();
         let inputs_i64 = u8::from(in_dtype == mahbot_rlx_ir::DType::I64);
-        // A *partial* broadcast operand (numel neither 1 nor `len`) — e.g. rhs
-        // `[.,L,1]` against `[.,L,L]` — cannot be indexed by the flat fast path,
-        // which would read `len` elements from a shorter operand (past its end,
-        // into adjacent arena memory → wrong mask). Emit shape-aware broadcast
-        // strides for BOTH operands so exec indexes via row-major coords, just
-        // like `BinaryFull`. Needs static dims; a dynamic shape falls back to
-        // the fast path (behavior unchanged there).
+        // A *partial* broadcast operand (numel neither 1 nor `len`) — e.g. rhs `[.,L,1]` against `[.,L,L]` —
+        // cannot be indexed by the flat fast path, which would read `len` elements from a shorter operand
+        // (past its end, into adjacent arena memory → wrong mask).
         let lhs_partial = lhs_n != len && lhs_n != 1;
         let rhs_partial = rhs_n != len && rhs_n != 1;
         let out_dims_s = get_static_dims(graph, node.id);
@@ -961,9 +917,8 @@ pub(crate) fn compile_compare(
             && !lhs_dims_s.is_empty()
             && !rhs_dims_s.is_empty()
         {
-            // `broadcast_strides` asserts rank-in <= rank-out with no idea which node it is
-            // compiling, which makes an inconsistent graph very hard to localize. Broadcasting
-            // can never *reduce* rank, so name the node here instead.
+            // `broadcast_strides` asserts rank-in <= rank-out with no idea which node it is compiling, which makes
+            // an inconsistent graph very hard to localize.
             assert!(
                 lhs_dims_s.len() <= out_dims_s.len() && rhs_dims_s.len() <= out_dims_s.len(),
                 "Compare {:?} at {}: operand rank exceeds output rank \
@@ -1071,9 +1026,7 @@ pub(crate) fn compile_concat(
         unreachable!()
     };
     {
-        // Compute outer/inner from the OUTPUT shape: all inputs share
-        // the same shape except along `axis`. The output's leading
-        // and trailing dims match.
+        // Compute outer/inner from the OUTPUT shape: all inputs share the same shape except along `axis`.
         let out_shape = &node.shape;
         let rank = out_shape.rank();
         let outer: usize = (0..*axis)
@@ -1096,9 +1049,8 @@ pub(crate) fn compile_concat(
             })
             .collect();
         let dst = node_offset(arena, node.id);
-        // Any packed side needs the widen → assemble → round path; the byte copies below
-        // would split each 4-byte word across two halves. Each operand's layout is
-        // [`half_slot`]'s one answer, never the declared dtype.
+        // Any packed side needs the widen → assemble → round path; the byte copies below would split each
+        // 4-byte word across two halves.
         let kind = |id: NodeId| half_slot(graph, arena, id);
         let dst_kind = kind(node.id);
         let kinds: Vec<HalfKind> = node.inputs.iter().map(|&i| kind(i)).collect();
@@ -1116,15 +1068,7 @@ pub(crate) fn compile_concat(
                     .collect(),
             };
         }
-        // The `Concat` thunk copies 4-byte (f32-sized) elements; `ConcatF64`
-        // copies 8-byte elements. Route by element SIZE, not just F64 — an I64
-        // tensor (8-byte) sent through the 4-byte path reads/writes half the
-        // bytes per element, so it copies only the first half of each input and
-        // leaves the tail zero (e.g. `Tile([9..0], 3)` on i64 rel-shift indices
-        // → `[9,8,7,6,5]×3 + zeros`). The 8-byte copy is a pure byte move, so
-        // reinterpreting i64 as f64 for the copy is bit-preserving.
-        // 1- and 2-byte types stored at their own width (ints, bools, and any
-        // non-half 16-bit type) are a raw byte move of that width.
+        // The `Concat` thunk copies 4-byte (f32-sized) elements; `ConcatF64` copies 8-byte elements.
         let width = |id: NodeId| {
             let n = graph.node(id).shape.num_elements().unwrap_or(0).max(1);
             arena.byte_size(id) / n
@@ -1185,9 +1129,8 @@ pub(crate) fn compile_elementwise_region(
         unreachable!()
     };
     {
-        // The scalar interpreter handles plain chains; prologue (resize)
-        // regions are GPU-only and never reach here on the CPU path
-        // (the graphfused fusion options disable prologue/FK fusion).
+        // The scalar interpreter handles plain chains; prologue (resize) regions are GPU-only and never reach
+        // here on the CPU path (the graphfused fusion options disable prologue/FK fusion).
         if *prologue != mahbot_rlx_ir::op::RegionPrologue::None {
             Thunk::Nop
         } else {
@@ -1196,10 +1139,7 @@ pub(crate) fn compile_elementwise_region(
                 .iter()
                 .map(|&id| node_offset(arena, id))
                 .collect();
-            // Resolve each operand's storage lane from the width the memory
-            // plan gave it. Without this the region reads and writes 4-byte
-            // f32 lanes unconditionally, so a packed F16 tensor is misread
-            // (and a half result is silently kept at full f32 precision).
+            // Resolve each operand's storage lane from the width the memory plan gave it.
             let lane_of = |id: NodeId| {
                 let n = graph.node(id).shape.num_elements().unwrap_or(0);
                 let bytes = arena.byte_size(id);
@@ -1243,8 +1183,8 @@ pub(crate) fn get_static_dims(graph: &Graph, id: NodeId) -> Vec<usize> {
     out
 }
 
-/// Extent along `axis` for a concat input, treating leading implicit 1s when
-/// `input.rank() < output.rank()` (ONNX / numpy concat broadcast rules).
+/// Extent along `axis` for a concat input, treating leading implicit 1s when `input.rank() <
+/// output.rank()` (ONNX / numpy concat broadcast rules).
 pub(crate) fn concat_axis_extent(
     input: &mahbot_rlx_ir::Shape,
     axis: usize,
@@ -1265,9 +1205,7 @@ pub(crate) fn broadcast_src_index(src_idx: usize, in_len: usize) -> usize {
     if in_len == 0 { 0 } else { src_idx % in_len }
 }
 
-/// Copy `inp` into row-strided `out` for a Concat input, with outer-dim
-/// broadcasting. The body is dtype-agnostic (only `Copy` + slice ops), so the
-/// f32/f64 variants are generated from one template rather than copy-pasted.
+/// Copy `inp` into row-strided `out` for a Concat input, with outer-dim broadcasting.
 macro_rules! concat_copy_rows {
     ($name:ident, $t:ty) => {
         pub(crate) fn $name(
@@ -1328,23 +1266,7 @@ concat_copy_rows!(concat_copy_rows_f64, f64);
 concat_copy_rows!(concat_copy_rows_u16, u16);
 concat_copy_rows!(concat_copy_rows_u8, u8);
 
-/// NumPy-style broadcast strides for one operand into the flat output
-/// buffer. Returns a length-`out_dims.len()` `Vec<u32>` where entry
-/// `d` is `0` if the input is size-1 (broadcast) at output dim `d`
-/// (after left-padding with size-1 to match ranks), otherwise the
-/// natural row-major stride into the *input* buffer.
-///
-/// Caller iterates output flat index `i` → output coords (row-major)
-/// → input flat index = dot(coords, strides). The result is correct
-/// for any broadcast pattern (scalar, last-axis, middle-axis,
-/// bidirectional).
-/// True when `rhs_dims` describes a *trailing* broadcast of `out_dims`
-/// — i.e. every rhs dim either equals the corresponding output dim
-/// (counting from the right) or rhs is shorter (left-padded with 1s).
-/// Mid-shape singletons (e.g. rhs `[a, b, 1, d]` into out `[a, b, c, d]`
-/// where `c > 1`) are NOT trailing broadcasts and require the
-/// shape-aware `BinaryFull` slow path — `BiasAdd`'s linear bias-replicated
-/// kernel silently miscomputes them.
+/// NumPy-style broadcast strides for one operand into the flat output buffer.
 pub(crate) fn is_trailing_bias_broadcast(
     rhs_dims: &[mahbot_rlx_ir::Dim],
     out_dims: &[mahbot_rlx_ir::Dim],
@@ -1429,8 +1351,8 @@ pub(crate) fn exec_elementwise_region(t: &Thunk, base: *mut u8) {
                     scalar_mask,
                     input_modulus,
                 );
-                // Narrow back into the destination's real lane width: an
-                // f32 store into a packed F16 slot would write two lanes.
+                // Narrow back into the destination's real lane width: an f32 store into a packed F16 slot would write
+                // two lanes.
                 unsafe {
                     out_lane.store(base_addr as *mut u8, dst, gid, v);
                 }
@@ -1521,9 +1443,8 @@ pub(crate) fn exec_binary_full_f64(t: &Thunk, base: *mut u8) {
                     d[i] = binary_op_f64(*op, l[i], r[i]);
                 }
             } else if !out_dims_bcast.is_empty() {
-                // Shape-aware broadcast path: correct for
-                // arbitrary NumPy-style broadcasts including
-                // bidirectional `[N,1] op [1,S]`.
+                // Shape-aware broadcast path: correct for arbitrary NumPy-style broadcasts including bidirectional
+                // `[N,1] op [1,S]`.
                 let rank = out_dims_bcast.len();
                 let mut coords = vec![0u32; rank];
                 for i in 0..len {
@@ -1542,10 +1463,8 @@ pub(crate) fn exec_binary_full_f64(t: &Thunk, base: *mut u8) {
                     d[i] = binary_op_f64(*op, l[li], r[ri]);
                 }
             } else {
-                // Fallback: legacy modulo path (preserved for
-                // dynamic-shape graphs where strides can't be
-                // precomputed). Only correct for scalar /
-                // last-axis broadcast.
+                // Fallback: legacy modulo path (preserved for dynamic-shape graphs where strides can't be
+                // precomputed).
                 for i in 0..len {
                     d[i] = binary_op_f64(*op, l[i % lhs_len], r[i % rhs_len]);
                 }
@@ -1572,11 +1491,8 @@ pub(crate) fn exec_binary_full_c64(t: &Thunk, base: *mut u8) {
         unreachable!()
     };
     {
-        // Complex element layout: [re_0, im_0, re_1, im_1, ...]
-        // Underlying f32 buffer length is 2·N (N = complex
-        // element count). All offsets are byte offsets; the
-        // `sl` helper reads as f32 starting at the byte
-        // offset, so f32-length = 2·complex-len.
+        // Complex element layout: [re_0, im_0, re_1, im_1, ...] Underlying f32 buffer length is 2·N (N =
+        // complex element count).
         let n_out = *len as usize;
         let n_l = *lhs_len as usize;
         let n_r = *rhs_len as usize;
@@ -1617,9 +1533,8 @@ pub(crate) fn exec_binary_full_c64(t: &Thunk, base: *mut u8) {
                     d[2 * i + 1] = im;
                 }
             } else if !out_dims_bcast.is_empty() {
-                // Strided complex broadcast: strides are in
-                // *complex element* units; multiply by 2 when
-                // indexing into the f32 buffer.
+                // Strided complex broadcast: strides are in *complex element* units; multiply by 2 when indexing into
+                // the f32 buffer.
                 let rank = out_dims_bcast.len();
                 let mut coords = vec![0u32; rank];
                 for i in 0..n_out {
@@ -1685,8 +1600,8 @@ pub(crate) fn exec_activation_c64(t: &Thunk, base: *mut u8) {
                         (r.ln(), b.atan2(a))
                     }
                     Activation::Sqrt => {
-                        // sqrt(a+bi) = sqrt((|z|+a)/2) + sign(b)·i·sqrt((|z|-a)/2)
-                        // Principal branch; for b == 0 and a < 0 returns +i·sqrt(|a|).
+                        // sqrt(a+bi) = sqrt((|z|+a)/2) + sign(b)·i·sqrt((|z|-a)/2) Principal branch; for b == 0 and a < 0
+                        // returns +i·sqrt(|a|).
                         let r = (a * a + b * b).sqrt();
                         let re = ((r + a) * 0.5).max(0.0).sqrt();
                         let im_mag = ((r - a) * 0.5).max(0.0).sqrt();
@@ -1808,11 +1723,8 @@ pub(crate) fn exec_activation_in_place(t: &Thunk, base: *mut u8) {
         let len = *len as usize;
         unsafe {
             let d = sl_mut(*data, base, len);
-            // Serial scalar transcendentals were a per-op cost for models heavy in
-            // tanh/sigmoid/exp (LSTM/GRU gates, vocoders). Apply elementwise in
-            // parallel for large tensors (bit-exact — elements independent), mirroring
-            // the already-parallel Gelu/Silu kernels. `should_parallelize` guards the
-            // small case so tiny activations stay serial (no dispatch overhead).
+            // Serial scalar transcendentals were a per-op cost for models heavy in tanh/sigmoid/exp (LSTM/GRU
+            // gates, vocoders).
             let par = crate::pool::should_parallelize(len);
             macro_rules! apply {
                 ($f:expr) => {{
@@ -1832,10 +1744,8 @@ pub(crate) fn exec_activation_in_place(t: &Thunk, base: *mut u8) {
                 Activation::GeluApprox => crate::kernels::par_gelu_approx_inplace(d),
                 Activation::Silu => crate::kernels::par_silu_inplace(d),
                 Activation::Relu => apply!(|x: f32| x.max(0.0)),
-                // These five used a libm call per element while their siblings
-                // (Tanh/Exp above, Gelu/Silu via `kernels`) all run polynomial
-                // arms unconditionally. Matching them removes the call and lets
-                // the loop vectorize on every arch.
+                // These five used a libm call per element while their siblings (Tanh/Exp above, Gelu/Silu via
+                // `kernels`) all run polynomial arms unconditionally.
                 Activation::Sigmoid => {
                     apply!(|x: f32| 1.0 / (1.0 + crate::vmath::exp_poly(-x)))
                 }
@@ -1847,9 +1757,8 @@ pub(crate) fn exec_activation_in_place(t: &Thunk, base: *mut u8) {
                 Activation::Neg => apply!(|x: f32| -x),
                 Activation::Abs => apply!(|x: f32| x.abs()),
                 Activation::Round => apply!(|x: f32| x.round_ties_even()),
-                // Range-guarded fast arms: they fall back to libm for
-                // arguments too large to reduce in f32, so defaulting them on
-                // cannot trade accuracy for speed behind the caller's back.
+                // Range-guarded fast arms: they fall back to libm for arguments too large to reduce in f32, so
+                // defaulting them on cannot trade accuracy for speed behind the caller's back.
                 Activation::Sin => crate::vmath::vvsinf_fast_inplace(d),
                 Activation::Cos => crate::vmath::vvcosf_fast_inplace(d),
                 Activation::Tan => crate::vmath::vvtanf_fast_inplace(d),
@@ -1892,10 +1801,6 @@ pub(crate) fn exec_activation_in_place(t: &Thunk, base: *mut u8) {
 
 #[inline(always)]
 /// In-place KV-cache append — one row write, independent of context length.
-///
-/// The output aliases `dst` (the planner gives it the cache's slot), so there
-/// is nothing to copy but the row itself. `outer == 1` is the common
-/// `[1, seq, heads*dim]` cache, which reduces to a single `copy_from_slice`.
 pub(crate) fn exec_kv_append(t: &Thunk, base: *mut u8) {
     let Thunk::KvAppend {
         src,
@@ -1915,9 +1820,7 @@ pub(crate) fn exec_kv_append(t: &Thunk, base: *mut u8) {
         *inner_bytes as usize,
     );
     if inner_bytes == 0 || outer == 0 || pos >= seq_cap {
-        // `pos >= seq_cap` would write past the cache. Refuse rather than
-        // corrupt a neighbouring tensor: the row is dropped and the model
-        // degrades visibly, instead of silently scribbling on the arena.
+        // `pos >= seq_cap` would write past the cache.
         return;
     }
     unsafe {
@@ -2015,19 +1918,7 @@ pub(crate) fn exec_concat(t: &Thunk, base: *mut u8) {
                 let copy_per_row = in_axis * inner;
                 let dst_col_off = cum * inner;
                 let numel = (*in_numel as usize).max(1);
-                // An input whose arena slot overlaps the destination has to be
-                // staged first.
-                //
-                // Concat's destination is *wider* than its source, so the write
-                // cursor advances by `row_stride` while the read cursor advances
-                // by `copy_per_row`. Writing row 0 therefore lands on top of the
-                // bytes a later row still has to read, and the result is a
-                // contiguous band of corrupted rows across every column. Arena
-                // slot reuse makes the overlap routine — a concat whose operand
-                // died at the concat itself is free to be given the concat's own
-                // output slot — and it is deterministic per plan, so it looks
-                // like a planner bug until you notice it moves with the arena
-                // assignment rather than with thread scheduling.
+                // An input whose arena slot overlaps the destination has to be staged first.
                 let d0 = *dst;
                 let d1 = d0 + out_total * 4;
                 let s0 = *src_off;
@@ -2156,8 +2047,8 @@ pub(crate) fn exec_concat_half(t: &Thunk, base: *mut u8) {
     let (outer, inner, total_axis) = (*outer as usize, *inner as usize, *total_axis as usize);
     let row_stride = total_axis * inner;
     let out_total = outer * row_stride;
-    // Assemble in a scratch buffer: every input is read before the destination
-    // is written, so an input sharing the destination's slot is safe.
+    // Assemble in a scratch buffer: every input is read before the destination is written, so an input
+    // sharing the destination's slot is safe.
     let mut tmp = vec![0f32; out_total];
     let mut cum = 0usize;
     unsafe {
@@ -2553,10 +2444,6 @@ pub(crate) fn exec_reverse(t: &Thunk, base: *mut u8) {
 }
 
 /// Host-fallback entry for `Op::GatedDeltaNet` (unified-memory arena).
-/// When `state == 0`, uses a zero-initialized scratch state per batch item.
-/// Batch-general reverse/flip (dtype-agnostic, byte-copy). Shared by the CPU
-/// `Thunk::Reverse` arm and the wgpu host path. `dims` is the row-major
-/// input shape; `rev_mask[a]` flips axis `a`. `src`/`dst` are byte offsets.
 pub unsafe fn execute_reverse(
     src: usize,
     dst: usize,
@@ -2597,12 +2484,6 @@ pub unsafe fn execute_reverse(
 }
 
 /// Output-indexed pad over the shared arena (mirrors [`execute_reverse`]).
-/// Every mode is a gather from `src` to `dst`; only `Constant` positions —
-/// where some axis coordinate falls outside the input — write `fill` (the
-/// constant value pre-encoded in the output dtype, `elem_bytes` long).
-///
-/// `before[i]`/`after[i]` are the pad widths on axis `i`; the output extent is
-/// `in_dims[i] + before[i] + after[i]`. Byte-generic like `execute_reverse`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn execute_pad(
     src: usize,
@@ -2676,9 +2557,7 @@ pub unsafe fn execute_pad(
     }
 }
 
-/// Output-indexed strided slice over the shared arena (mirrors
-/// [`execute_reverse`]). `out[..,j,..] = in[.., start + j*step, ..]` along
-/// `axis` (`step` may be negative). Byte-generic.
+/// Output-indexed strided slice over the shared arena (mirrors [`execute_reverse`]).
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn execute_slice(
     src: usize,
@@ -2727,8 +2606,7 @@ pub unsafe fn execute_slice(
     }
 }
 
-/// Scalar activation for the fused-region interpreter. Matches the GPU region
-/// kernel's math (e.g. tanh-approx GELU) so CPU/GPU region results agree.
+/// Scalar activation for the fused-region interpreter.
 #[inline]
 pub(crate) fn region_activation_scalar(act: mahbot_rlx_ir::op::Activation, x: f32) -> f32 {
     use mahbot_rlx_ir::op::Activation as A;
@@ -2800,17 +2678,7 @@ pub(crate) fn region_binary_scalar(op: mahbot_rlx_ir::op::BinaryOp, l: f32, r: f
     }
 }
 
-/// Value semantics of a fused `ChainStep::Cast` on the f32-uniform region
-/// arena.
-///
-/// A fused chain carries every intermediate as `f32`, so a cast inside one
-/// cannot change storage width — but it must still change the *value*, or
-/// `Cast(F16)` silently keeps f32 precision and `Cast(I32)` silently keeps
-/// the fraction. Rules mirror [`exec_cast_generic`]'s destination table so a
-/// cast means the same thing fused and unfused: floats round to the target
-/// (`F64` widens exactly from f32, so it is the identity here), int targets
-/// truncate toward zero and saturate, `Bool` is `!= 0`, and complex targets
-/// keep the real part (the chain has no imaginary lane).
+/// Value semantics of a fused `ChainStep::Cast` on the f32-uniform region arena.
 pub(crate) fn region_cast_scalar(to: mahbot_rlx_ir::DType, v: f32) -> f32 {
     use mahbot_rlx_ir::DType as DT;
     match to {
@@ -2840,9 +2708,8 @@ pub(crate) fn region_compare_scalar(op: mahbot_rlx_ir::op::CmpOp, l: f32, r: f32
     }
 }
 
-/// Resolve one chain operand for output element `gid`: a previous step result
-/// (`scratch[s]`) or an external input read with broadcast (`input[gid % mod]`,
-/// scalar inputs read element 0). `base` is the arena byte base.
+/// Resolve one chain operand for output element `gid`: a previous step result (`scratch[s]`) or an
+/// external input read with broadcast (`input[gid % mod]`, scalar inputs read element 0).
 #[inline]
 pub(crate) fn region_resolve_operand(
     op: &mahbot_rlx_ir::op::ChainOperand,
@@ -2866,8 +2733,8 @@ pub(crate) fn region_resolve_operand(
             } else {
                 gid
             };
-            // Lane-aware: a packed F16/BF16 operand is 2 bytes wide and an
-            // F64 one is 8, so a fixed f32 stride would read the wrong bytes.
+            // Lane-aware: a packed F16/BF16 operand is 2 bytes wide and an F64 one is 8, so a fixed f32 stride
+            // would read the wrong bytes.
             let lane = in_lanes
                 .get(i)
                 .copied()
@@ -2877,8 +2744,8 @@ pub(crate) fn region_resolve_operand(
     }
 }
 
-/// Evaluate a fused element-wise chain for output element `gid`, returning the
-/// final step's value (what gets written to `dst[gid]`).
+/// Evaluate a fused element-wise chain for output element `gid`, returning the final step's value (what
+/// gets written to `dst[gid]`).
 #[inline]
 pub(crate) fn region_eval_elem(
     gid: usize,
@@ -2919,9 +2786,7 @@ pub(crate) fn region_eval_elem(
 }
 
 // Unsafe helpers to create slices from arena base + offset
-/// In-place per-element activation. Mirrors the dispatch in
-/// `Thunk::ActivationInPlace`. Used by `Thunk::FusedMmBiasAct` to
-/// apply the activation after `bias_add` for all non-Gelu cases.
+/// In-place per-element activation. Mirrors the dispatch in `Thunk::ActivationInPlace`.
 #[inline(always)]
 pub(crate) fn apply_activation_inplace(d: &mut [f32], act: mahbot_rlx_ir::op::Activation) {
     use mahbot_rlx_ir::op::Activation;
@@ -3047,16 +2912,14 @@ pub(crate) fn apply_activation_inplace(d: &mut [f32], act: mahbot_rlx_ir::op::Ac
     }
 }
 
-/// f64 erf, within an ulp (mahbot-rlx-libm's glibc port). The f32 kernels use
-/// the A&S polynomial in [`erf_f32`]; at f64 its 1.5e-7 error would be the
-/// largest one in the graph.
+/// f64 erf, within an ulp (mahbot-rlx-libm's glibc port).
 #[inline(always)]
 pub(crate) fn erf_f64(x: f64) -> f64 {
     mahbot_rlx_libm::erf(x)
 }
 
-/// Cheap erf approximation (Abramowitz & Stegun 7.1.26, max error ~1.5e-7
-/// over all of ℝ — plenty for f32 gradient kernels).
+/// Cheap erf approximation (Abramowitz & Stegun 7.1.26, max error ~1.5e-7 over all of ℝ — plenty for
+/// f32 gradient kernels).
 #[inline(always)]
 pub(crate) fn erf_f32(x: f32) -> f32 {
     let s = x.signum();
@@ -3111,9 +2974,7 @@ pub(crate) fn narrow_thunk_closure(
     })
 }
 
-/// f64 N-D index walk used by Transpose and Expand. `out_dims` gives
-/// the output shape; `in_strides` gives the source stride for each
-/// output dim (broadcast axes have stride 0).
+/// f64 N-D index walk used by Transpose and Expand.
 pub(crate) fn transpose_walk_f64(
     inp: &[f64],
     out: &mut [f64],
@@ -3139,8 +3000,7 @@ pub(crate) fn transpose_walk_f64(
     }
 }
 
-/// f64 elementwise activation. Reads `inp`, writes `out`. Covers every
-/// [`Activation`], so a graph promoted to F64 runs its activations in f64.
+/// f64 elementwise activation. Reads `inp`, writes `out`.
 pub(crate) fn apply_activation_f64(inp: &[f64], out: &mut [f64], kind: Activation) {
     match kind {
         Activation::Neg => {
@@ -3318,18 +3178,8 @@ pub(crate) fn binary_op_f64(op: BinaryOp, a: f64, b: f64) -> f64 {
     }
 }
 
-/// Whether a half-typed node's arena slot holds the **widened** 4-byte form — the one width
-/// question, asked by every reader of a half operand and by [`half_slot`], which is its answer
-/// as a kind.
-///
-/// `plan_memory_native_in_order` widens half *activations* (the thunks compute in f32) and
-/// leaves half *weights* packed at 2 B, and the declared dtype says nothing about which a slot
-/// got: only the arena does. A node with no slot to ask — an unfilled placeholder, or an input
-/// the plan never had to place — answers `true`, because nothing there is packed and the f32
-/// arm's own failure is what names it. A half **parameter** is the exception, and its answer is
-/// conservative rather than observed: the backend lays the shared weights out at the file's own
-/// width, so a weight the plan left unplaced has no widened image anywhere and reading its
-/// 2-byte lanes as f32 is the bug this distinction exists to prevent.
+/// Whether a half-typed node's arena slot holds the **widened** 4-byte form — the one width question,
+/// asked by every reader of a half operand and by [`half_slot`], which is its answer as a kind.
 pub(crate) fn slot_is_widened(
     graph: &Graph,
     arena: &crate::arena::Arena,
@@ -3349,8 +3199,8 @@ pub(crate) fn slot_is_widened(
     arena.byte_size(id) / n >= 4
 }
 
-/// How a node's arena slot is stored, as the kind to read it with: [`slot_is_widened`]'s
-/// answer, and the packed half otherwise. Every reader of a half operand asks here.
+/// How a node's arena slot is stored, as the kind to read it with: [`slot_is_widened`]'s answer, and
+/// the packed half otherwise.
 pub(crate) fn half_slot(
     graph: &Graph,
     arena: &crate::arena::Arena,

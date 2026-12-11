@@ -2,19 +2,13 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The loader's and the tokenizer's metadata gates, on a synthetic file of a surviving
-//! architecture: a rule set this crate does not implement, a name, an id or a context
-//! length of the wrong type, and the GPT-2 bodies that state no BOS are each pinned
-//! here, with no model file and no device.
-
 use std::io::Cursor;
 
 use mahbot_inference::loader::Model;
 use mahbot_inference::tokenizer::{Decoder, Encoder};
 use mahbot_rlx_gguf::{GgmlType, GgufWriter, MetaValue};
 
-/// The smallest `qwen3tts` body the loader accepts: one layer of width 8 and a
-/// three-token vocabulary whose rule set the tests below override.
+/// The smallest `qwen3tts` body the loader accepts, with the test's own keys over it.
 fn synthetic(overrides: &[(&str, MetaValue)]) -> GgufWriter {
     let mut w = GgufWriter::new();
     w.set_arch("qwen3tts");
@@ -80,28 +74,22 @@ fn model(w: &GgufWriter) -> Result<Model, String> {
     out
 }
 
-/// The encoder a synthetic file opens, or the reason it was refused.
 fn encoder(w: &GgufWriter) -> Result<Encoder, String> {
     model(w).and_then(|m| Encoder::from_model(&m).map_err(|e| format!("{e:#}")))
 }
 
-/// The decoder a synthetic file opens, or the reason it was refused.
 fn decoder(w: &GgufWriter) -> Result<Decoder, String> {
     model(w).and_then(|m| Decoder::from_model(&m).map_err(|e| format!("{e:#}")))
 }
 
-/// The synthetic file itself loads: without this the refusals below could be
-/// failing for an unrelated reason.
+/// Without this the refusals below could be failing for an unrelated reason.
 #[test]
 fn the_synthetic_file_loads() {
     encoder(&synthetic(&[])).expect("the baseline file opens an encoder");
     decoder(&synthetic(&[])).expect("the baseline file opens a decoder");
 }
 
-/// Neither half materialises the vocabulary: the open leaves the three tables in
-/// the file, and a path that builds no tokenizer — the ear's — allocates none of
-/// it. A table the file cannot back is still refused, at the open (`mahbot-rlx-gguf`'s
-/// `skipped_metadata` pins that half).
+/// Neither half materialises the vocabulary: the open leaves the three tables in the file.
 #[test]
 fn the_vocabulary_is_left_in_the_file() {
     let m = model(&synthetic(&[])).expect("the synthetic file opens");
@@ -148,22 +136,41 @@ fn the_two_halves_read_the_file_they_were_built_from() {
     assert_eq!(encoder.encode("c"), vec![2]);
 }
 
-/// A present-but-mistyped prompt id is a malformed file: both halves refuse it,
-/// though neither keeps the id.
+/// A malformed tokenizer key is a refusal both halves state by name, though neither keeps
+/// the key it names.
 #[test]
-fn a_tokenizer_special_that_is_not_an_id_is_refused() {
-    let file = synthetic(&[("tokenizer.ggml.bos_token_id", MetaValue::F32(2.0))]);
-    for err in [
-        encoder(&file).err().expect("a float is not an id"),
-        decoder(&file).err().expect("a float is not an id"),
-    ] {
-        assert!(err.contains("not an unsigned integer"), "{err}");
+fn a_malformed_tokenizer_key_is_refused_by_both_halves() {
+    let cases: [(&str, MetaValue, &str); 3] = [
+        (
+            "tokenizer.ggml.bos_token_id",
+            MetaValue::F32(2.0),
+            "not an unsigned integer",
+        ),
+        (
+            "tokenizer.ggml.model",
+            MetaValue::U32(1),
+            "`tokenizer.ggml.model` is missing or not a string",
+        ),
+        (
+            "tokenizer.ggml.model",
+            MetaValue::String("llama".into()),
+            "does not implement",
+        ),
+    ];
+    for (key, value, expected) in cases {
+        let file = synthetic(&[(key, value)]);
+        for err in [
+            encoder(&file).err().expect("the encoder refuses it"),
+            decoder(&file).err().expect("the decoder refuses it"),
+        ] {
+            assert!(err.contains(expected), "{key}: {err}");
+        }
     }
 }
 
-/// A context length is read only where it is asked for, and only as a row count: a
-/// body that states none still loads (the listening path never reads it), a stated one
-/// reads, and a mistyped one is refused by name rather than read as absent.
+/// A context length is read only where it is asked for, and only as a row count: a body
+/// that states none still loads, a stated one reads, and a mistyped one is refused by name
+/// rather than read as absent.
 #[test]
 fn a_context_length_is_read_only_where_it_is_asked_for() {
     let absent = model(&synthetic(&[])).expect("a body stating no context length loads");
@@ -199,49 +206,7 @@ fn a_context_length_is_read_only_where_it_is_asked_for() {
     );
 }
 
-/// A rule set named with the wrong value type is refused the same way a missing
-/// one is: the gate reads a string, and an integer is not a name it can match.
-#[test]
-fn a_tokenizer_rule_set_that_is_not_a_string_is_refused() {
-    let file = synthetic(&[("tokenizer.ggml.model", MetaValue::U32(1))]);
-    for err in [
-        encoder(&file)
-            .err()
-            .expect("an integer is not a rule set name"),
-        decoder(&file)
-            .err()
-            .expect("an integer is not a rule set name"),
-    ] {
-        assert!(
-            err.contains("`tokenizer.ggml.model` is missing or not a string"),
-            "{err}"
-        );
-    }
-}
-
-/// A rule set this crate does not implement is refused by name: reading the
-/// vocabulary through another pre-tokenizer would tokenise every sequence into
-/// different ids under the right model hash.
-#[test]
-fn an_unimplemented_tokenizer_rule_set_is_refused() {
-    let file = synthetic(&[("tokenizer.ggml.model", MetaValue::String("llama".into()))]);
-    for err in [
-        encoder(&file)
-            .err()
-            .expect("not a rule set this crate reads"),
-        decoder(&file)
-            .err()
-            .expect("not a rule set this crate reads"),
-    ] {
-        assert!(
-            err.contains("llama") && err.contains("does not implement"),
-            "{err}"
-        );
-    }
-}
-
-/// The GPT-2 bodies state no `bos` — the TTS file states an `eos` and nothing
-/// else — so an omitted id is no reason to refuse the file.
+/// The GPT-2 bodies state no `bos`, so an omitted id is no reason to refuse the file.
 #[test]
 fn the_gpt2_rule_set_needs_no_bos() {
     encoder(&synthetic(&[(

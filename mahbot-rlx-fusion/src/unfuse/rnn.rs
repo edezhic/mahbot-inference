@@ -13,9 +13,6 @@ use std::collections::HashMap;
 
 use super::*;
 
-/// Also returning the final state `[B, H, N, N]` when the node carries one
-/// (`carry_state`) — the value the fused kernel leaves in its state input's
-/// buffer.
 pub(super) fn unfuse_gated_delta_net_with_state(
     node: &mahbot_rlx_ir::Node,
     new_inputs: Vec<NodeId>,
@@ -30,20 +27,6 @@ pub(super) fn unfuse_gated_delta_net_with_state(
         unreachable!()
     };
     {
-        // Gated DeltaNet linear-attention scan. Decomposes by
-        // unrolling the time loop into MatMul / Mul / Add / Sub /
-        // Exp / Concat / Narrow / Reshape (mirrors CPU
-        // `execute_gated_delta_net_f32`).
-        //
-        // Per timestep t (per batch row b, head h):
-        //   S *= exp(g[t,h])
-        //   sk = k[t] @ S            (row-vector × matrix)
-        //   sk = (v[t] - sk) * beta[t]
-        //   S += outer(k[t], sk)
-        //   out[t] = (q[t] @ S) / sqrt(n)
-        //
-        // Inputs: q,k,v [B,S,H,N]; g,beta [B,S,H];
-        // optional state [B,H,N,N] when carry_state.
         let n = *state_size;
         let in_q = new_inputs[0];
         let in_k = new_inputs[1];
@@ -92,16 +75,6 @@ pub(super) fn unfuse_gated_delta_net_with_state(
             ],
             dtype,
         );
-        // The running state is held as `[BH, N, N]` for the whole loop.
-        //
-        // It used to be reshaped back to `[B, H, N, N]` after each update and
-        // to `[BH, N, N]` again before each use — six reshapes per timestep of
-        // a tensor that is `B·H·N²` floats. Those are the same contiguous
-        // buffer, but they are still nodes that materialize: on Qwen3.5-0.8B
-        // (`N = 128`, `H = 16`, batch 16) the state is 16.8 MB, so the
-        // round-tripping alone accounted for ~39% of the unrolled graph's
-        // tensor traffic — more than every matmul in the block combined. Only
-        // the carried-state input and, below, nothing else needs the 4-D view.
         let mut state = if *carry_state {
             out.reshape(
                 new_inputs[5],
@@ -124,8 +97,6 @@ pub(super) fn unfuse_gated_delta_net_with_state(
             vec![1, 1, 1],
             IrShape::from_dims(&[Dim::Static(1), Dim::Static(1), Dim::Static(1)], dtype),
         );
-        // Broadcast the scalar in the readout multiply instead of expanding it
-        // to `[BH, 1, N]` up front.
         let scale_bh1n = scale_111;
 
         let mut ys: Vec<NodeId> = Vec::with_capacity(s_dim);
@@ -168,9 +139,6 @@ pub(super) fn unfuse_gated_delta_net_with_state(
                 b1h.clone(),
             );
 
-            // Decay factor exp(g) broadcast to [BH, N, N]. Per-head: one scalar per
-            // head, identical for every (i, j). Per-channel (Kimi-K3 KDA): g is
-            // [B,S,H,N] → exp_g[i, j] = exp(g[i]) (decays the key row i).
             let exp_g = if *gate_per_channel {
                 let gt_b1hn = out.add_node(
                     Op::Narrow {
@@ -182,10 +150,6 @@ pub(super) fn unfuse_gated_delta_net_with_state(
                     b1hn.clone(),
                 );
                 let gt_bhn1 = out.reshape(gt_b1hn, vec![bh as i64, n as i64, 1], bh_n1.clone());
-                // `exp` on `[BH, N, 1]`, not on the expanded `[BH, N, N]`: the
-                // decay is constant along the last axis, so expanding first
-                // meant computing `N` identical exponentials per entry and
-                // materializing a state-sized tensor to hold them.
                 out.activation(Activation::Exp, gt_bhn1, bh_n1.clone())
             } else {
                 let gt_b1h = out.add_node(
@@ -206,17 +170,9 @@ pub(super) fn unfuse_gated_delta_net_with_state(
                     ),
                 );
                 let gt_bh11 = out.reshape(gt_bhn, vec![bh as i64, 1, 1], bh11.clone());
-                // One exponential per (batch, head) — the per-head decay is a
-                // single scalar. Expanding to `[BH, N, N]` first computed `N²`
-                // copies of it and wrote a state-sized tensor per timestep.
                 out.activation(Activation::Exp, gt_bh11, bh11.clone())
             };
 
-            // `exp_g` broadcasts against the state rather than being expanded
-            // to its full `[BH, N, N]` first — `Op::Binary` already broadcasts
-            // (the outer product below relies on it), so materializing the
-            // decay factor at state size was one redundant `B·H·N²` tensor per
-            // timestep.
             state = out.binary(BinaryOp::Mul, exp_g, state, bhnn.clone());
 
             let kt_bh1n = out.reshape(kt_b1hn, vec![bh as i64, 1, n as i64], bh1n.clone());
@@ -233,8 +189,6 @@ pub(super) fn unfuse_gated_delta_net_with_state(
                     dtype,
                 ),
             );
-            // Same broadcast argument as `exp_g`: `[BH, 1, 1]` against
-            // `[BH, 1, N]` needs no expansion.
             let beta_bh11 = out.reshape(beta_bhn, vec![bh as i64, 1, 1], bh11.clone());
             sk = out.binary(BinaryOp::Mul, sk, beta_bh11, bh1n.clone());
 
@@ -244,8 +198,6 @@ pub(super) fn unfuse_gated_delta_net_with_state(
                 bhn.clone(),
             );
             let kt_bhn1 = out.reshape(kt_bhn, vec![bh as i64, n as i64, 1], bh_n1.clone());
-            // `sk` is already `[BH, 1, N]`; the outer product broadcasts it
-            // against `[BH, N, 1]` directly.
             let outer = out.binary(BinaryOp::Mul, kt_bhn1, sk, bhnn.clone());
             state = out.binary(BinaryOp::Add, state, outer, bhnn.clone());
 
@@ -299,15 +251,6 @@ pub(super) fn unfuse_lstm(
         unreachable!()
     };
     {
-        // Multi-layer (optionally bidirectional, optional decode
-        // carry) LSTM. Unrolls every (layer, direction, timestep)
-        // into MatMul / Add / Mul / Sigmoid / Tanh / Narrow /
-        // Reshape / Transpose / Expand / Concat, so a backend without
-        // a native LSTM lowers it via these primitives. Gate order
-        // i, f, g, o. Mirrors `mahbot_rlx_cpu::thunk::execute_lstm_f32`.
-        // Carry seeds h/c from h0/c0 but (like GatedDeltaNet) does
-        // not thread the final state back out — decode that needs
-        // hn/cn uses the native/host path.
         let hidden = *hidden_size;
         let four_h = 4 * hidden;
         let l_count = *num_layers;
@@ -339,8 +282,6 @@ pub(super) fn unfuse_lstm(
             )
         };
 
-        // Flatten packed weights so per-(layer,direction) blocks can
-        // be sliced by element offset (block widths vary by layer).
         let mut total_ih = dirs * four_h * in_dim;
         for _ in 1..l_count {
             total_ih += dirs * four_h * (dirs * hidden);
@@ -472,7 +413,6 @@ pub(super) fn unfuse_lstm(
                     (z0, z1)
                 };
 
-                // Per-direction outputs collected in time order.
                 let mut ys: Vec<NodeId> = vec![h_prev; s_dim];
                 for step in 0..s_dim {
                     let t = if dir == 0 { step } else { s_dim - 1 - step };
@@ -585,11 +525,6 @@ pub(super) fn unfuse_gru(
         unreachable!()
     };
     {
-        // Multi-layer (optionally bidirectional) GRU, gate order
-        // r, z, n. Unrolls to MatMul / Add / Sub / Mul / Sigmoid /
-        // Tanh / Narrow / Reshape / Transpose / Expand / Concat (see
-        // Op::Gru). Carry seeds h0 but does not thread hn back out
-        // (matches Lstm).
         let hidden = *hidden_size;
         let three_h = 3 * hidden;
         let l_count = *num_layers;
@@ -887,9 +822,6 @@ pub(super) fn unfuse_rnn(
         unreachable!()
     };
     {
-        // Multi-layer (optionally bidirectional) Elman RNN. Unrolls
-        // to MatMul / Add / Tanh|Relu / Narrow / Reshape / Transpose
-        // / Expand / Concat (see Op::Rnn).
         let hidden = *hidden_size;
         let l_count = *num_layers;
         let dirs = if *bidirectional { 2 } else { 1 };
@@ -1092,10 +1024,6 @@ pub(super) fn unfuse_mamba2(
         unreachable!()
     };
     {
-        // Mamba-2 / SSD scalar-decay SSM. Unrolls the scan into
-        // Narrow / Reshape / Mul / Add / Exp / Reduce(Sum) (with
-        // NumPy broadcasting), so a backend without a native kernel
-        // lowers it via these primitives. State S [B,H,P,N] zero-init.
         let n = *state_size;
         let in_x = new_inputs[0];
         let in_dt = new_inputs[1];
@@ -1122,7 +1050,6 @@ pub(super) fn unfuse_mamba2(
         let bhn = sh(&[b_dim, h_dim, n]);
         let bhpn = sh(&[b_dim, h_dim, p_dim, n]);
 
-        // S_0 = 0  [B,H,P,N]
         let mut state = out.add_node(
             Op::Constant {
                 data: vec![0u8; b_dim * h_dim * p_dim * n * 4],
@@ -1133,7 +1060,6 @@ pub(super) fn unfuse_mamba2(
 
         let mut ys: Vec<NodeId> = Vec::with_capacity(s_dim);
         for t in 0..s_dim {
-            // Slice timestep t.
             let dt_t = out.add_node(
                 Op::Narrow {
                     axis: 1,
@@ -1179,11 +1105,9 @@ pub(super) fn unfuse_mamba2(
             );
             let c_bhn = out.reshape(c_t, vec![b_dim as i64, h_dim as i64, n as i64], bhn.clone());
 
-            // dA = exp(dt · a)   [B,H]   (a [H] broadcasts)
             let dta = out.binary(BinaryOp::Mul, dt_bh, in_a, bh.clone());
             let d_a = out.activation(Activation::Exp, dta, bh.clone());
 
-            // (dt · x) ⊗ b  →  outer [B,H,P,N]
             let dt_bh1 = out.reshape(
                 dt_bh,
                 vec![b_dim as i64, h_dim as i64, 1],
@@ -1202,7 +1126,6 @@ pub(super) fn unfuse_mamba2(
             );
             let outer = out.binary(BinaryOp::Mul, dtx_4, b_4, bhpn.clone());
 
-            // S = dA · S + outer
             let da_4 = out.reshape(
                 d_a,
                 vec![b_dim as i64, h_dim as i64, 1, 1],
@@ -1211,7 +1134,6 @@ pub(super) fn unfuse_mamba2(
             let decayed = out.binary(BinaryOp::Mul, da_4, state, bhpn.clone());
             state = out.binary(BinaryOp::Add, decayed, outer, bhpn.clone());
 
-            // y = Σ_n S · c   →  [B,H,P]
             let c_4 = out.reshape(
                 c_bhn,
                 vec![b_dim as i64, h_dim as i64, 1, n as i64],
@@ -1254,19 +1176,6 @@ pub(super) fn unfuse_selective_scan(
     unfuse_selective_scan_scan(node, new_inputs, out, *state_size)
 }
 
-/// Compact lowering of `Op::SelectiveScan` into a single `Op::Scan`
-/// (`save_trajectory: true`) surrounded by S-independent elementwise
-/// pre/post-scan graphs (~20 nodes total, regardless of sequence
-/// length). The forward is numerically identical to the native CPU kernel.
-///
-/// Recurrence (state resets to 0 per batch row — here each batch lane
-/// is an independent slot of the `[B,H,N]` carry, init = 0):
-///   ā_t = exp(δ_t · A)                         [S,B,H,N]
-///   u_t = δ_t · B_t · x_t                       [S,B,H,N]
-///   h_t = ā_t · h_{t-1} + u_t   (h_{-1}=0)      carry [B,H,N]
-///   y_t = Σ_n C_t · h_t                         [B,S,H]
-///
-/// Inputs: x [B,S,H], delta [B,S,H], a [H,N], b [B,S,N], c [B,S,N].
 fn unfuse_selective_scan_scan(
     node: &mahbot_rlx_ir::Node,
     new_inputs: Vec<NodeId>,
@@ -1296,7 +1205,6 @@ fn unfuse_selective_scan_scan(
         _ => panic!("SelectiveScan unfuse: dynamic H"),
     };
 
-    // Common shapes (all f32/dtype-carrying, time axis leading).
     let sh = |dims: &[usize]| -> IrShape {
         IrShape::from_dims(
             &dims.iter().map(|&d| Dim::Static(d)).collect::<Vec<_>>(),
@@ -1312,7 +1220,6 @@ fn unfuse_selective_scan_scan(
     let bhn = sh(&[b_dim, h_dim, n]);
     let bsh = sh(&[b_dim, s_dim, h_dim]);
 
-    // Transpose the time axis to the front: [B,S,·] → [S,B,·].
     let t102 = vec![1usize, 0, 2];
     let x_sbh = out.add_node(
         Op::Transpose { perm: t102.clone() },
@@ -1335,7 +1242,6 @@ fn unfuse_selective_scan_scan(
         sbn.clone(),
     );
 
-    // ā = exp(δ · A):  δ [S,B,H,1] · A [1,1,H,N] → [S,B,H,N].
     let d_sbh1 = out.reshape(
         d_sbh,
         vec![s_dim as i64, b_dim as i64, h_dim as i64, 1],
@@ -1345,7 +1251,6 @@ fn unfuse_selective_scan_scan(
     let da = out.binary(BinaryOp::Mul, d_sbh1, a_r, sbhn.clone());
     let a_bar = out.activation(Activation::Exp, da, sbhn.clone());
 
-    // u = δ · B · x:  (δ·x) [S,B,H,1] · B [S,B,1,N] → [S,B,H,N].
     let dx_sbh = out.binary(BinaryOp::Mul, d_sbh, x_sbh, sbh.clone());
     let dx_sbh1 = out.reshape(
         dx_sbh,
@@ -1359,13 +1264,9 @@ fn unfuse_selective_scan_scan(
     );
     let u_xs = out.binary(BinaryOp::Mul, dx_sbh1, b_sb1n, sbhn.clone());
 
-    // Zero initial carry h_{-1} = 0, shape [B,H,N].
     let zero_bytes = vec![0u8; b_dim * h_dim * n * 4];
     let init = out.add_node(Op::Constant { data: zero_bytes }, vec![], bhn.clone());
 
-    // Body `linrec`: inputs in NodeId order [carry, ā_t, u_t];
-    // out = carry · ā_t + u_t. (Order-sensitive — `scan_trajectory_with_xs`
-    // relies on the [carry, xs...] input ordering.)
     let mut body = Graph::new("selscan_linrec");
     let carry = body.input("carry", bhn.clone());
     let a_t = body.input("a_t", bhn.clone());
@@ -1374,10 +1275,8 @@ fn unfuse_selective_scan_scan(
     let next = body.binary(BinaryOp::Add, damped, u_t, bhn.clone());
     body.set_outputs(vec![next]);
 
-    // Scan over the time axis, keeping the full trajectory [S,B,H,N].
     let traj = out.scan_trajectory_with_xs(init, &[a_bar, u_xs], body, s_dim as u32);
 
-    // y_t = Σ_n C_t · h_t:  traj [S,B,H,N] · C [S,B,1,N] → sum over n.
     let c_sb1n = out.reshape(
         c_sbn,
         vec![s_dim as i64, b_dim as i64, 1, n as i64],
@@ -1386,7 +1285,6 @@ fn unfuse_selective_scan_scan(
     let cy = out.binary(BinaryOp::Mul, traj, c_sb1n, sbhn.clone());
     let y_sbh = out.reduce(cy, ReduceOp::Sum, vec![3], false, sbh.clone());
 
-    // Back to [B,S,H] to match the SelectiveScan output layout.
     let y_bsh = out.add_node(Op::Transpose { perm: t102 }, vec![y_sbh], bsh);
     debug_assert_eq!(out.node(y_bsh).shape.dims(), node.shape.dims());
     y_bsh

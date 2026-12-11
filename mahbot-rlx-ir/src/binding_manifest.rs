@@ -3,9 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Reflected binding layout from a specialized [`LirModule`].
-//!
-//! Host code uses this to fill weights and inputs without hand-maintaining parallel
-//! struct layouts (the shading-system “parameter block” pattern).
 
 use crate::lir::LirModule;
 use crate::{DType, NodeId, Shape};

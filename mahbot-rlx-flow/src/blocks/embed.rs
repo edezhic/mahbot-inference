@@ -13,13 +13,7 @@ use crate::value::FlowValue;
 pub struct EmbedStage {
     pub weight_key: String,
     pub axis: usize,
-    /// When `Some(hidden)`, do NOT load the (potentially multi-GiB) F32
-    /// embedding table or emit a `gather` — instead declare an
-    /// `inputs_embeds` `[..input dims.., hidden]` F32 input that the caller
-    /// fills with host-gathered rows. A large-vocab model (e.g. Bonsai-27B's
-    /// `token_embd` is `[248320, 5120]` F32 = 4.7 GiB) otherwise keeps the
-    /// whole table resident on the device just to look up the prompt's few
-    /// rows; gathering host-side keeps it off the accelerator entirely.
+    /// When `Some(hidden)`, do NOT load the (potentially multi-GiB) F32 embedding table or emit a `gather` — instead declare an `inputs_embeds` `[..input dims.., hidden]` F32 input that the caller fills with host-gathered rows.
     pub host_hidden: Option<usize>,
 }
 
@@ -45,8 +39,7 @@ impl EmbedStage {
 impl BlockStage for EmbedStage {
     fn emit(&self, ctx: &mut FlowCtx<'_>, input: FlowValue) -> Result<Option<FlowValue>> {
         if let Some(hidden) = self.host_hidden {
-            // `inputs_embeds` [..input dims.., hidden] fed by the caller; the
-            // embedding table never touches the device.
+            // `inputs_embeds` [..input dims.., hidden] fed by the caller; the embedding table never touches the device.
             let mut dims: Vec<mahbot_rlx_ir::Dim> = input.shape.dims().to_vec();
             dims.push(mahbot_rlx_ir::Dim::Static(hidden));
             let out_shape = mahbot_rlx_ir::Shape::from_dims(&dims, mahbot_rlx_ir::DType::F32);

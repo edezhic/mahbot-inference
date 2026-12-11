@@ -12,29 +12,13 @@ use mahbot_rlx_ir::op::*;
 use mahbot_rlx_ir::*;
 use std::collections::HashMap;
 
-// ── Helper: graph rewriter ──────────────────────────────────────────────
-
 use crate::graph_rewrite::Rewriter;
-
-// ── Pass 1: MatMul + Bias + Activation → FusedMatMulBiasAct ─────────────
 
 use super::*;
 use mahbot_rlx_ir::OpKind;
 
 /// Fuses an entire BERT-style transformer layer (attention block + residual+LN +
 /// FFN + residual+LN) into one [`Op::FusedTransformerLayer`] node.
-///
-/// Pattern (after [`FuseMatMulBiasAct`], [`FuseResidualLN`], and
-/// [`FuseAttentionBlock`] have run — order matters):
-///
-/// ```text
-///   skip ──┬─→ FusedAttentionBlock(qkv_w, out_w, mask, qkv_b, out_b) ─→ attn_out
-///          └─→ FusedResidualLN(attn_out, skip, ln1_g, ln1_b) ─→ h1
-///                                                                ├─→ FusedMatMulBiasAct(fc1_w, fc1_b, GeLU) ─→ ffn_int
-///                                                                │                                              ↓
-///                                                                │           FusedMatMulBiasAct(fc2_w, fc2_b, None) ─→ ffn_out
-///                                                                └────────────────────→ FusedResidualLN(ffn_out, h1, ln2_g, ln2_b) ─→ out
-/// ```
 ///
 /// All five nodes collapse into a single `FusedTransformerLayer { num_heads,
 /// head_dim, intermediate_size, eps1, eps2, activation, has_bias: true }`
@@ -49,19 +33,11 @@ pub struct FuseTransformerLayer;
 
 impl FuseTransformerLayer {
     fn should_fuse(graph: &Graph) -> bool {
-        // Same gate as FuseAttentionBlock — single-source of truth for
-        // "this graph is small enough for L1-resident block fusion".
         FuseAttentionBlock::should_fuse(graph)
     }
 }
 
 impl FuseTransformerLayer {
-    /// The pass body, parameterised over where its use-counts come from.
-    ///
-    /// `shared` carries the pipeline-wide relation when one is cached, so a
-    /// run of ~20 fusion passes builds it once rather than once per pass.
-    /// `None` falls back to a deferred per-pass build, which is what a direct
-    /// `pass.run(graph)` call gets.
     fn fuse_with(&self, graph: Graph, shared: Option<&UseCounts>) -> PassResult {
         let uses = LazyUseCounts::from_shared(shared, &graph);
 
@@ -97,7 +73,6 @@ impl FuseTransformerLayer {
         let mut fused_away: HashMap<NodeId, ()> = HashMap::new();
 
         for node in graph.nodes() {
-            // Anchor on each FusedAttentionBlock — every BERT layer starts here.
             let Some((num_heads, head_dim, hidden_id, qkv_w, out_w, mask, qkv_b, out_b)) =
                 fused_attn_block_bert(node)
             else {
@@ -122,7 +97,6 @@ impl FuseTransformerLayer {
             else {
                 continue;
             };
-            // Order in the residual+LN: x = attn_out, residual = skip (= hidden).
             if ln1_x != attn_id || ln1_res != hidden_id {
                 continue;
             }
@@ -131,7 +105,6 @@ impl FuseTransformerLayer {
                 continue;
             }
 
-            // Find FFN.1: FusedMatMulBiasAct(h1, fc1_w, fc1_b) with GeLU.
             let mut fc1_candidate: Option<NodeId> = None;
             let mut ln2_candidate: Option<NodeId> = None;
             for cn in graph.nodes() {
@@ -151,7 +124,6 @@ impl FuseTransformerLayer {
             let Some((_, fc1_w, fc1_b, activation)) = fused_mm_bias_act(fc1_node) else {
                 continue;
             };
-            // FFN.1 output → FFN.2 (single consumer).
             if uses.use_count(fc1_id) != 1 || is_output.contains_key(&fc1_id) {
                 continue;
             }
@@ -175,7 +147,6 @@ impl FuseTransformerLayer {
             if uses.use_count(fc2_id) != 1 || is_output.contains_key(&fc2_id) {
                 continue;
             }
-            // Final residual+LN: x = ffn_out, residual = h1, gamma/beta + eps2.
             let ln2_node = graph.node(ln2_id);
             let Some((ln2_x, ln2_res, ln2_g, ln2_b, eps2)) = fused_residual_ln_no_bias(ln2_node)
             else {
@@ -184,7 +155,6 @@ impl FuseTransformerLayer {
             if ln2_x != fc2_id || ln2_res != ln1_id {
                 continue;
             }
-            // intermediate_size from fc1_w (`[H, intermediate_size]`).
             let intermediate_size = {
                 let s = &graph.node(fc1_w).shape;
                 if s.rank() != 2 {
@@ -226,7 +196,6 @@ impl FuseTransformerLayer {
             return PassResult::unchanged(graph);
         }
 
-        // Index by ln2 (the layer's terminal node) so we know when to emit.
         let mut by_terminal: HashMap<NodeId, &LayerMatch> = HashMap::new();
         for m in &matches {
             by_terminal.insert(m.ln2_id, m);
@@ -265,7 +234,6 @@ impl FuseTransformerLayer {
 }
 
 impl Pass for FuseTransformerLayer {
-    // Required by construction: the layer is anchored on an already-fused attention block.
     fn trigger_kinds(&self) -> &[OpKind] {
         &[OpKind::FusedAttentionBlock]
     }
@@ -297,24 +265,5 @@ impl Pass for FuseTransformerLayer {
     }
 }
 
-// ── PLAN L2: MarkElementwiseRegions ─────────────────────────────────────
-//
-// Walk the graph and collapse maximal chains of element-wise ops
-// (Activation / Cast / Binary / Compare) into a single
-// `Op::ElementwiseRegion`. Conditions for inclusion in a chain:
-//   - Op is element-wise per `is_elementwise()` (excluding Where which
-//     has a 3-input mask semantic that doesn't compose into a single
-//     scalar register chain cleanly — keep as separate op for now).
-//   - Output shape exactly equals every input shape (no broadcast —
-//     broadcast scalar/vector adds register-pattern complexity, defer).
-//   - Every intermediate (chain-internal) value has exactly one
-//     consumer in the *whole* graph. Multi-consumer values must
-//     materialize.
-// The chain start can read graph-level inputs / params / earlier-fused
-// nodes; the chain end is the last single-consumer or terminal node.
-// This is the simplest correct cut — N-ary chain fusion replaces the
-// pairwise `fuse_elementwise_chains` pattern in each backend with one
-// IR-level pass + a single backend kernel. See PLAN L2.
-//
-// Fusion boundaries: chains do not extend across inputs whose producer
-// satisfies [`mahbot_rlx_ir::Op::is_fusion_boundary`] (BLAS, …).
+// PLAN L2: collapse maximal single-consumer chains of element-wise ops into one
+// `Op::ElementwiseRegion`; a chain does not cross `Op::is_fusion_boundary`.

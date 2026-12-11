@@ -63,7 +63,7 @@ fn fp32_to_e4m3_scale(target: f32) -> u8 {
     best
 }
 
-/// Quantize one MXFP4 block (32 fp32 → 17 bytes).
+/// 32 fp32 → 17 bytes.
 pub fn quantize_mxfp4_block(src: &[f32], out: &mut [u8]) {
     assert!(src.len() >= QK_MXFP4 && out.len() >= MXFP4_BLOCK_BYTES);
     let mut amax = 0f32;
@@ -80,7 +80,7 @@ pub fn quantize_mxfp4_block(src: &[f32], out: &mut [u8]) {
     }
 }
 
-/// Quantize one NVFP4 block (16 fp32 → 9 bytes).
+/// 16 fp32 → 9 bytes.
 pub fn quantize_nvfp4_block(src: &[f32], out: &mut [u8]) {
     assert!(src.len() >= QK_NVFP4 && out.len() >= NVFP4_BLOCK_BYTES);
     let mut amax = 0f32;
@@ -144,15 +144,12 @@ mod tests {
     }
 
     #[test]
-    fn mxfp4_roundtrip() {
+    fn roundtrip_keeps_cosine() {
         let x: Vec<f32> = (0..256).map(|i| (i as f32 * 0.013).sin()).collect();
         let q = quantize_mxfp4(&x).unwrap();
         let out = dequant_mxfp4(&q, x.len()).unwrap();
         assert!(cosine(&x, &out) > 0.95, "cos={}", cosine(&x, &out));
-    }
 
-    #[test]
-    fn nvfp4_roundtrip() {
         let x: Vec<f32> = (0..128).map(|i| (i as f32 * 0.017).cos()).collect();
         let q = quantize_nvfp4(&x).unwrap();
         let out = dequant_nvfp4(&q, x.len()).unwrap();

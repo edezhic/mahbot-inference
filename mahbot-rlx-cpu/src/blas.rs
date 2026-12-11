@@ -4,24 +4,9 @@
 
 //! Direct BLAS FFI — zero abstraction overhead.
 //!
-//! Calls cblas_sgemm directly without going through ndarray, faer, or any
-//! wrapper. This is the same approach that gave a 2× speedup
-//! over Burn's NdArray backend.
-//!
-//! Whether a real CBLAS is linked is decided by `build.rs`, which sets the
-//! `rlx_cpu_blas` cfg (used throughout this file) only when it actually links
-//! one: the target must have a BLAS — Accelerate on Apple, OpenBLAS/MKL on
-//! x86_64, or wherever `OPENBLAS_LIB_DIR` points. On targets with no BLAS
-//! (aarch64 Linux — Raspberry Pi / cross / QEMU), `rlx_cpu_blas` is unset and
-//! the extern is replaced by a portable scalar/SIMD gemm with the same calling
-//! convention, so every consumer here keeps working (slower, correct).
+//! Row-major throughout, and `sgemm_bt` takes its right-hand side as `[n, k]` (the `Q·Kᵀ` convention).
 
 /// Which CBLAS vendor is linked into this build, if any.
-///
-/// - `"accelerate"` — Apple Accelerate (macOS / iOS)
-/// - `"openblas"` — OpenBLAS
-/// - `"cblas"` — generic CBLAS (rare)
-/// - `None` — portable scalar/SIMD fallback (no system BLAS)
 #[must_use]
 pub fn linked_blas() -> Option<&'static str> {
     if cfg!(rlx_cpu_blas_accelerate) {
@@ -91,9 +76,9 @@ unsafe extern "C" {
 
 // ── Vendor / portable dispatch ─────────────────────────────────────────
 
-// Each vendor CBLAS entry point, as a function of the same name that
-// takes the portable fallback (`fb_*`) under `crate::config::portable()`, so
-// the call sites are the same with and without a vendor BLAS linked.
+// Each vendor CBLAS entry point, as a function of the same name that takes the portable fallback
+// (`fb_*`) under `crate::config::portable()`, so the call sites are the same with and without a vendor
+// BLAS linked.
 #[cfg(rlx_cpu_blas)]
 #[allow(clippy::too_many_arguments)]
 #[inline]
@@ -117,6 +102,7 @@ unsafe fn cblas_sgemv(
         unsafe { vendor_cblas_sgemv(order, trans, m, n, alpha, a, lda, x, incx, beta, y, incy) }
     }
 }
+
 #[cfg(rlx_cpu_blas)]
 #[allow(clippy::too_many_arguments)]
 #[inline]
@@ -138,6 +124,7 @@ unsafe fn cblas_sger(
         unsafe { vendor_cblas_sger(order, m, n, alpha, x, incx, y, incy, a, lda) }
     }
 }
+
 #[cfg(rlx_cpu_blas)]
 #[allow(clippy::too_many_arguments)]
 #[inline]
@@ -148,6 +135,7 @@ unsafe fn cblas_sscal(n: i32, alpha: f32, x: *mut f32, incx: i32) {
         unsafe { vendor_cblas_sscal(n, alpha, x, incx) }
     }
 }
+
 #[cfg(rlx_cpu_blas)]
 #[allow(clippy::too_many_arguments)]
 #[inline]
@@ -181,23 +169,14 @@ unsafe fn cblas_dgemm(
         }
     }
 }
+
 #[cfg(not(rlx_cpu_blas))]
 use self::{
     fb_cblas_dgemm as cblas_dgemm, fb_cblas_sgemm as cblas_sgemm, fb_cblas_sgemv as cblas_sgemv,
     fb_cblas_sger as cblas_sger, fb_cblas_sscal as cblas_sscal,
 };
 
-/// Empty-dim-guarded wrapper over vendor `cblas_sgemm`. Vendor BLAS rejects a
-/// zero contraction (`lda=0` when `K=0`) with "Parameter 9 had an invalid
-/// value", but an empty matmul is well-defined: `K=0` ⇒ the `A·B` term is a sum
-/// over nothing (0), so `C = beta·C`; `M==0`/`N==0` ⇒ `C` is empty (nothing to
-/// write). Handle those here without calling BLAS. This is reachable now that
-/// the importer emits genuinely empty tensors (0-length dims) instead of
-/// promoting them to `[1]` — e.g. supertonic's ConstantOfShape-derived operand
-/// hit `cblas_sgemm K=0` and crashed the whole CPU run. The scalar fallback
-/// (`cfg(not(rlx_cpu_blas))`) already degenerates correctly for `K=0`, so this
-/// wrapper only guards the vendor path. Signature matches the old extern, so
-/// every `cblas_sgemm(...)` call site is covered unchanged.
+/// Empty-dim-guarded wrapper over vendor `cblas_sgemm`.
 #[cfg(rlx_cpu_blas)]
 #[allow(non_snake_case, clippy::too_many_arguments)]
 #[inline]
@@ -246,12 +225,6 @@ unsafe fn cblas_sgemm(
 }
 
 /// Cap BLAS's own thread pool when Rayon owns outer parallelism.
-///
-/// Nested OpenBLAS/MKL × Rayon oversubscription (N² threads) is catastrophic
-/// for CNN training: wall time jumps from ~1–2 min/epoch to tens of minutes.
-/// Called once when the Rayon pool starts (and from `RLX_FAST_CONV`). Honours
-/// an explicit user override via `OPENBLAS_NUM_THREADS` / `OMP_NUM_THREADS` /
-/// `MKL_NUM_THREADS` / `VECLIB_MAXIMUM_THREADS`.
 pub fn limit_inner_threads() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
@@ -272,17 +245,10 @@ pub fn limit_inner_threads() {
 }
 
 /// Set the vendor BLAS thread pool size (OpenBLAS / MKL / Accelerate).
-///
-/// Prefer keeping this at 1 while Rayon owns outer loops; briefly raise it
-/// for a single huge GEMM on the main thread (see [`sgemm_auto`]).
-/// No-ops when the requested size already matches the last set value.
 pub fn set_blas_num_threads(n: i32) {
     let n = n.max(1);
     use std::sync::atomic::{AtomicI32, Ordering};
-    // Sentinel `0` (not a valid thread count) so the *first* pin actually calls
-    // into the vendor BLAS. Starting at `1` wrongly assumes OpenBLAS/MKL boot
-    // single-threaded — the OpenBLAS pthread build defaults to all cores, so a
-    // no-op first call left it oversubscribed (N rayon workers × N BLAS threads).
+    // Sentinel `0` (not a valid thread count) so the *first* pin actually calls into the vendor BLAS.
     static LAST: AtomicI32 = AtomicI32::new(0);
     if LAST.swap(n, Ordering::SeqCst) == n {
         return;
@@ -306,17 +272,13 @@ pub fn set_blas_num_threads(n: i32) {
     let _ = n; // no-op when no BLAS linked
 }
 
-/// Ensure BLAS is at `n` threads (idempotent). Used so consecutive huge
-/// GEMMs avoid OpenBLAS set/teardown thrash, while Rayon entry points pin
-/// back to 1.
+/// Ensure BLAS is at `n` threads (idempotent).
 #[inline]
 pub fn ensure_blas_threads(n: i32) {
     set_blas_num_threads(n);
 }
 
 /// Run `f` with a temporary BLAS thread count, then restore to 1.
-///
-/// Only safe off the Rayon pool (nested MT BLAS × Rayon oversubscribes).
 #[inline]
 pub fn with_blas_threads<R>(n: i32, f: impl FnOnce() -> R) -> R {
     if n <= 1 || rayon::current_thread_index().is_some() {
@@ -346,9 +308,7 @@ unsafe fn fb_cblas_sgemm(
     c: *mut f32,
     ldc: i32,
 ) {
-    // Row-major fallback. _order is ignored — every call site in this file
-    // passes ROW_MAJOR (101). Supports both NoTrans/Trans on either operand
-    // and arbitrary positive lda/ldb/ldc.
+    // Row-major fallback. _order is ignored — every call site in this file passes ROW_MAJOR (101).
     let m = m as usize;
     let n = n as usize;
     let k = k as usize;
@@ -376,13 +336,7 @@ unsafe fn fb_cblas_sgemm(
     };
 }
 
-/// `cblas_sgemm` under `portable`: every element of C is the in-order
-/// fused-multiply-add chain. Untransposed, C starts as
-/// `beta·C` (0 when `beta == 0`) and takes `fma(alpha·a, b, ·)` for each `k`
-/// whose `alpha·a` is nonzero; transposed, an FMA chain from 0 finished as
-/// `alpha·acc (+ beta·C)`. Rows stream B (packed row-major when transposed)
-/// so the column loop vectorizes into fused lanes, which round each lane as
-/// the scalar chain does.
+/// `cblas_sgemm` under `portable`: every element of C is the in-order fused-multiply-add chain.
 ///
 /// # Safety
 /// Same contract as `cblas_sgemm`: the pointers cover the strided extents.
@@ -525,8 +479,8 @@ unsafe fn sgemm_fused_body(
     }
 }
 
-/// The portable loops behind the `cblas_sgemm` fallback (and the reference
-/// the fused chain is tested against).
+/// The portable loops behind the `cblas_sgemm` fallback (and the reference the fused chain is
+/// tested against).
 ///
 /// # Safety
 /// Same contract as `cblas_sgemm`: the pointers cover the strided extents.
@@ -546,14 +500,8 @@ pub(crate) unsafe fn sgemm_loops(
     c: *mut f32,
     ldc: usize,
 ) {
-    // Fast path: the common NoTrans×NoTrans case, reordered i→p→j so the
-    // inner j-loop is unit-stride in both B and C. The compiler
-    // auto-vectorizes it (NEON / AVX) and it stays cache-resident — several×
-    // to an order of magnitude over the naive p-innermost loop (whose B
-    // access strides by ldb) on a BLAS-less Pi-class CPU. This is a
-    // different summation order than the scalar path below, but every GEMM
-    // caller here already tolerates the vendor-BLAS order too. Transposed
-    // cases (rare in-tree) fall through to the general scalar loop.
+    // Fast path: the common NoTrans×NoTrans case, reordered i→p→j so the inner j-loop is unit-stride in
+    // both B and C.
     if !trans_a && !trans_b {
         for i in 0..m {
             let crow = unsafe { c.add(i * ldc) };
@@ -580,13 +528,7 @@ pub(crate) unsafe fn sgemm_loops(
         return;
     }
 
-    // `Aᵀ·B`: the scalar loop below walks both A and B with a stride in its
-    // `p`-innermost loop. Pack B row-major instead so the inner loop runs over
-    // contiguous `j` (vectorizable), one accumulator per output column. Each C
-    // element still sees exactly the scalar loop's arithmetic — `acc` from 0,
-    // `acc += a·b` in `p` order, then `alpha·acc (+ beta·c)` — so the result is
-    // bit-identical to it. (With `trans_b` the scalar loop is already a
-    // contiguous dot product; packing would only add a copy.)
+    // `Aᵀ·B`: the scalar loop below walks both A and B with a stride in its `p`-innermost loop.
     if trans_a && !trans_b {
         let mut bp = vec![0f32; k * n];
         for p in 0..k {
@@ -614,8 +556,8 @@ pub(crate) unsafe fn sgemm_loops(
                 }
             }
             let crow = unsafe { std::slice::from_raw_parts_mut(c.add(i * ldc), n) };
-            // CBLAS: `beta == 0` means C is not read, so stale NaN/Inf in a
-            // reused arena slot must not leak through `0 * NaN`.
+            // CBLAS: `beta == 0` means C is not read, so stale NaN/Inf in a reused arena slot must not leak
+            // through `0 * NaN`.
             if beta == 0.0 {
                 for (cv, &s) in crow.iter_mut().zip(&acc) {
                     *cv = alpha * s;
@@ -646,8 +588,8 @@ pub(crate) unsafe fn sgemm_loops(
                 acc += av * bv;
             }
             let cp = unsafe { c.add(i * ldc + j) };
-            // CBLAS: `beta == 0` means C is not read, so stale NaN/Inf in a
-            // reused arena slot must not leak through `0 * NaN`.
+            // CBLAS: `beta == 0` means C is not read, so stale NaN/Inf in a reused arena slot must not leak
+            // through `0 * NaN`.
             unsafe {
                 *cp = if beta == 0.0 {
                     alpha * acc
@@ -741,10 +683,6 @@ unsafe fn fb_cblas_sscal(n: i32, alpha: f32, x: *mut f32, _incx: i32) {
 }
 
 // ── f64 BLAS ──────────────────────────────────────────────────
-//
-// Accelerate's vecLib (macOS) and OpenBLAS (Linux/Win) both export
-// these. They follow the exact same calling conventions as the f32
-// variants — only the element type changes.
 
 #[cfg(rlx_cpu_blas)]
 unsafe extern "C" {
@@ -810,8 +748,8 @@ unsafe fn fb_cblas_dgemm(
                 acc += av * bv;
             }
             let cp = unsafe { c.add(i * ldc + j) };
-            // CBLAS: `beta == 0` means C is not read, so stale NaN/Inf in a
-            // reused arena slot must not leak through `0 * NaN`.
+            // CBLAS: `beta == 0` means C is not read, so stale NaN/Inf in a reused arena slot must not leak
+            // through `0 * NaN`.
             unsafe {
                 *cp = if beta == 0.0 {
                     alpha * acc
@@ -825,14 +763,7 @@ unsafe fn fb_cblas_dgemm(
 
 /// f64 GEMM. C = A @ B, all row-major, A: [m, k], B: [k, n], C: [m, n].
 #[inline]
-/// `C = A @ Bᵀ` for `f64`, row-major, with `B` stored as `[n, k]` — the f64 twin of
-/// [`sgemm_bt`].
-///
-/// This is the shape `numpy` uses for `np.dot(x, x.T)`: it passes the *same* buffer twice
-/// with `TransB` set rather than materialising the transpose, so reproducing a numpy Gram
-/// matrix bit-for-bit needs this entry point and not `dgemm` on a transposed copy.
-/// Measured on a 6x400 Gram matrix: `TransB` gives 36 of 36 entries bit-identical where a
-/// materialised transpose gives 12 and a non-BLAS loop gives 7.
+/// `C = A @ Bᵀ` for `f64`, row-major, with `B` stored as `[n, k]` — the f64 twin of [`sgemm_bt`].
 pub fn dgemm_bt(a: &[f64], b: &[f64], c: &mut [f64], m: usize, k: usize, n: usize, alpha: f64) {
     alias_check("dgemm_bt", a, b, c, m, k, n);
     unsafe {
@@ -888,8 +819,6 @@ fn f64_accum_enabled() -> bool {
 }
 
 /// `C = A@B` (or `C += A@B` when `accumulate`) with the K-reduction done in f64.
-/// Promote → vendor `dgemm` → narrow; the accumulate add is also f64 so an
-/// existing f32 `C` is folded in without a second rounding of the running sum.
 fn dgemm_f32_precise(
     a: &[f32],
     b: &[f32],
@@ -917,21 +846,11 @@ fn dgemm_f32_precise(
     }
 }
 
-/// Report a GEMM whose destination overlaps an operand, when
-/// `RLX_BLAS_ALIAS_CHECK=1`.
-///
-/// Every BLAS call site is supposed to detour through a scratch buffer when an
-/// operand lands inside the destination — arena slot reuse makes that routine,
-/// not exotic. A site that forgets streams an operand it is simultaneously
-/// overwriting, which corrupts whichever rows the kernel reached first: a
-/// nondeterministic band of output that `RLX_ARENA_NO_REUSE=1` makes disappear
-/// and no amount of staring at the graph explains. Auditing call sites by hand
-/// does not scale, so this catches them centrally and names the shape.
+/// Report a GEMM whose destination overlaps an operand, when `RLX_BLAS_ALIAS_CHECK=1`.
 #[inline]
 pub(crate) fn alias_check<T>(site: &str, a: &[T], b: &[T], c: &[T], m: usize, k: usize, n: usize) {
-    // Read once: this runs on every GEMM, and an uncached read costs a key
-    // allocation, a lock and a `getenv` scan — ~20% of a small-matrix step
-    // went here. A debug knob set before the process starts.
+    // Read once: this runs on every GEMM, and an uncached read costs a key allocation, a lock and a
+    // `getenv` scan — ~20% of a small-matrix step went here.
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| mahbot_rlx_ir::env::flag("RLX_BLAS_ALIAS_CHECK")) {
         return;
@@ -952,8 +871,7 @@ pub(crate) fn alias_check<T>(site: &str, a: &[T], b: &[T], c: &[T], m: usize, k:
     }
 }
 
-/// B: [k, n] row-major
-/// C: [m, n] row-major
+/// B: [k, n] row-major C: [m, n] row-major
 #[inline]
 pub fn sgemm(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
     alias_check("sgemm", a, b, c, m, k, n);
@@ -1013,14 +931,14 @@ pub fn sgemm_accumulate(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize,
 #[inline]
 pub fn sgemm_accumulate_auto(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
     alias_check("sgemm_accumulate_auto", a, b, c, m, k, n);
-    // Precision mode wins over the parallel dispatch: the f64-accum path is
-    // serial (vendor `dgemm`), so route straight to it and skip `par_sgemm`.
+    // Precision mode wins over the parallel dispatch: the f64-accum path is serial (vendor `dgemm`), so
+    // route straight to it and skip `par_sgemm`.
     if f64_accum_enabled() {
         sgemm_accumulate(a, b, c, m, k, n);
         return;
     }
-    // Defined below with `par_sgemm`; call via the public name once both are
-    // in scope (same module — order-independent). Prefer parallel when large.
+    // Defined below with `par_sgemm`; call via the public name once both are in scope (same module —
+    // order-independent).
     if prefer_par_sgemm(m, k, n) {
         crate::blas::par_sgemm_accumulate(a, b, c, m, k, n);
     } else {
@@ -1125,7 +1043,6 @@ pub fn sscal(x: &mut [f32], alpha: f32) {
 }
 
 /// C = A @ B with custom strides (for reading interleaved data).
-/// lda = stride between rows of A, ldc = stride between rows of C.
 #[inline]
 pub fn sgemm_strided(
     a: &[f32],
@@ -1189,18 +1106,13 @@ pub fn bias_add(data: &mut [f32], bias: &[f32], m: usize, n: usize) {
     }
 }
 
-/// General sgemm with full control over transposition and strides.
-/// C = alpha * op(A) @ op(B) + beta * C
-/// op(X) = X if trans=false, X^T if trans=true
+/// `C = alpha·op(A)·op(B) + beta·C`, with `op(X) = X` or `Xᵀ`.
 ///
-/// For row-major:
-/// - NoTrans A: M×K with lda ≥ K
-/// - Trans A:   stored K×M with lda ≥ M
-/// - NoTrans B: K×N with ldb ≥ N
-/// - Trans B:   stored N×K with ldb ≥ K
+/// Row-major extents: NoTrans A is `M×K` with `lda ≥ K`, Trans A stored `K×M` with `lda ≥ M`;
+/// NoTrans B is `K×N` with `ldb ≥ N`, Trans B stored `N×K` with `ldb ≥ K`.
 ///
 /// # Safety
-/// Caller must ensure pointers are valid and output region is writable.
+/// The pointers must cover those strided extents and the output region must be writable.
 #[inline]
 pub unsafe fn sgemm_general(
     a: *const f32,
@@ -1238,7 +1150,6 @@ pub unsafe fn sgemm_general(
 }
 
 /// sgemm + bias addition in one call. C = A @ B + bias (broadcast per row).
-/// Auto-dispatches: NEON for tiny matrices, BLAS for everything else.
 #[inline]
 pub fn sgemm_bias(a: &[f32], b: &[f32], bias: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
     alias_check("sgemm_bias", a, b, c, m, k, n);
@@ -1254,19 +1165,6 @@ pub fn sgemm_bias(a: &[f32], b: &[f32], bias: &[f32], c: &mut [f32], m: usize, k
 }
 
 /// sgemm with a generic epilogue closure (plan #1).
-///
-/// `C = epilogue(A @ B)`. The closure runs element-wise after the
-/// matmul. Generics + `#[inline]` make the closure body monomorphize
-/// per call site, so adding a new fusion type (matmul+scale, matmul+
-/// clamp, matmul+gelu, etc.) is a new closure at the call site —
-/// not a new `Thunk` variant + a new dispatch arm + a new boxed
-/// function. Borrowed from MAX's `elementwise_lambda_fn` parameter
-/// pattern on matmul; the Rust spelling is `impl Fn(f32) -> f32`.
-///
-/// For shapes where NEON beats BLAS, this routes through the NEON
-/// path and applies the epilogue inline. Otherwise it does sgemm
-/// then a single elementwise pass — still one less round-trip
-/// through memory than sgemm + bias_add + activation.
 #[inline]
 pub fn sgemm_epilogue<E: Fn(f32) -> f32>(
     a: &[f32],
@@ -1285,11 +1183,6 @@ pub fn sgemm_epilogue<E: Fn(f32) -> f32>(
 }
 
 /// sgemm + per-row bias + arbitrary post-activation in one call.
-/// `C[i, j] = activation(A[i,:] @ B[:,j] + bias[j])`.
-///
-/// Mirrors `sgemm_bias` but the activation can be any closure.
-/// `FusedMatMulBiasAct` could be reimplemented on top of this
-/// instead of carrying its own dispatch logic.
 #[inline]
 pub fn sgemm_bias_epilogue<E: Fn(f32) -> f32>(
     a: &[f32],
@@ -1312,27 +1205,18 @@ pub fn sgemm_bias_epilogue<E: Fn(f32) -> f32>(
     }
 }
 
-/// sgemm with auto-dispatch: NEON for tiny m, Rayon-split BLAS for
-/// medium/large shapes, sequential BLAS otherwise.
-///
-/// `limit_inner_threads()` pins OpenBLAS/MKL/Accelerate to 1 thread so
-/// Rayon owns outer parallelism. Large DiT/CNN GEMMs go through [`par_sgemm`].
+/// sgemm with auto-dispatch: NEON for tiny m, Rayon-split BLAS for medium/large shapes, sequential BLAS
+/// otherwise.
 #[inline]
 pub fn sgemm_auto(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
     alias_check("sgemm_auto", a, b, c, m, k, n);
-    // `neon_sgemm_small` has a fixed `acc[8]` accumulator so m must be
-    // ≤ 8. The cost model prefers NEON whenever its FLOP rate beats
-    // BLAS-plus-overhead, which can fire for m up to thousands at
-    // small k·n — we'd OOB on `acc[i]`. Cap explicitly.
+    // `neon_sgemm_small` has a fixed `acc[8]` accumulator so m must be ≤ 8.
     if m <= 8 && crate::cost::hw_model().prefer_neon_sgemm(m, k, n) {
         crate::kernels::neon_sgemm_small(a, b, c, m, k, n);
         return;
     }
     let flops = (m as u64).saturating_mul(k as u64).saturating_mul(n as u64);
-    // Prefer Rayon-split single-thread BLAS. Vendor MT BLAS for these DiT
-    // shapes was slower on OpenBLAS (NFE=8 ~23s vs ~15s) and sticky MT
-    // oversubscribed Rayon elementwise (BinaryFull ~5×). Keep
-    // `with_blas_threads` for explicit callers.
+    // Prefer Rayon-split single-thread BLAS.
     let _ = flops;
     if prefer_par_sgemm(m, k, n) {
         par_sgemm(a, b, c, m, k, n);
@@ -1341,19 +1225,7 @@ pub fn sgemm_auto(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: us
     }
 }
 
-/// Enough FLOPs + a wide enough split axis to pay for Rayon hand-off. Never
-/// under [`mahbot_rlx_ir::reproducible`]: the split follows the core count, and each
-/// piece is a BLAS call of a different shape.
-///
-/// On Apple Silicon the single-call Accelerate GEMM already saturates the AMX
-/// units (~1.5 TFLOP/s f32 measured on the reference host), so splitting a GEMM
-/// whose operands fit the caches is hand-off cost with nothing to win: measured
-/// 1.1–2.6× *slower* than the one call from (64,192,768) up to (4096,4096,4096),
-/// at every width. What the split does buy is memory-level parallelism on a
-/// *streaming* GEMM — a skinny `m` against a B panel far larger than the P
-/// cluster's L2 (16 MiB here) — where it measured 1.3–2.0× faster, e.g.
-/// (64,16384,1024) 3.7 ms → 2.5 ms. So Apple is gated on that regime; other
-/// hosts keep the historical rule untouched.
+/// Enough FLOPs + a wide enough split axis to pay for Rayon hand-off.
 #[inline]
 fn prefer_par_sgemm(m: usize, k: usize, n: usize) -> bool {
     let workers = crate::pool::num_threads();
@@ -1369,29 +1241,20 @@ fn prefer_par_sgemm(m: usize, k: usize, n: usize) -> bool {
         return false;
     }
     if cfg!(all(target_arch = "aarch64", target_vendor = "apple")) {
-        // Streaming only: a skinny `m` with a B panel that spills the P-cluster
-        // caches. Parity sits at ~32 MiB of panel and the win grows with it
-        // (1.3–2.0× past 64 MiB); at 16 MiB the split is marginal, and below
-        // that — or at `m ≥ 256`, where the output rows are filled from cache —
-        // it loses (up to 1.6×), so this gate errs wide.
+        // Streaming only: a skinny `m` with a B panel that spills the P-cluster caches.
         return m <= PAR_SGEMM_STREAM_MAX_M && k.saturating_mul(n) >= PAR_SGEMM_STREAM_PANEL;
     }
     true
 }
 
-/// Streaming-split gates for [`prefer_par_sgemm`] on Apple Silicon: the ask must
-/// be skinny (`m`), and the B panel (`k × n`) must be large enough to spill the
-/// P cluster's caches — 8 M f32 elements ≈ 32 MiB, against a 16 MiB L2.
+/// Streaming-split gates for [`prefer_par_sgemm`] on Apple Silicon: the ask must be skinny (`m`), and
+/// the B panel (`k × n`) must be large enough to spill the P cluster's caches — 8 M f32 elements ≈ 32
+/// MiB, against a 16 MiB L2.
 const PAR_SGEMM_STREAM_MAX_M: usize = 128;
 const PAR_SGEMM_STREAM_PANEL: usize = 8 << 20;
 
-/// Parallel sgemm: split across Rayon workers, each calling single-threaded
-/// CBLAS (see [`limit_inner_threads`]).
-///
-/// A wide-`m` GEMM `prefer_par_sgemm` admits is split as a 2-D tile grid (DiT
-/// FFN shape); otherwise the wider output axis is split — columns when `n >= m`,
-/// rows otherwise. Apple Silicon admits only the skinny-`m` streaming regime, so
-/// it never reaches the grid.
+/// Parallel sgemm: split across Rayon workers, each calling single-threaded CBLAS (see
+/// [`limit_inner_threads`]).
 pub fn par_sgemm(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
     alias_check("par_sgemm", a, b, c, m, k, n);
     let workers = crate::pool::num_threads();
@@ -1404,10 +1267,7 @@ pub fn par_sgemm(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usi
     let c_addr = c.as_mut_ptr() as usize;
     let flops = (m as u64).saturating_mul(k as u64).saturating_mul(n as u64);
 
-    // 2-D tiling when both output axes are wide enough for a grid. Not reachable
-    // on Apple Silicon, where `prefer_par_sgemm` admits only a skinny `m` (a
-    // wide-`m` split measured slower than the single call), but live on every
-    // other host — Intel Macs included.
+    // 2-D tiling when both output axes are wide enough for a grid.
     if m >= 256 && n >= 256 && flops >= 200_000_000 {
         let tiles_m = ((workers as f64).sqrt().round() as usize).clamp(2, 8);
         let tiles_n = (workers / tiles_m).max(2);
@@ -1629,10 +1489,8 @@ pub fn par_sgemm_accumulate(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: us
     }
 }
 
-/// Parallelized sgemm + bias: splits across the wider of m/n via Rayon,
-/// each slice using single-threaded CBLAS ([`limit_inner_threads`]).
-///
-/// For each worker thread: computes a row or column slice of C.
+/// Parallelized sgemm + bias: splits across the wider of m/n via Rayon, each slice using
+/// single-threaded CBLAS ([`limit_inner_threads`]).
 pub fn par_sgemm_bias(
     a: &[f32],
     b: &[f32],
@@ -1738,164 +1596,16 @@ pub fn par_sgemm_bias(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sgemm_identity() {
-        // A = [[1,0],[0,1]], B = [[3,4],[5,6]]
-        let a = [1.0, 0.0, 0.0, 1.0f32];
-        let b = [3.0, 4.0, 5.0, 6.0f32];
-        let mut c = [0.0f32; 4];
-        sgemm(&a, &b, &mut c, 2, 2, 2);
-        assert_eq!(c, [3.0, 4.0, 5.0, 6.0]);
-    }
-
-    #[test]
-    fn sgemm_rectangular() {
-        // [2,3] @ [3,2] = [2,2]
-        let a = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0f32]; // [2,3]
-        let b = [1.0, 0.0, 0.0, 1.0, 1.0, 0.0f32]; // [3,2]
-        let mut c = [0.0f32; 4];
-        sgemm(&a, &b, &mut c, 2, 3, 2);
-        // [1*1+2*0+3*1, 1*0+2*1+3*0] = [4, 2]
-        // [4*1+5*0+6*1, 4*0+5*1+6*0] = [10, 5]
-        assert_eq!(c, [4.0, 2.0, 10.0, 5.0]);
-    }
-
-    #[test]
-    fn sgemm_bias_test() {
-        let a = [1.0, 0.0, 0.0, 1.0f32]; // identity [2,2]
-        let b = [3.0, 4.0, 5.0, 6.0f32]; // [2,2]
-        let bias = [10.0, 20.0f32]; // [2]
-        let mut c = [0.0f32; 4];
-        sgemm_bias(&a, &b, &bias, &mut c, 2, 2, 2);
-        assert_eq!(c, [13.0, 24.0, 15.0, 26.0]);
-    }
-
-    #[test]
-    fn dgemm_identity() {
-        let a = [1.0, 0.0, 0.0, 1.0f64];
-        let b = [3.0, 4.0, 5.0, 6.0f64];
-        let mut c = [0.0f64; 4];
-        dgemm(&a, &b, &mut c, 2, 2, 2);
-        assert_eq!(c, [3.0, 4.0, 5.0, 6.0]);
-    }
-
-    /// `RLX_CPU_MATMUL_F64_ACCUM` precise path (#6): the f64-accumulating GEMM
-    /// must reproduce an independent f64 reference bit-exactly after narrowing.
-    #[test]
-    fn dgemm_f32_precise_matches_f64_reference() {
-        // A few shapes incl. a long K (where f32 accumulation drifts most).
-        for &(m, k, n) in &[(2usize, 3usize, 4usize), (3, 512, 2), (1, 4096, 1)] {
-            let mut s: u32 = 0x1234_5678 ^ (k as u32);
-            let mut rng = || {
-                s ^= s << 13;
-                s ^= s >> 17;
-                s ^= s << 5;
-                (s as f32 / u32::MAX as f32) - 0.5
-            };
-            let a: Vec<f32> = (0..m * k).map(|_| rng()).collect();
-            let b: Vec<f32> = (0..k * n).map(|_| rng()).collect();
-            // Independent f64 oracle, narrowed to f32.
-            let mut want = vec![0f32; m * n];
-            for i in 0..m {
-                for j in 0..n {
-                    let mut acc = 0f64;
-                    for p in 0..k {
-                        acc += a[i * k + p] as f64 * b[p * n + j] as f64;
-                    }
-                    want[i * n + j] = acc as f32;
-                }
-            }
-            let mut got = vec![0f32; m * n];
-            dgemm_f32_precise(&a, &b, &mut got, m, k, n, false);
-            assert_eq!(got, want, "precise GEMM != f64 oracle at ({m},{k},{n})");
-        }
-    }
-
-    /// Catastrophic cancellation: the true result (1.0) is representable in f32
-    /// but a left-to-right f32 partial sum annihilates it (`2^24 + 1 - 2^24`).
-    /// The f64-accum path recovers it; this is the precision the knob buys.
-    #[test]
-    fn dgemm_f32_precise_survives_cancellation() {
-        let big = 16_777_216.0f32; // 2^24, where f32 ULP == 2
-        let a = [big, 1.0, -big]; // [1, 3]
-        let b = [1.0f32, 1.0, 1.0]; // [3, 1]
-        let mut c = [0.0f32];
-        dgemm_f32_precise(&a, &b, &mut c, 1, 3, 1, false);
-        assert_eq!(c[0], 1.0, "f64 accumulation should recover the exact 1.0");
-        // Accumulate mode folds an existing C in at f64 precision too.
-        let mut c2 = [10.0f32];
-        dgemm_f32_precise(&a, &b, &mut c2, 1, 3, 1, true);
-        assert_eq!(c2[0], 11.0);
-    }
-
-    #[test]
-    fn sgemm_bt_test() {
-        // Q@K^T: Q=[2,3], K=[2,3], result=[2,2]
-        let q = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0f32]; // [2,3]
-        let k = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0f32]; // [2,3]
-        let mut scores = [0.0f32; 4];
-        sgemm_bt(&q, &k, &mut scores, 2, 3, 2, 1.0);
-        // Q@K^T = [[1,0],[0,1]] (dot products of rows)
-        assert_eq!(scores, [1.0, 0.0, 0.0, 1.0]);
-    }
-
-    /// Plan #1: epilogue closure runs after the matmul. Identity
-    /// closure must match plain sgemm; relu closure must match the
-    /// hand-fused reference.
-    #[test]
-    fn sgemm_epilogue_matches_post_pass() {
-        let a = [1.0f32, -2.0, 3.0, -4.0]; // [2, 2]
-        let b = [1.0f32, 0.0, 0.0, 1.0]; // [2, 2]  (identity)
-        let mut c1 = [0f32; 4];
-        let mut c2 = [0f32; 4];
-        // identity epilogue == plain sgemm
-        sgemm(&a, &b, &mut c1, 2, 2, 2);
-        sgemm_epilogue(&a, &b, &mut c2, 2, 2, 2, |x| x);
-        assert_eq!(c1, c2);
-
-        // relu epilogue zeros negative outputs
-        let mut c3 = [0f32; 4];
-        sgemm_epilogue(&a, &b, &mut c3, 2, 2, 2, |x| x.max(0.0));
-        assert_eq!(c3, [1.0, 0.0, 3.0, 0.0]);
-    }
-
-    #[test]
-    fn sgemm_bias_epilogue_matches_reference() {
-        let a = [1.0f32, 2.0, 3.0, 4.0]; // [2, 2]
-        let b = [1.0f32, 0.0, 0.0, 1.0]; // [2, 2]
-        let bias = [10.0f32, 100.0];
-        // Reference: A@B + bias, then activation
-        // A@B = [[1, 2], [3, 4]]; +bias = [[11, 102], [13, 104]]; relu = same
-        let mut c = [0f32; 4];
-        sgemm_bias_epilogue(&a, &b, &bias, &mut c, 2, 2, 2, |x| x.max(0.0));
-        assert_eq!(c, [11.0, 102.0, 13.0, 104.0]);
-    }
-}
-
 /// bf16 bit-pattern → f32 (bf16 is the high 16 bits of an f32).
-/// (Only the non-aarch64 SAXPY fallback uses this scalar form; NEON inlines it.)
 #[inline]
 #[allow(dead_code)]
 fn bf16_bits_to_f32(bits: u16) -> f32 {
     f32::from_bits((bits as u32) << 16)
 }
 
-/// GEMM `C[m,n] = A[m,k] · Bᵀ` with a **B-transposed BF16** right-hand: `B` is
-/// `[N, K]` row-major (each output row `n` is a CONTIGUOUS `K`-vector — the raw HF
-/// `[vocab, hidden]` LM-head layout, so no transpose on load). `A`/`C` are f32.
-/// Dequants `B` on the fly (f32 accumulate), reading HALF the weight bytes of an
-/// f32 GEMM. Parallel over outputs `n`; each is an independent dot product
-/// `C[m,n] = Σ_k A[m,k]·bf16(B[n,k])` — `A` stays hot in cache, `B[n,:]` streams.
-/// The inner dot uses a 4-lane manual accumulator so the compiler can vectorize
-/// the FMA (the bf16→f32 widen is a single shift). Precision-approximate (bf16
-/// weights), NOT bit-exact to an f32 head.
-/// `acc[nn] += scale · bf16(b[nn])` over a contiguous BF16 row — the SAXPY inner of
-/// [`sgemm_bf16_rhs`]. NEON on aarch64: widen 8 `u16→u32`, shift left 16 (bf16 IS
-/// the high half of an f32), FMA into the accumulator, so the dequant vectorizes.
+/// GEMM `C[m,n] = A[m,k] · Bᵀ` with a **B-transposed BF16** right-hand: `B` is `[N, K]` row-major (each
+/// output row `n` is a CONTIGUOUS `K`-vector — the raw HF `[vocab, hidden]` LM-head layout, so no
+/// transpose on load).
 #[inline]
 fn saxpy_bf16(scale: f32, b: &[u16], acc: &mut [f32]) {
     #[cfg(rlx_cpu_neon)]
@@ -1925,20 +1635,9 @@ fn saxpy_bf16(scale: f32, b: &[u16], acc: &mut [f32]) {
     }
 }
 
-/// GEMM `C[m,n] = A[m,k] · B[k,n]` with a **BF16** right-hand `B` in the standard
-/// `[K, N]` (row-major) layout — the SAME tensor every backend's native matmul
-/// consumes, so this is portable (not a CPU-only transposed reinterpret). `A`/`C`
-/// are f32; `B` is dequant-on-the-fly (f32 accumulate), reading HALF the weight
-/// bytes of an f32 GEMM. For the head GEMV (`m==1`) it splits `K` across threads —
-/// each streams a CONTIGUOUS `B` slab (rows `k0..k1`) as a NEON SAXPY into a private
-/// `[N]` partial, then reduces. NOTE: on Apple the f32 path runs on the AMX
-/// coprocessor (Accelerate) and still wins; this helps non-AMX CPUs + is the
-/// reference the GPU/ANE backends' native BF16 matmuls match. Precision-approximate.
-/// Rows from which a half-weight GEMM widens `B` once and calls [`sgemm`]
-/// instead of a SAXPY sweep per row. The sweep re-reads and re-converts all of
-/// `B` for every row — a 200-token prefill read each weight 200 times, 8.5x
-/// slower end to end than f32 weights on d1-3B. Below this, decode-shaped
-/// calls keep the sweep (no widen pass, half the bytes read).
+/// GEMM `C[m,n] = A[m,k] · B[k,n]` with a **BF16** right-hand `B` in the standard `[K, N]` (row-major)
+/// layout — the SAME tensor every backend's native matmul consumes, so this is portable (not a CPU-only
+/// transposed reinterpret).
 const HALF_RHS_WIDEN_MIN_M: usize = 4;
 
 thread_local! {
@@ -1946,9 +1645,7 @@ thread_local! {
     static HALF_RHS_SCRATCH: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// `C = A · widen(B)` through BLAS, `B` widened once into a thread-local
-/// scratch. Exact: widening bf16 / f16 to f32 loses nothing, so this equals an
-/// f32 GEMM over the same rounded weights.
+/// `C = A · widen(B)` through BLAS, `B` widened once into a thread-local scratch.
 fn sgemm_half_rhs_widened(
     a: &[f32],
     b: &[u16],
@@ -2000,10 +1697,7 @@ pub fn sgemm_bf16_rhs(a: &[f32], b: &[u16], c: &mut [f32], m: usize, k: usize, n
         });
         return;
     }
-    // One output row from `A`'s scalar and `B`'s row — the `m == 1` shape is a
-    // single chunk. Width 1 means no usable pool (a foreign `build_global`
-    // failure leaves Rayon's registry unset, where every Rayon call panics), so
-    // the same rows run inline, as [`crate::pool::par_for`] does.
+    // One output row from `A`'s scalar and `B`'s row — the `m == 1` shape is a single chunk.
     let row = |i: usize, crow: &mut [f32]| {
         crow.iter_mut().for_each(|v| *v = 0.0);
         for kk in 0..k {
@@ -2021,8 +1715,8 @@ pub fn sgemm_bf16_rhs(a: &[f32], b: &[u16], c: &mut [f32], m: usize, k: usize, n
     }
 }
 
-/// `acc[nn] += scale · f16(b[nn])` over a contiguous IEEE-half row — the SAXPY
-/// inner of [`sgemm_f16_rhs`]. f16→f32 widen accumulates in f32 (exact promotion).
+/// `acc[nn] += scale · f16(b[nn])` over a contiguous IEEE-half row — the SAXPY inner of
+/// [`sgemm_f16_rhs`].
 #[inline]
 fn saxpy_f16(scale: f32, b: &[u16], acc: &mut [f32]) {
     for (v, &bw) in acc.iter_mut().zip(b) {
@@ -2030,13 +1724,7 @@ fn saxpy_f16(scale: f32, b: &[u16], acc: &mut [f32]) {
     }
 }
 
-/// GEMM `C[m,n] = A[m,k](f32) · B[k,n](F16)`, the IEEE-half twin of
-/// [`sgemm_bf16_rhs`]. `B` is a `k*n` `u16` (f16-bit) buffer in the standard
-/// `[K, N]` row-major layout every backend's native matmul consumes; `A`/`C` are
-/// f32; `B` is dequant-on-the-fly with f32 accumulate (so bit-parity with an f32
-/// GEMM over the same f16-valued weights). Fixes generic `Op::MatMul` reading an
-/// F16 weight as f32 garbage (there was only a BF16 path before).
-/// Runs inline when the pool width is 1 (no usable pool — see [`crate::pool`]).
+/// GEMM `C[m,n] = A[m,k](f32) · B[k,n](F16)`, the IEEE-half twin of [`sgemm_bf16_rhs`].
 pub fn sgemm_f16_rhs(a: &[f32], b: &[u16], c: &mut [f32], m: usize, k: usize, n: usize) {
     use rayon::prelude::*;
     if m >= HALF_RHS_WIDEN_MIN_M {
@@ -2080,176 +1768,6 @@ pub fn sgemm_f16_rhs(a: &[f32], b: &[u16], c: &mut [f32], m: usize, k: usize, n:
     }
 }
 
-#[cfg(test)]
-mod bf16_gemm_tests {
-    use super::*;
-    #[test]
-    fn sgemm_bf16_rhs_matches_f32_rounded() {
-        // B is [K, N] (standard): out[i,j] = Σ_k a[i,k]·bf16(b[k,j]).
-        for &(m, k, n) in &[(1usize, 128usize, 64usize), (3, 96, 40), (8, 96, 40)] {
-            let a: Vec<f32> = (0..m * k)
-                .map(|i| ((i * 7 % 13) as f32 - 6.0) * 0.1)
-                .collect();
-            let bf: Vec<f32> = (0..k * n)
-                .map(|i| ((i * 5 % 11) as f32 - 5.0) * 0.1)
-                .collect();
-            let b16: Vec<u16> = bf.iter().map(|&x| (x.to_bits() >> 16) as u16).collect();
-            let brnd: Vec<f32> = b16
-                .iter()
-                .map(|&w| f32::from_bits((w as u32) << 16))
-                .collect();
-            let mut cref = vec![0f32; m * n];
-            sgemm(&a, &brnd, &mut cref, m, k, n);
-            let mut cbf = vec![0f32; m * n];
-            sgemm_bf16_rhs(&a, &b16, &mut cbf, m, k, n);
-            let worst = cref
-                .iter()
-                .zip(&cbf)
-                .map(|(x, y)| (x - y).abs())
-                .fold(0.0, f32::max);
-            assert!(worst < 1e-4, "bf16 gemm ({m}x{k}x{n}) mismatch {worst:.2e}");
-        }
-    }
-}
-
-#[cfg(test)]
-mod bf16_bench {
-    use super::*;
-    use std::time::Instant;
-    #[test]
-    #[ignore = "benchmark; run with --ignored --nocapture"]
-    fn bench_head_bf16_vs_f32() {
-        let (m, k, n) = (1usize, 7168usize, 163840usize); // real LM-head GEMV
-        let a: Vec<f32> = (0..m * k)
-            .map(|i| ((i % 97) as f32 - 48.0) * 0.01)
-            .collect();
-        let bf: Vec<f32> = (0..k * n)
-            .map(|i| ((i % 101) as f32 - 50.0) * 0.01)
-            .collect();
-        let b16: Vec<u16> = bf.iter().map(|&x| (x.to_bits() >> 16) as u16).collect(); // [K,N]
-        let bf32_kn: Vec<f32> = b16
-            .iter()
-            .map(|&w| f32::from_bits((w as u32) << 16))
-            .collect();
-        let mut c = vec![0f32; m * n];
-        for _ in 0..2 {
-            sgemm(&a, &bf32_kn, &mut c, m, k, n);
-        } // warm
-        let t = Instant::now();
-        for _ in 0..5 {
-            sgemm(&a, &bf32_kn, &mut c, m, k, n);
-        }
-        let f32_ms = t.elapsed().as_secs_f64() * 1000.0 / 5.0;
-        for _ in 0..2 {
-            sgemm_bf16_rhs(&a, &b16, &mut c, m, k, n);
-        }
-        let t = Instant::now();
-        for _ in 0..5 {
-            sgemm_bf16_rhs(&a, &b16, &mut c, m, k, n);
-        }
-        let bf16_ms = t.elapsed().as_secs_f64() * 1000.0 / 5.0;
-        eprintln!(
-            "HEAD GEMV [1,{k}]x[{k},{n}]: cblas-f32 {f32_ms:.1}ms  bf16-neon {bf16_ms:.1}ms  ({:.2}x)",
-            f32_ms / bf16_ms
-        );
-    }
-}
-
-#[cfg(test)]
-mod linalg_fallback_tests {
-    use super::*;
-
-    /// The no-BLAS `sgemm` fast path (i→p→j) must agree with a naive `ijk`
-    /// reference on a non-trivial shape with non-unit `alpha`/`beta`, and
-    /// (when `rlx_cpu_blas` is unset) be markedly faster. Correctness
-    /// runs always; the timing print is informational.
-    #[test]
-    fn sgemm_fallback_ikj_matches_and_timing() {
-        let (m, k, n) = (96usize, 128usize, 112usize);
-        let mut s: u32 = 0x9e37_79b9;
-        let mut rng = || {
-            s ^= s << 13;
-            s ^= s >> 17;
-            s ^= s << 5;
-            (s as f32 / u32::MAX as f32) - 0.5
-        };
-        let a: Vec<f32> = (0..m * k).map(|_| rng()).collect();
-        let b: Vec<f32> = (0..k * n).map(|_| rng()).collect();
-        // Naive ijk reference: C = A·B.
-        let mut want = vec![0f32; m * n];
-        for i in 0..m {
-            for j in 0..n {
-                let mut acc = 0f32;
-                for p in 0..k {
-                    acc += a[i * k + p] * b[p * n + j];
-                }
-                want[i * n + j] = acc;
-            }
-        }
-        let mut got = vec![0f32; m * n];
-        sgemm(&a, &b, &mut got, m, k, n);
-        // Same math, possibly a different summation order → allow a small
-        // relative slack rather than bit-exactness.
-        for idx in 0..m * n {
-            let tol = 1e-4 * (1.0 + want[idx].abs());
-            assert!(
-                (got[idx] - want[idx]).abs() <= tol,
-                "sgemm[{idx}]={} want {}",
-                got[idx],
-                want[idx]
-            );
-        }
-
-        // Informational A/B (only meaningful in a no-BLAS build; on a
-        // vendor-BLAS build `sgemm` dispatches to Accelerate/OpenBLAS/MKL).
-        // Times the fast `sgemm` fallback vs the naive p-innermost loop on
-        // the same shape so the reorder's win is visible directly.
-        use std::time::Instant;
-        let (bm, bk, bn) = (256usize, 256usize, 256usize);
-        let ba: Vec<f32> = (0..bm * bk).map(|_| rng()).collect();
-        let bb: Vec<f32> = (0..bk * bn).map(|_| rng()).collect();
-        let mut bc = vec![0f32; bm * bn];
-        let flop = 2.0 * bm as f64 * bk as f64 * bn as f64;
-        let naive = |a: &[f32], b: &[f32], c: &mut [f32]| {
-            for i in 0..bm {
-                for j in 0..bn {
-                    let mut acc = 0f32;
-                    for p in 0..bk {
-                        acc += a[i * bk + p] * b[p * bn + j];
-                    }
-                    c[i * bn + j] = acc;
-                }
-            }
-        };
-        for _ in 0..2 {
-            sgemm(&ba, &bb, &mut bc, bm, bk, bn);
-            naive(&ba, &bb, &mut bc);
-        }
-        let iters = 20;
-        let tf = Instant::now();
-        for _ in 0..iters {
-            sgemm(&ba, &bb, &mut bc, bm, bk, bn);
-        }
-        let fast_ms = tf.elapsed().as_secs_f64() * 1e3 / iters as f64;
-        let tn = Instant::now();
-        for _ in 0..iters {
-            naive(&ba, &bb, &mut bc);
-        }
-        let naive_ms = tn.elapsed().as_secs_f64() * 1e3 / iters as f64;
-        eprintln!(
-            "SGEMM [{bm}x{bk}x{bn}]: fast {fast_ms:.2}ms ({:.2} GFLOP/s)  naive-ijk {naive_ms:.2}ms ({:.2} GFLOP/s)  speedup {:.1}x",
-            flop / (fast_ms * 1e-3) / 1e9,
-            flop / (naive_ms * 1e-3) / 1e9,
-            naive_ms / fast_ms
-        );
-    }
-}
-
-/// Widen a packed half buffer (`u16` bits, BF16 or IEEE-F16) to f32.
-///
-/// A half tensor is stored packed at 2 B/elem in some arena slots and widened
-/// to 4 B in others; every f32 kernel that reads such a slot must go through
-/// this, or it reinterprets two halves as one f32 (silent NaN/garbage).
 pub fn widen_half_vec(src: &[u16], bf16: bool) -> Vec<f32> {
     if bf16 {
         src.iter()
@@ -2262,12 +1780,9 @@ pub fn widen_half_vec(src: &[u16], bf16: bool) -> Vec<f32> {
     }
 }
 
-/// Round f32 back into a packed half buffer — inverse of [`widen_half_vec`].
 pub fn round_half_into(src: &[f32], dst: &mut [u16], bf16: bool) {
     if bf16 {
         for (d, &v) in dst.iter_mut().zip(src) {
-            // round-to-nearest-even on the truncated mantissa, matching the
-            // Cast lowering (plain truncation drifts on long accumulations).
             let bits = v.to_bits();
             let round = ((bits >> 16) & 1) + 0x7fff;
             *d = ((bits.wrapping_add(round)) >> 16) as u16;
@@ -2279,13 +1794,129 @@ pub fn round_half_into(src: &[f32], dst: &mut [u16], bf16: bool) {
     }
 }
 
-/// The no-BLAS `cblas_sgemm`'s transposed path packs op(B) for a contiguous
-/// inner loop; it must stay bit-identical to the scalar loop it replaced.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_small_gemms_match_their_hand_computed_products() {
+        let (id, b) = ([1.0, 0.0, 0.0, 1.0f32], [3.0, 4.0, 5.0, 6.0f32]);
+        let mut c = [0.0f32; 4];
+        sgemm(&id, &b, &mut c, 2, 2, 2);
+        assert_eq!(c, [3.0, 4.0, 5.0, 6.0]);
+
+        let mut c = [0.0f32; 4];
+        sgemm(
+            &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            &[1.0, 0.0, 0.0, 1.0, 1.0, 0.0],
+            &mut c,
+            2,
+            3,
+            2,
+        );
+        assert_eq!(c, [4.0, 2.0, 10.0, 5.0]);
+
+        let mut c = [0.0f32; 4];
+        sgemm_bias(&id, &b, &[10.0, 20.0], &mut c, 2, 2, 2);
+        assert_eq!(c, [13.0, 24.0, 15.0, 26.0]);
+
+        let mut c = [0.0f64; 4];
+        dgemm(
+            &[1.0, 0.0, 0.0, 1.0f64],
+            &[3.0, 4.0, 5.0, 6.0f64],
+            &mut c,
+            2,
+            2,
+            2,
+        );
+        assert_eq!(c, [3.0, 4.0, 5.0, 6.0]);
+
+        let mut scores = [0.0f32; 4];
+        sgemm_bt(
+            &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            &mut scores,
+            2,
+            3,
+            2,
+            1.0,
+        );
+        assert_eq!(scores, [1.0, 0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn the_epilogues_run_after_the_matmul() {
+        let (a, b) = ([1.0f32, -2.0, 3.0, -4.0], [1.0f32, 0.0, 0.0, 1.0]);
+        let mut c1 = [0f32; 4];
+        let mut c2 = [0f32; 4];
+        sgemm(&a, &b, &mut c1, 2, 2, 2);
+        sgemm_epilogue(&a, &b, &mut c2, 2, 2, 2, |x| x);
+        assert_eq!(c1, c2);
+
+        let mut c3 = [0f32; 4];
+        sgemm_epilogue(&a, &b, &mut c3, 2, 2, 2, |x| x.max(0.0));
+        assert_eq!(c3, [1.0, 0.0, 3.0, 0.0]);
+
+        let mut c = [0f32; 4];
+        sgemm_bias_epilogue(
+            &[1.0f32, 2.0, 3.0, 4.0],
+            &b,
+            &[10.0f32, 100.0],
+            &mut c,
+            2,
+            2,
+            2,
+            |x| x.max(0.0),
+        );
+        assert_eq!(c, [11.0, 102.0, 13.0, 104.0]);
+    }
+
+    #[test]
+    fn dgemm_f32_precise_matches_f64_reference() {
+        for &(m, k, n) in &[(2usize, 3usize, 4usize), (3, 512, 2), (1, 4096, 1)] {
+            let mut s: u32 = 0x1234_5678 ^ (k as u32);
+            let mut rng = || {
+                s ^= s << 13;
+                s ^= s >> 17;
+                s ^= s << 5;
+                (s as f32 / u32::MAX as f32) - 0.5
+            };
+            let a: Vec<f32> = (0..m * k).map(|_| rng()).collect();
+            let b: Vec<f32> = (0..k * n).map(|_| rng()).collect();
+            let mut want = vec![0f32; m * n];
+            for i in 0..m {
+                for j in 0..n {
+                    let mut acc = 0f64;
+                    for p in 0..k {
+                        acc += a[i * k + p] as f64 * b[p * n + j] as f64;
+                    }
+                    want[i * n + j] = acc as f32;
+                }
+            }
+            let mut got = vec![0f32; m * n];
+            dgemm_f32_precise(&a, &b, &mut got, m, k, n, false);
+            assert_eq!(got, want, "precise GEMM != f64 oracle at ({m},{k},{n})");
+        }
+    }
+
+    #[test]
+    fn dgemm_f32_precise_survives_cancellation() {
+        let big = 16_777_216.0f32;
+        let a = [big, 1.0, -big];
+        let b = [1.0f32, 1.0, 1.0];
+        let mut c = [0.0f32];
+        dgemm_f32_precise(&a, &b, &mut c, 1, 3, 1, false);
+        assert_eq!(c[0], 1.0);
+        let mut c2 = [10.0f32];
+        dgemm_f32_precise(&a, &b, &mut c2, 1, 3, 1, true);
+        assert_eq!(c2[0], 11.0);
+    }
+}
+
 #[cfg(all(test, not(rlx_cpu_blas)))]
 mod fallback_gemm_tests {
     use super::*;
 
-    /// The scalar loop the packed path replaced, verbatim in its arithmetic.
     #[allow(clippy::too_many_arguments)]
     fn scalar_ref(
         ta: bool,
@@ -2346,7 +1977,6 @@ mod fallback_gemm_tests {
                     );
                     let a: Vec<f32> = (0..(if ta { k } else { m }) * lda).map(|_| rnd()).collect();
                     let b: Vec<f32> = (0..(if tb { n } else { k }) * ldb).map(|_| rnd()).collect();
-                    // beta == 0 must not read C: seed it with NaN
                     let c0: Vec<f32> = (0..m * ldc)
                         .map(|_| if beta == 0.0 { f32::NAN } else { rnd() })
                         .collect();

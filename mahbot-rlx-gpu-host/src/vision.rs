@@ -2,11 +2,10 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Whole-arena host-fallbacks for NCHW vision / RNN ops without native GPU kernels.
+//! Whole-arena host-fallbacks for NCHW vision / RNN ops. Byte offsets throughout.
 
 use crate::{DeviceArena, with_whole_arena};
 
-/// Host-side NCHW GroupNorm. Byte offsets.
 #[allow(clippy::too_many_arguments)]
 pub fn run_group_norm_nchw<A: DeviceArena>(
     a: &mut A,
@@ -38,7 +37,7 @@ pub fn run_group_norm_nchw<A: DeviceArena>(
     });
 }
 
-/// Host-side NCHW LayerNorm2d (channel-wise). Byte offsets.
+/// Channel-wise NCHW LayerNorm.
 #[allow(clippy::too_many_arguments)]
 pub fn run_layer_norm2d_nchw<A: DeviceArena>(
     a: &mut A,
@@ -68,7 +67,6 @@ pub fn run_layer_norm2d_nchw<A: DeviceArena>(
     });
 }
 
-/// Host-side GRU. Byte offsets.
 #[allow(clippy::too_many_arguments)]
 pub fn run_gru<A: DeviceArena>(
     a: &mut A,
@@ -108,7 +106,6 @@ pub fn run_gru<A: DeviceArena>(
     });
 }
 
-/// Host-side Elman RNN. Byte offsets.
 #[allow(clippy::too_many_arguments)]
 pub fn run_rnn<A: DeviceArena>(
     a: &mut A,
@@ -148,7 +145,7 @@ pub fn run_rnn<A: DeviceArena>(
     });
 }
 
-/// Host-side nearest 2× upsample on NCHW. Byte offsets.
+/// Nearest 2× upsample on NCHW.
 #[allow(clippy::too_many_arguments)]
 pub fn run_resize_nearest_2x<A: DeviceArena>(
     a: &mut A,
@@ -172,7 +169,6 @@ pub fn run_resize_nearest_2x<A: DeviceArena>(
     });
 }
 
-/// Host-side `Op::ConvTranspose2d` (NCHW). Byte offsets.
 #[allow(clippy::too_many_arguments)]
 pub fn run_conv_transpose2d_nchw<A: DeviceArena>(
     a: &mut A,
@@ -222,7 +218,6 @@ pub fn run_conv_transpose2d_nchw<A: DeviceArena>(
     });
 }
 
-/// Host-side `Op::ConvTranspose3d` (NCDHW). Byte offsets.
 #[allow(clippy::too_many_arguments)]
 pub fn run_conv_transpose3d_ncdhw<A: DeviceArena>(
     a: &mut A,

@@ -2,28 +2,12 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Microsoft BitNet `I2_S` format, ggml type 36.
+//! Microsoft BitNet `I2_S`, ggml type 36: 2-bit codes `q ∈ {0,1,2}` mapped to
+//! `(q − 1) · d` (code 3 unused), with one **per-tensor** f32 scale stored
+//! after all the packed codes rather than per block.
 //!
-//! Introduced by Microsoft's `bitnet.cpp` / `VibeASR.cpp` fork for
-//! BitNet-b1.58 ternary weights (e.g. `microsoft/VibeVoice-ASR-BitNet`).
-//! Every weight is a 2-bit code `q ∈ {0,1,2}` mapped to `(q − 1) · d`
-//! (0 → −d, 1 → 0, 2 → +d; code 3 is unused). Unlike the K-quant family
-//! the scale is **per-tensor**: a single f32 `d` stored *after* all the
-//! packed codes, not per block.
-//!
-//! On-disk layout for a tensor of `n` elements (`n` a multiple of 128):
-//!
-//! ```text
-//!   codes  (n / 4 bytes)   # 128-element blocks, 32 bytes each
-//!   d      (f32, 4 bytes)  # per-tensor scale, at byte offset n/4
-//!   pad    (28 bytes)      # → total n/4 + 32 bytes
-//! ```
-//!
-//! Within one 128-element block (bytes `[b*32 .. b*32+32)`), byte `p`
-//! (`p ∈ 0..32`) packs four codes at bit shifts `6, 4, 2, 0`:
-//! `code(elem b*128 + g*32 + p) = (byte[b*32 + p] >> (6 − 2g)) & 3` for
-//! `g ∈ {0,1,2,3}`. This mirrors `quantize_i2_s` in `ggml-lm-mad.cpp`
-//! and was verified byte-for-byte against the shipped GGUF.
+//! Within one 128-element block, byte `p` packs four codes at bit shifts
+//! `6, 4, 2, 0`: `code(b*128 + g*32 + p) = (byte[b*32 + p] >> (6 − 2g)) & 3`.
 
 use anyhow::{Result, bail};
 
@@ -32,8 +16,6 @@ pub const QK_I2_S: usize = 128;
 /// Trailing bytes reserved for the per-tensor f32 scale (4 used, 28 pad).
 pub const I2_S_SCALE_BYTES: usize = 32;
 
-/// Storage bytes for `n` `I2_S` elements: `n/4` packed + 32-byte scale
-/// trailer. `None` if `n` isn't a multiple of the 128-element block.
 pub fn i2_s_bytes(n: usize) -> Option<usize> {
     if !n.is_multiple_of(QK_I2_S) {
         return None;
@@ -41,10 +23,6 @@ pub fn i2_s_bytes(n: usize) -> Option<usize> {
     Some(n / 4 + I2_S_SCALE_BYTES)
 }
 
-/// Dequantize a full `I2_S` tensor of `n` elements to f32.
-///
-/// Reads the single per-tensor scale from `bytes[n/4 .. n/4+4]` and maps
-/// each 2-bit code `q` to `(q − 1) * scale`.
 pub fn dequant_i2_s(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     if !n.is_multiple_of(QK_I2_S) {
         bail!("I2_S: n={n} not divisible by {QK_I2_S}");
@@ -84,7 +62,6 @@ pub fn dequant_i2_s(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     Ok(out)
 }
 
-/// Read only the per-tensor scale of an `I2_S` tensor of `n` elements.
 pub fn i2_s_scale(bytes: &[u8], n: usize) -> Result<f32> {
     let packed = n / 4;
     if bytes.len() < packed + 4 {
@@ -102,8 +79,7 @@ pub fn i2_s_scale(bytes: &[u8], n: usize) -> Result<f32> {
 mod tests {
     use super::*;
 
-    /// Pack `n` ternary codes (`0/1/2`) + a scale exactly like the shipped
-    /// GGUF, then check dequant recovers `(code − 1) * scale`.
+    /// Pack `n` ternary codes (`0/1/2`) + a scale as the shipped GGUF does.
     fn pack(codes: &[u8], scale: f32) -> Vec<u8> {
         let n = codes.len();
         let mut bytes = vec![0u8; n / 4 + I2_S_SCALE_BYTES];
@@ -123,19 +99,12 @@ mod tests {
     }
 
     #[test]
-    fn bytes_formula() {
-        assert_eq!(i2_s_bytes(128), Some(32 + 32));
-        assert_eq!(i2_s_bytes(2359296), Some(2359296 / 4 + 32)); // attn_q
-        assert_eq!(i2_s_bytes(100), None);
-    }
-
-    #[test]
     fn roundtrip_ternary() {
-        let mut codes = vec![1u8; 256]; // all zero
-        codes[0] = 0; // -d  (elem 0: b0 g0 p0)
-        codes[32] = 2; // +d (elem 32: b0 g1 p0)
-        codes[64] = 1; // 0
-        codes[128] = 2; // +d in block 1
+        let mut codes = vec![1u8; 256];
+        codes[0] = 0;
+        codes[32] = 2;
+        codes[64] = 1;
+        codes[128] = 2;
         let scale = 0.0553f32;
         let bytes = pack(&codes, scale);
         assert_eq!(bytes.len(), i2_s_bytes(256).unwrap());

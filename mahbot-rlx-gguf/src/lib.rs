@@ -2,54 +2,14 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! GGUF (GGML Universal Format) parser, dequantizer, **quantization
-//! encoder**, and **file writer**.
+//! GGUF (GGML Universal Format) v1/v2/v3 parser, dequantizer, quantization encoder
+//! and file writer.
 //!
-//! Supports GGUF v1, v2, v3 (the live formats). Tensor dtypes
-//! decoded today: F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1,
-//! and the full K-quant family Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_K.
-//! The encoder side covers every dtype the decoder accepts — see
-//! [`quantize`](fn@quantize::quantize) and [`writer::GgufWriter`]. Anything outside that set
-//! parses fine but errors on `dequant_f32` so callers know exactly
-//! which key is unreadable; extending is a one-arm match.
+//! A dtype outside the decoded set parses fine but errors on `dequant_f32`, so
+//! callers know which key is unreadable; extending is a one-arm match.
 //!
-//! Endianness: little-endian assumed (the only flavor that ships in
-//! practice). The GGUF spec reserves a flag for big-endian; we don't
-//! parse it.
-//!
-//! # Reading a GGUF file
-//!
-//! ```ignore
-//! use mahbot_rlx_gguf::GgufFile;
-//!
-//! let f = GgufFile::from_path("model.gguf")?;
-//! let (data, shape) = f.dequant_f32("token_embd.weight")?;
-//! ```
-//!
-//! # Writing a GGUF file with mixed quant schemes
-//!
-//! ```ignore
-//! use mahbot_rlx_gguf::{GgmlType, GgufWriter, MetaValue, quantize};
-//!
-//! let w_floats: Vec<f32> = /* … */;
-//! let bias_floats: Vec<f32> = /* … */;
-//!
-//! let mut w = GgufWriter::new();
-//! w.set_arch("llama");
-//! w.set_meta("general.name", MetaValue::String("my-model".into()));
-//!
-//! // Big projection → 4-bit K-quant. Tiny bias → float-16 (stays at
-//! // native precision so we don't pay 5% accuracy for 32 numbers).
-//! w.add_tensor_bytes("w", vec![4096, 4096], GgmlType::Q4K,
-//!     quantize(&w_floats, GgmlType::Q4K)?)?;
-//! w.add_tensor_bytes("b", vec![4096], GgmlType::F16,
-//!     quantize(&bias_floats, GgmlType::F16)?)?;
-//! w.write_to_path("out.gguf")?;
-//! ```
-//!
-//! Map GGUF dtypes to RLX `QuantScheme` for `Op::DequantMatMul`:
-//! `quant_scheme`, also re-exported by mahbot-rlx-cpu as
-//! `mahbot_rlx_cpu::quant_scheme_for_ggml`.
+//! Endianness: little-endian assumed. The spec reserves a big-endian flag we don't
+//! parse.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -89,15 +49,14 @@ pub use writer::{GgufWriter, TensorPayload};
 pub const GGUF_MAGIC: u32 = 0x4655_4747; // "GGUF" little-endian
 pub const DEFAULT_ALIGNMENT: u64 = 32;
 
-// ─── GGML tensor dtype codes ──────────────────────────────────────
+// ── GGML tensor dtype codes ──
 //
-// Subset of upstream `ggml_type`. Codes are stable; adding new ones
-// is append-only.
+// Subset of upstream `ggml_type`. Codes are stable; adding new ones is append-only.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u32)]
-// Variant names mirror upstream `ggml_type` spelling verbatim (e.g. `I2_S`,
-// `I8_S`) so they map 1:1 to the on-disk format; keep them as-is.
+// Variant names mirror upstream `ggml_type` spelling verbatim (`I2_S`, `I8_S`);
+// keep them as-is.
 #[allow(non_camel_case_types)]
 pub enum GgmlType {
     F32 = 0,
@@ -108,14 +67,12 @@ pub enum GgmlType {
     Q5_1 = 7,
     Q8_0 = 8,
     Q8_1 = 9,
-    // K-quants
     Q2K = 10,
     Q3K = 11,
     Q4K = 12,
     Q5K = 13,
     Q6K = 14,
     Q8K = 15,
-    // I-quants
     IQ2XXS = 16,
     IQ2XS = 17,
     IQ3XXS = 18,
@@ -124,7 +81,6 @@ pub enum GgmlType {
     IQ3S = 21,
     IQ2S = 22,
     IQ4XS = 23,
-    // Plain integer / float dtypes
     I8 = 24,
     I16 = 25,
     I32 = 26,
@@ -132,58 +88,46 @@ pub enum GgmlType {
     F64 = 28,
     IQ1M = 29,
     BF16 = 30,
-    // Ternary / MX
     TQ1_0 = 34,
     TQ2_0 = 35,
-    // Microsoft BitNet (bitnet.cpp / VibeASR.cpp)
     I2_S = 36,
     I8_S = 37,
     MXFP4 = 39,
     NVFP4 = 40,
     Q1_0 = 41,
     Q2_0 = 42,
-    // Fermion Research five-value ternary (fermion-fv5 llama.cpp fork):
-    // FV5 = transformer linears, FV5B = int8 embed/lm_head. See fv5_dequant.
+    // Fermion: FV5 = transformer linears, FV5B = int8 embed/lm_head.
     FV5 = 43,
     FV5B = 44,
-    // Doses AI Pestle (mortar.cpp fork): exact ternary with one bf16
-    // scale per group of 8. `token_embd` / `output` only — Pestle's
-    // linears are factorized Q2_0 pairs. See g8_dequant.
+    // Pestle: exact ternary, one bf16 scale per group of 8; `token_embd` /
+    // `output` only.
     G8_0 = 143,
-    // PrismML llama.cpp fork, Ternary Bonsai 2. `PQ2_0` is the group-128
-    // `Q2_0` codec at its own type id (the fork re-points 42 at a
-    // group-64 variant), so it decodes through `q2_dequant` unchanged.
+    // `PQ2_0` is the group-128 `Q2_0` codec at its own type id, so it decodes
+    // through `q2_dequant` unchanged.
     PQ2_0 = 142,
-    // `PTQ1_0` is base-3-packed ternary at group 128. On disk it is type
-    // **143 — the same id Pestle uses for `G8_0`** — so the discriminant
-    // here is synthetic and [`GgmlType::to_u32`] maps it back. Which of
-    // the two a `143` means is decided per file by [`TypeDialect`];
-    // never widen this to a bare `143 =>` arm.
+    // On disk `PTQ1_0` is type **143 — the same id Pestle uses for `G8_0`** — so
+    // this discriminant is synthetic and [`GgmlType::to_u32`] maps it back. Which
+    // of the two a `143` means is decided per file by [`TypeDialect`]; never
+    // widen this to a bare `143 =>` arm.
     PTQ1_0 = 1143,
 }
 
-/// Single source of truth for `GgmlType` ↔ canonical upstream name.
+/// Single source of truth for `GgmlType` ↔ canonical upstream name: defines
+/// `name`, `from_name` and their `Display` / `FromStr` impls, so the print and
+/// parse directions cannot drift apart.
 ///
-/// Expanding this macro defines [`GgmlType::name`], [`GgmlType::from_name`],
-/// their `Display` / `FromStr` impls, and the test helper `NAME_PAIRS` — so the
-/// print and parse directions cannot drift apart. They previously did: a second
-/// hand-maintained copy of this mapping had the printer knowing seven names the
-/// parser rejected, and a newly added variant reached neither.
-///
-/// `name`'s `match` is exhaustive, so a new `GgmlType` variant fails to compile
-/// until it is listed here — the same enforcement `define_gguf_gpu_dequant_ids!`
-/// gives the GPU scheme ids.
+/// `name`'s `match` is exhaustive, so a new variant fails to compile until it is
+/// listed here.
 macro_rules! define_ggml_type_names {
     ($(($variant:ident, $name:literal)),+ $(,)?) => {
         impl GgmlType {
-            /// Canonical upstream spelling (`Q4K` → `"Q4_K"`).
             pub const fn name(self) -> &'static str {
                 match self {
                     $(Self::$variant => $name,)+
                 }
             }
 
-            /// Inverse of [`Self::name`]. Case-insensitive; `None` if unknown.
+            /// Case-insensitive; `None` if unknown.
             pub fn from_name(s: &str) -> Option<Self> {
                 let upper = s.to_ascii_uppercase();
                 match upper.as_str() {
@@ -192,10 +136,6 @@ macro_rules! define_ggml_type_names {
                 }
             }
 
-            /// `(variant, name)` pairs for tests — keep in sync via the macro.
-            #[cfg(test)]
-            pub(crate) const NAME_PAIRS: &'static [(Self, &'static str)] =
-                &[$((Self::$variant, $name),)+];
         }
 
         impl std::fmt::Display for GgmlType {
@@ -260,14 +200,9 @@ define_ggml_type_names! {
     (PTQ1_0, "PTQ1_0"),
 }
 
-/// Which fork's private type-id assignments a GGUF file uses.
-///
-/// Upstream ids are universal, but two forks both claimed **143**:
-/// Doses AI's `mortar.cpp` for [`GgmlType::G8_0`] and PrismML's
-/// llama.cpp for [`GgmlType::PTQ1_0`]. Nothing in the id itself
-/// distinguishes them, so the reader picks a dialect from file
-/// metadata — see [`TypeDialect::from_metadata`] — and a file that
-/// declares neither keeps the historical `G8_0` reading.
+/// Which fork's private type-id assignments a GGUF file uses: two forks both
+/// claimed **143**, Doses AI's `mortar.cpp` for [`GgmlType::G8_0`] and PrismML's
+/// llama.cpp for [`GgmlType::PTQ1_0`], so the id alone cannot say which.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TypeDialect {
     /// Upstream ids plus Doses AI Pestle (`143` = `G8_0`).
@@ -278,12 +213,8 @@ pub enum TypeDialect {
 }
 
 impl TypeDialect {
-    /// Pick the dialect from a parsed GGUF metadata map.
-    ///
-    /// PrismML writes its ternary models in a rotated weight basis and
-    /// records that as `prism.hadamard.*`; its loader refuses files that
-    /// lack the key, so its presence is a reliable marker and Pestle
-    /// files never carry it.
+    /// PrismML records a rotated weight basis as `prism.hadamard.*` and its loader
+    /// refuses files lacking the key; Pestle files never carry it.
     pub fn from_metadata<S: std::hash::BuildHasher>(
         metadata: &HashMap<String, MetaValue, S>,
     ) -> Self {
@@ -296,8 +227,6 @@ impl TypeDialect {
 }
 
 impl GgmlType {
-    /// The on-disk ggml type id for this variant.
-    ///
     /// Not always `self as u32`: [`GgmlType::PTQ1_0`] carries a synthetic
     /// discriminant because its real id collides with [`GgmlType::G8_0`].
     pub fn to_u32(self) -> u32 {
@@ -307,7 +236,6 @@ impl GgmlType {
         }
     }
 
-    /// Resolve an on-disk type id under a specific fork dialect.
     pub fn from_u32_dialect(v: u32, dialect: TypeDialect) -> Result<Self> {
         if dialect == TypeDialect::Prism {
             match v {
@@ -366,7 +294,7 @@ impl GgmlType {
     }
 }
 
-// ─── Metadata value ───────────────────────────────────────────────
+// ── Metadata value ──
 
 #[derive(Debug, Clone)]
 pub enum MetaValue {
@@ -408,17 +336,14 @@ impl MetaValue {
             _ => None,
         }
     }
-    /// First element of an Array metadata value, interpreted as `u32`.
-    /// Returned for scalar values too so callers can use this on
-    /// fields that GGUF writers sometimes encode per-layer and
-    /// sometimes as a single scalar (e.g. `gemma4.attention.head_count_kv`).
+    /// First element of an Array as `u32`, and a scalar as itself: GGUF writers
+    /// encode some fields per-layer and others as one scalar.
     pub fn as_first_u32(&self) -> Option<u32> {
         match self {
             Self::Array(items) => items.first().and_then(MetaValue::as_u32),
             other => other.as_u32(),
         }
     }
-    /// Borrow the inner Array values, if this is an Array.
     pub fn as_array(&self) -> Option<&[MetaValue]> {
         match self {
             Self::Array(items) => Some(items.as_slice()),
@@ -427,15 +352,14 @@ impl MetaValue {
     }
 }
 
-// ─── Parsed file ──────────────────────────────────────────────────
+// ── Parsed file ──
 
 #[derive(Debug, Clone)]
 pub struct GgufTensor {
     pub name: String,
     pub shape: Vec<usize>, // GGML order (innermost first); kept verbatim.
     pub dtype: GgmlType,
-    /// Offset within the tensor data segment (relative to `data_start`,
-    /// not to the start of the file).
+    /// Relative to the data segment (`data_start`), not to the start of the file.
     pub offset: u64,
 }
 
@@ -445,16 +369,13 @@ impl GgufTensor {
     }
 }
 
-/// Tensor-data segment backing: either slurped into an owned `Vec`
-/// (default) or an `mmap` of the file (low-footprint path — the 3.8 GB
-/// of a 27B Q1_0 never becomes resident RSS; the OS pages it on demand).
-/// Both deref to the offset-relative data bytes so [`GgufFile`] callers
-/// are backing-agnostic.
+/// Tensor-data segment backing: an owned `Vec` (default) or an `mmap` of the file,
+/// so the packed bytes never become resident RSS. Both deref to the
+/// offset-relative data bytes.
 enum GgufData {
     Owned(Vec<u8>),
-    /// `map` covers the whole file; `start` is the byte offset of the
-    /// data segment, so the deref yields the same offset-relative slice
-    /// as `Owned`.
+    /// `map` covers the whole file; `start` is the data segment's byte offset, so
+    /// the deref yields the same offset-relative slice as `Owned`.
     Mmap {
         map: memmap2::Mmap,
         start: usize,
@@ -472,53 +393,39 @@ impl std::ops::Deref for GgufData {
 }
 
 /// A metadata array a deferring open ([`GgufFile::from_path_mmap_skipping`])
-/// left in the file instead of materialising: where its payload sits and how it
-/// is laid out, with the bytes themselves still in the mapping.
+/// left in the file: where its payload sits and how it is laid out.
 struct SkippedSpan {
-    /// GGUF type id of one element.
     ty: u32,
     count: u64,
-    /// File offset of the first element.
     offset: u64,
-    /// The payload's byte length.
     len: u64,
 }
 
-/// One such array, sliced out of the mapping and read on demand.
 #[derive(Clone, Copy)]
 pub struct Skipped<'a> {
     key: &'a str,
     bytes: &'a [u8],
-    /// GGUF type id of one element.
     ty: u32,
     count: u64,
     version: u32,
 }
 
 impl<'a> Skipped<'a> {
-    /// How many elements the file declares.
     pub fn count(self) -> usize {
         self.count as usize
     }
 
     /// The most text a `String` array's payload can hold: its bytes less one
-    /// length prefix per element. A `strings` walk yields at most this much.
-    ///
-    /// Means nothing on another element type — an integer array carries no
-    /// prefixes — so it is only asked of a table whose elements are strings.
+    /// length prefix per element. Only meaningful for a string table.
     pub fn text_len(self) -> usize {
         self.bytes
             .len()
             .saturating_sub(len_width(self.version) * self.count as usize)
     }
 
-    /// Each element of a `String` array. The slices borrow the mapping, so a
-    /// reader that keeps them copies only what it retains.
-    ///
-    /// # Errors
-    /// An array of another element type, refused up front as [`MetaValue::as_str`]
-    /// refuses it on a materialised array — so a zero-element array of the wrong
-    /// type is an error, not an empty walk.
+    /// The slices borrow the mapping. An array of another element type is refused
+    /// up front as [`MetaValue::as_str`] refuses it on a materialised array — so
+    /// a zero-element array of the wrong type is an error, not an empty walk.
     pub fn strings(self) -> Result<impl Iterator<Item = Result<&'a str>> + 'a> {
         if self.ty != TYPE_STRING {
             bail!("`{}`: element type {} is not a string", self.key, self.ty);
@@ -527,12 +434,8 @@ impl<'a> Skipped<'a> {
         Ok(self.walk(move |bytes, at| string_at(bytes, at, version)))
     }
 
-    /// Each element of an integer array, read as [`MetaValue::as_u32`] reads one:
-    /// a negative or an oversized element is refused rather than truncated.
-    ///
-    /// # Errors
-    /// An array of another element type, refused up front as [`MetaValue::as_u32`]
-    /// refuses it on a materialised array.
+    /// Read as [`MetaValue::as_u32`] reads one: a negative or an oversized element
+    /// is refused rather than truncated, and so is another element type.
     pub fn u32s(self) -> Result<impl Iterator<Item = Result<u32>> + 'a> {
         let ty = self.ty;
         let (width, read) = int_reader(ty)
@@ -540,8 +443,6 @@ impl<'a> Skipped<'a> {
         Ok(self.walk(move |bytes, at| int_at(bytes, at, width, read)))
     }
 
-    /// The payload's `count` elements, each read by `element` and named by key on
-    /// error.
     fn walk<T>(
         self,
         mut element: impl FnMut(&'a [u8], &mut usize) -> Result<T> + 'a,
@@ -562,43 +463,25 @@ pub struct GgufFile {
     pub alignment: u64,
     pub metadata: HashMap<String, MetaValue>,
     pub tensors: HashMap<String, GgufTensor>,
-    /// Arrays a deferring open left in the file — see [`Self::skipped`].
     skipped: HashMap<String, SkippedSpan>,
     /// Tensor-data segment (`data_start` to EOF), owned or mmap-backed.
     data: GgufData,
     /// Byte offset of the data segment within the file (for the mmap path).
     data_offset: u64,
-    /// File this was mmap'd from, kept so tensors can be re-read with `pread`
-    /// instead of borrowed from the mapping. See [`Self::read_tensor_bytes_into`].
+    /// Kept so tensors can be re-read with `pread` instead of borrowed from the
+    /// mapping. See [`Self::read_tensor_bytes_into`].
     src_path: Option<std::path::PathBuf>,
-    /// Lazily-opened handle on `src_path`, reused across
-    /// [`Self::read_tensor_bytes_into`] calls. Re-opening per tensor cost an
-    /// `open`+`close` and a full path walk for every tensor in the checkpoint
-    /// (hundreds per model) for no benefit — `pread` needs no per-call seek
-    /// state, so one shared read-only descriptor serves every tensor.
+    /// One shared read-only descriptor: `pread` needs no per-call seek state.
     src_file: std::sync::OnceLock<File>,
 }
 
 impl GgufFile {
-    /// Hint to the kernel that the mapped tensor data is no longer needed.
+    /// Hint to the kernel that the mapped tensor data is no longer needed; call it
+    /// only once the bytes have been uploaded.
     ///
-    /// Reading a packed GGUF touches every byte of the file, so after the
-    /// weights have been copied into a backend arena the page cache still holds
-    /// a second full-size copy of the checkpoint — 14.4 GB behind a 14.1 GB
-    /// arena on Muse-Glimmer-30B UD-Q4_K_XL.
-    ///
-    /// **Linux only in practice.** `MADV_DONTNEED` drops resident clean
-    /// file-backed pages there. On macOS it is a documented no-op for file
-    /// mappings, and so is `MADV_FREE` and `msync(MS_INVALIDATE)`: measured on
-    /// a 6 GB mapping, RSS stayed at 5.86 GB through all three and only fell to
-    /// 0 on `munmap`. Freeing this memory on Apple therefore requires dropping
-    /// the mapping itself, not advising it — do not read this call as making
-    /// macOS RSS go down.
-    ///
-    /// Safe and non-destructive either way: the mapping stays valid and any
-    /// later read re-faults from disk. Only call it once the bytes have been
-    /// uploaded.
-    ///
+    /// **Linux only in practice**: on macOS `MADV_DONTNEED`, `MADV_FREE` and
+    /// `msync(MS_INVALIDATE)` are all no-ops for file mappings, and only `munmap`
+    /// frees the pages — do not read this call as making macOS RSS go down.
     /// No-op for the owned-buffer backing and on platforms without `madvise`.
     pub fn release_mapped_pages(&self) {
         #[cfg(unix)]
@@ -616,17 +499,12 @@ impl GgufFile {
         }
     }
 
-    /// Byte offset of the tensor-data segment within the file.
-    ///
-    /// A [`GgufTensor::offset`] is relative to this, so `data_offset() +
-    /// t.offset` is the absolute file position a reader can `pread` from —
-    /// which is what a pager that reads individual experts on demand needs,
-    /// rather than borrowing from a whole-file mapping.
+    /// A [`GgufTensor::offset`] is relative to this, so `data_offset() + t.offset`
+    /// is the absolute file position a reader can `pread` from.
     pub fn data_offset(&self) -> u64 {
         self.data_offset
     }
 
-    /// File this was read from, when there is one.
     pub fn src_path(&self) -> Option<&Path> {
         self.src_path.as_deref()
     }
@@ -637,9 +515,8 @@ impl GgufFile {
         Self::from_reader(&mut f)
     }
 
-    /// An empty GGUF file (no metadata, no tensors). Used as a placeholder loader
-    /// for runtimes that carry their weights out-of-band (e.g. mlx-affine host
-    /// paths that hold packed bytes inline and never touch the GGUF mmap).
+    /// An empty file (no metadata, no tensors): a placeholder for runtimes that
+    /// carry their weights out-of-band.
     pub fn empty() -> Self {
         Self {
             src_path: None,
@@ -691,30 +568,22 @@ impl GgufFile {
         Self::from_reader_inner(r, true, &[])
     }
 
-    /// Parse only the header (metadata + tensor table) and skip the
-    /// tensor-data slurp. For cheap probes — arch detection, `inspect`
-    /// — on large files: reading a 3.8 GB `Q1_0` GGUF just to read
-    /// `general.architecture` would otherwise pull the whole file into
-    /// RAM. The returned file has an empty `data` segment, so
-    /// `dequant_f32` / `tensor_bytes` will error; metadata and tensor
-    /// shapes/dtypes are fully populated.
+    /// Parse only the header and skip the tensor-data slurp: the returned file has
+    /// an empty `data` segment, so `dequant_f32` / `tensor_bytes` error while
+    /// metadata and tensor shapes/dtypes are fully populated.
     pub fn header_from_path<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref();
         let mut f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
         Self::header_from_reader(&mut f)
     }
 
-    /// Header-only parse from any [`Read`] + [`Seek`] (e.g. HTTP Range
-    /// buffer wrapped in [`std::io::Cursor`]). Does not read tensor data.
+    /// Header-only parse from any [`Read`] + [`Seek`]. Does not read tensor data.
     pub fn header_from_reader<R: Read + Seek>(r: &mut R) -> Result<Self> {
         Self::from_reader_inner(r, false, &[])
     }
 
-    /// Parse a whole GGUF already in memory, keeping `bytes` as the data
-    /// segment rather than copying it: the header is cut off the front of the
-    /// same allocation. [`Self::from_reader`] over a `Cursor` would hold the
-    /// file twice — 1.5 GB extra for a BF16 0.8B model, which is what a
-    /// wasm32 page cannot spare.
+    /// Parse a whole GGUF already in memory, keeping `bytes` as the data segment:
+    /// the header is cut off the front of the same allocation rather than copied.
     pub fn from_bytes(mut bytes: Vec<u8>) -> Result<Self> {
         let mut file = Self::header_from_bytes(&bytes)?;
         let start = usize::try_from(file.data_offset)
@@ -730,9 +599,8 @@ impl GgufFile {
         Ok(file)
     }
 
-    /// Header-only parse from an in-memory GGUF **prefix** (metadata +
-    /// tensor table). Returns an error if `bytes` ends mid-header — grow
-    /// the Range window and retry.
+    /// Header-only parse from an in-memory GGUF **prefix**; an error if `bytes`
+    /// ends mid-header — grow the Range window and retry.
     pub fn header_from_bytes(bytes: &[u8]) -> Result<Self> {
         let mut cur = std::io::Cursor::new(bytes);
         Self::header_from_reader(&mut cur)
@@ -743,8 +611,8 @@ impl GgufFile {
         read_data: bool,
         skip: &[&str],
     ) -> Result<Self> {
-        // The header is read one scalar at a time, so an unbuffered `File` pays a
-        // syscall per scalar: 266 ms of the recognition body's cold row, 18 ms here.
+        // The header is read one scalar at a time, so an unbuffered `File` would pay
+        // a syscall per scalar.
         let r = &mut BufReader::new(inner);
 
         let magic = read_u32(r)?;
@@ -756,20 +624,17 @@ impl GgufFile {
             bail!("unsupported GGUF version {version}");
         }
 
-        // v1 used u32 counts; v2/v3 use u64. Same field order.
+        // v1 used u32 counts; v2/v3 use u64, same field order.
         let (tensor_count, kv_count) = (read_len(r, version)?, read_len(r, version)?);
 
-        // `mahbot_rlx_ir::env` so `RLX_GGUF_TRACE` answers through the same
-        // in-process override shim as every other `RLX_*` read.
+        // Through `mahbot_rlx_ir::env` so `RLX_GGUF_TRACE` answers via the same
+        // override shim as every other `RLX_*` read.
         let trace = mahbot_rlx_ir::env::var("RLX_GGUF_TRACE").is_some();
-        // `kv_count` comes straight from untrusted header bytes; a malformed
-        // file can claim billions of entries. Cap the pre-allocation hint (the
-        // map still grows for a genuinely large model) so a 20-byte hostile
-        // file can't trigger a multi-GB up-front alloc. The read loop below is
+        // `kv_count` is untrusted: cap the pre-allocation hint so a 20-byte hostile
+        // file cannot trigger a multi-GB up-front alloc. The read loop is
         // self-bounding — it EOFs on a truncated file long before the cap.
         let mut metadata = HashMap::with_capacity((kv_count as usize).min(1 << 16));
-        // Values the caller asked to leave in the file: where each one sits, so
-        // `Self::skipped` can read it back off the mapping.
+        // Values the caller asked to leave in the file, with where each one sits.
         let mut skipped: HashMap<String, SkippedSpan> = HashMap::new();
         for i in 0..kv_count {
             let pos_before = r.stream_position()?;
@@ -811,17 +676,15 @@ impl GgufFile {
             .and_then(MetaValue::as_u64)
             .unwrap_or(DEFAULT_ALIGNMENT);
 
-        // Must be decided before the tensor loop: fork-private type ids
-        // (142/143) resolve differently per dialect.
+        // Must be decided before the tensor loop: 142/143 resolve per dialect.
         let dialect = TypeDialect::from_metadata(&metadata);
 
-        // Same untrusted-count hardening as the metadata map above.
+        // Same untrusted-count hardening as above.
         let mut tensors = HashMap::with_capacity((tensor_count as usize).min(1 << 16));
         for _ in 0..tensor_count {
             let name = read_string(r, version)?;
             let n_dims = read_u32(r)?;
-            // Untrusted count → clamp the alloc hint (the read loop self-bounds
-            // on EOF); real tensors have a tiny rank.
+            // Untrusted count → clamp the alloc hint; real tensors have a tiny rank.
             let mut shape = Vec::with_capacity((n_dims as usize).min(1 << 16));
             for _ in 0..n_dims {
                 shape.push(read_len(r, version)? as usize);
@@ -841,9 +704,8 @@ impl GgufFile {
             );
         }
 
-        // Data segment starts at the next `alignment` boundary. Compute
-        // its file offset unconditionally so the mmap path can reuse a
-        // header-only parse.
+        // The data segment starts at the next `alignment` boundary; its offset is
+        // computed unconditionally so the mmap path can reuse a header-only parse.
         let pos = r.stream_position()?;
         let pad = (alignment - (pos % alignment)) % alignment;
         let data_offset = pos + pad;
@@ -852,9 +714,8 @@ impl GgufFile {
             r.seek(SeekFrom::Current(pad as i64))?;
             r.read_to_end(&mut data)?;
         } else {
-            // Hand a header-only caller its reader back at the header end: the
-            // buffer above has read ahead, and dropping it would leave the caller
-            // past that point.
+            // Hand a header-only caller its reader back at the header end: the buffer
+            // above has read ahead, and dropping it would leave the caller past that.
             r.seek(SeekFrom::Start(pos))?;
         }
 
@@ -871,24 +732,20 @@ impl GgufFile {
         })
     }
 
-    /// Parse the header and `mmap` the file's data segment instead of
-    /// slurping it into RSS. Ideal for large models on constrained
-    /// machines — the OS pages tensor bytes on demand and the pages are
-    /// reclaimable. `tensor_bytes` / `dequant_f32` work unchanged.
+    /// Parse the header and `mmap` the file's data segment instead of slurping it
+    /// into RSS; `tensor_bytes` / `dequant_f32` work unchanged.
     pub fn from_path_mmap<P: AsRef<Path>>(path: P) -> Result<Self> {
         Self::from_path_mmap_skipping(path, &[])
     }
 
     /// [`Self::from_path_mmap`], leaving the metadata arrays named in `skip`
-    /// **in the file** instead of materialising them: the header parse still
-    /// walks every element's bytes (so a length the file cannot back is refused
-    /// exactly as a materialised array refuses it), but nothing is allocated and
-    /// the bytes are read back through [`Self::skipped`] from the mapping, which
-    /// the process is not charged for.
+    /// **in the file** instead of materialising them: the parse still walks every
+    /// element's bytes, so a length the file cannot back is refused exactly as a
+    /// materialised array refuses it, but nothing is allocated — the bytes are read
+    /// back through [`Self::skipped`] from the mapping.
     ///
     /// A vocabulary is the case this exists for: a body file's token, merge and
-    /// token-type tables are tens of megabytes of `MetaValue`s, and every path
-    /// that opens that body pays them whether or not it reads a token.
+    /// token-type tables are tens of megabytes that every open would otherwise pay.
     pub fn from_path_mmap_skipping<P: AsRef<Path>>(path: P, skip: &[&str]) -> Result<Self> {
         let path = path.as_ref();
         let f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
@@ -896,9 +753,9 @@ impl GgufFile {
             let mut r = &f;
             Self::from_reader_inner(&mut r, false, skip)?
         };
-        // SAFETY: read-only mmap of a file we hold open; callers get
-        // immutable `&[u8]` slices. Concurrent external truncation is UB,
-        // same caveat as every mmap-based loader.
+        // SAFETY: read-only mmap of a file we hold open; callers get immutable
+        // `&[u8]` slices. Concurrent external truncation is UB, as with every
+        // mmap-based loader.
         let map =
             unsafe { memmap2::Mmap::map(&f).with_context(|| format!("mmap {}", path.display()))? };
         if (gf.data_offset as usize) > map.len() {
@@ -916,9 +773,8 @@ impl GgufFile {
         Ok(gf)
     }
 
-    /// A metadata array a [`Self::from_path_mmap_skipping`] open left in the
-    /// file. `None` for a key that was materialised or absent, and for a backing
-    /// that does not hold the header bytes (everything but the mmap open).
+    /// A metadata array a [`Self::from_path_mmap_skipping`] open left in the file.
+    /// `None` for a key that was materialised or absent, and for any other backing.
     pub fn skipped(&self, key: &str) -> Option<Skipped<'_>> {
         let (key, span) = self.skipped.get_key_value(key)?;
         let GgufData::Mmap { map, .. } = &self.data else {
@@ -943,9 +799,8 @@ impl GgufFile {
         self.tensors.get(name)
     }
 
-    /// Dequantize a tensor to f32. Shape is verbatim from the file
-    /// (GGML's innermost-first order); transpose / reorder is the
-    /// caller's job since conventions vary by model family.
+    /// Shape is verbatim from the file (GGML's innermost-first order); reordering is
+    /// the caller's job since conventions vary by model family.
     pub fn dequant_f32(&self, name: &str) -> Result<(Vec<f32>, Vec<usize>)> {
         let t = self
             .tensors
@@ -957,27 +812,12 @@ impl GgufFile {
         Ok((data, t.shape.clone()))
     }
 
-    /// Slice the raw tensor bytes out of the data segment. Public so
-    /// callers writing custom kernels can pass quantized blocks
-    /// straight through.
-    /// Read one tensor's raw bytes into `buf` with `pread`, bypassing the mmap.
+    /// Slice the raw tensor bytes out of the data segment.
     ///
-    /// Borrowing tensor bytes from the mapping makes every page resident: a
-    /// packed upload touches the whole checkpoint, so the process ends up
-    /// holding a full second copy of the model behind the backend arena
-    /// (14.4 GB behind a 14.1 GB arena on Muse-Glimmer-30B UD-Q4_K_XL). On
-    /// macOS that memory cannot be handed back — `MADV_DONTNEED`, `MADV_FREE`
-    /// and `msync(MS_INVALIDATE)` are all no-ops for file mappings, and only
-    /// `munmap` frees it.
-    ///
-    /// Reading instead of mapping sidesteps the problem entirely, because the
-    /// kernel's buffer cache is not charged to the process. Measured on a 6 GB
-    /// read-only file: mmap + touch = 5.93 GB RSS, `pread` through a 64 MB
-    /// buffer = **0.07 GB**. Reuse one `buf` across tensors and the resident
-    /// cost is the largest single tensor rather than the whole file.
-    ///
-    /// Returns `false` when the file was not opened via [`Self::from_path_mmap`]
-    /// (owned backing already holds the bytes, so the caller should just borrow).
+    /// Reads one tensor into `buf` with `pread`, bypassing the mmap: borrowing from
+    /// the mapping makes every page resident, and on macOS that memory cannot be
+    /// handed back. Returns `false` when the file was not opened via
+    /// [`Self::from_path_mmap`] (the owned backing already holds the bytes).
     pub fn read_tensor_bytes_into(&self, t: &GgufTensor, buf: &mut Vec<u8>) -> Result<bool> {
         let Some(f) = self.src_handle()? else {
             return Ok(false);
@@ -989,12 +829,9 @@ impl GgufFile {
             .data_offset
             .checked_add(t.offset)
             .ok_or_else(|| anyhow!("tensor {} file offset overflow", t.name))?;
-        // NOTE: no `buf.clear()` here. `Vec::resize` only initializes elements
-        // it *adds*, so clearing first would zero-fill all `nbytes` immediately
-        // before `read_exact_at` overwrites every one of them — a memset of the
-        // whole checkpoint across a load. Resizing from the previous length
-        // instead zeroes only the growth delta, so a reused scratch pays at most
-        // the largest single tensor once.
+        // No `buf.clear()`: `Vec::resize` only initializes the elements it *adds*, so
+        // clearing first would memset the whole checkpoint; resizing from the previous
+        // length zeroes only the growth delta.
         buf.resize(nbytes, 0);
         #[cfg(unix)]
         {
@@ -1012,11 +849,9 @@ impl GgufFile {
         Ok(true)
     }
 
-    /// The lazily-opened read-only handle [`Self::read_tensor_bytes_into`] reads through, or
-    /// `None` for an owned backing that has no file. A caller reading a tensor itself — in
-    /// several pieces at once — takes this one, so a checkpoint removed or replaced under a
-    /// loaded model behaves the same on both routes: a cached descriptor keeps reading the
-    /// inode it opened, and the two routes are then alike rather than differing by threshold.
+    /// The read-only handle [`Self::read_tensor_bytes_into`] reads through, or `None`
+    /// for an owned backing. A cached descriptor keeps reading the inode it opened,
+    /// so a checkpoint replaced under a loaded model behaves the same on both routes.
     pub fn src_handle(&self) -> Result<Option<&File>> {
         let Some(path) = self.src_path.as_ref() else {
             return Ok(None);
@@ -1025,31 +860,23 @@ impl GgufFile {
             return Ok(Some(f));
         }
         let f = File::open(path).with_context(|| format!("reopening {}", path.display()))?;
-        // Racing initializers are fine: both handles are read-only on the same path, and the
-        // loser is simply dropped.
+        // Racing initializers are fine: both handles are read-only on the same path.
         let _ = self.src_file.set(f);
         Ok(Some(self.src_file.get().expect("src_file just set")))
     }
 
-    /// Drop every tensor `keep` rejects and compact the data segment to the
-    /// rest (owned afterwards, whatever backed it before; offsets stay aligned
-    /// to [`Self::alignment`]). Metadata is untouched. For a process that runs
-    /// only part of a model — one pipeline stage — so it does not hold the
-    /// other stages' weights.
+    /// Drop every tensor `keep` rejects and compact the data segment to the rest,
+    /// owned afterwards whatever backed it before, with offsets aligned to
+    /// [`Self::alignment`]. Metadata is untouched.
     pub fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) -> Result<()> {
         self.retain_map(|name| keep(name).then(|| name.to_string()))
     }
 
-    /// [`Self::retain`] that can also rename what it keeps: `map` returns the
-    /// tensor's new name, or `None` to drop it. A pipeline stage holding
-    /// blocks 8..16 renumbers them `blk.0..blk.8`, so the model code that
-    /// reads `blk.{i}` runs unchanged. Two tensors mapped to one name is an
-    /// error.
+    /// [`Self::retain`] that can also rename what it keeps: `map` returns the new
+    /// name, or `None` to drop it. Two tensors mapped to one name is an error.
     pub fn retain_map(&mut self, mut map: impl FnMut(&str) -> Option<String>) -> Result<()> {
         let align = (self.alignment as usize).max(1);
-        // Every tensor kept: a rename, done in place — rebuilding the data
-        // would hold the weights twice for nothing (a browser worker's wasm
-        // memory never shrinks back).
+        // Every tensor kept: a rename, done in place, so the data is not held twice.
         let renamed: Vec<Option<String>> = self.tensors.values().map(|t| map(&t.name)).collect();
         if renamed.iter().all(Option::is_some) {
             let n = self.tensors.len();
@@ -1067,7 +894,7 @@ impl GgufFile {
             }
             return Ok(());
         }
-        // Same iteration order as `renamed` (nothing changed in between).
+        // Same iteration order as `renamed`.
         let mut kept: Vec<GgufTensor> = self
             .tensors
             .values()
@@ -1099,11 +926,10 @@ impl GgufFile {
         Ok(())
     }
 
-    /// Absolute byte ranges of the file holding the tensors `keep` accepts, in
-    /// file order, neighbours less than `merge_gap` bytes apart merged into
-    /// one. With [`Self::header_from_bytes`] and [`Self::with_tensor_chunks`],
-    /// this lets a process fetch only the tensors it runs (HTTP `Range`) —
-    /// one pipeline stage of a model too large to download whole.
+    /// Absolute byte ranges of the file holding the tensors `keep` accepts, in file
+    /// order, neighbours less than `merge_gap` bytes apart merged into one. With
+    /// [`Self::header_from_bytes`] and [`Self::with_tensor_chunks`] a process can
+    /// fetch only the tensors it runs (HTTP `Range`).
     pub fn tensor_ranges(
         &self,
         mut keep: impl FnMut(&str) -> bool,
@@ -1129,11 +955,10 @@ impl GgufFile {
         Ok(merged)
     }
 
-    /// Give a header-only file ([`Self::header_from_bytes`]) the data of the
-    /// tensors `keep` accepts, out of `chunks`: `(absolute file offset, bytes)`
-    /// pieces that between them cover every such tensor — what
-    /// [`Self::tensor_ranges`] asked for. Every other tensor is dropped and the
-    /// data compacted, as [`Self::retain`] does.
+    /// Give a header-only file ([`Self::header_from_bytes`]) the data of the tensors
+    /// `keep` accepts, out of `chunks` of `(absolute file offset, bytes)` covering
+    /// every such tensor. Every other tensor is dropped and the data compacted, as
+    /// [`Self::retain`] does.
     pub fn with_tensor_chunks(
         mut self,
         mut keep: impl FnMut(&str) -> bool,
@@ -1167,13 +992,10 @@ impl GgufFile {
         Ok(self)
     }
 
-    /// Start assembling, piece by piece, a file holding only the tensors
-    /// `keep` accepts — for a process downloading part of a remote GGUF over
-    /// HTTP `Range` (one pipeline stage). The compact data segment is
-    /// allocated once and each downloaded piece's bytes are copied into it as
-    /// they arrive ([`PartialGguf::feed`]), so the peak is the kept tensors
-    /// plus one piece rather than every piece plus the assembled file
-    /// ([`Self::with_tensor_chunks`]). `self` is a header-only file
+    /// Start assembling, piece by piece, a file holding only the tensors `keep`
+    /// accepts. The compact data segment is allocated once and each downloaded
+    /// piece is copied in as it arrives ([`PartialGguf::feed`]), so the peak is the
+    /// kept tensors plus one piece. `self` is a header-only file
     /// ([`Self::header_from_bytes`]).
     pub fn begin_partial(mut self, mut keep: impl FnMut(&str) -> bool) -> Result<PartialGguf> {
         let align = (self.alignment as usize).max(1);
@@ -1184,7 +1006,6 @@ impl GgufFile {
             .cloned()
             .collect();
         kept.sort_by_key(|t| t.offset);
-        // (absolute source offset, length, destination offset) per tensor.
         let mut plan = Vec::with_capacity(kept.len());
         let mut size = 0usize;
         for t in &mut kept {
@@ -1226,32 +1047,23 @@ impl GgufFile {
     }
 }
 
-// ─── byte-count helpers ───────────────────────────────────────────
+// ── byte-count helpers ──
 
-/// Legacy Q8_0 block size (32 elements).
 pub const QK8_0: usize = 32;
-/// Legacy Q4_0 block size (32 elements).
 pub const QK4_0: usize = 32;
 const QK4_1: usize = 32;
 const QK5_0: usize = 32;
 const QK5_1: usize = 32;
-/// Super-block size shared by every K-quant format. Per llama.cpp's
-/// `ggml-quants.h`. Tensors quantized with `Q{4,5,6,8}_K` must have
-/// an element count divisible by 256.
-/// Super-block size for K-quant formats (256 elements).
+/// Super-block size shared by every K-quant format (llama.cpp's `ggml-quants.h`);
+/// `Q{4,5,6,8}_K` element counts must be divisible by it.
 pub const QK_K: usize = 256;
-/// Byte size of the packed scales+mins region in `block_q4_K` /
-/// `block_q5_K` — 8 sub-blocks × 12 bits (6 bits scale + 6 bits min)
-/// = 96 bits = 12 bytes. Same layout in both formats.
+/// The packed scales+mins region of `block_q4_K` / `block_q5_K`: 8 sub-blocks ×
+/// 12 bits (6 bits scale + 6 bits min) = 96 bits.
 pub const K_SCALE_SIZE: usize = 12;
 
-/// Bytes a tensor of `n` elements occupies in storage for `dtype`.
-/// Returns `None` if `n` doesn't divide the scheme's block size.
-/// Dequantize raw tensor bytes of a given GGML type to `f32`.
-///
-/// Split out of [`GgufFile::dequant_f32`] so a caller can decode a SLICE —
-/// one embedding row out of a packed table, say — without materializing the
-/// whole tensor. `label` only appears in error messages.
+/// Split out of [`GgufFile::dequant_f32`] so a caller can decode a SLICE — one
+/// embedding row out of a packed table — without materializing the whole tensor.
+/// `label` only appears in error messages.
 pub fn dequant_typed(dtype: GgmlType, bytes: &[u8], n: usize, label: &str) -> Result<Vec<f32>> {
     let name = label;
     let data = match dtype {
@@ -1323,6 +1135,7 @@ pub fn dequant_typed(dtype: GgmlType, bytes: &[u8], n: usize, label: &str) -> Re
     };
     Ok(data)
 }
+
 pub fn bytes_for_public(dtype: GgmlType, n: usize) -> Option<usize> {
     bytes_for(dtype, n)
 }
@@ -1342,21 +1155,18 @@ fn bytes_for(dtype: GgmlType, n: usize) -> Option<usize> {
         GgmlType::Q4_1 => blk(QK4_1, 2 + 2 + QK4_1 / 2), // f16 d + f16 m + 16×u8
         GgmlType::Q5_0 => blk(QK5_0, 2 + 4 + QK5_0 / 2), // f16 d + u32 qh + 16×u8
         GgmlType::Q5_1 => blk(QK5_1, 2 + 2 + 4 + QK5_1 / 2), // f16 d + f16 m + u32 qh + 16×u8
-        // K-quants (super-block = 256 elements):
         GgmlType::Q4K => blk(QK_K, 2 + 2 + K_SCALE_SIZE + QK_K / 2), // d + dmin + 12 scales + 128 quant
         GgmlType::Q5K => blk(QK_K, 2 + 2 + K_SCALE_SIZE + QK_K / 8 + QK_K / 2), // + 32 high bits
         GgmlType::Q6K => blk(QK_K, QK_K / 2 + QK_K / 4 + QK_K / 16 + 2), // ql + qh + scales(i8) + d
         GgmlType::Q8K => blk(QK_K, 4 + QK_K + (QK_K / 16) * 2), // f32 d + 256 i8 + 16 i16 bsums
         GgmlType::Q2K => blk(QK_K, 2 + 2 + QK_K / 16 + QK_K / 4), // d + dmin + 16 scales + 64 qs
         GgmlType::Q3K => blk(QK_K, 2 + K_SCALE_SIZE + QK_K / 8 + QK_K / 4), // d + 12 scales + 32 hmask + 64 qs
-        // Ternary and microscaling FP4
         GgmlType::TQ1_0 => tq_dequant::tq1_0_bytes(n),
         GgmlType::TQ2_0 => tq_dequant::tq2_0_bytes(n),
         GgmlType::I2_S => i2s_dequant::i2_s_bytes(n),
         GgmlType::I8_S => i8s_dequant::i8_s_bytes(n),
         GgmlType::MXFP4 => mx_dequant::mxfp4_bytes(n),
         GgmlType::NVFP4 => mx_dequant::nvfp4_bytes(n),
-        // I-quants
         GgmlType::IQ4NL => iq_dequant::iq4_nl_bytes(n),
         GgmlType::IQ4XS => iq_dequant::iq4_xs_bytes(n),
         GgmlType::IQ2XXS => iq_dequant::iq2_xxs_bytes(n),
@@ -1366,16 +1176,11 @@ fn bytes_for(dtype: GgmlType, n: usize) -> Option<usize> {
         GgmlType::IQ3S => iq_dequant::iq3_s_bytes(n),
         GgmlType::IQ1S => iq_dequant::iq1_s_bytes(n),
         GgmlType::IQ1M => iq_dequant::iq1_m_bytes(n),
-        // Custom 1-bit format (PrismML Bonsai-27B): f16 scale + 128 sign bits.
         GgmlType::Q1_0 => q1_dequant::q1_0_bytes(n),
         GgmlType::Q2_0 => q2_dequant::q2_0_bytes(n),
-        // Fermion five-value ternary (Neutrino): 256-elem blocks.
         GgmlType::FV5 => fv5_dequant::fv5_bytes(n),
         GgmlType::FV5B => fv5_dequant::fv5b_bytes(n),
-        // Pestle exact ternary (Doses AI): 32-elem blocks, 4 bf16 scales.
         GgmlType::G8_0 => g8_dequant::g8_0_bytes(n),
-        // PrismML Ternary Bonsai 2: same 2-bit codec as Q2_0 at its own
-        // type id, and base-3 ternary at 28 bytes / 128 elements.
         GgmlType::PQ2_0 => q2_dequant::q2_0_bytes(n),
         GgmlType::PTQ1_0 => ptq1_dequant::ptq1_0_bytes(n),
         GgmlType::I8 => Some(n),
@@ -1383,62 +1188,72 @@ fn bytes_for(dtype: GgmlType, n: usize) -> Option<usize> {
         GgmlType::I32 => Some(n * 4),
         GgmlType::I64 => Some(n * 8),
         GgmlType::F64 => Some(n * 8),
-        // Anything else: not yet supported. dequant_f32 will reject
-        // these too; tensor_bytes returns None to stay consistent.
+        // Not yet supported: `dequant_f32` rejects these too, and `tensor_bytes`
+        // returns None to stay consistent.
         _ => None,
     }
 }
 
-// ─── reader helpers ───────────────────────────────────────────────
+// ── reader helpers ──
 
 fn read_u8<R: Read>(r: &mut R) -> Result<u8> {
     let mut b = [0u8; 1];
     r.read_exact(&mut b)?;
     Ok(b[0])
 }
+
 fn read_i8<R: Read>(r: &mut R) -> Result<i8> {
     Ok(read_u8(r)? as i8)
 }
+
 fn read_u16<R: Read>(r: &mut R) -> Result<u16> {
     let mut b = [0u8; 2];
     r.read_exact(&mut b)?;
     Ok(u16::from_le_bytes(b))
 }
+
 fn read_i16<R: Read>(r: &mut R) -> Result<i16> {
     let mut b = [0u8; 2];
     r.read_exact(&mut b)?;
     Ok(i16::from_le_bytes(b))
 }
+
 fn read_u32<R: Read>(r: &mut R) -> Result<u32> {
     let mut b = [0u8; 4];
     r.read_exact(&mut b)?;
     Ok(u32::from_le_bytes(b))
 }
+
 fn read_i32<R: Read>(r: &mut R) -> Result<i32> {
     let mut b = [0u8; 4];
     r.read_exact(&mut b)?;
     Ok(i32::from_le_bytes(b))
 }
+
 fn read_u64<R: Read>(r: &mut R) -> Result<u64> {
     let mut b = [0u8; 8];
     r.read_exact(&mut b)?;
     Ok(u64::from_le_bytes(b))
 }
+
 fn read_i64<R: Read>(r: &mut R) -> Result<i64> {
     let mut b = [0u8; 8];
     r.read_exact(&mut b)?;
     Ok(i64::from_le_bytes(b))
 }
+
 fn read_f32<R: Read>(r: &mut R) -> Result<f32> {
     let mut b = [0u8; 4];
     r.read_exact(&mut b)?;
     Ok(f32::from_le_bytes(b))
 }
+
 fn read_f64<R: Read>(r: &mut R) -> Result<f64> {
     let mut b = [0u8; 8];
     r.read_exact(&mut b)?;
     Ok(f64::from_le_bytes(b))
 }
+
 fn read_bool<R: Read>(r: &mut R) -> Result<bool> {
     Ok(read_u8(r)? != 0)
 }
@@ -1459,10 +1274,8 @@ fn read_len<R: Read>(r: &mut R, version: u32) -> Result<u64> {
 
 fn read_string<R: Read>(r: &mut R, version: u32) -> Result<String> {
     let len = read_len(r, version)?;
-    // `len` is untrusted header data — do NOT pre-allocate it (a 20-byte hostile
-    // file can claim a u64::MAX length → multi-exabyte alloc / capacity panic).
-    // Read up to `len` via `take`, growing only as real bytes arrive, then
-    // verify the full string was present.
+    // `len` is untrusted — do NOT pre-allocate it (a hostile file can claim a
+    // u64::MAX length). Read via `take`, growing as real bytes arrive.
     let mut buf = Vec::new();
     let got = r.by_ref().take(len).read_to_end(&mut buf)?;
     if got as u64 != len {
@@ -1489,32 +1302,28 @@ fn value_tag(v: &MetaValue) -> &'static str {
     }
 }
 
-/// GGUF metadata value types: a string, and the array that carries a table of
-/// them. Named because the parser, the skipper and the readers all compare
-/// against these two.
+/// GGUF metadata value types: a string, and the array that carries a table of them.
 const TYPE_STRING: u32 = 8;
 const TYPE_ARRAY: u32 = 9;
 
 /// Walk an array's payload without materialising it, returning the span it
-/// occupies so a later read can slice it out of the mapping. Every element's
-/// bytes are still read, so a length the file cannot back is refused here
-/// exactly as [`read_value_of`]'s push loop refuses it — nothing is allocated on
-/// the declared count. A string's own encoding is checked where it is read
-/// ([`Skipped::strings`]), not here.
+/// occupies. Every element's bytes are still read, so a length the file cannot
+/// back is refused here exactly as [`read_value_of`] refuses it, and nothing is
+/// allocated on the declared count.
 fn skip_array<R: Read + Seek>(r: &mut R, version: u32) -> Result<SkippedSpan> {
     let ty = read_u32(r)?;
     let count = read_len(r, version)?;
     let offset = r.stream_position()?;
     if ty == TYPE_STRING {
-        // A string's bytes are located only by its own length prefix, so the
-        // payload is measured by walking the prefixes.
+        // A string is located only by its own length prefix, so the payload is
+        // measured by walking the prefixes.
         for _ in 0..count {
             let n = read_len(r, version)?;
             drain(r, n)?;
         }
     } else {
-        // The same reader a materialising open uses, so an unknown or nested
-        // element type is refused by the one table that defines the widths.
+        // The reader a materialising open uses, so an unknown or nested element type
+        // is refused by the one table that defines the widths.
         for _ in 0..count {
             read_scalar(r, ty, version)
                 .with_context(|| format!("a {count}-element array of type {ty}"))?;
@@ -1538,9 +1347,8 @@ fn drain<R: Read>(r: &mut R, len: u64) -> Result<()> {
     Ok(())
 }
 
-/// How one integer element of `ty` is read: its width, and how to widen it to a
-/// signed 128-bit so a negative value is refused rather than wrapped — for
-/// exactly the types [`MetaValue::as_u32`] reads.
+/// Width and reader for one integer element of `ty`, widened to a signed 128-bit so
+/// a negative value is refused rather than wrapped.
 fn int_reader(ty: u32) -> Option<(usize, fn(&[u8]) -> i128)> {
     Some(match ty {
         4 => (4, |b| {
@@ -1558,8 +1366,7 @@ fn int_reader(ty: u32) -> Option<(usize, fn(&[u8]) -> i128)> {
 
 /// One string out of a skipped `String` array's payload.
 fn string_at<'a>(bytes: &'a [u8], at: &mut usize, version: u32) -> Result<&'a str> {
-    // `read_len` over the slice advances it by exactly the prefix it consumed, so
-    // the version's width is read here and nowhere else.
+    // `read_len` over the slice advances by exactly the prefix it consumed.
     let mut rest = &bytes[*at..];
     let len = read_len(&mut rest, version)
         .map_err(|_| anyhow!("the array ends before its next length"))?;
@@ -1576,8 +1383,7 @@ fn string_at<'a>(bytes: &'a [u8], at: &mut usize, version: u32) -> Result<&'a st
     s
 }
 
-/// One integer out of a skipped array's payload, read as [`MetaValue::as_u32`]
-/// reads one: a negative or oversized element is refused rather than truncated.
+/// Read as [`MetaValue::as_u32`]: a negative or oversized element is refused.
 fn int_at(bytes: &[u8], at: &mut usize, width: usize, read: fn(&[u8]) -> i128) -> Result<u32> {
     let raw = bytes
         .get(*at..*at + width)
@@ -1601,8 +1407,7 @@ fn read_value_of<R: Read + Seek>(r: &mut R, ty: u32, version: u32) -> Result<Met
         TYPE_ARRAY => {
             let inner_ty = read_u32(r)?;
             let len = read_len(r, version)?;
-            // Untrusted array length → clamp the alloc hint; the push loop reads
-            // real bytes and EOFs on a truncated/hostile file.
+            // Untrusted length → clamp the alloc hint; the push loop self-bounds.
             let mut out = Vec::with_capacity((len as usize).min(1 << 16));
             for _ in 0..len {
                 out.push(read_scalar(r, inner_ty, version)?);
@@ -1617,9 +1422,8 @@ fn read_value_of<R: Read + Seek>(r: &mut R, ty: u32, version: u32) -> Result<Met
 }
 
 fn read_scalar<R: Read + Seek>(r: &mut R, ty: u32, version: u32) -> Result<MetaValue> {
-    // Arrays don't nest (per spec). We re-implement primitive reads
-    // here rather than calling read_value_of because that one expects a
-    // leading type tag.
+    // Arrays don't nest (per spec). Primitive reads are repeated here because
+    // `read_value_of` expects a leading type tag.
     Ok(match ty {
         0 => MetaValue::U8(read_u8(r)?),
         1 => MetaValue::I8(read_i8(r)?),
@@ -1638,10 +1442,10 @@ fn read_scalar<R: Read + Seek>(r: &mut R, ty: u32, version: u32) -> Result<MetaV
     })
 }
 
-// ─── dequant kernels ──────────────────────────────────────────────
+// ── dequant kernels ──
 //
-// Reference formulas mirror llama.cpp's `dequantize_row_*` in
-// `ggml-quants.c`. Naive on purpose — runs once at load, not hot.
+// Mirror llama.cpp's `dequantize_row_*` in `ggml-quants.c`. Naive on purpose —
+// runs once at load, not hot.
 
 fn dequant_f32_raw(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     if bytes.len() != n * 4 {
@@ -1659,7 +1463,6 @@ fn dequant_f16(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     Ok(h.iter().map(|x| x.to_f32()).collect())
 }
 
-/// Widen `n` little-endian bf16 values to f32 (exact).
 pub fn dequant_bf16(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     if bytes.len() != n * 2 {
         bail!("BF16: {} bytes for {n} elements", bytes.len());
@@ -1672,7 +1475,6 @@ pub(crate) fn read_f16_le(b: &[u8]) -> f32 {
     half::f16::from_le_bytes([b[0], b[1]]).to_f32()
 }
 
-/// Dequant one Q8_0 block (`2 + QK8_0` bytes → `QK8_0` f32 values).
 pub fn dequant_q8_0_block(block: &[u8], out: &mut [f32]) {
     assert!(block.len() >= 2 + QK8_0 && out.len() >= QK8_0);
     let d = read_f16_le(&block[..2]);
@@ -1682,7 +1484,6 @@ pub fn dequant_q8_0_block(block: &[u8], out: &mut [f32]) {
     }
 }
 
-/// Dequant one Q4_0 block (`2 + QK4_0/2` bytes → `QK4_0` f32 values).
 pub fn dequant_q4_0_block(block: &[u8], out: &mut [f32]) {
     assert!(block.len() >= 2 + QK4_0 / 2 && out.len() >= QK4_0);
     let d = read_f16_le(&block[..2]);
@@ -1698,7 +1499,6 @@ pub fn dequant_q4_0_block(block: &[u8], out: &mut [f32]) {
     }
 }
 
-/// Full-tensor Q8_0 dequant (element count must be a multiple of [`QK8_0`]).
 pub fn dequant_q8_0(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     if !n.is_multiple_of(QK8_0) {
         bail!("Q8_0: n={n} not divisible by {QK8_0}");
@@ -1716,7 +1516,6 @@ pub fn dequant_q8_0(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     Ok(out)
 }
 
-/// Full-tensor Q4_0 dequant (element count must be a multiple of [`QK4_0`]).
 pub fn dequant_q4_0(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     if !n.is_multiple_of(QK4_0) {
         bail!("Q4_0: n={n} not divisible by {QK4_0}");
@@ -1734,7 +1533,6 @@ pub fn dequant_q4_0(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     Ok(out)
 }
 
-/// Dequant one Q4_1 block (`4 + QK4_1/2` bytes → `QK4_1` f32 values).
 pub fn dequant_q4_1_block(block: &[u8], out: &mut [f32]) {
     assert!(block.len() >= 4 + QK4_1 / 2 && out.len() >= QK4_1);
     let d = read_f16_le(&block[..2]);
@@ -1750,7 +1548,6 @@ pub fn dequant_q4_1_block(block: &[u8], out: &mut [f32]) {
     }
 }
 
-/// Full-tensor Q4_1 dequant (element count must be a multiple of 32).
 pub fn dequant_q4_1(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     if !n.is_multiple_of(QK4_1) {
         bail!("Q4_1: n={n} not divisible by {QK4_1}");
@@ -1785,7 +1582,6 @@ pub fn dequant_q5_0(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     Ok(out)
 }
 
-/// Decode one Q5_0 block (22 bytes) into 32 f32 values.
 pub fn dequant_q5_0_block(block: &[u8], out: &mut [f32]) {
     assert!(block.len() >= 22 && out.len() >= QK5_0);
     let d = read_f16_le(&block[0..2]);
@@ -1820,7 +1616,6 @@ pub fn dequant_q5_1(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     Ok(out)
 }
 
-/// Decode one Q5_1 block (24 bytes) into 32 f32 values.
 pub fn dequant_q5_1_block(block: &[u8], out: &mut [f32]) {
     assert!(block.len() >= 24 && out.len() >= QK5_1);
     let d = read_f16_le(&block[0..2]);
@@ -1839,14 +1634,12 @@ pub fn dequant_q5_1_block(block: &[u8], out: &mut [f32]) {
     }
 }
 
-// ─── K-quants ─────────────────────────────────────────────────────
+// ── K-quants ──
 //
-// All four K-quant formats share a 256-element super-block divided
-// into 8 sub-blocks of 32 elements. Q4_K / Q5_K pack a 6-bit scale
-// and a 6-bit min for each sub-block into the shared 12-byte
-// `scales` region; Q6_K stores 16 signed 8-bit scales directly. The
-// `get_scale_min_k4` helper mirrors the bit-interleaving used in
-// llama.cpp's reference decoder (`ggml-quants.c`):
+// Every K-quant shares a 256-element super-block of 8 sub-blocks. Q4_K / Q5_K pack
+// a 6-bit scale and 6-bit min per sub-block into the shared 12-byte `scales`
+// region; Q6_K stores 16 signed 8-bit scales directly. `get_scale_min_k4` mirrors
+// llama.cpp's bit interleaving:
 //
 //   j < 4:  scale = q[j]   & 0x3F                  min = q[j+4]  & 0x3F
 //   j >= 4: scale = (q[j+4]   & 0x0F) | ((q[j-4] >> 6) << 4)
@@ -1861,12 +1654,11 @@ fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
     }
 }
 
-/// Byte size of one packed `block_q4_K` (d + dmin + scales + qs).
+/// `block_q4_K`: d + dmin + scales + qs.
 pub const Q4K_BLOCK_BYTES: usize = 2 + 2 + K_SCALE_SIZE + QK_K / 2;
-/// Byte size of one packed `block_q8_K` (f32 d + 256 i8 + 16 i16 bsums).
+/// `block_q8_K`: f32 d + 256 i8 + 16 i16 bsums.
 pub const Q8K_BLOCK_BYTES: usize = 4 + QK_K + (QK_K / 16) * 2;
 
-/// Dequantize one Q4_K super-block (144 bytes) into `out` (256 f32s).
 pub fn dequant_q4_k_block(block: &[u8], out: &mut [f32; QK_K]) {
     let d = read_f16_le(&block[0..2]);
     let dmin = read_f16_le(&block[2..4]);
@@ -1895,10 +1687,8 @@ pub fn dequant_q4_k_block(block: &[u8], out: &mut [f32; QK_K]) {
     }
 }
 
-/// Dot one Q4_K super-block with an f32 activation slice of length [`QK_K`].
-///
-/// Equivalent to dequantizing the block then `sum_i w_i * x_i`, without writing
-/// the 256-element temp buffer (important for MoE decode GEMVs).
+/// Equivalent to dequantizing the block then `sum_i w_i * x_i`, without the
+/// 256-element temp buffer.
 #[inline]
 pub fn q4_k_dot_f32(block: &[u8], x: &[f32]) -> f32 {
     debug_assert!(block.len() >= Q4K_BLOCK_BYTES);
@@ -1940,10 +1730,8 @@ pub fn q4_k_dot_f32(block: &[u8], x: &[f32]) -> f32 {
     sum
 }
 
-/// Quantize an f32 activation row (`len % QK_K == 0`) into contiguous Q8_K blocks.
-///
-/// `out` must hold `(x.len() / QK_K) * Q8K_BLOCK_BYTES` bytes. Used once per
-/// GEMV so every weight row can int8-dot against the same packed activations.
+/// `out` must hold `(x.len() / QK_K) * Q8K_BLOCK_BYTES` bytes. Used once per GEMV
+/// so every weight row can int8-dot against the same packed activations.
 pub fn quantize_q8_k_row(x: &[f32], out: &mut [u8]) {
     assert!(
         x.len().is_multiple_of(QK_K),
@@ -1960,11 +1748,9 @@ pub fn quantize_q8_k_row(x: &[f32], out: &mut [u8]) {
     }
 }
 
-/// Int8 dot of one Q4_K weight super-block with one Q8_K activation super-block.
-///
 /// Matches llama.cpp `ggml_vec_dot_q4_K_q8_K` (generic). Prefer this over
-/// [`q4_k_dot_f32`] for GEMVs: activations are quantized once, then every
-/// output row reuses the packed Q8_K strip.
+/// [`q4_k_dot_f32`] for GEMVs: activations are quantized once, then every output
+/// row reuses the packed Q8_K strip.
 #[inline]
 pub fn q4_k_dot_q8_k(q4: &[u8], q8: &[u8]) -> f32 {
     debug_assert!(q4.len() >= Q4K_BLOCK_BYTES);
@@ -1977,7 +1763,7 @@ pub fn q4_k_dot_q8_k(q4: &[u8], q8: &[u8]) -> f32 {
     let q8s = &q8[4..4 + QK_K];
     let bsums = &q8[4 + QK_K..4 + QK_K + (QK_K / 16) * 2];
 
-    // Min correction: sum_j bsums[j] * mins[j/2]  (llama.cpp layout).
+    // Min correction: sum_j bsums[j] * mins[j/2] (llama.cpp layout).
     let mut sumi_min = 0i32;
     for j in 0..16 {
         let (_, m) = get_scale_min_k4(j / 2, scales);
@@ -1985,7 +1771,7 @@ pub fn q4_k_dot_q8_k(q4: &[u8], q8: &[u8]) -> f32 {
         sumi_min += m as i32 * bs;
     }
 
-    // Product: 8×32-element groups, low then high nibbles matching dequant order.
+    // Product: 8×32-element groups, low then high nibbles, matching dequant order.
     let mut sumi = 0i32;
     let mut is = 0usize;
     let mut yi = 0usize;
@@ -2014,7 +1800,6 @@ pub fn q4_k_dot_q8_k(q4: &[u8], q8: &[u8]) -> f32 {
     d * yd * sumi as f32 - dmin * yd * sumi_min as f32
 }
 
-/// Dequantize one Q5_K super-block (176 bytes) into `out`.
 pub fn dequant_q5_k_block(block: &[u8], out: &mut [f32; QK_K]) {
     let d = read_f16_le(&block[0..2]);
     let dmin = read_f16_le(&block[2..4]);
@@ -2050,7 +1835,6 @@ pub fn dequant_q5_k_block(block: &[u8], out: &mut [f32; QK_K]) {
     }
 }
 
-/// Dequantize one Q6_K super-block (210 bytes) into `out`.
 pub fn dequant_q6_k_block(block: &[u8], out: &mut [f32; QK_K]) {
     let ql_len = QK_K / 2;
     let qh_len = QK_K / 4;
@@ -2079,7 +1863,6 @@ pub fn dequant_q6_k_block(block: &[u8], out: &mut [f32; QK_K]) {
     }
 }
 
-/// Dequantize one Q8_K super-block (276 bytes) into `out`.
 pub fn dequant_q8_k_block(block: &[u8], out: &mut [f32; QK_K]) {
     let d = f32::from_le_bytes(block[0..4].try_into().unwrap());
     let qs = &block[4..4 + QK_K];
@@ -2088,10 +1871,7 @@ pub fn dequant_q8_k_block(block: &[u8], out: &mut [f32; QK_K]) {
     }
 }
 
-/// Dequantize one Q2_K super-block (84 bytes) into `out`.
-///
-/// Layout per `ggml-common.h`: `scales[16]` first, then `qs[64]`, then
-/// `d` (f16), then `dmin` (f16). Total 84 bytes.
+/// Layout per `ggml-common.h`: `scales[16]`, `qs[64]`, `d` (f16), `dmin` (f16).
 pub fn dequant_q2_k_block(block: &[u8], out: &mut [f32; QK_K]) {
     let scales_off = 0;
     let qs_off = QK_K / 16; // 16
@@ -2127,10 +1907,7 @@ pub fn dequant_q2_k_block(block: &[u8], out: &mut [f32; QK_K]) {
     }
 }
 
-/// Dequantize one Q3_K super-block (110 bytes) into `out`.
-///
-/// Layout per `ggml-common.h`: `hmask[32]` first, then `qs[64]`, then
-/// `scales[12]`, then `d` (f16). Total 110 bytes.
+/// Layout per `ggml-common.h`: `hmask[32]`, `qs[64]`, `scales[12]`, `d` (f16).
 pub fn dequant_q3_k_block(block: &[u8], out: &mut [f32; QK_K]) {
     const KMASK1: u32 = 0x0303_0303;
     const KMASK2: u32 = 0x0f0f_0f0f;
@@ -2218,8 +1995,8 @@ pub fn dequant_q3_k(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     Ok(out)
 }
 
-/// Q4_K block: 144 bytes / 256 elements (4.5 bits/element).
-/// Layout: f16 d + f16 dmin + 12-byte packed scales/mins + 128 nibbles.
+/// Q4_K block, 144 bytes / 256 elements: f16 d + f16 dmin + 12-byte packed
+/// scales/mins + 128 nibbles.
 pub fn dequant_q4_k(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     if !n.is_multiple_of(QK_K) {
         bail!("Q4_K: n={n} not divisible by {QK_K}");
@@ -2236,9 +2013,8 @@ pub fn dequant_q4_k(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
         let dmin = read_f16_le(&bytes[off + 2..off + 4]);
         let scales = &bytes[off + 4..off + 4 + K_SCALE_SIZE];
         let qs = &bytes[off + 4 + K_SCALE_SIZE..off + blk];
-        // 8 sub-blocks × 32 elements. Each pair of sub-blocks reads
-        // 32 nibbles (16 bytes): low nibbles → sub-block j, high
-        // nibbles → sub-block j+1.
+        // 8 sub-blocks × 32 elements: each pair reads 32 nibbles (16 bytes), low
+        // nibbles → sub-block j, high nibbles → j+1.
         let mut is = 0usize;
         for j in (0..8).step_by(2) {
             let (sc0, m0) = get_scale_min_k4(j, scales);
@@ -2261,10 +2037,9 @@ pub fn dequant_q4_k(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     Ok(out)
 }
 
-/// Q5_K block: 176 bytes / 256 elements (5.5 bits/element).
-/// Layout: f16 d + f16 dmin + 12-byte packed scales/mins + 32-byte
-/// high-bits + 128 nibbles. Each element's 5th bit lives in `qh`
-/// indexed by position-within-super-block.
+/// Q5_K block, 176 bytes / 256 elements: f16 d + f16 dmin + 12-byte packed
+/// scales/mins + 32-byte high bits + 128 nibbles. Each element's 5th bit lives in
+/// `qh`, indexed by position within the super-block.
 pub fn dequant_q5_k(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     if !n.is_multiple_of(QK_K) {
         bail!("Q5_K: n={n} not divisible by {QK_K}");
@@ -2312,10 +2087,8 @@ pub fn dequant_q5_k(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     Ok(out)
 }
 
-/// Q6_K block: 210 bytes / 256 elements (6.5625 bits/element). The
-/// highest-quality K-quant; common in `*-Q6_K.gguf` model dumps.
-/// Layout: 128 low-nibble bytes + 64 high-2-bit bytes + 16 i8 scales
-/// + f16 d (super-block scale; per-sub-block scales are signed).
+/// Q6_K block, 210 bytes / 256 elements: 128 low-nibble bytes + 64 high-2-bit
+/// bytes + 16 i8 scales + f16 d (per-sub-block scales are signed).
 pub fn dequant_q6_k(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     if !n.is_multiple_of(QK_K) {
         bail!("Q6_K: n={n} not divisible by {QK_K}");
@@ -2336,8 +2109,8 @@ pub fn dequant_q6_k(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
         let sc = &bytes[off + ql_len + qh_len..off + ql_len + qh_len + sc_len];
         let d = read_f16_le(&bytes[off + ql_len + qh_len + sc_len..off + blk]);
         let dst = &mut out[i * QK_K..(i + 1) * QK_K];
-        // Two halves of 128 elements each. Per half we walk l in 0..32
-        // and decode four interleaved 6-bit values (offsets 0, 32, 64, 96).
+        // Two halves of 128 elements: per half, `l` in 0..32 decodes four
+        // interleaved 6-bit values (offsets 0, 32, 64, 96).
         for h in 0..2 {
             let dst_base = h * 128;
             let ql_off = h * 64;
@@ -2388,24 +2161,22 @@ pub fn dequant_q8_k(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     Ok(out)
 }
 
-// ─── tests ────────────────────────────────────────────────────────
+// ── partial assembly ──
 
 /// A GGUF being assembled from downloaded pieces ([`GgufFile::begin_partial`]).
 pub struct PartialGguf {
     file: GgufFile,
     data: Vec<u8>,
-    /// `(absolute source offset, length, destination offset)` per kept tensor,
-    /// in source order.
+    /// `(absolute source offset, length, destination offset)` per kept tensor, in
+    /// source order.
     plan: Vec<(u64, usize, usize)>,
-    /// Bytes of each kept tensor copied so far.
     filled: Vec<usize>,
 }
 
 impl PartialGguf {
     /// Copy whatever kept-tensor bytes `bytes` (the file from absolute offset
-    /// `start`) holds into place. Pieces may arrive in any order and split a
-    /// tensor anywhere; overlapping pieces are fine as long as each byte is
-    /// fed once.
+    /// `start`) holds into place. Pieces may arrive in any order and split a tensor
+    /// anywhere; overlapping pieces are fine as long as each byte is fed once.
     pub fn feed(&mut self, start: u64, bytes: &[u8]) {
         let end = start + bytes.len() as u64;
         // Tensors are in source order: skip those wholly before `start`.
@@ -2426,7 +2197,6 @@ impl PartialGguf {
         }
     }
 
-    /// Bytes of kept tensors still missing.
     pub fn missing(&self) -> usize {
         self.plan
             .iter()
@@ -2435,7 +2205,7 @@ impl PartialGguf {
             .sum()
     }
 
-    /// The assembled file; an error if any kept tensor is incomplete.
+    /// An error if any kept tensor is incomplete.
     pub fn finish(mut self) -> Result<GgufFile> {
         if let Some(i) = self
             .plan
@@ -2459,17 +2229,16 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
-    /// A malformed header claiming a `u64::MAX` metadata-key length must error
-    /// cleanly, NOT try to allocate exabytes (the old `vec![0u8; len]` would
-    /// capacity-overflow-panic / OOM). Guards the untrusted-length hardening.
+    /// A header claiming a `u64::MAX` key length must error cleanly, not allocate
+    /// exabytes.
     #[test]
     fn hostile_string_length_errors_not_ooms() {
         let mut buf: Vec<u8> = Vec::new();
         buf.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
-        buf.extend_from_slice(&3u32.to_le_bytes()); // version 3
-        buf.extend_from_slice(&0u64.to_le_bytes()); // tensor_count = 0
-        buf.extend_from_slice(&1u64.to_le_bytes()); // kv_count = 1
-        buf.extend_from_slice(&u64::MAX.to_le_bytes()); // key length = u64::MAX
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&1u64.to_le_bytes());
+        buf.extend_from_slice(&u64::MAX.to_le_bytes());
         // …and no key bytes follow.
         let r = GgufFile::header_from_bytes(&buf);
         assert!(
@@ -2484,12 +2253,12 @@ mod tests {
         let mut buf: Vec<u8> = Vec::new();
         buf.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
         buf.extend_from_slice(&3u32.to_le_bytes());
-        buf.extend_from_slice(&1u64.to_le_bytes()); // tensor_count
-        buf.extend_from_slice(&0u64.to_le_bytes()); // kv_count
+        buf.extend_from_slice(&1u64.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
         let name = "w";
         buf.extend_from_slice(&(name.len() as u64).to_le_bytes());
         buf.extend_from_slice(name.as_bytes());
-        buf.extend_from_slice(&1u32.to_le_bytes()); // n_dims
+        buf.extend_from_slice(&1u32.to_le_bytes());
         buf.extend_from_slice(&(data.len() as u64).to_le_bytes());
         buf.extend_from_slice(&(GgmlType::F32 as u32).to_le_bytes());
         buf.extend_from_slice(&0u64.to_le_bytes());
@@ -2516,8 +2285,6 @@ mod tests {
         assert!(GgufFile::from_reader(&mut c).is_err());
     }
 
-    /// Counts the reads the parser makes of the reader it was given — one per
-    /// scalar when the header is not buffered.
     struct Counting<R> {
         inner: R,
         reads: usize,
@@ -2536,12 +2303,10 @@ mod tests {
         }
     }
 
-    /// The tensor the fixtures carry: recognizable bytes, so a parse that hands the
-    /// reader back somewhere other than the header end is visible in what follows.
     const TENSOR_DATA: [u8; 32] = *b"mahbot-gguf-header-parse-test!!!";
 
     /// A header wider than one buffer refill: a 4096-entry tokenizer table plus a
-    /// tensor, the shape a body file's header has.
+    /// tensor.
     fn wide_header() -> Vec<u8> {
         let mut w = GgufWriter::new();
         w.set_arch("llama");
@@ -2560,8 +2325,7 @@ mod tests {
         out.into_inner()
     }
 
-    /// The header goes through a buffer: a parse that regresses to one read per
-    /// scalar makes thousands of reads here instead of a handful.
+    /// A parse that regresses to one read per scalar makes thousands of reads.
     #[test]
     fn header_parse_reads_in_bulk() {
         let mut counting = Counting {
@@ -2581,15 +2345,13 @@ mod tests {
     }
 
     /// A header-only parse hands the reader back at the header end, not at the
-    /// buffer's read-ahead point: a caller may keep reading from it.
+    /// buffer's read-ahead point.
     #[test]
     fn header_only_parse_leaves_the_reader_at_the_header_end() {
         let mut r = Cursor::new(wide_header());
         let f = GgufFile::header_from_reader(&mut r).unwrap();
         let mut rest = Vec::new();
         r.read_to_end(&mut rest).unwrap();
-        // What follows the reader is the alignment padding and then the tensor bytes
-        // themselves.
         assert!(
             rest.ends_with(&TENSOR_DATA),
             "the tensor data does not follow the reader: the read-ahead was not given back"
@@ -2629,7 +2391,6 @@ mod tests {
         let mut bytes = Vec::new();
         let d = half::f16::from_f32(1.0);
         bytes.extend_from_slice(&d.to_le_bytes());
-        // Byte i = (i << 4) | i  → low nibble = i, high nibble = i.
         let qs: [u8; 16] = std::array::from_fn(|i| (i as u8 & 0x0F) | ((i as u8 & 0x0F) << 4));
         bytes.extend_from_slice(&qs);
 
@@ -2645,42 +2406,18 @@ mod tests {
 
     #[test]
     fn dequant_q4_k_block_constant_value() {
-        // Hand-build one Q4_K block (144 bytes / 256 elements) where
-        // every sub-block has scale=1 (encoded as 1), min=0, every
-        // quant nibble = 7. Then d = 1, dmin = 1, and every output
-        // should be 7.0.
+        // sc=1, min=0 for the j<4 sub-blocks: every nibble 7 decodes to 1 * 7 - 0.
         let mut bytes = Vec::new();
-        bytes.extend_from_slice(&half::f16::from_f32(1.0).to_le_bytes()); // d
-        bytes.extend_from_slice(&half::f16::from_f32(1.0).to_le_bytes()); // dmin
-        // scales[12]: pack sc=1, m=0 for each of 8 sub-blocks.
-        //   j<4: scales[j] = 1, scales[j+4] = 0
-        //   j>=4: encoded across scales[j+4] low nibble + scales[j-4] top 2 bits.
-        // Simplest construction: every byte = 0x01 in low 6 bits gives sc=1 for
-        // j<4 and propagates through the j>=4 path with min=0. Verify with
-        // get_scale_min_k4 manually:
-        //   for j>=4: sc = (scales[j+4] & 0xF) | ((scales[j-4] >> 6) << 4)
-        //   if scales[j+4] = 0x01 and scales[j-4] = 0x01, top 2 bits of 0x01 = 0,
-        //   so sc = 1. Min = (0x01 >> 4) | ((0x01 >> 6) << 4) = 0.
+        bytes.extend_from_slice(&half::f16::from_f32(1.0).to_le_bytes());
+        bytes.extend_from_slice(&half::f16::from_f32(1.0).to_le_bytes());
         let mut scales = [0u8; K_SCALE_SIZE];
         for s in &mut scales[0..4] {
-            *s = 0x01; // sc=1 in low 6 bits, top 2 bits = 0
+            *s = 0x01;
         }
-        // scales[4..8] hold min=0 for j<4 (low 6 bits = 0) and contribute
-        // the low 4 bits of sc / min for j>=4 — leave at 0; sc for j>=4 then
-        // equals top-2-bits-of-scales[j-4] << 4 = 0, which would give 0
-        // not 1. Workaround: use a simpler check that doesn't require all
-        // sub-blocks identical — just verify the j<4 sub-blocks decode to 7.
         bytes.extend_from_slice(&scales);
-        // qs[128]: every nibble = 7 → byte = 0x77.
         bytes.extend(std::iter::repeat_n(0x77u8, QK_K / 2));
         let out = dequant_q4_k(&bytes, QK_K).unwrap();
         assert_eq!(out.len(), QK_K);
-        // First 4 sub-blocks (128 elements at positions 0..32, 64..96, 128..160, 192..224)
-        // pair as (j=0,j=1), (j=2,j=3) — so 128 elements decode with sc=1, min=0
-        // → value = 1 * 7 - 0 = 7.0.
-        // The actual emission order is: 32 from j, then 32 from j+1, then j+=2.
-        // For j=0,1: first 64 outputs. For j=2,3: next 64 outputs. Both pairs
-        // are in the j<4 branch.
         for v in &out[0..128] {
             assert!((v - 7.0).abs() < 1e-5, "Q4K decode mismatch: {v}");
         }
@@ -2741,22 +2478,15 @@ mod tests {
 
     #[test]
     fn dequant_q6_k_block_constant_value() {
-        // Build one Q6_K block where every per-sub-block scale = 1 and
-        // every 6-bit quant value = 32 (i.e. 0 after the -32 bias) plus
-        // d = 1. Output should be all zeros.
+        // Every scale 1, every 6-bit quant 32 (0 after the -32 bias), d = 1: zeros.
         let ql_len = QK_K / 2;
         let qh_len = QK_K / 4;
         let sc_len = QK_K / 16;
         let mut bytes = Vec::with_capacity(ql_len + qh_len + sc_len + 2);
-        // ql: low 4 bits of each 6-bit value = 0 (since 32 = 0b100000 → low=0, high=2)
         bytes.resize(ql_len, 0u8);
-        // qh: each pair of high bits = 2 (binary 10). Packed 4 pairs per byte
-        // in the order (bits 0-1, 2-3, 4-5, 6-7) for offsets 0, 32, 64, 96.
-        // Pattern: 0b10_10_10_10 = 0xAA.
+        // Each pair of high bits is 2, four pairs per byte: 0b10_10_10_10.
         bytes.resize(ql_len + qh_len, 0xAAu8);
-        // sc: 16 i8 scales, all = 1.
         bytes.extend(std::iter::repeat_n(1u8, sc_len));
-        // d = 1.0
         bytes.extend_from_slice(&half::f16::from_f32(1.0).to_le_bytes());
 
         let out = dequant_q6_k(&bytes, QK_K).unwrap();
@@ -2768,13 +2498,11 @@ mod tests {
 
     #[test]
     fn dequant_q2_k_block_constant_value() {
-        // Q2_K layout: scales[16] | qs[64] | d (f16) | dmin (f16).
-        // d=1, min=0, all scales encode sc=1/min=0, all 2-bit quants = 3.
         let mut bytes = Vec::new();
-        bytes.extend(std::iter::repeat_n(0x01u8, QK_K / 16)); // scales: sc=1, min=0
-        bytes.extend(std::iter::repeat_n(0xFFu8, QK_K / 4)); // qs: all 2-bit fields = 3
-        bytes.extend_from_slice(&half::f16::from_f32(1.0).to_le_bytes()); // d
-        bytes.extend_from_slice(&half::f16::from_f32(0.0).to_le_bytes()); // dmin
+        bytes.extend(std::iter::repeat_n(0x01u8, QK_K / 16));
+        bytes.extend(std::iter::repeat_n(0xFFu8, QK_K / 4));
+        bytes.extend_from_slice(&half::f16::from_f32(1.0).to_le_bytes());
+        bytes.extend_from_slice(&half::f16::from_f32(0.0).to_le_bytes());
         let out = dequant_q2_k(&bytes, QK_K).unwrap();
         assert_eq!(out.len(), QK_K);
         for v in &out {
@@ -2799,8 +2527,7 @@ mod tests {
         for q in qs {
             bytes.push(q as u8);
         }
-        // bsums: 16 i16 — unused by decoder, but must be present so the
-        // bytes_for check matches.
+        // bsums: unused by the decoder, but the byte-count check wants them.
         for _ in 0..(QK_K / 16) {
             bytes.extend_from_slice(&0i16.to_le_bytes());
         }
@@ -2815,12 +2542,12 @@ mod tests {
         let mut buf: Vec<u8> = Vec::new();
         buf.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
         buf.extend_from_slice(&3u32.to_le_bytes());
-        buf.extend_from_slice(&0u64.to_le_bytes()); // tensor_count
-        buf.extend_from_slice(&1u64.to_le_bytes()); // kv_count
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&1u64.to_le_bytes());
         let key = "general.architecture";
         buf.extend_from_slice(&(key.len() as u64).to_le_bytes());
         buf.extend_from_slice(key.as_bytes());
-        buf.extend_from_slice(&8u32.to_le_bytes()); // type=string
+        buf.extend_from_slice(&8u32.to_le_bytes());
         let val = "llama";
         buf.extend_from_slice(&(val.len() as u64).to_le_bytes());
         buf.extend_from_slice(val.as_bytes());

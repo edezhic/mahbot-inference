@@ -2,11 +2,6 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Validates matmul_coop16.wgsl: hardware-GEMM matmul via wgpu's
-//! cooperative-matrix extension. Confirms (1) the kernel compiles
-//! and dispatches under EXPERIMENTAL_COOPERATIVE_MATRIX, (2) numerical
-//! output matches a CPU f16-rounded reference within f16 tolerance.
-
 #![cfg(target_os = "macos")]
 
 use bytemuck::cast_slice;
@@ -17,7 +12,6 @@ fn matmul_coop16_matches_cpu_reference() {
     let dev = match mahbot_rlx_wgpu::device::wgpu_device() {
         Some(d) => d,
         None => {
-            eprintln!("no wgpu adapter, skipping");
             return;
         }
     };
@@ -25,18 +19,11 @@ fn matmul_coop16_matches_cpu_reference() {
     if !feats.contains(wgpu::Features::SHADER_F16)
         || !feats.contains(wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX)
     {
-        eprintln!("device lacks SHADER_F16 + EXPERIMENTAL_COOPERATIVE_MATRIX, skipping");
         return;
     }
-
-    // M and N must be multiples of 32 (4 sub-tiles × 8 hardware tile);
-    // K must be multiple of 8.
     let m: u32 = 64;
     let k: u32 = 32;
     let n: u32 = 64;
-
-    // Generate deterministic A and W as f32, then round to f16 for the
-    // CPU reference and the GPU input.
     let a_f32: Vec<f32> = (0..(m * k))
         .map(|i| ((i % 17) as f32) * 0.05 - 0.4)
         .collect();
@@ -57,9 +44,6 @@ fn matmul_coop16_matches_cpu_reference() {
             c_ref[mi * n as usize + ni] = s;
         }
     }
-
-    // Arena (f32): holds both A (input, at offset 0) and C (output,
-    // at offset m*k). Kernel stages A internally from this buffer.
     let arena_bytes = (m * k * 4 + m * n * 4) as wgpu::BufferAddress;
     let arena = dev.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("coop test arena f32"),
@@ -69,11 +53,7 @@ fn matmul_coop16_matches_cpu_reference() {
             | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     });
-    // Use the f32 (un-rounded) version — the kernel does the f32→f16
-    // downcast internally now.
     dev.queue.write_buffer(&arena, 0, cast_slice(&a_f32));
-
-    // Weight buffer: f16. half::f16 isn't bytemuck::Pod — cast manually.
     let w_bytes_slice: &[u8] =
         unsafe { std::slice::from_raw_parts(w_f16.as_ptr() as *const u8, w_f16.len() * 2) };
     let weights = dev.device.create_buffer(&wgpu::BufferDescriptor {
@@ -83,8 +63,6 @@ fn matmul_coop16_matches_cpu_reference() {
         mapped_at_creation: false,
     });
     dev.queue.write_buffer(&weights, 0, w_bytes_slice);
-
-    // Params (matches MatmulParams f32 layout).
     #[repr(C)]
     #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
     struct P {
@@ -131,7 +109,6 @@ fn matmul_coop16_matches_cpu_reference() {
     });
     dev.queue
         .write_buffer(&params_buf, 0, bytemuck::bytes_of(&p));
-
     let kernel = mahbot_rlx_wgpu::kernels::matmul_coop16_kernel(&dev.device)
         .expect("EXPERIMENTAL_COOPERATIVE_MATRIX was checked");
     let bg = dev.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -152,7 +129,6 @@ fn matmul_coop16_matches_cpu_reference() {
             },
         ],
     });
-
     let mut enc = dev
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -165,7 +141,6 @@ fn matmul_coop16_matches_cpu_reference() {
         });
         pass.set_pipeline(&kernel.pipeline);
         pass.set_bind_group(0, &bg, &[]);
-        // 32×32 output tile per workgroup.
         pass.dispatch_workgroups(n / 32, m / 32, 1);
     }
     let c_bytes = (m * n * 4) as wgpu::BufferAddress;
@@ -188,13 +163,12 @@ fn matmul_coop16_matches_cpu_reference() {
     let c_gpu: Vec<f32> = cast_slice(&mapped).to_vec();
     drop(mapped);
     staging.unmap();
-
     let max_abs = c_ref
         .iter()
         .zip(&c_gpu)
         .map(|(a, b)| (a - b).abs())
         .fold(0f32, f32::max);
-    let max_rel = c_ref
+    let _max_rel = c_ref
         .iter()
         .zip(&c_gpu)
         .map(|(a, b)| {
@@ -205,23 +179,6 @@ fn matmul_coop16_matches_cpu_reference() {
             }
         })
         .fold(0f32, f32::max);
-    eprintln!("coop16 matmul max|Δ|={max_abs:.3e}, max_rel={max_rel:.3e}");
-    eprintln!("c_ref[0..4] = {:?}", &c_ref[..4]);
-    eprintln!("c_gpu[0..4] = {:?}", &c_gpu[..4]);
-    // ALL-f16 pipeline (operands AND accumulator). Apple's MSL doesn't
-    // allow mixing simdgroup-matrix dtypes via naga 29's emit (the
-    // mixed-precision path errors with "no known conversion from
-    // simdgroup_matrix<half> to simdgroup_matrix<float>"). Until naga
-    // 30 fixes that, we keep both inputs and acc in f16. Reference uses
-    // an f32 accumulator, so the diff captures that quantization fully;
-    // measured max|Δ| at this shape is 6.5e-4.
-    //
-    // This bound used to be `max_abs < 1.0` — wide enough that the kernel's
-    // output could be, and was, entirely unrelated to the reference. It
-    // computed `b·a` (see the operand-role note in `kernels/matmul_coop16.wgsl`)
-    // and reported max|Δ|=5.6e-1 with max_rel=2.1e4 while passing. `max_rel` is
-    // left unasserted because f16 noise against near-zero reference cells makes
-    // it meaninglessly large; max|Δ| is the gate that has teeth.
     assert!(
         max_abs < 5e-3,
         "coop16 matmul output drifted unreasonably far: max|Δ|={max_abs}"

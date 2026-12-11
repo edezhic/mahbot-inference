@@ -366,10 +366,6 @@ mod tests {
     #[test]
     fn run_try_falls_back_to_cpu() {
         let mut runner = GraphDevices::new(identity_graph());
-        // Lead with a device THIS BUILD genuinely cannot run, so the fallback
-        // path is exercised on every host. Hard-coding `Device::Gpu` only
-        // passed where no adapter was present — on a graphics host `run_try`
-        // correctly selects it and an unconditional `== Cpu` assertion fails.
         let chain: Vec<Device> = match [Device::Gpu].into_iter().find(|d| !crate::is_available(*d))
         {
             Some(unavailable) => vec![unavailable, Device::Cpu],

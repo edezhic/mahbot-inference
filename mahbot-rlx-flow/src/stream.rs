@@ -26,7 +26,7 @@ type DualFn = Arc<
     dyn Fn(&mut Emit<'_>, FlowValue, FlowValue) -> Result<(FlowValue, FlowValue)> + Send + Sync,
 >;
 
-/// Transform two named streams in place (e.g. FLUX img/txt dual block).
+/// Transform two named streams in place.
 #[derive(Clone)]
 pub struct DualStreamStage {
     pub name: String,

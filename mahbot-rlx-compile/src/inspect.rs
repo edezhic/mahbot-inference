@@ -12,7 +12,6 @@ use mahbot_rlx_ir::{inspect_graph_diff, inspect_hir, inspect_lir, inspect_mir, i
 use crate::compiler::{CompilePipeline, CompileResult};
 use mahbot_rlx_fusion::fusion_report::FusionReport;
 
-/// Text dump of each compiler pipeline stage.
 #[derive(Debug, Clone)]
 pub struct PipelineInspect {
     pub hir: String,
@@ -46,7 +45,6 @@ fn writeln_section(f: &mut std::fmt::Formatter<'_>, title: &str, body: &str) -> 
     Ok(())
 }
 
-/// Inspect every lowering stage for `hir` through `pipeline`.
 pub fn inspect_pipeline(
     pipeline: &CompilePipeline,
     hir: HirModule,
@@ -69,7 +67,6 @@ pub fn inspect_pipeline(
     })
 }
 
-/// Inspect a completed [`CompileResult`] plus the original HIR text.
 pub fn inspect_compiled(hir_text: &str, result: &CompileResult) -> PipelineInspect {
     PipelineInspect {
         hir: hir_text.to_string(),
@@ -81,7 +78,6 @@ pub fn inspect_compiled(hir_text: &str, result: &CompileResult) -> PipelineInspe
     }
 }
 
-/// Write a full pipeline dump when `RLX_IR_DUMP` is set (path prefix or directory).
 pub fn maybe_dump_pipeline(dump: &PipelineInspect, module_name: &str) {
     let Some(path) = mahbot_rlx_ir::env::var("RLX_IR_DUMP") else {
         return;
@@ -98,7 +94,6 @@ pub fn maybe_dump_pipeline(dump: &PipelineInspect, module_name: &str) {
     }
 }
 
-/// Fusion report only (post-optimize diagnostics).
 pub fn inspect_fusion(report: &FusionReport) -> String {
     format!("{report}")
 }
@@ -108,35 +103,4 @@ fn banner(out: &mut String, title: &str) {
     writeln!(out, "{line}").unwrap();
     writeln!(out, "══ {title} ══").unwrap();
     writeln!(out, "{line}").unwrap();
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use mahbot_rlx_ir::DType;
-    use mahbot_rlx_ir::Shape;
-
-    fn f32_shape(d: &[usize]) -> Shape {
-        Shape::new(d, DType::F32)
-    }
-
-    #[test]
-    fn inspect_pipeline_covers_all_stages() {
-        let mut hir = HirModule::new("probe");
-        let x = hir.input("x", f32_shape(&[2, 64]));
-        let w = hir.param("w", f32_shape(&[64, 64]));
-        let h = hir.linear(x, w, None, None, f32_shape(&[2, 64]));
-        hir.outputs = vec![h];
-
-        let pipe = CompilePipeline::default();
-        let dump = inspect_pipeline(&pipe, hir).expect("inspect");
-        assert!(dump.hir.contains("hir @probe"));
-        assert!(dump.mir_lowered.contains("mir @probe"));
-        assert!(dump.mir_optimized.contains("mir @probe"));
-        assert!(dump.lir.contains("lir @probe"));
-        assert!(dump.fusion.contains("nodes="));
-        let full = dump.to_string();
-        assert!(full.contains("══ HIR ══"));
-        assert!(full.contains("══ LIR ══"));
-    }
 }

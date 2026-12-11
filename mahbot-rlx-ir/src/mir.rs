@@ -3,11 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! **MIR** — mid-level IR.
-//!
-//! The fused, backend-neutral tensor DAG that `mahbot_rlx_compile` runs fusion,
-//! precision, and legalization passes on. Today MIR is structurally
-//! identical to [`Graph`]; the newtype marks pipeline stage and gives
-//! us room to attach MIR-only metadata later (alias sets, layout hints).
 
 use crate::{Graph, Node, NodeId, Op};
 

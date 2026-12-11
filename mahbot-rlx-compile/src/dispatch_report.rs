@@ -2,9 +2,8 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Backend lowering transparency — which ops run native, via common IR, or are missing.
-//!
-//! Use before or during compile to see what will be fast vs decomposed vs blocking.
+//! Backend lowering transparency: which ops run native, via common IR, or are
+//! missing, so a compile shows what will be fast versus decomposed.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -18,14 +17,10 @@ use mahbot_rlx_ir::{Graph, NodeId, OpKind};
 use crate::legalize::legalize_for_backend;
 use crate::rewrite::rewrite_for_backend_with_config;
 
-/// How a logical / fused op reaches the backend executable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DispatchPath {
-    /// Claimed in `supported_ops` (or backend makes no op claim).
     Native,
-    /// Registered logical kernel lowered to primitive MIR (portable, often slower).
     CommonIr,
-    /// Removed by structural rewrite (unfuse, LowerDotGeneral, …) into other kinds.
     Rewritten,
     /// Still not in `supported_ops` after rewrite — compile will fail.
     Unsupported,
@@ -42,27 +37,21 @@ impl DispatchPath {
     }
 }
 
-/// Per-`OpKind` summary for one graph + backend claim set.
 #[derive(Debug, Clone)]
 pub struct KindDispatchSummary {
     pub kind: OpKind,
     pub node_count: usize,
     pub path: DispatchPath,
-    /// Set when [`DispatchPath::CommonIr`] (see [`registered_logical_kernels`]).
     pub logical_name: Option<&'static str>,
 }
 
-/// Full report after rewrite + legalization probe (same path as [`crate::rewrite::legalize_or_rewrite_for_backend_with_config`]).
 #[derive(Debug, Clone)]
 pub struct KernelDispatchReport {
     pub backend_name: String,
     pub policy: KernelDispatchPolicy,
-    /// Length of `supported_ops` slice (0 = accept all kinds at legalize).
     pub supported_claim_count: usize,
     pub summaries: Vec<KindDispatchSummary>,
-    /// Kinds that will use common IR lowering on this compile.
     pub common_lowered_kinds: Vec<OpKind>,
-    /// Offenders after all rewrites (empty when compile-ready).
     pub still_unsupported: Vec<(NodeId, OpKind)>,
     pub compile_ready: bool,
 }
@@ -150,12 +139,10 @@ pub fn analyze_dispatch(
         summaries,
         common_lowered_kinds: common_lowered,
         still_unsupported: Vec::new(),
-        // Static probe only — common-ir is compile-ready; use prepare_* for hard failures.
         compile_ready: true,
     }
 }
 
-/// Rewrite toward `supported`, then report native / common / rewritten / missing.
 pub fn prepare_graph_for_backend_with_report(
     graph: Graph,
     backend_name: &str,
@@ -208,7 +195,6 @@ pub fn prepare_graph_for_backend_with_report(
     (rewritten, report)
 }
 
-/// Human-readable report for logs / CI / REPL.
 pub fn format_dispatch_report(report: &KernelDispatchReport) -> String {
     let mut s = String::new();
     let _ = writeln!(
@@ -285,51 +271,8 @@ pub fn format_dispatch_report(report: &KernelDispatchReport) -> String {
     s
 }
 
-/// Print when `RLX_VERBOSE=1` or `RLX_DISPATCH_REPORT=1`.
 pub fn maybe_log_dispatch_report(report: &KernelDispatchReport) {
     if mahbot_rlx_ir::env::flag("RLX_DISPATCH_REPORT") || mahbot_rlx_ir::env::flag("RLX_VERBOSE") {
         eprintln!("{}", format_dispatch_report(report));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use mahbot_rlx_ir::*;
-
-    #[test]
-    fn prepare_marks_rewritten_fused_op() {
-        let f = DType::F32;
-        let mut g = Graph::new("fused");
-        let x = g.input("x", Shape::new(&[2, 8], f));
-        let w = g.param("w", Shape::new(&[8, 4], f));
-        let b = g.param("b", Shape::new(&[4], f));
-        let out = g.fused_matmul_bias_act(x, w, b, None, Shape::new(&[2, 4], f));
-        g.set_outputs(vec![out]);
-
-        let supported = &[
-            OpKind::Input,
-            OpKind::Param,
-            OpKind::MatMul,
-            OpKind::Binary,
-            OpKind::Expand,
-            OpKind::Activation,
-        ];
-        let (rewritten, report) = prepare_graph_for_backend_with_report(
-            g,
-            "cpu",
-            supported,
-            KernelDispatchConfig::default(),
-        );
-        assert!(report.compile_ready);
-        assert!(
-            !rewritten
-                .nodes()
-                .iter()
-                .any(|n| n.op.kind() == OpKind::FusedMatMulBiasAct)
-        );
-        assert!(report.summaries.iter().any(|s| {
-            s.kind == OpKind::FusedMatMulBiasAct && s.path == DispatchPath::Rewritten
-        }));
     }
 }

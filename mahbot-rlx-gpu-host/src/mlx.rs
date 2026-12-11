@@ -2,11 +2,9 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Host-side MLX affine / mxfp `Op::DequantMatMul` for f32-uniform GPU arenas.
-//!
-//! D2H → [`mahbot_rlx_mlx_io`] dequant-matmul → H2D. Used when GPU kernels are
-//! disabled (`RLX_MLX_DEQUANT_GPU_DISABLE`) or as a reference / deferred-host
-//! fallback.
+//! Host-side MLX affine / mxfp `Op::DequantMatMul`: D2H → [`mahbot_rlx_mlx_io`]
+//! dequant-matmul → H2D, used when GPU kernels are disabled
+//! (`RLX_MLX_DEQUANT_GPU_DISABLE`) or as a reference fallback.
 
 use crate::DeviceArena;
 use mahbot_rlx_ir::quant::QuantScheme;
@@ -15,10 +13,8 @@ use mahbot_rlx_mlx_io::{
     validate_dequant_matmul_dims,
 };
 
-// Host-delegate phase profiling (RLX_HD_PROFILE=1): accumulate ns spent in each
-// phase across ALL DequantMatMul/grouped calls so we can see whether an
-// oversubscribed host-delegate stage is bound by GPU sync, dtoh, CPU compute,
-// or htod. Dumped (and reset) each call so the last line of a forward is the total.
+// Host-delegate phase profiling (RLX_HD_PROFILE=1): ns per phase, accumulated
+// across every DequantMatMul/grouped call and dumped each call.
 use std::sync::atomic::{AtomicU64, Ordering};
 static HD_SYNC_NS: AtomicU64 = AtomicU64::new(0);
 static HD_DTOH_NS: AtomicU64 = AtomicU64::new(0);
@@ -28,6 +24,7 @@ static HD_CALLS: AtomicU64 = AtomicU64::new(0);
 fn hd_prof() -> bool {
     mahbot_rlx_ir::env::flag("RLX_HD_PROFILE")
 }
+
 fn hd_dump() {
     let ms = |a: &AtomicU64| a.load(Ordering::Relaxed) as f64 / 1e6;
     eprintln!(
@@ -40,8 +37,7 @@ fn hd_dump() {
     );
 }
 
-/// When set, the backend runs MLX `DequantMatMul` on the host instead of GPU
-/// kernels.
+/// When set, MLX `DequantMatMul` runs on the host instead of on GPU kernels.
 pub fn mlx_dequant_gpu_disabled() -> bool {
     mahbot_rlx_ir::env::flag("RLX_MLX_DEQUANT_GPU_DISABLE")
 }
@@ -80,7 +76,7 @@ fn mlx_weight_bytes(scheme: QuantScheme, k: usize, n: usize) -> Result<usize, St
     }
 }
 
-/// Fused MLX dequant matmul on the host; syncs around D2H/H2D.
+/// Syncs around D2H/H2D.
 #[allow(clippy::too_many_arguments)]
 pub fn run_dequant_matmul_mlx<A: DeviceArena>(
     a: &mut A,
@@ -132,11 +128,8 @@ pub fn run_dequant_matmul_mlx<A: DeviceArena>(
             if prof {
                 HD_DTOH_NS.fetch_add(tt.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
-            // Fused per-row matvec (parallel over n, no n×k f32 materialization) —
-            // this is the dense attention/shared-expert host-delegate matmul; m is
-            // the token count (small), so loop rows and let each matvec use the
-            // cores. The old materialize-then-naive-matmul was single-threaded and
-            // pure memory traffic → the dominant cost of a host-delegate stage.
+            // Fused per-row matvec, parallel over n and no n×k f32 materialization:
+            // m is the token count, so loop rows and let each matvec use the cores.
             let tt = std::time::Instant::now();
             let mut v = vec![0f32; m * n];
             for (i, out_row) in v.chunks_mut(n).enumerate() {
@@ -192,10 +185,9 @@ pub fn run_dequant_matmul_mlx<A: DeviceArena>(
     }
 }
 
-/// Host MLX-affine MoE grouped matmul (per-row expert dequant). Mirrors
-/// [`run_dequant_matmul_mlx`] but the packed weight/scales/biases are
-/// `num_experts` contiguous slabs and `expert_idx` (`[m]` f32) selects the
-/// slab per row. Used by the wgpu host-delegate path.
+/// MLX-affine MoE grouped matmul: the packed weight/scales/biases are
+/// `num_experts` contiguous slabs and `expert_idx` (`[m]` f32) selects the slab
+/// per row.
 #[allow(clippy::too_many_arguments)]
 pub fn run_dequant_grouped_matmul_mlx<A: DeviceArena>(
     a: &mut A,
@@ -212,10 +204,8 @@ pub fn run_dequant_grouped_matmul_mlx<A: DeviceArena>(
     out_byte_off: usize,
     scale_bf16: bool,
 ) {
-    // MXFP4 (Kimi-K3 MoE experts) shares this host path with affine: same
-    // per-routed-expert slab copyback, only the final dequant-matmul differs
-    // (E2M1 nibbles + group scale, no zero-point/bias). `bits` is unused for
-    // mxfp4 (the E2M1 LUT is fixed) — carried only for the affine branch.
+    // MXFP4 shares this path with affine: only the final dequant-matmul differs
+    // (E2M1 nibbles + group scale). `bits` is unused for mxfp4.
     let (bits, group_size, is_mxfp4) = match scheme {
         QuantScheme::MlxAffine { bits, group_size } => (bits, group_size as usize, false),
         QuantScheme::MlxMxfp4 { group_size } => (4, group_size as usize, true),
@@ -229,8 +219,7 @@ pub fn run_dequant_grouped_matmul_mlx<A: DeviceArena>(
         Err(e) => panic!("mahbot-rlx-gpu-host grouped mlx: {e}"),
     };
     let sb = num_experts * n * n_groups; // scales/biases across all experts
-    // Scales/biases may be stored BF16 on the arena (halves the resident bytes);
-    // widen to f32 for the affine kernel. Otherwise they are already f32.
+    // Scales/biases may be BF16 on the arena (half the resident bytes); widen them.
     let scale_elt = if scale_bf16 { 2 } else { 4 };
     let widen = |bytes: &[u8]| -> Vec<f32> {
         if scale_bf16 {
@@ -257,11 +246,8 @@ pub fn run_dequant_grouped_matmul_mlx<A: DeviceArena>(
     a.dtoh(x_byte_off, &mut x_bytes);
     let x_host: &[f32] = bytemuck::cast_slice(&x_bytes);
 
-    // Learn which experts are actually routed (top-k of `num_experts`) by copying
-    // back the tiny index first, then copy back ONLY those experts' code/scale/bias
-    // slabs. The old path copied ALL `num_experts` slabs every forward (~9.7 GB
-    // single-threaded for amd's 12-layer stage), even though only ~top_k*seq are
-    // used — the dominant cost of a host-delegate MoE. `_` = unused `sb`.
+    // Copy the tiny index back first, then only the routed experts' slabs: copying
+    // all `num_experts` slabs every forward dominates a host-delegate MoE.
     let _ = sb;
     let mut idx_bytes = vec![0u8; m * 4];
     a.dtoh(idx_byte_off, &mut idx_bytes);
@@ -285,7 +271,7 @@ pub fn run_dequant_grouped_matmul_mlx<A: DeviceArena>(
     let se = pe_sb * scale_elt; // scale/bias bytes per expert
     for (ci, &e) in distinct.iter().enumerate() {
         // `dtoh_packed_bytes` reads word-aligned then slices exact bytes — safe for
-        // arbitrary (possibly unaligned, e.g. bf16) per-expert offsets.
+        // unaligned (bf16) per-expert offsets.
         let wslab = dtoh_packed_bytes(a, w_byte_off + e * per_expert_w, per_expert_w);
         w_host[ci * per_expert_w..(ci + 1) * per_expert_w].copy_from_slice(&wslab);
         let sslab = dtoh_packed_bytes(a, scale_byte_off + e * se, se);
@@ -295,7 +281,6 @@ pub fn run_dequant_grouped_matmul_mlx<A: DeviceArena>(
     }
     let scales: &[f32] = &scales_v;
     let biases: &[f32] = &biases_v;
-    // Rewrite each row's expert id to its compact index (0..ne).
     let idx_compact: Vec<f32> = row_experts.iter().map(|&e| remap[e] as f32).collect();
     if prof {
         HD_DTOH_NS.fetch_add(tt.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -304,7 +289,7 @@ pub fn run_dequant_grouped_matmul_mlx<A: DeviceArena>(
     let tt = std::time::Instant::now();
     let mut out_host = vec![0f32; m * n];
     if is_mxfp4 {
-        // MXFP4 has no per-group bias; `biases` (zeroed) is ignored.
+        // MXFP4 has no per-group bias; `biases` is ignored.
         mahbot_rlx_cpu::thunk::dequant_grouped_matmul_mxfp4_bt(
             x_host,
             &w_host,

@@ -2,9 +2,8 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The double-double helpers of glibc's `sysdeps/ieee754/dbl-64/ddcoremath.h`
-//! (CORE-MATH, MIT), as used by the `atanh` / `asinh` / `acosh` ports. Each
-//! returns `(hi, lo)` where the C writes `lo` through a pointer.
+//! CORE-MATH's double-double helpers; each returns `(hi, lo)` where the C writes
+//! `lo` through a pointer.
 
 use crate::fma;
 
@@ -82,7 +81,7 @@ pub(crate) fn polydd(xh: f64, xl: f64, c: &[[f64; 2]], l: f64) -> (f64, f64) {
     (ch, cl)
 }
 
-/// `polydd3`: as [`polydd`] with `muldd_acc2` and a FastTwoSum per step.
+/// As [`polydd`] with `muldd_acc2` and a FastTwoSum per step.
 pub(crate) fn polydd3(xh: f64, xl: f64, c: &[[f64; 2]], l: f64) -> (f64, f64) {
     let mut i = c.len() - 1;
     let (mut ch, mut cl) = fasttwosum(c[i][0], l);
@@ -161,7 +160,7 @@ pub(crate) fn mulddd2(x: f64, ch: f64, cl: f64) -> (f64, f64) {
     (ahhh, cl * x + fma(ch, x, -ahhh))
 }
 
-/// `polyddd(x, n, c, l)` over the first `n` rows of `c`.
+/// Over the first `n` rows of `c`.
 pub(crate) fn polyddd(x: f64, n: usize, c: &[[f64; 2]], l: f64) -> (f64, f64) {
     let mut i = n - 1;
     let (mut ch, mut cl) = fasttwosum(c[i][0], l);
@@ -174,7 +173,7 @@ pub(crate) fn polyddd(x: f64, n: usize, c: &[[f64; 2]], l: f64) -> (f64, f64) {
     (ch, cl)
 }
 
-/// `polydd2(xh + xl, n, c, l)` over the first `n` rows of `c`.
+/// Over the first `n` rows of `c`.
 pub(crate) fn polydd2(xh: f64, xl: f64, n: usize, c: &[[f64; 2]], l: f64) -> (f64, f64) {
     let mut i = n - 1;
     let (mut ch, mut cl) = fasttwosum(c[i][0], l);
@@ -187,7 +186,7 @@ pub(crate) fn polydd2(xh: f64, xl: f64, n: usize, c: &[[f64; 2]], l: f64) -> (f6
     (ch, cl)
 }
 
-/// `polyd(x, n, c)`: Horner over the high parts of the first `n` rows.
+/// Horner over the high parts of the first `n` rows.
 pub(crate) fn polyd(x: f64, n: usize, c: &[[f64; 2]]) -> f64 {
     let mut i = n - 1;
     let mut ch = c[i][0];
@@ -198,7 +197,7 @@ pub(crate) fn polyd(x: f64, n: usize, c: &[[f64; 2]]) -> f64 {
     ch
 }
 
-/// `polydddfst(x, n, c, l)` over the first `n` rows of `c`.
+/// Over the first `n` rows of `c`.
 pub(crate) fn polydddfst(x: f64, n: usize, c: &[[f64; 2]], l: f64) -> (f64, f64) {
     let mut i = n - 1;
     let (mut ch, mut cl) = fasttwosum(c[i][0], l);

@@ -2,8 +2,6 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! `compile` — extracted from the `backend` module for navigability (see `mod.rs`).
-
 #![allow(unused_imports)]
 
 use crate::buffer::{
@@ -52,16 +50,12 @@ use super::*;
 mod lower;
 
 impl WgpuExecutable {
-    /// Compile against an explicit `DimBinding`. Each `Dim::Dynamic`
-    /// in the graph that maps to a symbol in `bindings` is replaced
-    /// with `Dim::Static(size)` before the standard compile runs.
-    /// Symbols not in the binding stay dynamic — and then `compile`
-    /// will panic with the usual diagnostic.
+    /// Compile against an explicit `DimBinding`. Symbols not in the binding stay dynamic — and then
+    /// `compile` will panic with the usual diagnostic.
     pub fn compile_with_bindings(graph: Graph, bindings: &DimBinding) -> Self {
         if bindings.is_empty() {
             return Self::compile(graph);
         }
-        // Walk the graph and bind every node's shape.
         let mut fresh = Graph::new(&graph.name);
         for node in graph.nodes() {
             let bound = node.shape.bind(bindings);
@@ -77,8 +71,6 @@ impl WgpuExecutable {
 
     pub fn compile_rng(graph: Graph, rng: mahbot_rlx_ir::RngOptions) -> Self {
         use mahbot_rlx_fusion::Pass as _;
-        // Match Session `WgpuBackend::compile`: rewrite If before lower
-        // (`Op::While` runs as a host loop).
         let graph = mahbot_rlx_fusion::LowerIf.run(graph);
         let rng = std::sync::Arc::new(std::sync::RwLock::new(rng));
         if has_dynamic_dims(&graph) {

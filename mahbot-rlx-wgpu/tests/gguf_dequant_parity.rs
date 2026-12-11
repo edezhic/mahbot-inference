@@ -39,13 +39,6 @@ fn cpu_dequant_gguf(scheme_id: u32, packed: &[u8], elems: usize) -> Vec<f32> {
     }
 }
 
-/// `None` when there is no usable adapter — a busy or full GPU, not a defect.
-///
-/// These tests used to `.expect("no wgpu adapter")`, which turns "somebody
-/// else's job filled the GPU" into 24 simultaneous FAILUREs that read exactly
-/// like a numerical regression. That cost real debugging time. Skip instead,
-/// loudly, through the one shared policy: a missing device is a failure unless
-/// `RLX_REQUIRE_DEVICE=0` opts out on a host run without one.
 fn adapter_or_skip() -> Option<&'static mahbot_rlx_wgpu::device::WgpuDevice> {
     let device = mahbot_rlx_wgpu::device::wgpu_device();
     if mahbot_rlx_ir::env::skip_unless_device("wgpu", true, device.is_some()) {
@@ -60,7 +53,6 @@ fn run_wgpu_dequant(scheme_id: u32, block_bytes: &[u8], num_blocks: u32) -> Vec<
     let weight_bytes = block_bytes.len();
     let dst_byte_off = weight_bytes.div_ceil(16) * 16;
     let arena_bytes = dst_byte_off + total_out_elems * 4;
-
     let arena = dev.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("mahbot-rlx-wgpu gguf dequant parity arena"),
         size: arena_bytes as u64,
@@ -70,7 +62,6 @@ fn run_wgpu_dequant(scheme_id: u32, block_bytes: &[u8], num_blocks: u32) -> Vec<
         mapped_at_creation: false,
     });
     dev.queue.write_buffer(&arena, 0, block_bytes);
-
     let dk = dequant_gguf_kernel(&dev.device);
     let lut = mahbot_rlx_wgpu::iq_grid::wgpu_iq_grid_buffer(&dev.device, &dev.queue);
     let p = DequantGgufParams {
@@ -104,7 +95,6 @@ fn run_wgpu_dequant(scheme_id: u32, block_bytes: &[u8], num_blocks: u32) -> Vec<
             },
         ],
     });
-
     let block = 256u32.min(num_blocks).max(1);
     let grid = num_blocks.div_ceil(block);
     let mut enc = dev
@@ -123,7 +113,6 @@ fn run_wgpu_dequant(scheme_id: u32, block_bytes: &[u8], num_blocks: u32) -> Vec<
     }
     dev.queue.submit(std::iter::once(enc.finish()));
     let _ = dev.device.poll(wgpu::PollType::wait_indefinitely());
-
     let read_len = total_out_elems * 4;
     let staging = dev.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("mahbot-rlx-wgpu dequant parity readback"),
@@ -138,7 +127,6 @@ fn run_wgpu_dequant(scheme_id: u32, block_bytes: &[u8], num_blocks: u32) -> Vec<
         });
     read_enc.copy_buffer_to_buffer(&arena, dst_byte_off as u64, &staging, 0, read_len as u64);
     dev.queue.submit(std::iter::once(read_enc.finish()));
-
     let slice = staging.slice(..);
     let (sender, receiver) = std::sync::mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |r| {
@@ -154,10 +142,6 @@ fn run_wgpu_dequant(scheme_id: u32, block_bytes: &[u8], num_blocks: u32) -> Vec<
 }
 
 fn parity(scheme_id: u32, packed: &[u8], elems: usize, tol: f32, name: &str) {
-    // The skip has to be HERE, in the function every case funnels through — not
-    // in `run_wgpu_dequant`, which returns a value the caller then compares.
-    // Returning an empty Vec from the helper does not skip anything; it just
-    // fails the length assertion below with a misleading message.
     if adapter_or_skip().is_none() {
         return;
     }
@@ -333,11 +317,6 @@ fn tq1_0_encode_wgsl_matches_cpu_reference() {
 
 #[test]
 fn ptq1_0_wgsl_matches_cpu_reference() {
-    // PTQ1_0 (prism-ml Ternary Bonsai 2): 24 qs + 2 qh + f16 d = 28
-    // bytes / 128 elems. The element -> (byte, base-3 digit) map is
-    // staged, not sequential, so a shader that walked it sequentially
-    // would still produce a valid ternary tensor — just permuted.
-    // Random payload bytes make that permutation visible.
     let mut seed: u32 = 0x1234_5678;
     let mut next = || {
         seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
@@ -397,7 +376,6 @@ fn mxfp4_wgsl_matches_cpu_reference() {
     parity(10, &packed, 512, 1e-4, "MXFP4");
 }
 
-/// Pack one FV5 block (104 bytes) from 256 five-value codes in {-2,-1,0,1,2}.
 fn pack_fv5_block(codes: &[i8], s_lo: f32, s_hi: f32) -> Vec<u8> {
     let mut b = vec![0u8; 104];
     b[0..4].copy_from_slice(&s_lo.to_le_bytes());
@@ -425,7 +403,6 @@ fn pack_fv5_block(codes: &[i8], s_lo: f32, s_hi: f32) -> Vec<u8> {
     b
 }
 
-/// Pack one FV5B block (260 bytes) from one f32 scale + 256 int8 codes.
 fn pack_fv5b_block(qs: &[i8], s: f32) -> Vec<u8> {
     let mut b = vec![0u8; 260];
     b[0..4].copy_from_slice(&s.to_le_bytes());
@@ -494,11 +471,6 @@ fn tq2_0_wgsl_matches_cpu_reference() {
     parity(9, &packed, 512, 1e-5, "TQ2_0");
 }
 
-/// G8_0 (Doses AI Pestle embed / lm_head): four bf16 scales per 32-element
-/// block, one per group of 8. The per-group granularity is the whole point
-/// of the format, so the fixture spreads the four scales 64× apart — a
-/// kernel that read one block-wide scale, or read the scales as f16, fails
-/// this rather than drifting.
 #[test]
 fn g8_0_wgsl_matches_cpu_reference() {
     let w: Vec<f32> = (0..512)
@@ -511,10 +483,6 @@ fn g8_0_wgsl_matches_cpu_reference() {
     parity(28, &packed, 512, 1e-5, "G8_0");
 }
 
-/// Q2_0 (PrismML Bonsai / Doses AI Pestle factor pairs): f16 group scale +
-/// 128 two-bit codes → `(q-1)*d`. Reaches the WGSL kernel via the scratch
-/// path (`gemv_supports_scheme` covers only Q4_K/Q6_K/Q1_0), so a missing
-/// branch here reads as zeros rather than raising.
 #[test]
 fn q2_0_wgsl_matches_cpu_reference() {
     let w: Vec<f32> = (0..512)

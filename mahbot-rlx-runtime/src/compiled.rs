@@ -9,12 +9,6 @@ use mahbot_rlx_driver::Device;
 use std::collections::{HashMap, HashSet};
 
 /// Param-invariant "prepare" stage attached to a compiled graph.
-///
-/// Holds a separately-compiled weight-only graph (`prepare`) whose outputs are
-/// the boundary tensors of the main graph. Run once (lazily, on the first
-/// forward / `finalize_params`), its outputs are bound into the main graph via
-/// [`CompiledGraph::bind_handle`] so weight-derived compute happens once instead
-/// of every forward. See [`mahbot_rlx_compile::split_param_invariant`].
 struct Staging {
     prepare: Box<CompiledGraph>,
     prepared: bool,
@@ -22,57 +16,28 @@ struct Staging {
     boundary: Vec<String>,
     prepare_params: HashSet<String>,
     main_params: HashSet<String>,
-    /// True once the prepared outputs were injected via persistent `bind_handle`
-    /// (CPU). When false (a backend without persistent handles), the prepared
-    /// values are fed as ordinary inputs each forward from `values`.
     bound: bool,
     /// Prepared boundary values, kept only for the feed-each-forward fallback.
     values: Vec<Vec<f32>>,
 }
 
 /// A compiled graph ready for execution.
-///
-/// Created by [`crate::Session::compile`]. Holds the fused + memory-planned
-/// graph and all pre-allocated execution state. Call
-/// [`CompiledGraph::run`] repeatedly with different inputs — zero
-/// allocation per call.
 pub struct CompiledGraph {
     inner: Box<dyn ExecutableGraph>,
     device: Device,
     /// Optional param-invariant prepare stage (None = ordinary graph).
     staging: Option<Box<Staging>>,
-    /// Declared dtype of each named `Input` / `Param`, for boundaries that are
-    /// not `f32`.
-    ///
-    /// [`Self::run`] and [`Self::set_param`] take `&[f32]`, which is the right
-    /// shape for the overwhelmingly common case and wrong for an `F16`/`BF16`
-    /// tensor: the bytes used to go to the backend verbatim and be read as
-    /// pairs of halves. Feeding `[1,2,3,4]` to a BF16 input and adding zero
-    /// returned `[2.0038757, 4.007843, 0.0, 0.0]` — no error, no panic.
-    ///
-    /// Empty means "not known" (e.g. compiled straight from HIR), in which case
-    /// the f32 fast path is taken unchanged.
     io_dtypes: HashMap<String, mahbot_rlx_ir::DType>,
-    /// Round weights to a number format as they are uploaded (see
     /// [`CompileOptions::number_format`](crate::CompileOptions::number_format)).
     /// `None` uploads them as given.
     upload_rounding: Option<UploadRounding>,
-    /// F64 inputs / params / outputs lowered to double-single pairs
-    /// (`mahbot_rlx_compile::lower_f64`); converted here so callers keep passing f64
-    /// (or f32) values.
     df: Option<DfBoundary>,
-    /// Params the graph declares F64 that callers upload as f32 or narrower
-    /// (`NumberFormat::F64` promoted them); widened on upload.
     widened: std::collections::HashSet<String>,
-    /// The declared inputs / params, for checking what callers feed
-    /// ([`crate::io_check`]). `None` when the graph was not at hand.
     io: Option<Box<crate::io_check::IoSpec>>,
     /// The unbound-names warning has been considered (first run only).
     io_checked: bool,
 }
 
-/// Which boundary values of a [`CompiledGraph`] are double-single pairs
-/// standing for F64.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DfBoundary {
     pub inputs: std::collections::HashSet<String>,
@@ -110,8 +75,6 @@ impl DfBoundary {
     }
 }
 
-/// Weight rounding applied on upload: one format, and the row length of each
-/// rounded param (blocks never cross a row).
 #[derive(Debug, Clone)]
 pub(crate) struct UploadRounding {
     pub format: mahbot_rlx_ir::FloatFormat,
@@ -243,16 +206,11 @@ impl CompiledGraph {
         }
     }
 
-    /// Record the declared boundary checked by [`Self::run`] /
     /// [`Self::set_param`] (see [`crate::io_check`]).
     pub(crate) fn set_io_spec(&mut self, spec: crate::io_check::IoSpec) {
         self.io = Some(Box::new(spec));
     }
 
-    /// Check one call's inputs; on the first run, warn once about inputs and
-    /// params left unbound.
-    /// [`Self::check_run`] for an `&[f32]` call: each buffer's length as an
-    /// element count (a complex input carries two `f32`s per element).
     fn check_f32_run(&mut self, inputs: &[(&str, &[f32])]) -> Result<(), crate::io_check::IoError> {
         let elems: Vec<(&str, Option<usize>)> = inputs
             .iter()
@@ -277,8 +235,6 @@ impl CompiledGraph {
         io.check_inputs(inputs.clone())?;
         if !self.io_checked {
             self.io_checked = true;
-            // The prepare stage's boundary values are fed by this wrapper, not
-            // the caller.
             if let Some(st) = self.staging.as_ref() {
                 for b in &st.boundary {
                     io.mark_input_bound(b);
@@ -289,8 +245,6 @@ impl CompiledGraph {
         Ok(())
     }
 
-    /// [`Self::run`] that returns a misnamed input or a wrong-length buffer
-    /// as an error instead of panicking.
     pub fn try_run(
         &mut self,
         inputs: &[(&str, &[f32])],
@@ -301,9 +255,6 @@ impl CompiledGraph {
         Ok(outs)
     }
 
-    /// The graph's declared inputs (name, dtype, static shape), sorted by
-    /// name — what [`Self::run`] expects. Empty when compiled without the
-    /// graph at hand (e.g. straight from HIR).
     pub fn inputs(&self) -> Vec<crate::io_check::TensorInfo> {
         self.io
             .as_ref()
@@ -311,7 +262,6 @@ impl CompiledGraph {
             .unwrap_or_default()
     }
 
-    /// The graph's declared params, sorted by name — what
     /// [`Self::set_param`] takes.
     pub fn params(&self) -> Vec<crate::io_check::TensorInfo> {
         self.io
@@ -320,8 +270,6 @@ impl CompiledGraph {
             .unwrap_or_default()
     }
 
-    /// The graph's outputs in the order [`Self::run`] returns them; `name`
-    /// is the one given with [`mahbot_rlx_ir::Graph::name_output`] (empty if none).
     pub fn outputs(&self) -> Vec<crate::io_check::TensorInfo> {
         self.io
             .as_ref()
@@ -340,9 +288,6 @@ impl CompiledGraph {
         }
     }
 
-    /// Declare inputs / params that are meant to read zeros when not given
-    /// (an empty KV-cache state, an unused bias), so the first `run` does not
-    /// warn about them and [`Self::check_bindings`] accepts them.
     pub fn allow_unbound(&mut self, names: &[&str]) {
         if let Some(io) = self.io.as_mut() {
             for n in names {
@@ -352,8 +297,6 @@ impl CompiledGraph {
         }
     }
 
-    /// Inputs `supplied` would leave unbound and params never set, as an
-    /// error; `Ok` when everything the graph declares is bound.
     pub fn check_bindings(&self, supplied: &[&str]) -> Result<(), crate::io_check::IoError> {
         let Some(io) = self.io.as_ref() else {
             return Ok(());
@@ -369,10 +312,6 @@ impl CompiledGraph {
     }
 
     /// Record the declared dtype of each named `Input` / `Param`.
-    ///
-    /// Called by the compile paths that still have the graph in hand. Without
-    /// it the f32 entry points cannot tell a genuine `f32` boundary from an
-    /// `F16`/`BF16` one being fed as f32 — see [`Self::io_dtypes`].
     pub(crate) fn set_io_dtypes(
         &mut self,
         dtypes: impl IntoIterator<Item = (String, mahbot_rlx_ir::DType)>,
@@ -380,13 +319,6 @@ impl CompiledGraph {
         self.io_dtypes = dtypes.into_iter().collect();
     }
 
-    /// Declared dtype of a named boundary tensor when it is a float NARROWER
-    /// than `f32` — the only case the f32 entry points get wrong.
-    ///
-    /// Deliberately not "any dtype that is not F32": `F64` boundaries already round-trip
-    /// through the plain f32 path, and routing them here instead converted the values and
-    /// returned garbage (max|Δ| in the single digits). Integer boundaries are likewise
-    /// widened by the backends already and must not be touched here.
     fn narrow_boundary(&self, name: &str) -> Option<mahbot_rlx_ir::DType> {
         match self.io_dtypes.get(name) {
             Some(&dt) if matches!(dt, mahbot_rlx_ir::DType::F16 | mahbot_rlx_ir::DType::BF16) => {
@@ -417,9 +349,6 @@ impl CompiledGraph {
         self
     }
 
-    /// Run the `prepare` stage once (lazily) and make its outputs available to
-    /// the main graph — via persistent `bind_handle` when supported (CPU), else
-    /// kept for feed-each-forward. No-op after the first call.
     fn ensure_prepared(&mut self) {
         let Some(st) = self.staging.as_mut() else {
             return;
@@ -429,7 +358,6 @@ impl CompiledGraph {
         }
         st.prepare.finalize_params();
         let outs = st.prepare.run(&[]);
-        // Try persistent binding; it succeeds only when every boundary binds.
         let mut all_bound = !outs.is_empty();
         for (name, out) in st.boundary.iter().zip(outs.iter()) {
             if !self.inner.bind_handle(name, out) {
@@ -446,36 +374,24 @@ impl CompiledGraph {
         self.device
     }
 
-    /// One line naming the host-executed steps in this graph's schedule, how
-    /// many sync points they cost, and how many are independent — `None` when
-    /// it runs entirely on the device.
     pub fn host_execution_summary(&self) -> Option<String> {
         self.inner.wgpu_host_summary()
     }
-    /// The compiled schedule's step names, in run order — the schedule the product
-    /// path compiles (fusion included), for a gate that pins a property of it.
     #[doc(hidden)]
     pub fn schedule_step_names(&self) -> Option<Vec<&'static str>> {
         self.inner.wgpu_step_names()
     }
 
-    /// The tail scratch this graph's arena reserves past its activation plan — a conv
-    /// route's im2col panel, which the plan does not carry. `None` when the backend
-    /// reports none.
     #[doc(hidden)]
     pub fn scratch_bytes(&self) -> Option<u64> {
         self.inner.wgpu_scratch_bytes()
     }
 
-    /// The bytes this graph's arena was built at: the activation plan, whatever parameters
-    /// the plan left in it, and the tail scratch. `None` when the backend reports none.
     #[doc(hidden)]
     pub fn arena_bytes(&self) -> Option<u64> {
         self.inner.wgpu_arena_bytes()
     }
 
-    /// [`Self::set_param`] that returns a wrong-length upload as an error
-    /// instead of panicking.
     pub fn try_set_param(
         &mut self,
         name: &str,
@@ -496,8 +412,6 @@ impl CompiledGraph {
     /// Set a named parameter (model weight).
     /// Call once per parameter after compilation.
     pub fn set_param(&mut self, name: &str, data: &[f32]) {
-        // A double-single param's declared shape carries the (hi, lo) pair
-        // axis; the caller uploads one value per f64 element.
         let elems = if self.df_param(name) {
             data.len() * 2
         } else {
@@ -526,9 +440,6 @@ impl CompiledGraph {
             .as_ref()
             .and_then(|r| r.apply(name, data));
         let data = rounded.as_deref().unwrap_or(data);
-        // A narrower-than-f32 weight needs converting, not reinterpreting:
-        // `set_param` writes the bytes as given, and 4 bytes of f32 read as two
-        // halves silently doubles the element count.
         if let Some(dt) = self.narrow_boundary(name) {
             let bytes = crate::backend::narrow_f32_to_bytes(data, dt);
             self.set_param_typed(name, &bytes, dt);
@@ -560,9 +471,6 @@ impl CompiledGraph {
         self.run_untapped(&inputs)
     }
 
-    /// Upload any *param* passed to `run` with [`Self::set_param`] and return
-    /// the real inputs. Backends ignore a param name among the inputs, so a
-    /// loop feeding its weights through `run` used to compute with stale ones.
     fn upload_param_inputs<'a>(
         &mut self,
         inputs: &[(&'a str, &'a [f32])],
@@ -587,7 +495,6 @@ impl CompiledGraph {
     }
 
     /// [`Self::run_untapped`] with the backend's [`ExecutableGraph::try_run`]
-    /// on the plain paths (the dataflow and narrowed paths still panic).
     fn try_run_untapped(&mut self, inputs: &[(&str, &[f32])]) -> Result<Vec<Vec<f32>>, String> {
         if self.df.is_some() {
             let bytes: Vec<(&str, Vec<u8>)> = inputs
@@ -604,10 +511,6 @@ impl CompiledGraph {
                 .map(|(b, dt)| crate::backend::widen_bytes_to_f32(&b, dt))
                 .collect());
         }
-        // Any input declared narrower than f32 has to be converted before it
-        // reaches the backend. `run_typed` is the path that carries a dtype per
-        // input; nine backends implement it. Only taken when a narrow boundary
-        // is actually present, so the f32 case keeps its direct path.
         if inputs
             .iter()
             .any(|(n, _)| self.narrow_boundary(n).is_some())
@@ -630,10 +533,6 @@ impl CompiledGraph {
     }
 
     /// [`Self::run`] for graphs with an `F16`/`BF16` input boundary.
-    ///
-    /// Narrows each input to its declared dtype, runs the typed path, and
-    /// widens the outputs back to `f32` so the return type is unchanged. The
-    /// widening is lossless — `f32` holds every `F16`/`BF16` value exactly.
     fn run_narrowed(&mut self, inputs: &[(&str, &[f32])]) -> Vec<Vec<f32>> {
         self.ensure_prepared();
         let owned: Vec<(&str, Vec<u8>, mahbot_rlx_ir::DType)> = inputs
@@ -656,10 +555,6 @@ impl CompiledGraph {
             .collect()
     }
 
-    /// Start a run whose outputs [`Self::collect`] takes later, where the
-    /// backend can, so the caller works while the GPU does. `None`:
-    /// not here (another backend, or a graph with staged weights or
-    /// narrowed inputs) — run it.
     pub fn submit(&mut self, inputs: &[(&str, &[f32])]) -> Option<Result<(), String>> {
         if self.df.is_some() || self.staging.is_some() {
             return None;
@@ -680,9 +575,6 @@ impl CompiledGraph {
         self.inner.try_submit(&inputs)
     }
 
-    /// [`Self::submit`] with the inputs as IEEE half bits, where the backend
-    /// can take them so; the buffers come back for the next run. `None`: not
-    /// here — submit or run in f32.
     #[allow(clippy::type_complexity)]
     pub fn submit_half(
         &mut self,
@@ -731,11 +623,11 @@ impl CompiledGraph {
     }
 
     /// Execute and return raw pointers to output data (zero-copy).
-    /// Data is valid until the next `run`/`run_raw` call.
+    /// Execute and return raw pointers into the arena.
     ///
     /// # Safety
-    /// The returned pointers point into the arena. Do not use after
-    /// the next call to run/run_raw (arena data will be overwritten).
+    /// The returned pointers point into the arena; do not use them after the next
+    /// `run`/`run_raw`, which overwrites the data.
     pub fn run_raw(&mut self, inputs: &[(&str, &[f32])]) -> Vec<(*const f32, usize)> {
         self.ensure_prepared();
         self.inner.run_raw(inputs)
@@ -755,9 +647,6 @@ impl CompiledGraph {
     }
 
     /// Bind a persistent buffer (KV-cache, optimizer state, etc.).
-    /// Stays alive across `run()` calls; the backend uses it as the
-    /// graph input with the matching name.
-    /// Returns true if the backend supports persistent handles.
     pub fn bind_handle(&mut self, name: &str, data: &[f32]) -> bool {
         let ok = self.inner.bind_handle(name, data);
         if ok && let Some(io) = self.io.as_mut() {
@@ -772,18 +661,10 @@ impl CompiledGraph {
     }
 
     /// What this executable can actually do.
-    ///
-    /// The ground truth, as opposed to [`crate::advisory_capabilities`], which
-    /// answers the same question from a device enum *before* anything is
-    /// compiled — useful for planning, but hand-maintained and therefore able to
-    /// drift. `mahbot-rlx-runtime/tests/capability_table_matches_backends.rs` pins the
-    /// two together.
     pub fn capabilities(&self) -> crate::ExecutableCapabilities {
         self.inner.capabilities()
     }
 
-    /// GPU-resident input handle: bound here and kept on the device across runs
-    /// (no-op where the backend has none).
     pub fn bind_gpu_handle(&mut self, name: &str, data: &[f32]) -> bool {
         let ok = self.inner.bind_gpu_handle(name, data);
         if ok && let Some(io) = self.io.as_mut() {
@@ -792,8 +673,6 @@ impl CompiledGraph {
         ok
     }
 
-    /// [`ExecutableGraph::write_gpu_handle_rows`]: `false` when the backend holds no
-    /// such slot. Not an input binding, so the `io` bookkeeping
     /// [`Self::bind_gpu_handle`] does not apply.
     pub fn write_gpu_handle_rows(
         &mut self,
@@ -805,11 +684,6 @@ impl CompiledGraph {
         self.inner.write_gpu_handle_rows(name, row, row_elems, rows)
     }
 
-    /// Rewrite the draw seeds of the graph's `Sample` steps, in schedule order —
-    /// the per-run knob a compiled sampling graph needs, because `Op::Sample`'s
-    /// seed is a uniform word rather than a pipeline constant. Answers false, and
-    /// writes nothing, when the backend does not support it or the graph does not
-    /// have exactly that many `Sample` steps.
     pub fn set_sample_seeds(&mut self, seeds: &[u64]) -> bool {
         self.inner.set_sample_seeds(seeds)
     }
@@ -826,7 +700,6 @@ impl CompiledGraph {
         self.inner.read_gpu_handle(name)
     }
 
-    /// Copy the named inputs' device contents aside (wgpu) so
     /// [`Self::restore_inputs`] can put them back. False when unsupported.
     pub fn save_inputs(&mut self, names: &[&str]) -> bool {
         self.inner.save_inputs(names)
@@ -838,13 +711,6 @@ impl CompiledGraph {
     }
 
     /// Read one row from a resident GPU input handle without full-tensor D2H.
-    /// `None` when the handle does not hold that row — a row outside its extent,
-    /// a zero-length row, or no rows held here at all. See the `ExecutableGraph`
-    /// trait for what a given implementation holds itself to.
-    ///
-    /// A consumer that reads one row of each of many handles — the rows a decode
-    /// step consumes — wants [`Self::read_gpu_handle_rows`]: asking a handle at a
-    /// time costs a device round trip per row.
     pub fn read_gpu_handle_row(
         &self,
         name: &str,
@@ -854,30 +720,15 @@ impl CompiledGraph {
         self.inner.read_gpu_handle_row(name, row, row_inner)
     }
 
-    /// Read many rows in one device round trip, each request a
-    /// `(handle, row, row_inner)` triple, answered in request order — the shape a
-    /// decode step needs, whose rows span one handle per layer per K/V. See the
-    /// `ExecutableGraph` trait for what each answer holds itself to, and for what
-    /// the default (a row at a time) costs against the batch.
     pub fn read_gpu_handle_rows(&self, rows: &[(&str, usize, usize)]) -> Vec<Option<Vec<f32>>> {
         self.inner.read_gpu_handle_rows(rows)
     }
 
-    /// Register a targeted row feed for resident KV decode (graphs that emit the
-    /// new token at the last bucket-padded output row). Answers whether this
-    /// executable can bind that name — see the `ExecutableGraph` trait for what
-    /// that answer holds itself to. False on backends without GPU-resident handle
-    /// support.
     pub fn register_kv_row_feed(&mut self, handle_name: &str, output_index: usize) -> bool {
         self.inner.register_kv_row_feed(handle_name, output_index)
     }
 
     /// Fold each registered row feed's new-token row (`src_row` of its output)
-    /// into the resident handle slot at `dst_row` (`row_elems` = kv_dim),
-    /// in-place on device. `false` when the row cannot be put where it was asked
-    /// to go, so the caller keeps the host KV path; the `ExecutableGraph` trait
-    /// holds the list of what refuses, and the promise that a `false` has left
-    /// every cache reading back as it did before the call.
     pub fn feed_kv_row(&mut self, src_row: usize, dst_row: usize, row_elems: usize) -> bool {
         self.inner.feed_kv_row(src_row, dst_row, row_elems)
     }
@@ -894,10 +745,6 @@ impl CompiledGraph {
             .feed_kv_batch_major(dst_row, batch, seq_cap, row_elems)
     }
 
-    /// Strided-source batch-major resident KV feed: fold the new token from a
-    /// `[B, src_seq_cap, row_elems]` output at `src_row` into the resident input
-    /// handle `[B, dst_seq_cap, row_elems]` at `dst_row`. For decode graphs that
-    /// emit the whole appended cache (new token at output row `upper`).
     #[allow(clippy::too_many_arguments)]
     pub fn feed_kv_batch_major_src(
         &mut self,
@@ -918,10 +765,6 @@ impl CompiledGraph {
         )
     }
 
-    /// Ragged resident KV feed: each batch element folds the new token from a
-    /// `[B, src_seq_cap, row_elems]` output at `src_row` into its own resident
-    /// handle row `dst_rows[b]` (the sequence's `past_len`). For fused decode of
-    /// sequences at MIXED cache lengths.
     pub fn feed_kv_batch_major_ragged(
         &mut self,
         src_row: usize,
@@ -1006,8 +849,6 @@ impl CompiledGraph {
         ok
     }
 
-    /// Share `src`'s packed weight buffer (retain, not copy) instead of uploading
-    /// our own, when the weight layout matches EXACTLY — one GPU copy backs both.
     /// Returns false (caller must upload) on device mismatch or differing layout.
     pub fn share_params_from(&mut self, src: &CompiledGraph) -> bool {
         if self.device != src.device {
@@ -1020,8 +861,6 @@ impl CompiledGraph {
         ok
     }
 
-    /// Whether param `name` already holds its values (a weight shared with
-    /// an executable that bound it): a binder may skip it.
     pub fn param_already_set(&self, name: &str) -> bool {
         self.inner.param_already_set(name)
     }
@@ -1037,12 +876,6 @@ impl CompiledGraph {
             .run_feed_gpu_handle(inputs, handle_name, output_index)
     }
 
-    /// Hint subsequent `run` calls to process only the first `actual`
-    /// rows along the bucket axis (out of `upper`, the compile extent).
-    /// Backends that support per-kernel active-extent dispatch honor
-    /// this; others ignore it. Pass `None` to clear.
-    ///
-    /// See `BucketedCompileCache::run_padded` for the canonical caller.
     pub fn set_active_extent(&mut self, extent: Option<(usize, usize)>) {
         #[cfg(feature = "cpu")]
         if let Some((actual, _)) = extent {
@@ -1051,10 +884,6 @@ impl CompiledGraph {
         self.inner.set_active_extent(extent);
     }
 
-    /// Return this graph's idle scratch (activation) pages to the OS while it stays
-    /// cached — for multi-subgraph pipelines whose stages run sequentially. Weights
-    /// stay resident; the next run refaults + re-zeros scratch transparently. Call
-    /// only between stages, never inside a hot loop. Advisory no-op off CPU.
     pub fn release_scratch(&mut self) {
         self.inner.release_scratch();
     }
@@ -1087,10 +916,6 @@ impl CompiledGraph {
     // ── Pipelined / async execution (Phase C) ─────────────────────────
 
     /// Encode + commit a forward pass without waiting for the device.
-    ///
-    /// Outputs of intermediate calls are stomped — use `run_pipelined`
-    /// when you need each call's outputs back. Pair with `sync_pending`
-    /// to drain. CPU is synchronous, so this falls back to `run`.
     pub fn commit_no_wait(&mut self, inputs: &[(&str, &[f32])]) {
         self.inner.commit_no_wait(inputs);
     }
@@ -1100,18 +925,10 @@ impl CompiledGraph {
         self.inner.sync_pending();
     }
 
-    /// Pipelined batch run. Issues one commit per input set, syncs once
-    /// at the end. A backend whose commits share one arena snapshots each
-    /// run's outputs, so a later commit does not corrupt an earlier one's.
-    /// Returns `out[run_idx][output_idx][element_idx]`.
     pub fn run_pipelined(&mut self, input_sets: &[Vec<(&str, &[f32])>]) -> Vec<Vec<Vec<f32>>> {
         self.inner.run_pipelined(input_sets)
     }
 
-    /// Set a named parameter from raw bytes in the given dtype. The
-    /// backend handles the widen-to-f32 (or zero-widen, when supported
-    /// natively) on the way in. Lets callers feed F16/BF16 weights
-    /// without a host-side cast.
     pub fn set_param_typed(&mut self, name: &str, data: &[u8], dtype: mahbot_rlx_ir::DType) {
         if let Some(io) = self.io.as_mut() {
             let _ = io.note_param(name, None);
@@ -1139,8 +956,6 @@ impl CompiledGraph {
             self.set_param_typed(name, &wide, mahbot_rlx_ir::DType::F64);
             return;
         }
-        // Float weights are rounded through f32 and stored back in `dtype`;
-        // packed / integer weights are already in their own format.
         let rounded = match &self.upload_rounding {
             Some(r) if dtype.is_float() => {
                 let wide = crate::backend::widen_bytes_to_f32(data, dtype);
@@ -1163,17 +978,10 @@ impl CompiledGraph {
         }
     }
 
-    /// Incrementally write raw `data` into a named param starting `byte_offset`
-    /// bytes into its storage. Returns true if the backend did the partial write;
-    /// false → this graph cannot take a piece (see the backend's `set_param_range`).
-    /// A caller that never holds the whole parameter writes it in pieces with this.
     pub fn set_param_range(&mut self, name: &str, byte_offset: usize, data: &[u8]) -> bool {
         if let Some(io) = self.io.as_mut() {
             let _ = io.note_param(name, None);
         }
-        // A partial write of a rounded weight cannot be block-rounded on its
-        // own; send the caller to the whole-buffer path, which rounds (and
-        // widens a param promoted to f64, whose bytes the caller sizes as f32).
         if self.widened.contains(name)
             || self
                 .upload_rounding
@@ -1197,13 +1005,6 @@ impl CompiledGraph {
         }
     }
 
-    /// Whether a named parameter's bytes are already on the device — the question a
-    /// caller asks before it materialises a copy it only holds to hand over
-    /// ([`Self::set_param_typed`]). `false` when no graph of this executable takes the
-    /// parameter, or when any graph that does cannot say its bytes are there.
-    ///
-    /// A query, and only a query: a caller that skips the write because of it must
-    /// then say so with [`Self::mark_param_bound`], where the skip happens.
     pub fn param_resident(&self, name: &str, len: usize) -> bool {
         if let Some(st) = self.staging.as_ref() {
             let mut asked = false;
@@ -1222,21 +1023,12 @@ impl CompiledGraph {
         }
     }
 
-    /// Record that `name`'s bytes are already on the device although no `set_param*`
-    /// call put them there — a graph served from a shared weight buffer, which asks
-    /// [`Self::param_resident`] and skips the write. Without this the unbound
-    /// diagnostic names a parameter that is bound and correct, and an operator learns
-    /// to ignore the one check that exists to catch a genuinely unbound one.
     pub fn mark_param_bound(&mut self, name: &str) {
         if let Some(io) = self.io.as_mut() {
-            // `None`: no element count to check, so there is nothing here to reject.
             let _ = io.note_param(name, None);
         }
     }
 
-    /// Tell the backend a parameter's bytes have all landed, so a backend that shares weight
-    /// pages records residency from the write rather than from the mapping
-    /// ([`crate::backend::ExecutableGraph::mark_param_written`]).
     pub fn mark_param_written(&mut self, name: &str) {
         self.ensure_prepared();
         if let Some(st) = self.staging.as_mut()
@@ -1253,9 +1045,6 @@ impl CompiledGraph {
         self.inner.finalize_params();
     }
 
-    /// Execute with typed inputs and return outputs in their declared
-    /// graph dtype, byte-encoded. Mirrors the wgpu zero-widen semantics on
-    /// f32-arena backends (CPU + GPU) by widening at the boundary.
     pub fn run_typed(
         &mut self,
         inputs: &[(&str, &[u8], mahbot_rlx_ir::DType)],
@@ -1302,13 +1091,6 @@ impl CompiledGraph {
 mod tests {
     use crate::*;
 
-    /// A parameter whose bytes are already on the device is not reported as unbound,
-    /// and the question that establishes it does not decide that by itself: a `false`
-    /// leaves the diagnostic alone, and the caller marks the skip where it happens.
-    ///
-    /// The wgpu half of this — that a second graph in one weight scope answers `true`
-    /// — is pinned by `weight_scope_skip.rs`; the CPU backend answers `false` for
-    /// every parameter, which is why the marking is exercised here rather than there.
     #[test]
     #[cfg(feature = "cpu")]
     fn a_parameter_marked_bound_is_not_reported_unbound() {
@@ -1352,19 +1134,15 @@ mod tests {
         let out = g.activation(op::Activation::Gelu, add, Shape::new(&[2, 3], DType::F32));
         g.set_outputs(vec![out]);
 
-        // Compile
         let session = Session::new(Device::Cpu);
         let mut compiled = session.compile(g);
 
-        // Set weights
-        // w = identity-ish [4, 3]: first 3 rows are I, last row is 0
         compiled.set_param(
             "w",
             &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
         );
         compiled.set_param("b", &[0.5, -0.5, 0.0]);
 
-        // Run
         let x_data = vec![
             1.0, 0.0, 0.0, 0.0, // row 0: [1,0,0,0] @ w = [1,0,0] + bias = [1.5,-0.5,0]
             0.0, 1.0, 0.0, 0.0, // row 1: [0,1,0,0] @ w = [0,1,0] + bias = [0.5, 0.5,0]
@@ -1375,7 +1153,6 @@ mod tests {
         let result = &outputs[0];
         assert_eq!(result.len(), 6); // [2, 3]
 
-        // gelu(1.5) ≈ 1.399, gelu(-0.5) ≈ -0.154, gelu(0) = 0
         assert!(
             (result[0] - 1.399).abs() < 0.01,
             "gelu(1.5) = {}",
@@ -1388,7 +1165,6 @@ mod tests {
         );
         assert!((result[2]).abs() < 0.01, "gelu(0) = {}", result[2]);
 
-        // gelu(0.5) ≈ 0.346, gelu(0.5) ≈ 0.346, gelu(0) = 0
         assert!(
             (result[3] - 0.346).abs() < 0.01,
             "gelu(0.5) = {}",
@@ -1400,10 +1176,8 @@ mod tests {
             result[4]
         );
 
-        // Run again with different input — zero allocation
         let x2 = vec![0.0f32; 8];
         let outputs2 = compiled.run(&[("x", &x2)]);
-        // All zeros input → gelu(bias) for each output
         let r2 = &outputs2[0];
         assert!((r2[0] - 0.346).abs() < 0.01, "gelu(0.5) = {}", r2[0]); // gelu(0+0.5)
     }
@@ -1414,8 +1188,6 @@ mod tests {
         use crate::device_ext::is_available;
         assert!(format!("{}", Device::Cpu).starts_with("CPU"));
         assert!(is_available(Device::Cpu));
-        // Backend availability is feature-gated; only assert
-        // unavailable when the corresponding feature is off.
         #[cfg(not(feature = "gpu"))]
         assert!(!is_available(Device::Gpu));
     }

@@ -2,11 +2,8 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! 2-D conv input-gradient kernel (im2col's adjoint), shared by the CPU thunk
-//! path and the GPU host fallback.
-//!
-//! The same `col2im` is what a transposed conv's forward needs, so this kernel
-//! also backs `Op::ConvTranspose2d`'s host fallback.
+//! 2-D conv input-gradient kernel (im2col's adjoint), shared by the CPU thunk path and the GPU host
+//! fallback.
 
 #[allow(clippy::too_many_arguments)]
 fn col2im(

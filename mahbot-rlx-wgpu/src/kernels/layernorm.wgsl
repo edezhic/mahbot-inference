@@ -12,10 +12,9 @@
 //   RmsNorm:   y = x / sqrt(mean(x^2) + eps) * gamma
 //
 // ONE WORKGROUP PER ROW (64 threads), shared-memory tree reduction over the
-// feature dim — replaces the prior scalar one-thread-per-row loop. Both the
-// mean and the deviation sum use the STABLE TWO-PASS form (see below); a tree
-// sum is at least as accurate as the sequential f32 sum it replaces, so this
-// keeps wgpu matching the CPU reference.
+// feature dim. Both the mean and the deviation sum use the STABLE TWO-PASS form
+// (see below); a tree sum is at least as accurate as the sequential f32 sum, so
+// this keeps wgpu matching the CPU reference.
 //
 // Inputs (offsets in f32 elements):
 //   in_off:    [outer, inner]

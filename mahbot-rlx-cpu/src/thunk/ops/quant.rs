@@ -4,19 +4,8 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::thunk::*;
 
-/// Fused dequant + matmul (plan #5). Int8-blockwise weights: each
-/// `block_size` consecutive elements of a column share one f32
-/// scale (and optionally a zero-point). The dequant happens inside
-/// the inner accumulate so the f32 weight is never materialized.
-///
-/// `w_bytes` is the row-major i8 weight matrix `[k, n]`. `scales`
-/// and `zps` are `[k/block, n]`. When `asym=false`, `zps` may be
-/// empty.
-///
-/// Today this is the reference scalar implementation — the win is
-/// memory bandwidth, not flops, since LLM weights dominate the
-/// working set. A NEON SIMD path that loads 16 i8 → splat-scale →
-/// fused-multiply-add is the natural follow-on.
+/// Fused dequant + matmul (plan #5). Int8-blockwise weights: each `block_size` consecutive elements of
+/// a column share one f32 scale (and optionally a zero-point).
 #[allow(clippy::too_many_arguments)]
 pub fn dequant_matmul_int8(
     x: &[f32],       // [m, k]
@@ -31,12 +20,8 @@ pub fn dequant_matmul_int8(
     asym: bool,
 ) {
     let blocks_per_col = k.div_ceil(block_size);
-    // m>1 (GEMM: block-verify / prefill): the fused loop's inner access `w[p*n+j]`
-    // is stride-n (column of a [k,n] row-major matrix) — cache-hostile and
-    // unvectorizable. Dequant once to a contiguous f32 [k,n] and route through
-    // Accelerate `sgemm` → the AMX coprocessor (weight is reused across all m rows,
-    // so the dequant amortizes). m==1 (decode GEMV) keeps the fused path below —
-    // memory-lean (streams the packed int8 once, no k·n·4 f32 materialization).
+    // m>1 (GEMM: block-verify / prefill): the fused loop's inner access `w[p*n+j]` is stride-n (column of
+    // a [k,n] row-major matrix) — cache-hostile and unvectorizable.
     if m > 1 {
         let mut w_f = vec![0f32; k * n];
         for p in 0..k {
@@ -52,12 +37,9 @@ pub fn dequant_matmul_int8(
     for i in 0..m {
         let x_row = &x[i * k..i * k + k];
         for j in 0..n {
-            // Accumulate one block at a time and fold in that block's scale
-            // ONCE (not per element): fewer multiplies, and a blocked sum that
-            // is better conditioned than a single k-length running f32 accum
+            // Accumulate one block at a time and fold in that block's scale ONCE (not per element): fewer
+            // multiplies, and a blocked sum that is better conditioned than a single k-length running f32 accum
             // (the block scale no longer stretches the dynamic range mid-sum).
-            // Pure reassociation of the same terms — no extra precision loss,
-            // strictly less rounding.
             let mut acc = 0f32;
             for b in 0..blocks_per_col {
                 let s = scales[b * n + j];
@@ -91,7 +73,6 @@ pub(crate) fn dequant_matmul_int4(
 ) {
     let blocks_per_col = k.div_ceil(block_size);
     // m>1: dequant once to contiguous f32 [k,n] + AMX sgemm (see dequant_matmul_int8).
-    // m==1 keeps the memory-lean fused nibble path (streams packed int4, k·n/2 bytes).
     if m > 1 {
         let mut w_f = vec![0f32; k * n];
         for p in 0..k {
@@ -113,8 +94,7 @@ pub(crate) fn dequant_matmul_int4(
     for i in 0..m {
         let x_row = &x[i * k..i * k + k];
         for j in 0..n {
-            // Block-at-a-time accumulation with the scale folded in once per
-            // block (see dequant_matmul_int8). Reassociation only.
+            // Block-at-a-time accumulation with the scale folded in once per block (see dequant_matmul_int8).
             let mut acc = 0f32;
             for b in 0..blocks_per_col {
                 let s = scales[b * n + j];
@@ -195,8 +175,7 @@ pub(crate) fn dequant_matmul_fp8(
     } else {
         fp8_e4m3_to_f32
     };
-    // m>1: dequant once to contiguous f32 [k,n] + AMX sgemm (per-column scale folded
-    // in). m==1 keeps the fused path below.
+    // m>1: dequant once to contiguous f32 [k,n] + AMX sgemm (per-column scale folded in).
     if m > 1 {
         let mut w_f = vec![0f32; k * n];
         for p in 0..k {
@@ -211,10 +190,8 @@ pub(crate) fn dequant_matmul_fp8(
     for i in 0..m {
         let x_row = &x[i * k..i * k + k];
         for j in 0..n {
-            // The per-column scale is loop-invariant: read it once and apply it
-            // to the finished dot instead of multiplying every term (the old
-            // code even re-fetched `scales.get(j)` on every k iteration). Fewer
-            // multiplies, one less rounding per element.
+            // The per-column scale is loop-invariant: read it once and apply it to the finished dot instead of
+            // multiplying every term (the old code even re-fetched `scales.get(j)` on every k iteration).
             let s = scales.get(j).copied().unwrap_or(1.0);
             let mut acc = 0f32;
             for p in 0..k {
@@ -240,8 +217,8 @@ pub fn dequant_matmul_nvfp4(
     use mahbot_rlx_ir::{NVFP4_GROUP_SIZE, fp4_e2m1_to_f32, fp8_e4m3_scale_to_f32};
     let gs = NVFP4_GROUP_SIZE;
     let n_blocks = k.div_ceil(gs);
-    // m>1: dequant once to contiguous f32 [k,n] + AMX sgemm (per-group E4M3 scale +
-    // global scale folded in). m==1 keeps the fused nibble path below.
+    // m>1: dequant once to contiguous f32 [k,n] + AMX sgemm (per-group E4M3 scale + global scale folded
+    // in).
     if m > 1 {
         let mut w_f = vec![0f32; k * n];
         for p in 0..k {
@@ -263,9 +240,8 @@ pub fn dequant_matmul_nvfp4(
     for i in 0..m {
         let x_row = &x[i * k..i * k + k];
         for j in 0..n {
-            // Fold the per-group E4M3 scale in once per group, and the single
-            // global scale in once at the end, instead of multiplying both into
-            // every element. Reassociation only — strictly fewer roundings.
+            // Fold the per-group E4M3 scale in once per group, and the single global scale in once at the end,
+            // instead of multiplying both into every element.
             let mut acc = 0f32;
             for b in 0..n_blocks {
                 let scale = fp8_e4m3_scale_to_f32(scale_bytes[b * n + j]);
@@ -289,10 +265,8 @@ pub fn dequant_matmul_nvfp4(
     }
 }
 
-/// MxFp4x2 (two-level residual E2M1) DequantMatMul reference — the CPU decode
-/// path for `QuantScheme::MxFp4x2Block`. `w_bytes` = `[plane0 | plane1]` (each
-/// E2M1 nibbles packed 2/byte, `[k,n]` row-major); `scale_bytes` = `[s0 | s1]`
-/// f32 per `(block = k/group, n)`. `out = x · (s0·LUT[q0] + s1·LUT[q1])`.
+/// MxFp4x2 (two-level residual E2M1) DequantMatMul reference — the CPU decode path for
+/// `QuantScheme::MxFp4x2Block`.
 #[allow(clippy::too_many_arguments)]
 pub fn dequant_matmul_mxfp4x2(
     x: &[f32],
@@ -325,9 +299,8 @@ pub fn dequant_matmul_mxfp4x2(
     for i in 0..m {
         let x_row = &x[i * k..i * k + k];
         for j in 0..n {
-            // Accumulate the two residual planes' dot products per block, then
-            // fold each plane's block scale in once (s0·Σq0 + s1·Σq1) rather
-            // than scaling every element. Reassociation only.
+            // Accumulate the two residual planes' dot products per block, then fold each plane's block scale in
+            // once (s0·Σq0 + s1·Σq1) rather than scaling every element.
             let mut acc = 0f32;
             for b in 0..nblk {
                 let s0 = rd_scale(0, b * n + j);
@@ -350,12 +323,6 @@ pub fn dequant_matmul_mxfp4x2(
 }
 
 // ── Native low-precision (FP8/FP6/FP4) scaled GEMM — CPU reference oracle ──
-//
-// Decode-and-accumulate *reference* for `Op::ScaledMatMul` + its quantize
-// producers. CPUs have no fp8 matrix units; correctness, not speed, is the
-// point — every GPU backend's native tensor-core path is checked against these.
-// Layout is TN: lhs [m,k], rhs [n,k] (K-last), out = lhs·rhsᵀ. Block scales
-// (when any) run along the last/contraction axis of each operand.
 
 /// Blocks along a `len`-element axis (1 for per-tensor).
 #[inline]
@@ -366,8 +333,8 @@ pub(crate) fn lowp_nblk(len: usize, layout: mahbot_rlx_ir::ScaleLayout) -> usize
     }
 }
 
-/// Snap a raw f32 scale to the grid storable for `layout`, so quantizer and
-/// matmul agree bit-for-bit on the reconstructed value.
+/// Snap a raw f32 scale to the grid storable for `layout`, so quantizer and matmul agree bit-for-bit on
+/// the reconstructed value.
 #[inline]
 pub(crate) fn lowp_snap_scale(layout: mahbot_rlx_ir::ScaleLayout, s: f32) -> f32 {
     use mahbot_rlx_ir::lowp_codec;
@@ -398,8 +365,7 @@ pub(crate) fn lowp_scale_at(
     }
 }
 
-/// Compute (snapped) raw f32 scales for `x` (`[rows, cols]`, blocks along
-/// `cols` = contraction). PerTensor → 1 value; block → `rows*nblk` row-major.
+/// Compute (snapped) raw f32 scales for `x` (`[rows, cols]`, blocks along `cols` = contraction).
 pub(crate) fn lowp_compute_scales(
     x: &[f32],
     fmt: mahbot_rlx_ir::ScaledFormat,
@@ -434,8 +400,8 @@ pub(crate) fn lowp_compute_scales(
     }
 }
 
-/// Quantize `x` (`[rows, cols]`, blocks along cols) to packed codes using the
-/// already-snapped, decoded raw `scales`.
+/// Quantize `x` (`[rows, cols]`, blocks along cols) to packed codes using the already-snapped, decoded
+/// raw `scales`.
 pub(crate) fn lowp_quantize(
     x: &[f32],
     scales: &[f32],
@@ -472,9 +438,8 @@ pub(crate) fn lowp_scaled_matmul(
 ) {
     use mahbot_rlx_ir::lowp_codec::decode;
     let nblk = lowp_nblk(k, layout);
-    // Both operands' scales are constant across a contraction block, so their
-    // product factors out: acc += (a_scale·b_scale)·Σ decode(a)·decode(b).
-    // One block spans all of k for PerTensor. Reassociation only.
+    // Both operands' scales are constant across a contraction block, so their product factors out: acc +=
+    // (a_scale·b_scale)·Σ decode(a)·decode(b).
     let bs = match layout {
         mahbot_rlx_ir::ScaleLayout::PerTensor => k.max(1),
         _ => layout.block() as usize,
@@ -498,8 +463,8 @@ pub(crate) fn lowp_scaled_matmul(
     }
 }
 
-/// Decode a stored scale tensor (f32 for per-tensor, E8M0/E4M3 bytes for block
-/// layouts) into raw f32 scales. `n` is the scale-element count.
+/// Decode a stored scale tensor (f32 for per-tensor, E8M0/E4M3 bytes for block layouts) into raw f32
+/// scales.
 pub(crate) unsafe fn lowp_read_scales(
     layout: mahbot_rlx_ir::ScaleLayout,
     base: *mut u8,
@@ -937,8 +902,8 @@ pub(crate) fn exec_dequant_grouped_mat_mul_mlx(t: &Thunk, base: *mut u8) {
     }
 }
 
-/// Offset-based core shared by the CPU thunk and the GPU backends'
-/// host-delegate path ([`execute_dequant_grouped_matmul_mlx_f32`]).
+/// Offset-based core shared by the CPU thunk and the GPU backends' host-delegate path
+/// ([`execute_dequant_grouped_matmul_mlx_f32`]).
 #[allow(clippy::too_many_arguments)]
 unsafe fn exec_dequant_grouped_mat_mul_mlx_inner(
     base: *mut u8,
@@ -956,10 +921,10 @@ unsafe fn exec_dequant_grouped_mat_mul_mlx_inner(
     scheme: mahbot_rlx_ir::quant::QuantScheme,
     scale_bf16: bool,
 ) {
-    // Group size is scheme-carried; MXFP4 experts share the same 5-input op as
-    // affine — the loader pre-decodes MXFP4 E8M0 scales to f32 and zeroes the
-    // bias slab, so the arena layout (f32 scales/biases per group) is uniform;
-    // only the per-row code decode differs (FP4 LUT vs `code·scale+bias`).
+    // Group size is scheme-carried; MXFP4 experts share the same 5-input op as affine — the loader
+    // pre-decodes MXFP4 E8M0 scales to f32 and zeroes the bias slab, so the arena layout (f32
+    // scales/biases per group) is uniform; only the per-row code decode differs (FP4 LUT vs
+    // `code·scale+bias`).
     let gs = match scheme {
         mahbot_rlx_ir::quant::QuantScheme::MlxAffine { group_size, .. }
         | mahbot_rlx_ir::quant::QuantScheme::MlxMxfp4 { group_size } => group_size as usize,
@@ -972,8 +937,7 @@ unsafe fn exec_dequant_grouped_mat_mul_mlx_inner(
         let ids = sl(expert_idx, base, m);
         let out = sl_mut(dst, base, m * n);
         let wt = std::slice::from_raw_parts(base.add(w_q) as *const u8, ne * slab);
-        // BF16 scales/biases (half the arena of f32): decode expert `e`'s slab on
-        // the fly. Byte length is 2× the f32 element count. Otherwise read as f32.
+        // BF16 scales/biases (half the arena of f32): decode expert `e`'s slab on the fly.
         let (scl, zpb, scl_b16, zpb_b16) = if scale_bf16 {
             let sb =
                 std::slice::from_raw_parts(base.add(scale) as *const u8, ne * sb_per_expert * 2);
@@ -1013,13 +977,8 @@ unsafe fn exec_dequant_grouped_mat_mul_mlx_inner(
             let row = &inp[r * k..(r + 1) * k];
             let res = match scheme {
                 mahbot_rlx_ir::quant::QuantScheme::MlxAffine { bits, group_size } => {
-                    // Fused matvec: reads the packed 2-bit codes ONCE and
-                    // accumulates in k-order (bit-exact with the materialize
-                    // path) — parallel over the n outputs. The old
-                    // `dequant_matmul_affine` materialized a whole f32 expert
-                    // weight per token (16× the traffic, single-threaded); with
-                    // one expert dequantized per token across a 256-expert MoE,
-                    // that was the prefill bottleneck.
+                    // Fused matvec: reads the packed 2-bit codes ONCE and accumulates in k-order (bit-exact with the
+                    // materialize path) — parallel over the n outputs.
                     mahbot_rlx_mlx_io::dequant_matvec_affine(
                         row,
                         w_slab,
@@ -1032,10 +991,9 @@ unsafe fn exec_dequant_grouped_mat_mul_mlx_inner(
                     )
                 }
                 mahbot_rlx_ir::quant::QuantScheme::MlxMxfp4 { group_size } => {
-                    // FUSED: decode e2m1 inline, parallel over the n outputs — no
-                    // `[n,k]` f32 weight materialized per token (was `dequant_matmul_mxfp4`
-                    // with m=1, which allocated + decoded the whole f32 expert weight
-                    // for every routed row). Bit-exact accumulation order.
+                    // FUSED: decode e2m1 inline, parallel over the n outputs — no `[n,k]` f32 weight materialized per
+                    // token (was `dequant_matmul_mxfp4` with m=1, which allocated + decoded the whole f32 expert weight
+                    // for every routed row).
                     mahbot_rlx_mlx_io::dequant_matvec_mxfp4(row, w_slab, s_slab, group_size, k, n)
                 }
                 _ => unreachable!(),
@@ -1048,11 +1006,8 @@ unsafe fn exec_dequant_grouped_mat_mul_mlx_inner(
     }
 }
 
-/// Slice-based grouped MLX-affine matmul for backends that host-delegate by
-/// value (the backend copies Arrays out as `Vec`s rather than sharing the CPU
-/// arena). `x`=`m,k`, `w_bytes`=`num_experts` packed slabs,
-/// `scales`/`biases`=[num_experts, n, n_groups] f32, `idx`=`m` f32-encoded
-/// expert ids; writes `out`=`m,n`. `x @ dequant(W_e)^T` per row.
+/// Slice-based grouped MLX-affine matmul for backends that host-delegate by value (the backend copies
+/// Arrays out as `Vec`s rather than sharing the CPU arena).
 #[allow(clippy::too_many_arguments)]
 pub fn dequant_grouped_matmul_affine_bt(
     x: &[f32],
@@ -1073,20 +1028,18 @@ pub fn dequant_grouped_matmul_affine_bt(
     let slab = w_bytes.len() / num_experts.max(1);
     let n_groups = k / group_size.max(1);
     let sb = n * n_groups; // scales/biases f32 per expert
-    // Parallelize over routed rows. This is the GPU host-delegate MoE path (amd
-    // wgpu host delegate copies the routed inputs back and runs the packed grouped
-    // matmul on the CPU) — it was a SERIAL loop, so a GPU stage's MoE ran ~16×
-    // slower than the same matmul on a native CPU stage (which is rayon-parallel).
-    // Each row dequant-matmuls its expert's slab independently → embarrassingly
-    // parallel; write to disjoint `out` chunks.
+    // Parallelize over routed rows. This is the GPU host-delegate MoE path (amd wgpu host delegate copies
+    // the routed inputs back and runs the packed grouped matmul on the CPU) — it was a SERIAL loop, so a
+    // GPU stage's MoE ran ~16× slower than the same matmul on a native CPU stage (which is
+    // rayon-parallel).
     out.par_chunks_mut(n).enumerate().for_each(|(r, out_row)| {
         let e = (idx[r] as usize).min(num_experts.saturating_sub(1));
         let w_slab = &w_bytes[e * slab..(e + 1) * slab];
         let s_slab = &scales[e * sb..(e + 1) * sb];
         let b_slab = &biases[e * sb..(e + 1) * sb];
         let row = &x[r * k..(r + 1) * k];
-        // FUSED matvec: accumulate straight from the packed codes, no n×k f32
-        // materialization (that memory traffic dominated the old path). Bit-exact.
+        // FUSED matvec: accumulate straight from the packed codes, no n×k f32 materialization (that memory
+        // traffic dominated the old path).
         match mahbot_rlx_mlx_io::dequant_matvec_affine(
             row,
             w_slab,
@@ -1103,11 +1056,8 @@ pub fn dequant_grouped_matmul_affine_bt(
     });
 }
 
-/// Grouped MLX **MXFP4** matmul (`x @ dequant(W_e)^T` per row) — the MXFP4 analog
-/// of [`dequant_grouped_matmul_affine_bt`], for a backend that host-delegates by
-/// value. `w_bytes` = `num_experts` packed e2m1 slabs (`n·k/2` bytes each),
-/// `scales` = `[num_experts, n, n_groups]` **decoded f32** (e8m0→f32; MXFP4 has no
-/// biases), `idx` = `[m]` f32-encoded expert ids; writes `out` = `[m,n]`.
+/// Grouped MLX **MXFP4** matmul (`x @ dequant(W_e)^T` per row) — the MXFP4 analog of
+/// [`dequant_grouped_matmul_affine_bt`], for a backend that host-delegates by value.
 #[allow(clippy::too_many_arguments)]
 pub fn dequant_grouped_matmul_mxfp4_bt(
     x: &[f32],
@@ -1121,11 +1071,8 @@ pub fn dequant_grouped_matmul_mxfp4_bt(
     num_experts: usize,
     group_size: usize,
 ) {
-    // FUSED: decode e2m1 codes inline into the accumulate (no per-row `[n,k]` f32
-    // weight materialization) + parallel over ALL m·n outputs. Was: per-row
-    // `dequant_matmul_mxfp4(...,1,k,n)`, which allocated + decoded the whole ~n·k·4 f32
-    // expert weight FOR EVERY token and only parallelized over the m (≈3) routed rows —
-    // the packed MoE compute cliff on the host-delegate path.
+    // FUSED: decode e2m1 codes inline into the accumulate (no per-row `[n,k]` f32 weight materialization)
+    // + parallel over ALL m·n outputs.
     mahbot_rlx_mlx_io::grouped_matmul_mxfp4_bt(
         x,
         w_bytes,
@@ -1140,9 +1087,8 @@ pub fn dequant_grouped_matmul_mxfp4_bt(
     );
 }
 
-/// Host-delegate entry for a GPU backend (wgpu) that copies the routed
-/// inputs back and run the packed grouped MLX matmul on the CPU. Mirrors
-/// [`execute_dequant_matmul_mlx_f32`].
+/// Host-delegate entry for a GPU backend (wgpu) that copies the routed inputs back and run the packed
+/// grouped MLX matmul on the CPU.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn execute_dequant_grouped_matmul_mlx_f32(
     input: usize,
@@ -1532,16 +1478,6 @@ pub(crate) unsafe fn exec_dequant_mat_mul_mlx_inner(
 }
 
 /// `out[m,n] = x[m,k] @ w_nkᵀ` (`w_nk` is `[n,k]` row-major) for MLX dequant-matmul.
-///
-/// Routes through BLAS so Apple Silicon hits the **AMX matrix coprocessor**
-/// (Accelerate `sgemm`/`sgemv`) — the fastest CPU matmul path — instead of the
-/// scalar triple-loop this used to be. The dense f32 GGUF path (`gguf_matmul_bt_cached`)
-/// already did dequant→`sgemm_bt`; the MLX MXFP4/MXFP8 path did not, so this was the
-/// dominant CPU cost for MLX-quantized inference (e.g. DeepSeek-V4 MXFP4). Off
-/// Apple, or on a target where no BLAS is found, it falls back to the portable
-/// SIMD gemm in `blas.rs` with the same calling convention. Numerically
-/// equivalent to the scalar loop up to f32 accumulation order (blocked BLAS
-/// accumulation is if anything more accurate).
 #[inline]
 fn matmul_x_wt(x: &[f32], w_nk: &[f32], out: &mut [f32], m: usize, k: usize, n: usize) {
     if m == 1 {
@@ -1796,12 +1732,9 @@ pub(crate) fn exec_quantize(t: &Thunk, base: *mut u8) {
                 };
                 let inv_scale = 1.0 / scales[c];
                 let zp = zero_points[c];
-                // `saturating_add`, not `+`: a float far outside i32 saturates
-                // to `i32::MAX` on the `as` cast, and adding a positive zero
-                // point to that panics in debug (and wraps to a *negative*
-                // code in release, which then clamps to -128 — the opposite of
-                // the intended saturation). Reached by any input more than
-                // ~2^31 scales from zero, e.g. `1e30` at `scale = 0.05`.
+                // `saturating_add`, not `+`: a float far outside i32 saturates to `i32::MAX` on the `as` cast, and
+                // adding a positive zero point to that panics in debug (and wraps to a *negative* code in release,
+                // which then clamps to -128 — the opposite of the intended saturation).
                 let v = ((xs[i] * inv_scale).round() as i32).saturating_add(zp);
                 *q_ptr.add(i) = v.clamp(-128, 127) as i8;
             }
@@ -1986,7 +1919,6 @@ pub unsafe fn execute_dequant_matmul_fp8_f32(
 }
 
 /// Host-fallback entry for MxFp4x2 `Op::DequantMatMul` (unified-memory arena).
-/// `w_q`=[plane0|plane1] nibbles, `scale`=[s0|s1] f32; byte offsets into `base`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn execute_dequant_matmul_mxfp4x2_f32(
     x: usize,
@@ -2035,8 +1967,6 @@ pub unsafe fn execute_dequant_matmul_nvfp4_f32(
 }
 
 // ── Low-precision quantisation host fallbacks (unified-memory) ──
-// The scale and quantise steps that produce `Op::ScaledMatMul`'s operands, over
-// byte offsets into `base`.
 
 /// Host fallback for `Op::ScaledQuantScale`. Byte offsets into `base`.
 pub unsafe fn execute_scaled_quant_scale_f32(
@@ -2098,12 +2028,8 @@ pub unsafe fn execute_scaled_quantize_f32(
     }
 }
 
-/// Decompose a per-channel quantization shape into the
-/// `(chan_axis, chan_dim, inner)` triplet the kernel needs to map a
-/// flat output index to a channel index. Per-tensor (`axis = None`)
-/// degenerates to `chan_dim = 1, inner = len`, which makes the
-/// kernel's `(i / inner) % chan_dim` always 0 — same fast path the
-/// scalar version used.
+/// Decompose a per-channel quantization shape into the `(chan_axis, chan_dim, inner)` triplet the
+/// kernel needs to map a flat output index to a channel index.
 pub(crate) fn quant_layout(
     shape: &mahbot_rlx_ir::Shape,
     axis: Option<usize>,
@@ -2121,8 +2047,8 @@ pub(crate) fn quant_layout(
     }
 }
 
-/// `Op::RoundToFormat`. Delegates every element to `mahbot_rlx_ir::FloatFormat`, so
-/// this kernel *is* the reference the other backends are checked against.
+/// `Op::RoundToFormat`. Delegates every element to `mahbot_rlx_ir::FloatFormat`, so this kernel *is*
+/// the reference the other backends are checked against.
 pub(crate) fn exec_round_to_format(t: &Thunk, base: *mut u8) {
     let Thunk::RoundToFormat {
         x,
@@ -2209,10 +2135,6 @@ mod mxfp4x2_matmul_tests {
     use mahbot_rlx_ir::ScaledFormat;
     use mahbot_rlx_ir::residual::{residual_dequantize, residual_quantize};
 
-    // The op decodes a two-level residual E2M1 weight (s0·LUT[q0] + s1·LUT[q1])
-    // and matmuls with x. Verify the packed-nibble kernel reproduces a plain f32
-    // matmul against the same residual-decoded weight. group = k → one MX block
-    // per column (nblk = 1).
     #[test]
     fn dequant_matmul_mxfp4x2_matches_residual_decode() {
         let (m, k, n) = (3usize, 32usize, 4usize);

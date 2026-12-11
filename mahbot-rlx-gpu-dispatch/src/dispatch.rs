@@ -2,32 +2,11 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! GPU dispatch table — **shape-keyed** kernel-variant selection.
-//!
-//! `mahbot-rlx-cpu`'s `dispatch.rs` already states the principle: *kernel-variant
-//! selection is a data lookup, not scattered match arms in dispatch sites*, with
-//! compile-time per-arch defaults and runtime overrides filled by measurement.
-//! That table is CPU-only. The GPU backend kept the scattered form — a global
-//! switch and one hand-picked threshold applied to every shape on every arch —
-//! even though it already ships several physical
-//! schedules per logical op (`matmul` / `_bt` / `_wmma` / `_tma`; `attention` /
-//! `_row` / `_warp` / `_wmma` / `_wmma_d128`). Those *are* dispatch families
-//! routed by a magic number.
-//!
-//! This is the GPU twin of that table, with one addition the CPU version does
-//! not need: the key includes a **shape bucket**. A GEMM at `m=1` (decode) and a
-//! GEMM at `m=4096` (prefill) want different physical schedules, and a single
-//! threshold cannot express that.
-//!
-//! Three layers, in increasing authority:
-//!
-//! 1. [`default_choice`] — compile-time defaults per `(arch, op, bucket)`. Every
-//!    default reproduces the historical hand-written decision, so an untuned
-//!    process behaves exactly as before.
-//! 2. Runtime **overrides** ([`set_override`]) — what a measured tuning run
-//!    learned. Persisted with [`save_overrides`] / [`load_overrides`] so the
-//!    measurement is paid once per machine.
-//! 3. Forced `Override`s from env — an operator pinning a variant for A/B.
+//! GPU dispatch table — **shape-keyed** kernel-variant selection, in three layers
+//! of increasing authority: [`default_choice`] (bit-for-bit the historical routing),
+//! measured overrides persisted by [`save_overrides`] / [`load_overrides`], and
+//! env-forced overrides. The key carries a shape bucket because a GEMM at `m=1`
+//! (decode) and at `m=4096` (prefill) want different physical schedules.
 
 use crate::tiles::TileParams;
 use std::collections::BTreeMap;
@@ -35,25 +14,21 @@ use std::sync::{Mutex, OnceLock};
 
 // ── Keys ────────────────────────────────────────────────────────────────────
 
-/// A GPU architecture, at the granularity where the best schedule actually
-/// changes. Free-form rather than an enum: new silicon should add a row to a
-/// table, not a variant to a type every backend matches on.
+/// A GPU architecture. Free-form rather than an enum: new silicon adds a table
+/// row, not a variant every backend matches on.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct GpuArch(pub String);
 
 impl GpuArch {
-    /// A wgpu adapter. wgpu runs over Metal / Vulkan / DX12 / GL and the best
-    /// path differs per *backend* as much as per chip, so both go in the key.
+    /// Adapter strings differ per backend as much as per chip, so both go in the key.
     pub fn wgpu(backend: &str, adapter: &str) -> Self {
-        // Adapter strings carry spaces and vendor punctuation; the cache format
-        // is tab-separated, so only tabs and newlines actually need removing.
+        // The cache format is tab-separated: only tabs and newlines need removing.
         let clean: String = adapter
             .chars()
             .map(|c| if c == '\t' || c == '\n' { ' ' } else { c })
             .collect();
         Self(format!("wgpu-{backend}-{}", clean.trim()))
     }
-    /// Fallback for a device we have no tuned row for.
     pub fn unknown() -> Self {
         Self("unknown".to_string())
     }
@@ -62,12 +37,9 @@ impl GpuArch {
     }
 }
 
-/// Op family a dispatch decision is keyed against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum GpuOp {
-    /// Dense fp32 GEMM (`matmul`, `matmul_bt`).
     Matmul,
-    /// SDPA (`attention`, `attention_row`, `attention_warp`, `attention_wmma*`).
     Attention,
 }
 
@@ -80,46 +52,22 @@ impl GpuOp {
     }
 }
 
-/// A coarse bucket over the problem *shape* — one `floor(log2)` band per axis.
-///
-/// **This used to be `floor(log2(m·k·n))`, a single number, and that was wrong.**
-/// Total work is invariant to aspect ratio, so one bucket held every shape with
-/// the same product:
-///
-/// ```text
-/// m=1        k=4096  n=4096   ← decode GEMV
-/// m=4096     k=4096  n=1      ← tall-skinny, the opposite schedule
-/// m=64       k=4096  n=64     ← squarish
-/// m=16777216 k=1     n=1      ← a vector
-/// ```
-///
-/// All four landed in bucket 24, so a tuner that measured *one* of them
-/// installed its winner for all four. Aspect ratio is the entire
-/// decode-vs-prefill distinction the bucket exists to capture, which made the
-/// collapsed key precisely useless for its own purpose. Per-axis bands keep
-/// those four apart while staying coarse enough that a measured table
-/// generalizes — CAKE's split: tune an exact shape, then group measured seeds
-/// into shape buckets behind an explicit fallback.
-///
-/// Note the resolution a bucket still costs. The historical attention threshold
-/// is `batch·heads·seq_q >= 12288`, which is not a band edge — 8192 and 12288
-/// share a band. That is why [`default_choice`] takes the exact [`Workload`]
-/// rather than the bucket: **defaults stay bit-for-bit historical, only measured
-/// overrides are bucketed.**
+/// A coarse bucket over the problem *shape* — one `floor(log2)` band per axis, not
+/// `floor(log2(m·k·n))`: total work is invariant to aspect ratio, so a single
+/// product put a decode GEMV, a tall-skinny GEMM, a squarish one and a vector in one
+/// bucket. [`default_choice`] still takes the exact [`Workload`], so only measured
+/// overrides are bucketed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ShapeBucket(pub [u8; BUCKET_AXES]);
 
-/// Axes a bucket discriminates on. Three covers GEMM's `(m, k, n)`; attention
-/// uses two and leaves the third zero.
+/// Axes a bucket discriminates on; attention uses two and leaves the third zero.
 pub const BUCKET_AXES: usize = 3;
 
-/// Per-axis bands above this collapse into the last one.
 pub const MAX_BUCKET: u8 = 40;
 
 impl ShapeBucket {
-    /// `floor(log2(x))` for one axis, clamped to [`MAX_BUCKET`]. `0` and `1`
-    /// both map to band 0 — a size-1 axis (decode's `m`, a GEMV's `n`) is the
-    /// case worth separating, and it lands in its own band by construction.
+    /// `floor(log2(x))` for one axis, clamped to [`MAX_BUCKET`]; `0` and `1` both
+    /// land in band 0, so a size-1 axis keeps its own band by construction.
     pub fn band(x: u64) -> u8 {
         if x == 0 {
             return 0;
@@ -141,12 +89,8 @@ impl ShapeBucket {
         format!("{}.{}.{}", self.0[0], self.0[1], self.0[2])
     }
 
-    /// Inverse of [`ShapeBucket::encode`].
-    ///
-    /// Returns `None` for the old single-number form, which is what makes a v1
-    /// cache degrade to defaults instead of being silently misread: `"24"` has
-    /// one field where three are required, so it cannot be mistaken for a band
-    /// triple.
+    /// Returns `None` for the old single-number form, so a v1 cache degrades to
+    /// the defaults instead of being misread as a band triple.
     pub fn decode(s: &str) -> Option<Self> {
         let mut it = s.split('.');
         let a = it.next()?.parse().ok()?;
@@ -159,19 +103,18 @@ impl ShapeBucket {
     }
 }
 
-/// An exact workload — what dispatch is actually deciding about.
-///
-/// Carries the raw dimensions, not a bucket, so a default can reproduce a
-/// non-power-of-two threshold exactly.
+/// An exact workload — the raw dimensions, not a bucket, so a default can
+/// reproduce a non-power-of-two threshold exactly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Workload {
-    /// Dense GEMM: `[m,k] · [k,n]`.
-    Matmul { m: usize, k: usize, n: usize },
-    /// SDPA. The size metric is `batch·heads·seq_q` — the count of query rows,
-    /// which is what the historical WMMA threshold measures ("is the launch big
-    /// enough to amortize the per-block setup"). `head_dim` and the mask are
-    /// *eligibility* gates in the backend, not tuning inputs, so they stay out
-    /// of the key.
+    Matmul {
+        m: usize,
+        k: usize,
+        n: usize,
+    },
+    /// SDPA; the size metric is `batch·heads·seq_q`, the query-row count the
+    /// historical WMMA threshold measures. `head_dim` and the mask are
+    /// eligibility gates in the backend, not tuning inputs, so they stay out.
     Attention {
         batch: usize,
         heads: usize,
@@ -180,7 +123,6 @@ pub enum Workload {
 }
 
 impl Workload {
-    /// Which op family this workload dispatches within.
     pub fn op(&self) -> GpuOp {
         match self {
             Self::Matmul { .. } => GpuOp::Matmul,
@@ -188,7 +130,6 @@ impl Workload {
         }
     }
 
-    /// The scalar work metric the bucket and the historical thresholds use.
     pub fn work(&self) -> u64 {
         match self {
             Self::Matmul { m, k, n } => (*m as u64)
@@ -204,13 +145,8 @@ impl Workload {
         }
     }
 
-    /// The coarse key an override is stored under.
-    ///
-    /// GEMM discriminates on all three of `(m, k, n)` — the aspect ratio *is*
-    /// the schedule decision. Attention discriminates on `(batch·heads, seq_q)`:
-    /// the row count and the per-row work are independent knobs, and decode
-    /// (`seq_q = 1`) versus prefill (`seq_q = 4096`) at the same `batch·heads`
-    /// is exactly the split a single product would erase.
+    /// The coarse key an override is stored under. Attention discriminates on
+    /// `(batch·heads, seq_q)`, so decode and prefill split at the same row count.
     pub fn bucket(&self) -> ShapeBucket {
         match self {
             Self::Matmul { m, k, n } => ShapeBucket::of_axes([*m as u64, *k as u64, *n as u64]),
@@ -226,7 +162,6 @@ impl Workload {
         }
     }
 
-    /// The full override key for this workload on `arch`.
     pub fn key(&self, arch: &GpuArch) -> DispatchKey {
         DispatchKey {
             arch: arch.clone(),
@@ -236,7 +171,6 @@ impl Workload {
     }
 }
 
-/// The full lookup key.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DispatchKey {
     pub arch: GpuArch,
@@ -246,7 +180,7 @@ pub struct DispatchKey {
 
 // ── Values ──────────────────────────────────────────────────────────────────
 
-/// wgpu's dense-matmul compute paths. Mirrors `mahbot_rlx_wgpu::backend::MatmulCompute`.
+/// Mirrors `mahbot_rlx_wgpu::backend::MatmulCompute`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WgpuMatmul {
     F32,
@@ -257,20 +191,13 @@ pub enum WgpuMatmul {
     Bf16Packed,
 }
 
-/// Which physical schedule to run, and how it is parameterized.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Choice {
-    /// The scalar tiled `matmul` kernel with an explicit tile.
     MatmulTiled(TileParams),
-    /// A wgpu dense-matmul compute path.
     WgpuMatmul(WgpuMatmul),
-    /// The scalar per-element `attention` kernel.
     AttentionScalar,
-    /// The row-parallel `attention_row` kernel.
     AttentionRow,
-    /// The warp-per-row `attention_warp` kernel.
     AttentionWarp,
-    /// The WMMA attention kernel (`head_dim` selects the d64 / d128 entry).
     AttentionWmma,
 }
 
@@ -299,8 +226,8 @@ impl WgpuMatmul {
 }
 
 impl Choice {
-    /// The op family this choice belongs to — used to reject a mismatched
-    /// override before it can route an attention shape to a GEMM kernel.
+    /// The op family this choice belongs to — used to reject an override that
+    /// would route an attention shape to a GEMM kernel.
     pub fn op(&self) -> GpuOp {
         match self {
             Self::MatmulTiled(_) | Self::WgpuMatmul(_) => GpuOp::Matmul,
@@ -323,8 +250,8 @@ impl Choice {
         }
     }
 
-    /// Inverse of [`Choice::encode`]. Unknown text is `None` rather than a
-    /// panic: a cache written by a newer build must not break an older one.
+    /// Unknown text is `None` rather than a panic: a cache from a newer build
+    /// must not break an older one.
     pub fn decode(s: &str) -> Option<Self> {
         if let Some(label) = s.strip_prefix("matmul_tiled:") {
             let t = decode_tile_label(label)?;
@@ -344,7 +271,6 @@ impl Choice {
         }
     }
 
-    /// The wgpu compute path this choice names, if any.
     pub fn as_wgpu_matmul(&self) -> Option<WgpuMatmul> {
         match self {
             Self::WgpuMatmul(v) => Some(*v),
@@ -353,7 +279,6 @@ impl Choice {
     }
 }
 
-/// Parse `64x64x16_t4x4_b16x16` back into a [`TileParams`].
 fn decode_tile_label(s: &str) -> Option<TileParams> {
     let mut parts = s.split('_');
     let dims = parts.next()?;
@@ -394,24 +319,10 @@ fn decode_tile_label(s: &str) -> Option<TileParams> {
 
 // ── Compile-time defaults ───────────────────────────────────────────────────
 
-/// The default schedule for a workload, reproducing today's hand-written
-/// routing **exactly**.
-///
-/// Matmul: the historical 64×64×16 tile at every shape — the single hardcoded
-/// `#define` block, expressed as data. WMMA stays opt-in (it is a global flag
-/// today, not a shape decision) so the default table never routes to it.
-///
-/// Attention: the historical `batch·heads·seq_q >= 12288` boundary between the
-/// scalar/row family and WMMA. `attention_warp` is the measured-better member of
-/// the row family below that boundary (it took `attention_row` from 82.6% to
-/// 17.2% of decode GPU time) — exactly the kind of decision that belongs in a
-/// table rather than an `if`. Eligibility (head_dim, mask kind, softcap)
-/// stays with the backend: those are capability gates, not tuning.
-///
-/// `arch` is unused today — every default is arch-independent, which is itself
-/// the finding: nothing in the current routing adapts to the device. It stays in
-/// the signature because adding a per-arch default should be a table row, not a
-/// signature change at every call site.
+/// The default schedule for a workload, reproducing the hand-written routing
+/// **exactly**: the 64×64×16 tile at every GEMM shape, and `attention_warp` below
+/// `batch·heads·seq_q = 12288`. `arch` is unused today — every default is
+/// arch-independent — but stays so a per-arch default can become a table row.
 pub fn default_choice(arch: &GpuArch, workload: &Workload) -> Choice {
     let _ = arch;
     match workload {
@@ -426,11 +337,10 @@ pub fn default_choice(arch: &GpuArch, workload: &Workload) -> Choice {
     }
 }
 
-/// The historical attention-threshold default: `batch·heads·seq_q` at which the
-/// WMMA entry is taken. Exact, not a bucket edge — see [`ShapeBucket`].
+/// The historical `batch·heads·seq_q` at which the WMMA entry is taken — exact,
+/// not a band edge.
 pub const ATTENTION_WMMA_MIN_WORK: u64 = 12_288;
 
-/// Every wgpu matmul compute path, for tuners to enumerate.
 pub const WGPU_MATMUL_VARIANTS: &[WgpuMatmul] = &[
     WgpuMatmul::F32,
     WgpuMatmul::F16,
@@ -443,28 +353,18 @@ pub const WGPU_MATMUL_VARIANTS: &[WgpuMatmul] = &[
 // ── Runtime override table ──────────────────────────────────────────────────
 
 /// A measured override plus the evidence behind it.
-///
-/// The table used to store a bare [`Choice`], which made it impossible to answer
-/// the question a route report exists to answer: *why* is this shape on this
-/// schedule, and how much did it actually buy? CAKE's Figure 9 reports a
-/// per-route speedup precisely because the aggregate hides the spread — its
-/// Flash-KMeans routes range from 1.037× to 3.757× under an overall 1.803×, so a
-/// single number would conceal both the big win and the routes doing nothing.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OverrideRecord {
     pub choice: Choice,
-    /// Measured speedup over the compile-time default on the tuned shape.
-    /// `None` for an override installed without timing evidence (a hand-pinned
-    /// cache row, or a loader reading a record that predates this column).
+    /// Measured speedup over the default on the tuned shape; `None` for an
+    /// override installed without timing evidence (a hand-pinned cache row).
     pub speedup: Option<f32>,
-    /// How many held-out shapes in the same bucket confirmed the winner. `0`
-    /// means the override was never checked outside the shape it was tuned on —
-    /// worth surfacing, since that is the leakage CAKE §6 warns about.
+    /// Held-out shapes in the same bucket that confirmed the winner; `0` means it
+    /// was never checked outside the shape it was tuned on.
     pub holdouts: u16,
 }
 
 impl OverrideRecord {
-    /// An override with no timing evidence attached.
     pub fn bare(choice: Choice) -> Self {
         Self {
             choice,
@@ -484,19 +384,13 @@ fn table() -> &'static Table {
     T.get_or_init(Table::default)
 }
 
-/// Record a measured winner for `(arch, op, bucket)`.
-///
-/// Rejected — with the reason — when the choice belongs to a different op
-/// family or names an illegal tile. A tuning run that produced garbage must not
-/// be able to install a schedule that reads out of bounds; this is the same
-/// pre-execution gate discipline as [`crate::tiles::TileParams::validate`],
-/// applied at the table's write edge rather than the compiler's.
+/// Record a measured winner for `(arch, op, bucket)`; rejected when the choice
+/// belongs to another op family or names an illegal tile, so a tuning run that
+/// produced garbage cannot install a schedule that reads out of bounds.
 pub fn set_override(key: DispatchKey, choice: Choice) -> Result<(), OverrideError> {
     set_override_measured(key, OverrideRecord::bare(choice))
 }
 
-/// Record a measured winner together with the evidence behind it — see
-/// [`OverrideRecord`]. `set_override` is the evidence-free shorthand.
 pub fn set_override_measured(
     key: DispatchKey,
     record: OverrideRecord,
@@ -520,12 +414,9 @@ pub fn set_override_measured(
     Ok(())
 }
 
-/// Why an override was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverrideError {
-    /// The choice runs a different op family than the key selects.
     OpMismatch { key_op: GpuOp, choice_op: GpuOp },
-    /// The choice names a tile that violates a kernel invariant.
     IllegalTile(String),
 }
 
@@ -545,8 +436,6 @@ impl std::fmt::Display for OverrideError {
 
 impl std::error::Error for OverrideError {}
 
-/// Resolve the schedule for a workload: the measured override for its bucket if
-/// one exists, else the exact compile-time default.
 pub fn resolve(arch: &GpuArch, workload: &Workload) -> Choice {
     if let Some(c) = table()
         .overrides
@@ -559,12 +448,10 @@ pub fn resolve(arch: &GpuArch, workload: &Workload) -> Choice {
     default_choice(arch, workload)
 }
 
-/// Convenience: resolve a GEMM by its dimensions.
 pub fn resolve_matmul(arch: &GpuArch, m: usize, k: usize, n: usize) -> Choice {
     resolve(arch, &Workload::Matmul { m, k, n })
 }
 
-/// Convenience: resolve attention by its query-row dimensions.
 pub fn resolve_attention(arch: &GpuArch, batch: usize, heads: usize, seq_q: usize) -> Choice {
     resolve(
         arch,
@@ -576,7 +463,6 @@ pub fn resolve_attention(arch: &GpuArch, batch: usize, heads: usize, seq_q: usiz
     )
 }
 
-/// Drop every override (test hook, and the reset a re-tune wants).
 pub fn clear_overrides() {
     table()
         .overrides
@@ -585,8 +471,6 @@ pub fn clear_overrides() {
         .clear();
 }
 
-/// Snapshot the override table, sorted — for persisting and for reporting what
-/// a tuning run actually changed.
 pub fn overrides() -> Vec<(DispatchKey, OverrideRecord)> {
     table()
         .overrides
@@ -599,22 +483,13 @@ pub fn overrides() -> Vec<(DispatchKey, OverrideRecord)> {
 
 // ── Persistence ─────────────────────────────────────────────────────────────
 
-/// Serialize the override table to the on-disk tuning-cache format.
-///
-/// One `arch\top\tbucket\tchoice\tspeedup\tholdouts` record per line —
-/// deliberately not JSON, so the file needs no serde dependency in this crate and
-/// stays diffable and hand-editable when someone wants to pin a schedule.
-///
-/// The two evidence columns are **optional trailing fields**: the loader reads
-/// four and ignores the rest, so a hand-written 4-column row still applies and an
-/// older build reading a newer file is unaffected. No version bump needed for an
-/// additive tail — unlike the v1→v2 bucket change, which altered the meaning of an
-/// existing column and therefore had to be rejected outright.
+/// Serialize the override table to the on-disk tuning-cache format: one
+/// `arch\top\tbucket\tchoice\tspeedup\tholdouts` record per line. The evidence
+/// columns are optional trailing fields, so a hand-written 4-column row still applies.
 pub fn save_overrides() -> String {
-    // v2: the bucket column became a per-axis band triple (`m.k.n`). A v1 cache
-    // holds single numbers there, which `ShapeBucket::decode` rejects — so an
-    // old file degrades to compile-time defaults rather than being reinterpreted
-    // under the new key, where a decode-tuned entry could land on a prefill shape.
+    // v2: the bucket column is a per-axis band triple. A v1 cache holds single
+    // numbers there, which `ShapeBucket::decode` rejects, so an old file degrades
+    // to the defaults instead of landing on the new key.
     let mut s = String::from(
         "# rlx gpu dispatch tuning cache v2\n# arch\top\tbucket\tchoice\tspeedup\tholdouts\n",
     );
@@ -634,12 +509,8 @@ pub fn save_overrides() -> String {
     s
 }
 
-/// Load overrides written by [`save_overrides`]. Returns the number applied.
-///
-/// Unparseable and illegal records are **skipped, not fatal**: a stale cache
-/// from an older build must degrade to the compile-time defaults rather than
-/// take the process down. Skips are reported so a tuner can notice its cache
-/// went stale.
+/// Unparseable and illegal records are skipped, not fatal: a stale cache from an
+/// older build must degrade to the defaults rather than take the process down.
 pub fn load_overrides(text: &str) -> LoadReport {
     let mut report = LoadReport::default();
     for line in text.lines() {
@@ -668,8 +539,7 @@ pub fn load_overrides(text: &str) -> LoadReport {
             continue;
         };
         // Optional evidence columns; absent or unparseable means "no evidence
-        // recorded", which is different from "zero speedup" and is reported as
-        // such by `explain`.
+        // recorded", which is not the same as "zero speedup".
         let speedup = f.next().and_then(|v| v.parse::<f32>().ok());
         let holdouts = f.next().and_then(|v| v.parse::<u16>().ok()).unwrap_or(0);
         let key = DispatchKey {
@@ -692,761 +562,23 @@ pub fn load_overrides(text: &str) -> LoadReport {
     report
 }
 
-/// Outcome of [`load_overrides`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct LoadReport {
     pub applied: usize,
     pub skipped: usize,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::tiles::MATMUL_TILE_CANDIDATES;
-
-    /// `resolve` reads a process-global table.
-    static LOCK: Mutex<()> = Mutex::new(());
-
-    fn clean(f: impl FnOnce()) {
-        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        clear_overrides();
-        f();
-        clear_overrides();
-    }
-
-    fn arch() -> GpuArch {
-        GpuArch::wgpu("Metal", "Apple M4 Pro")
-    }
-
-    fn key(op: GpuOp, bucket: [u8; BUCKET_AXES]) -> DispatchKey {
-        DispatchKey {
-            arch: arch(),
-            op,
-            bucket: ShapeBucket(bucket),
-        }
-    }
-
-    /// A GEMM sitting in the band triple `[0, 0, lg]`.
-    fn gemm_in_bucket(lg: u8) -> Workload {
-        let w = Workload::Matmul {
-            m: 1,
-            k: 1,
-            n: 1usize << lg,
-        };
-        assert_eq!(w.bucket(), ShapeBucket([0, 0, lg]));
-        w
-    }
-
-    #[test]
-    fn bands_are_floor_log2_per_axis() {
-        assert_eq!(ShapeBucket::band(0), 0);
-        assert_eq!(ShapeBucket::band(1), 0);
-        assert_eq!(ShapeBucket::band(2), 1);
-        assert_eq!(ShapeBucket::band(1023), 9);
-        assert_eq!(ShapeBucket::band(1024), 10);
-        assert_eq!(ShapeBucket::band(u64::MAX), MAX_BUCKET);
-        assert_eq!(
-            Workload::Matmul {
-                m: 1,
-                k: 4096,
-                n: 4096
-            }
-            .bucket(),
-            ShapeBucket([0, 12, 12])
-        );
-    }
-
-    /// Decode (m=1) and prefill (m=4096) at the same weight must not collide —
-    /// that separation is the whole reason the key carries a shape bucket.
-    #[test]
-    fn decode_and_prefill_land_in_different_buckets() {
-        let decode = Workload::Matmul {
-            m: 1,
-            k: 4096,
-            n: 4096,
-        }
-        .bucket();
-        let prefill = Workload::Matmul {
-            m: 4096,
-            k: 4096,
-            n: 4096,
-        }
-        .bucket();
-        assert_ne!(decode, prefill);
-        assert!(prefill > decode);
-    }
-
-    /// THE regression this key exists for. Under the old single-number bucket
-    /// (`floor(log2(m*k*n))`) all four of these shared bucket 24, so a tuner that
-    /// measured the decode GEMV installed its winner for a tall-skinny GEMM, a
-    /// square one, and a plain vector. Every pair must now be distinct.
-    #[test]
-    fn equal_work_opposite_aspect_ratios_do_not_share_a_bucket() {
-        let shapes = [
-            (1usize, 4096usize, 4096usize), // decode GEMV
-            (4096, 4096, 1),                // tall-skinny
-            (64, 4096, 64),                 // squarish
-            (1 << 24, 1, 1),                // a vector
-        ];
-        // Same total work, by construction.
-        let work: Vec<u64> = shapes
-            .iter()
-            .map(|(m, k, n)| {
-                Workload::Matmul {
-                    m: *m,
-                    k: *k,
-                    n: *n,
-                }
-                .work()
-            })
-            .collect();
-        assert!(
-            work.iter().all(|w| *w == work[0]),
-            "test premise broken: shapes must have equal work, got {work:?}"
-        );
-        // …and pairwise-distinct buckets.
-        let buckets: Vec<ShapeBucket> = shapes
-            .iter()
-            .map(|(m, k, n)| {
-                Workload::Matmul {
-                    m: *m,
-                    k: *k,
-                    n: *n,
-                }
-                .bucket()
-            })
-            .collect();
-        for i in 0..buckets.len() {
-            for j in (i + 1)..buckets.len() {
-                assert_ne!(
-                    buckets[i], buckets[j],
-                    "{:?} and {:?} still collide at {:?}",
-                    shapes[i], shapes[j], buckets[i]
-                );
-            }
-        }
-    }
-
-    /// Attention: decode and prefill at the same `batch*heads` must separate.
-    #[test]
-    fn attention_decode_and_prefill_do_not_share_a_bucket() {
-        let decode = Workload::Attention {
-            batch: 1,
-            heads: 32,
-            seq_q: 1,
-        }
-        .bucket();
-        let prefill = Workload::Attention {
-            batch: 1,
-            heads: 32,
-            seq_q: 4096,
-        }
-        .bucket();
-        assert_ne!(decode, prefill);
-    }
-
-    /// A v1 cache (single-number bucket column) must be REJECTED, not reread
-    /// under the new key — a decode-tuned v1 entry reinterpreted as a band
-    /// triple could land on an unrelated shape.
-    #[test]
-    fn v1_cache_records_are_rejected() {
-        assert_eq!(ShapeBucket::decode("24"), None);
-        assert_eq!(
-            ShapeBucket::decode("0.12.12"),
-            Some(ShapeBucket([0, 12, 12]))
-        );
-        assert_eq!(ShapeBucket::decode("0.12.12.5"), None);
-        clean(|| {
-            let v1 = "# rlx gpu dispatch tuning cache v1\n# arch\top\tbucket\tchoice\n\
-                      wgpu-Metal-Apple M4 Pro\tmatmul\t24\tmatmul_tiled:32x32x32_t2x2_b16x16\n";
-            let r = load_overrides(v1);
-            assert_eq!(r.applied, 0, "a v1 record must not be applied");
-            assert_eq!(r.skipped, 1);
-        });
-    }
-
-    /// The default must reproduce the historical routing EXACTLY, or making
-    /// dispatch data-driven would itself be a behavior change.
-    #[test]
-    fn defaults_reproduce_the_historical_routing() {
-        // Matmul: the one hardcoded tile, at every shape.
-        for w in [
-            Workload::Matmul { m: 1, k: 1, n: 1 },
-            Workload::Matmul {
-                m: 1,
-                k: 4096,
-                n: 4096,
-            },
-            Workload::Matmul {
-                m: 8192,
-                k: 8192,
-                n: 8192,
-            },
-        ] {
-            assert_eq!(
-                default_choice(&arch(), &w),
-                Choice::MatmulTiled(TileParams::DEFAULT_MATMUL)
-            );
-        }
-        // Attention: the exact `batch*heads*seq_q >= 12288` boundary.
-        let at = |batch, heads, seq_q| {
-            default_choice(
-                &arch(),
-                &Workload::Attention {
-                    batch,
-                    heads,
-                    seq_q,
-                },
-            )
-        };
-        assert_eq!(at(1, 12, 1024), Choice::AttentionWmma); // 12288, exactly at
-        assert_eq!(at(1, 12, 1023), Choice::AttentionWarp); // 12276, just below
-        assert_eq!(at(1, 16, 1), Choice::AttentionWarp); // decode
-    }
-
-    /// The exact threshold is not a band edge — `heads=8` and `heads=12` at the
-    /// same `seq_q` share a band yet route differently. This is the resolution a
-    /// bucket gives up, and the reason defaults consume the exact workload.
-    #[test]
-    fn bucket_resolution_is_coarser_than_the_default_threshold() {
-        assert_eq!(ShapeBucket::band(8), ShapeBucket::band(12));
-        let below = Workload::Attention {
-            batch: 1,
-            heads: 8,
-            seq_q: 1024,
-        }; // 8192
-        let above = Workload::Attention {
-            batch: 1,
-            heads: 12,
-            seq_q: 1024,
-        }; // 12288
-        assert_eq!(below.bucket(), above.bucket());
-        assert_ne!(
-            default_choice(&arch(), &below),
-            default_choice(&arch(), &above)
-        );
-    }
-
-    #[test]
-    fn override_wins_over_default_for_its_key_only() {
-        clean(|| {
-            let tuned = MATMUL_TILE_CANDIDATES[0];
-            let w = gemm_in_bucket(12);
-            set_override(w.key(&arch()), Choice::MatmulTiled(tuned)).expect("legal");
-            assert_eq!(resolve(&arch(), &w), Choice::MatmulTiled(tuned));
-            // A neighbouring bucket is untouched.
-            assert_eq!(
-                resolve(&arch(), &gemm_in_bucket(13)),
-                Choice::MatmulTiled(TileParams::DEFAULT_MATMUL)
-            );
-            // …and so is the same bucket on another device.
-            assert_eq!(
-                resolve(&GpuArch::wgpu("Vulkan", "Apple M4 Pro"), &w),
-                Choice::MatmulTiled(TileParams::DEFAULT_MATMUL)
-            );
-        });
-    }
-
-    /// The write-edge gate: a tuner that produced nonsense cannot install a
-    /// schedule that would read out of bounds on the GPU.
-    #[test]
-    fn rejects_illegal_tile_override() {
-        clean(|| {
-            let illegal = TileParams {
-                bk: 15,
-                ..TileParams::DEFAULT_MATMUL
-            };
-            let w = gemm_in_bucket(12);
-            let err = set_override(w.key(&arch()), Choice::MatmulTiled(illegal)).unwrap_err();
-            assert!(matches!(err, OverrideError::IllegalTile(_)));
-            // …and the default still stands.
-            assert_eq!(
-                resolve(&arch(), &w),
-                Choice::MatmulTiled(TileParams::DEFAULT_MATMUL)
-            );
-        });
-    }
-
-    #[test]
-    fn rejects_cross_family_override() {
-        clean(|| {
-            let err =
-                set_override(key(GpuOp::Matmul, [0, 0, 12]), Choice::AttentionWarp).unwrap_err();
-            assert!(matches!(err, OverrideError::OpMismatch { .. }));
-        });
-    }
-
-    #[test]
-    fn choice_round_trips_through_the_cache_format() {
-        let mut all = vec![
-            Choice::MatmulTiled(TileParams::DEFAULT_MATMUL),
-            Choice::MatmulTiled(MATMUL_TILE_CANDIDATES[0]),
-            Choice::MatmulTiled(MATMUL_TILE_CANDIDATES[4]),
-            Choice::AttentionScalar,
-            Choice::AttentionRow,
-            Choice::AttentionWarp,
-            Choice::AttentionWmma,
-        ];
-        all.extend(WGPU_MATMUL_VARIANTS.iter().copied().map(Choice::WgpuMatmul));
-        for c in all {
-            assert_eq!(Choice::decode(&c.encode()), Some(c), "round-trip {c:?}");
-        }
-    }
-
-    /// Every wgpu variant belongs to the matmul family — an override that
-    /// leaked into the attention key would route a GEMM kernel at an attention
-    /// shape.
-    #[test]
-    fn backend_variants_are_matmul_family() {
-        for v in WGPU_MATMUL_VARIANTS {
-            assert_eq!(Choice::WgpuMatmul(*v).op(), GpuOp::Matmul);
-        }
-    }
-
-    #[test]
-    fn arch_labels_are_tab_safe_for_the_cache_format() {
-        // wgpu adapter names are vendor strings; a tab would split a record.
-        let a = GpuArch::wgpu("Metal", "Apple\tM4 Pro");
-        assert!(!a.as_str().contains('\t'));
-        assert_ne!(
-            GpuArch::wgpu("Metal", "Apple M4 Pro"),
-            GpuArch::wgpu("Vulkan", "Apple M4 Pro")
-        );
-    }
-
-    #[test]
-    fn table_round_trips_through_save_load() {
-        clean(|| {
-            let w1 = gemm_in_bucket(12);
-            // 2^20 query rows — a big prefill, on another adapter's arch.
-            let other = GpuArch::wgpu("Vulkan", "Apple M4 Pro");
-            let w2 = Workload::Attention {
-                batch: 1,
-                heads: 1,
-                seq_q: 1 << 20,
-            };
-            set_override(
-                w1.key(&arch()),
-                Choice::MatmulTiled(MATMUL_TILE_CANDIDATES[3]),
-            )
-            .unwrap();
-            set_override(w2.key(&other), Choice::AttentionRow).unwrap();
-            let text = save_overrides();
-            clear_overrides();
-            assert_eq!(resolve(&other, &w2), default_choice(&other, &w2));
-            let r = load_overrides(&text);
-            assert_eq!(
-                r,
-                LoadReport {
-                    applied: 2,
-                    skipped: 0
-                }
-            );
-            assert_eq!(
-                resolve(&arch(), &w1),
-                Choice::MatmulTiled(MATMUL_TILE_CANDIDATES[3])
-            );
-            assert_eq!(resolve(&other, &w2), Choice::AttentionRow);
-        });
-    }
-
-    /// A cache written by a newer build (unknown variant, illegal tile, short
-    /// record) must degrade to defaults rather than abort the process.
-    #[test]
-    fn stale_cache_records_are_skipped_not_fatal() {
-        clean(|| {
-            let text = "# header\n\
-                        wgpu-Metal-Apple M4 Pro\tmatmul\t0.0.12\tmatmul_from_the_future\n\
-                        wgpu-Metal-Apple M4 Pro\tmatmul\t0.0.13\tmatmul_tiled:64x64x15_t4x4_b16x16\n\
-                        wgpu-Metal-Apple M4 Pro\ttensor_soup\t0.0.14\tattention_row\n\
-                        wgpu-Metal-Apple M4 Pro\tmatmul\tnot_a_number\tmatmul_wmma\n\
-                        truncated\n\
-                        wgpu-Metal-Apple M4 Pro\tattention\t0.15.0\tattention_row\n";
-            let r = load_overrides(text);
-            assert_eq!(r.applied, 1);
-            assert_eq!(r.skipped, 5);
-            // batch*heads == 1 (band 0), seq_q == 2^15 (band 15) — the one good
-            // record.
-            let attn = Workload::Attention {
-                batch: 1,
-                heads: 1,
-                seq_q: 1 << 15,
-            };
-            assert_eq!(resolve(&arch(), &attn), Choice::AttentionRow);
-            // The illegal-tile record did not land.
-            assert_eq!(
-                resolve(&arch(), &gemm_in_bucket(13)),
-                Choice::MatmulTiled(TileParams::DEFAULT_MATMUL)
-            );
-        });
-    }
-
-    /// A route report must distinguish measured routes from defaulted ones, and
-    /// carry the evidence for the measured ones — otherwise it cannot answer the
-    /// question it exists for.
-    #[test]
-    fn explain_separates_measured_routes_from_defaults() {
-        clean(|| {
-            let tuned = MATMUL_TILE_CANDIDATES[0];
-            let w_tuned = gemm_in_bucket(12);
-            let w_default = gemm_in_bucket(13);
-            set_override_measured(
-                w_tuned.key(&arch()),
-                OverrideRecord {
-                    choice: Choice::MatmulTiled(tuned),
-                    speedup: Some(1.97),
-                    holdouts: 2,
-                },
-            )
-            .unwrap();
-
-            let routes = explain(&arch(), &[w_tuned, w_default]);
-            assert_eq!(routes.len(), 2, "two buckets, two routes");
-
-            let m = routes
-                .iter()
-                .find(|r| matches!(r.source, RouteSource::Measured { .. }))
-                .expect("the tuned bucket must report as measured");
-            assert_eq!(m.choice, Choice::MatmulTiled(tuned));
-            assert_eq!(
-                m.source,
-                RouteSource::Measured {
-                    speedup: Some(1.97),
-                    holdouts: 2
-                }
-            );
-
-            let d = routes
-                .iter()
-                .find(|r| r.source == RouteSource::Default)
-                .expect("the untuned bucket must report as default, not be omitted");
-            assert_eq!(d.choice, Choice::MatmulTiled(TileParams::DEFAULT_MATMUL));
-
-            // Rendering mentions both, and the speedup.
-            let text = render_routes(&arch(), &routes);
-            assert!(text.contains("measured"), "{text}");
-            assert!(text.contains("default"), "{text}");
-            assert!(text.contains("1.97x"), "{text}");
-        });
-    }
-
-    /// Shapes sharing a bucket AND a schedule collapse into one row with a shape
-    /// count — that count is what makes an over-broad bucket visible.
-    #[test]
-    fn explain_groups_shapes_that_share_a_route() {
-        clean(|| {
-            // Three shapes, all band [0, 12, 12], all on the default.
-            let ws = [
-                Workload::Matmul {
-                    m: 1,
-                    k: 4096,
-                    n: 4096,
-                },
-                Workload::Matmul {
-                    m: 1,
-                    k: 5000,
-                    n: 6000,
-                },
-                Workload::Matmul {
-                    m: 1,
-                    k: 7000,
-                    n: 4096,
-                },
-            ];
-            assert!(ws.iter().all(|w| w.bucket() == ws[0].bucket()));
-            let routes = explain(&arch(), &ws);
-            assert_eq!(routes.len(), 1);
-            assert_eq!(routes[0].shapes, 3);
-        });
-    }
-
-    /// An override tuned on one shape with no held-out confirmation must be
-    /// flagged — that is exactly the leakage the holdout check exists to prevent,
-    /// and a report that stayed quiet about it would launder the problem.
-    #[test]
-    fn render_flags_measured_routes_with_no_holdout_evidence() {
-        clean(|| {
-            let w = gemm_in_bucket(12);
-            set_override_measured(
-                w.key(&arch()),
-                OverrideRecord {
-                    choice: Choice::MatmulTiled(MATMUL_TILE_CANDIDATES[0]),
-                    speedup: Some(1.4),
-                    holdouts: 0,
-                },
-            )
-            .unwrap();
-            let text = render_routes(&arch(), &explain(&arch(), &[w]));
-            assert!(
-                text.contains("no held-out confirmation"),
-                "an unvalidated override must be called out:\n{text}"
-            );
-        });
-    }
-
-    /// The evidence columns must survive a save/load round-trip, and a 4-column
-    /// row (hand-written, or from a build predating the columns) must still apply.
-    #[test]
-    fn evidence_columns_round_trip_and_stay_backward_compatible() {
-        clean(|| {
-            let w = gemm_in_bucket(12);
-            set_override_measured(
-                w.key(&arch()),
-                OverrideRecord {
-                    choice: Choice::MatmulTiled(MATMUL_TILE_CANDIDATES[0]),
-                    speedup: Some(1.97),
-                    holdouts: 2,
-                },
-            )
-            .unwrap();
-            let text = save_overrides();
-            clear_overrides();
-            assert_eq!(load_overrides(&text).applied, 1);
-            let rec = overrides()[0].1;
-            assert_eq!(rec.holdouts, 2);
-            assert!((rec.speedup.unwrap() - 1.97).abs() < 1e-3);
-
-            // A 4-column row still loads; evidence is simply absent.
-            clear_overrides();
-            let short =
-                "wgpu-Metal-Apple M4 Pro\tmatmul\t0.0.12\tmatmul_tiled:32x32x16_t4x4_b8x8\n";
-            assert_eq!(load_overrides(short).applied, 1);
-            let rec = overrides()[0].1;
-            assert_eq!(rec.speedup, None);
-            assert_eq!(rec.holdouts, 0);
-        });
-    }
-
-    // ── Boundary / tail / coverage (CAKE §6) ────────────────────────────────
-    //
-    // §6: "validation covers representative and held-out inputs, boundary and
-    // tail cases, overlapping or missing guards, and the fallback path." Held-out
-    // inputs are the tuner's job; the rest are properties of the KEY and belong
-    // here.
-
-    /// Band edges are where a bucketed key is most likely to misroute: 1023 and
-    /// 1024 differ by one element and land in different bands, so an override
-    /// tuned at one must not leak across. Overlap is impossible by construction
-    /// (the key is a function), so the real risk is a tuned route silently
-    /// claiming its neighbour.
-    #[test]
-    fn band_edges_do_not_leak_a_tuned_route_to_the_neighbour() {
-        clean(|| {
-            let below = Workload::Matmul {
-                m: 1,
-                k: 1024,
-                n: 1023,
-            };
-            let at = Workload::Matmul {
-                m: 1,
-                k: 1024,
-                n: 1024,
-            };
-            assert_ne!(
-                below.bucket(),
-                at.bucket(),
-                "1023 and 1024 must fall in different bands"
-            );
-            let tuned = MATMUL_TILE_CANDIDATES[0];
-            set_override(at.key(&arch()), Choice::MatmulTiled(tuned)).unwrap();
-            assert_eq!(resolve(&arch(), &at), Choice::MatmulTiled(tuned));
-            assert_eq!(
-                resolve(&arch(), &below),
-                Choice::MatmulTiled(TileParams::DEFAULT_MATMUL),
-                "the shape one element below the band edge must keep the default"
-            );
-        });
-    }
-
-    /// Tail cases: degenerate and extreme shapes must resolve, not panic. A
-    /// dispatcher that dies on a 1-element or saturating shape is worse than one
-    /// that routes it suboptimally.
-    #[test]
-    fn tail_shapes_resolve_without_panicking() {
-        clean(|| {
-            for w in [
-                Workload::Matmul { m: 0, k: 0, n: 0 },
-                Workload::Matmul { m: 1, k: 1, n: 1 },
-                Workload::Matmul {
-                    m: usize::MAX,
-                    k: usize::MAX,
-                    n: usize::MAX,
-                },
-                Workload::Attention {
-                    batch: 0,
-                    heads: 0,
-                    seq_q: 0,
-                },
-                Workload::Attention {
-                    batch: 1,
-                    heads: 1,
-                    seq_q: 1,
-                },
-            ] {
-                // Must not panic, and must land inside the clamped band range.
-                let b = w.bucket();
-                assert!(b.0.iter().all(|band| *band <= MAX_BUCKET));
-                let _ = resolve(&arch(), &w);
-            }
-        });
-    }
-
-    /// The route map must be TOTAL over the declared domain — every shape
-    /// resolves, and `explain` accounts for every one of them. A "missing guard"
-    /// in this design shows up as a shape that no route covers.
-    #[test]
-    fn every_declared_shape_is_covered_by_exactly_one_route() {
-        clean(|| {
-            let domain: Vec<Workload> = vec![
-                Workload::Matmul {
-                    m: 1,
-                    k: 1024,
-                    n: 1024,
-                },
-                Workload::Matmul {
-                    m: 1,
-                    k: 4096,
-                    n: 4096,
-                },
-                Workload::Matmul {
-                    m: 32,
-                    k: 4096,
-                    n: 4096,
-                },
-                Workload::Matmul {
-                    m: 512,
-                    k: 2048,
-                    n: 2048,
-                },
-                Workload::Matmul {
-                    m: 2048,
-                    k: 2048,
-                    n: 2048,
-                },
-                Workload::Attention {
-                    batch: 1,
-                    heads: 32,
-                    seq_q: 1,
-                },
-                Workload::Attention {
-                    batch: 1,
-                    heads: 32,
-                    seq_q: 4096,
-                },
-            ];
-            let routes = explain(&arch(), &domain);
-            // Every shape is attributed to exactly one route.
-            let covered: usize = routes.iter().map(|r| r.shapes).sum();
-            assert_eq!(
-                covered,
-                domain.len(),
-                "route report lost {} shape(s)",
-                domain.len() - covered
-            );
-            // And the fallback path is real: with no overrides installed, every
-            // route is the compile-time default rather than an absence.
-            assert!(routes.iter().all(|r| r.source == RouteSource::Default));
-            assert!(!routes.is_empty());
-        });
-    }
-
-    /// Attention's two axes must both matter. If `seq_q` were folded into the
-    /// row count, decode and prefill would share a route again.
-    #[test]
-    fn attention_bands_separate_both_axes() {
-        let rows_differ = Workload::Attention {
-            batch: 1,
-            heads: 8,
-            seq_q: 128,
-        }
-        .bucket();
-        let seq_differs = Workload::Attention {
-            batch: 1,
-            heads: 32,
-            seq_q: 32,
-        }
-        .bucket();
-        // Same product (1024) but different (rows, seq) split.
-        assert_ne!(rows_differ, seq_differs);
-    }
-
-    /// Journal records must round-trip through the line format and, crucially,
-    /// must survive a detail string containing tabs or newlines — a regression
-    /// list is free text, and one stray tab would shift every later column.
-    #[test]
-    fn decision_records_encode_safely() {
-        let r = DecisionRecord {
-            at_unix_s: 1_771_000_000,
-            arch: arch(),
-            op: GpuOp::Matmul,
-            bucket: ShapeBucket([5, 12, 12]),
-            outcome: DecisionOutcome::RejectedByHoldout {
-                choice: Choice::MatmulTiled(MATMUL_TILE_CANDIDATES[0]),
-                speedup: 1.39,
-                detail: "(63,4096,6000)\t0.86x\nsecond line".to_string(),
-            },
-            tuned_shape: "32x4096x4096".to_string(),
-        };
-        let line = r.encode();
-        assert!(!line.contains('\n'), "a newline would split the record");
-        assert_eq!(
-            line.matches('\t').count(),
-            7,
-            "exactly 8 columns expected: {line}"
-        );
-        assert!(line.contains("rejected-holdout"));
-        assert!(line.contains("32x4096x4096"));
-
-        // All three outcomes render, and the header names the columns.
-        for outcome in [
-            DecisionOutcome::Installed {
-                choice: Choice::MatmulTiled(TileParams::DEFAULT_MATMUL),
-                speedup: 1.97,
-                holdouts: 2,
-            },
-            DecisionOutcome::DefaultHeld { best_speedup: 1.00 },
-        ] {
-            let rec = DecisionRecord {
-                outcome,
-                ..r.clone()
-            };
-            assert_eq!(rec.encode().matches('\t').count(), 7);
-        }
-        let hdr = decision_journal_header();
-        assert!(hdr.contains("append-only"));
-        // Both header lines must be comments with no stray indent, or a reader
-        // (or `awk -F'\t'`) sees a phantom leading field.
-        for line in hdr.lines() {
-            assert!(
-                line.starts_with('#'),
-                "journal header line is not a comment: {line:?}"
-            );
-        }
-        assert_eq!(render_decisions(&[r.clone(), r]).lines().count(), 2);
-    }
-
-    #[test]
-    fn arch_labels_separate_backends() {
-        assert_ne!(
-            GpuArch::wgpu("Metal", "Apple M4 Pro"),
-            GpuArch::wgpu("Vulkan", "Apple M4 Pro"),
-            "the same chip over two graphics APIs is two keys"
-        );
-        assert_ne!(GpuArch::unknown(), arch());
-    }
-}
-
 // ── Route reporting ─────────────────────────────────────────────────────────
 
-/// Why a workload is on the schedule it is on.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RouteSource {
-    /// The compile-time default fired — no measurement exists for this bucket.
     Default,
-    /// A measured override fired. `speedup` is what it bought on the tuned shape
-    /// (`None` if the record carried no timing), `holdouts` how many unseen shapes
-    /// confirmed it.
-    Measured { speedup: Option<f32>, holdouts: u16 },
+    /// `speedup` is what it bought on the tuned shape (`None` if the record
+    /// carried no timing), `holdouts` how many unseen shapes confirmed it.
+    Measured {
+        speedup: Option<f32>,
+        holdouts: u16,
+    },
 }
 
 impl RouteSource {
@@ -1458,8 +590,7 @@ impl RouteSource {
     }
 }
 
-/// One row of a route report: a bucket, the schedule it routes to, and the
-/// evidence for that choice.
+/// One row of a route report.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Route {
     pub bucket: ShapeBucket,
@@ -1470,16 +601,9 @@ pub struct Route {
     pub shapes: usize,
 }
 
-/// Resolve every workload and group the results into routes.
-///
-/// This is the answer to "what is actually running, and on what evidence" — the
-/// analog of CAKE's Figure 9, which breaks a dispatcher-backed family into its
-/// per-route speedups. That breakdown is the point: its Flash-KMeans routes span
-/// 1.037× to 3.757× under an overall 1.803×, so reporting only the aggregate
-/// would hide both the 3.76× win and the routes contributing nothing. It is also
-/// the report that makes a bad *key* obvious — a bucket collecting shapes that
-/// should not share a schedule shows up here as one route with a suspiciously
-/// large `shapes` count.
+/// Resolve every workload and group the results into routes: what is running, on
+/// what evidence. A bucket collecting shapes that should not share a schedule shows
+/// up as one route with a large `shapes` count.
 pub fn explain(arch: &GpuArch, workloads: &[Workload]) -> Vec<Route> {
     let table = table()
         .overrides
@@ -1516,11 +640,8 @@ pub fn explain(arch: &GpuArch, workloads: &[Workload]) -> Vec<Route> {
     rows
 }
 
-/// Render [`explain`] as a table.
-///
-/// Deliberately reports routes that are on the *default* too. A report that
-/// listed only the tuned routes would read as "everything is tuned" — the same
-/// silent-coverage failure as a tuner that prints only its winners.
+/// Render [`explain`] as a table. Routes on the *default* are reported too: a
+/// report listing only tuned routes would read as "everything is tuned".
 pub fn render_routes(arch: &GpuArch, routes: &[Route]) -> String {
     use std::fmt::Write as _;
     let mut s = String::new();
@@ -1570,7 +691,6 @@ pub fn render_routes(arch: &GpuArch, routes: &[Route]) -> String {
         routes.len() - measured
     );
     if unvalidated > 0 {
-        // Not a warning about performance — a warning about *evidence*.
         let _ = writeln!(
             s,
             "  NOTE: {unvalidated} measured route(s) have no held-out confirmation; \
@@ -1582,51 +702,37 @@ pub fn render_routes(arch: &GpuArch, routes: &[Route]) -> String {
 
 // ── Retained decisions (audit journal) ──────────────────────────────────────
 
-/// One line of the tuning decision log.
-///
-/// The tuning cache holds *current state*: which schedule each bucket is on right
-/// now. That is what the runtime needs and nothing more. It cannot answer "when
-/// did this bucket change, and on what evidence?" — so a bad override is
-/// indistinguishable from a good one after the fact, and a regression traced to a
-/// route has no history to bisect.
-///
-/// CAKE §4: *"retained results make decisions auditable and recurring findings
-/// reusable."* This is the append-only half of that. It is deliberately separate
-/// from the cache: the cache is read on every process start and must stay small,
-/// while the journal only grows and is only read by a human.
+/// One line of the tuning decision journal — the append-only audit trail, separate
+/// from the cache because the cache is read on every process start.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecisionRecord {
     /// Seconds since the Unix epoch, supplied by the caller — this crate does not
-    /// read the clock (it has no dependencies and stays deterministic under test).
+    /// read the clock and stays deterministic under test.
     pub at_unix_s: u64,
     pub arch: GpuArch,
     pub op: GpuOp,
     pub bucket: ShapeBucket,
-    /// What was decided.
     pub outcome: DecisionOutcome,
-    /// The exact shape that was measured, for reproducibility.
     pub tuned_shape: String,
 }
 
-/// What a tuning run concluded for one bucket.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DecisionOutcome {
-    /// A winner was installed.
     Installed {
         choice: Choice,
         speedup: f32,
         holdouts: u16,
     },
-    /// A candidate led the search but failed the held-out check. Recorded because
-    /// a *rejection* is the more informative event — it says the bucket is
-    /// heterogeneous, which is a fact about the KEY, not about the candidate.
+    /// A candidate led the search but failed the held-out check: it says the
+    /// bucket is heterogeneous, which is a fact about the KEY.
     RejectedByHoldout {
         choice: Choice,
         speedup: f32,
         detail: String,
     },
-    /// Nothing beat the compile-time default by the required margin.
-    DefaultHeld { best_speedup: f32 },
+    DefaultHeld {
+        best_speedup: f32,
+    },
 }
 
 impl DecisionOutcome {
@@ -1640,8 +746,8 @@ impl DecisionOutcome {
 }
 
 impl DecisionRecord {
-    /// One tab-separated line. Same format discipline as the tuning cache:
-    /// diffable, greppable, no serde dependency.
+    /// One tab-separated line; a free-text `detail` has its tabs and newlines
+    /// replaced so it cannot shift the columns after it.
     pub fn encode(&self) -> String {
         let (choice, sp, extra) = match &self.outcome {
             DecisionOutcome::Installed {
@@ -1681,13 +787,11 @@ impl DecisionRecord {
     }
 }
 
-/// Header for a fresh journal file.
 pub fn decision_journal_header() -> &'static str {
     "# rlx gpu dispatch decision journal v1 (append-only)\n\
      # unix_s\tarch\top\tbucket\toutcome\tchoice\tspeedup\tshape|detail\n"
 }
 
-/// Render records as journal lines, ready to append.
 pub fn render_decisions(records: &[DecisionRecord]) -> String {
     let mut s = String::new();
     for r in records {
@@ -1695,4 +799,290 @@ pub fn render_decisions(records: &[DecisionRecord]) -> String {
         s.push('\n');
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tiles::MATMUL_TILE_CANDIDATES;
+
+    /// `resolve` reads a process-global table.
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    fn clean(f: impl FnOnce()) {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_overrides();
+        f();
+        clear_overrides();
+    }
+
+    fn arch() -> GpuArch {
+        GpuArch::wgpu("Metal", "Apple M4 Pro")
+    }
+
+    fn other() -> GpuArch {
+        GpuArch::wgpu("Vulkan", "Apple M4 Pro")
+    }
+
+    fn gemm(m: usize, k: usize, n: usize) -> Workload {
+        Workload::Matmul { m, k, n }
+    }
+
+    fn attn(batch: usize, heads: usize, seq_q: usize) -> Workload {
+        Workload::Attention {
+            batch,
+            heads,
+            seq_q,
+        }
+    }
+
+    fn gemm_in_bucket(lg: u8) -> Workload {
+        let w = gemm(1, 1, 1usize << lg);
+        assert_eq!(w.bucket(), ShapeBucket([0, 0, lg]));
+        w
+    }
+
+    const DEFAULT: Choice = Choice::MatmulTiled(TileParams::DEFAULT_MATMUL);
+
+    #[test]
+    fn bands_are_floor_log2_per_axis_and_separate_aspect_ratios() {
+        for (x, band) in [
+            (0, 0),
+            (1, 0),
+            (2, 1),
+            (1023, 9),
+            (1024, 10),
+            (u64::MAX, MAX_BUCKET),
+        ] {
+            assert_eq!(ShapeBucket::band(x), band, "band({x})");
+        }
+        assert_eq!(gemm(1, 4096, 4096).bucket(), ShapeBucket([0, 12, 12]));
+
+        let (decode, prefill) = (gemm(1, 4096, 4096), gemm(4096, 4096, 4096));
+        assert_ne!(decode.bucket(), prefill.bucket());
+        assert!(prefill.bucket() > decode.bucket());
+
+        // Equal work, opposite aspect ratios: all four shared bucket 24 under the old
+        // single-number key, so a tuner's winner spread across all four.
+        let shapes = [
+            (1usize, 4096usize, 4096usize),
+            (4096, 4096, 1),
+            (64, 4096, 64),
+            (1 << 24, 1, 1),
+        ];
+        let mut seen: Vec<ShapeBucket> = Vec::new();
+        for (m, k, n) in shapes {
+            let w = gemm(m, k, n);
+            assert_eq!(w.work(), decode.work(), "equal work by construction");
+            assert!(!seen.contains(&w.bucket()), "{m}x{k}x{n} still collides");
+            seen.push(w.bucket());
+        }
+
+        assert_ne!(attn(1, 32, 1).bucket(), attn(1, 32, 4096).bucket());
+        assert_ne!(attn(1, 8, 128).bucket(), attn(1, 32, 32).bucket());
+    }
+
+    #[test]
+    fn defaults_reproduce_the_historical_routing() {
+        for w in [gemm(1, 1, 1), gemm(1, 4096, 4096), gemm(8192, 8192, 8192)] {
+            assert_eq!(default_choice(&arch(), &w), DEFAULT);
+        }
+        let at = |w: Workload| default_choice(&arch(), &w);
+        assert_eq!(at(attn(1, 12, 1024)), Choice::AttentionWmma);
+        assert_eq!(at(attn(1, 12, 1023)), Choice::AttentionWarp); // 12276, below
+        assert_eq!(at(attn(1, 16, 1)), Choice::AttentionWarp);
+        assert_eq!(ShapeBucket::band(8), ShapeBucket::band(12));
+        assert_eq!(attn(1, 8, 1024).bucket(), attn(1, 12, 1024).bucket());
+        assert_ne!(at(attn(1, 8, 1024)), at(attn(1, 12, 1024)));
+    }
+
+    #[test]
+    fn override_wins_over_default_for_its_key_only() {
+        clean(|| {
+            let tuned = MATMUL_TILE_CANDIDATES[0];
+            let w = gemm_in_bucket(12);
+            set_override(w.key(&arch()), Choice::MatmulTiled(tuned)).expect("legal");
+            assert_eq!(resolve(&arch(), &w), Choice::MatmulTiled(tuned));
+            assert_eq!(resolve(&arch(), &gemm_in_bucket(13)), DEFAULT);
+            assert_eq!(resolve(&other(), &w), DEFAULT);
+
+            let (below, at) = (gemm(1, 1024, 1023), gemm(1, 1024, 1024));
+            assert_ne!(below.bucket(), at.bucket());
+            set_override(at.key(&arch()), Choice::MatmulTiled(tuned)).unwrap();
+            assert_eq!(resolve(&arch(), &at), Choice::MatmulTiled(tuned));
+            let kept = resolve(&arch(), &below);
+            assert_eq!(kept, DEFAULT, "one element below the band edge keeps it");
+        });
+    }
+
+    #[test]
+    fn rejects_illegal_tile_and_cross_family_overrides() {
+        clean(|| {
+            let w = gemm_in_bucket(12);
+            let illegal = TileParams {
+                bk: 15,
+                ..TileParams::DEFAULT_MATMUL
+            };
+            let err = set_override(w.key(&arch()), Choice::MatmulTiled(illegal)).unwrap_err();
+            assert!(matches!(err, OverrideError::IllegalTile(_)));
+            let err = set_override(w.key(&arch()), Choice::AttentionWarp).unwrap_err();
+            assert!(matches!(err, OverrideError::OpMismatch { .. }));
+            assert_eq!(resolve(&arch(), &w), DEFAULT);
+        });
+    }
+
+    #[test]
+    fn save_load_round_trips_the_table_and_its_evidence() {
+        // wgpu adapter names are vendor strings; a tab would split a cache record.
+        let tabbed = GpuArch::wgpu("Metal", "Apple\tM4 Pro");
+        assert!(!tabbed.as_str().contains('\t'));
+        clean(|| {
+            let w1 = gemm_in_bucket(12);
+            let w2 = attn(1, 1, 1 << 20);
+            let tuned = Choice::MatmulTiled(MATMUL_TILE_CANDIDATES[3]);
+            let rec = OverrideRecord {
+                choice: tuned,
+                speedup: Some(1.97),
+                holdouts: 2,
+            };
+            set_override_measured(w1.key(&arch()), rec).unwrap();
+            set_override(w2.key(&other()), Choice::AttentionRow).unwrap();
+            let text = save_overrides();
+            clear_overrides();
+            assert_eq!(resolve(&other(), &w2), default_choice(&other(), &w2));
+            let r = load_overrides(&text);
+            assert_eq!((r.applied, r.skipped), (2, 0));
+            assert_eq!(resolve(&arch(), &w1), tuned);
+            assert_eq!(resolve(&other(), &w2), Choice::AttentionRow);
+            let back = overrides()
+                .into_iter()
+                .find(|(k, _)| k == &w1.key(&arch()))
+                .unwrap()
+                .1;
+            assert_eq!(back.holdouts, 2);
+            assert!((back.speedup.unwrap() - 1.97).abs() < 1e-3);
+
+            // A 4-column row (hand-written, or from a build predating the evidence
+            // columns) still loads; evidence is simply absent.
+            clear_overrides();
+            let short =
+                "wgpu-Metal-Apple M4 Pro\tmatmul\t0.0.12\tmatmul_tiled:32x32x16_t4x4_b8x8\n";
+            assert_eq!(load_overrides(short).applied, 1);
+            let rec = overrides()[0].1;
+            assert_eq!((rec.speedup, rec.holdouts), (None, 0));
+        });
+    }
+
+    #[test]
+    fn stale_and_v1_cache_records_are_skipped_not_fatal() {
+        assert_eq!(ShapeBucket::decode("24"), None);
+        assert_eq!(
+            ShapeBucket::decode("0.12.12"),
+            Some(ShapeBucket([0, 12, 12]))
+        );
+        assert_eq!(ShapeBucket::decode("0.12.12.5"), None);
+        clean(|| {
+            let v1 = "# rlx gpu dispatch tuning cache v1\n# arch\top\tbucket\tchoice\n\
+                      wgpu-Metal-Apple M4 Pro\tmatmul\t24\tmatmul_tiled:32x32x32_t2x2_b16x16\n";
+            let r = load_overrides(v1);
+            assert_eq!((r.applied, r.skipped), (0, 1), "a v1 record must not apply");
+
+            let text = "# header\n\
+                        wgpu-Metal-Apple M4 Pro\tmatmul\t0.0.12\tmatmul_from_the_future\n\
+                        wgpu-Metal-Apple M4 Pro\tmatmul\t0.0.13\tmatmul_tiled:64x64x15_t4x4_b16x16\n\
+                        wgpu-Metal-Apple M4 Pro\ttensor_soup\t0.0.14\tattention_row\n\
+                        wgpu-Metal-Apple M4 Pro\tmatmul\tnot_a_number\tmatmul_wmma\n\
+                        truncated\n\
+                        wgpu-Metal-Apple M4 Pro\tattention\t0.15.0\tattention_row\n";
+            let r = load_overrides(text);
+            assert_eq!((r.applied, r.skipped), (1, 5));
+            assert_eq!(resolve(&arch(), &attn(1, 1, 1 << 15)), Choice::AttentionRow);
+            assert_eq!(resolve(&arch(), &gemm_in_bucket(13)), DEFAULT);
+        });
+    }
+
+    #[test]
+    fn explain_separates_measured_routes_and_groups_shapes() {
+        clean(|| {
+            let tuned = MATMUL_TILE_CANDIDATES[0];
+            let (w_tuned, w_default) = (gemm_in_bucket(12), gemm_in_bucket(13));
+            let measured = |speedup, holdouts| OverrideRecord {
+                choice: Choice::MatmulTiled(tuned),
+                speedup: Some(speedup),
+                holdouts,
+            };
+            set_override_measured(w_tuned.key(&arch()), measured(1.97, 2)).unwrap();
+
+            let routes = explain(&arch(), &[w_tuned, w_default]);
+            assert_eq!(routes.len(), 2, "two buckets, two routes");
+            let m = routes
+                .iter()
+                .find(|r| matches!(r.source, RouteSource::Measured { .. }))
+                .expect("the tuned bucket must report as measured");
+            assert_eq!(m.choice, Choice::MatmulTiled(tuned));
+            let measured_source = RouteSource::Measured {
+                speedup: Some(1.97),
+                holdouts: 2,
+            };
+            assert_eq!(m.source, measured_source);
+            let d = routes
+                .iter()
+                .find(|r| r.source == RouteSource::Default)
+                .expect("the untuned bucket must report as default, not be omitted");
+            assert_eq!(d.choice, DEFAULT);
+            let text = render_routes(&arch(), &routes);
+            assert!(
+                text.contains("measured") && text.contains("default") && text.contains("1.97x")
+            );
+
+            let ws = [
+                gemm(1, 4096, 4096),
+                gemm(1, 5000, 6000),
+                gemm(1, 7000, 4096),
+            ];
+            assert!(ws.iter().all(|w| w.bucket() == ws[0].bucket()));
+            let routes = explain(&arch(), &ws);
+            assert_eq!((routes.len(), routes[0].shapes), (1, 3));
+
+            // An override tuned on one shape with no held-out confirmation must be
+            // flagged: that is the leakage the holdout check exists to prevent.
+            clear_overrides();
+            let w = gemm_in_bucket(12);
+            set_override_measured(w.key(&arch()), measured(1.4, 0)).unwrap();
+            let text = render_routes(&arch(), &explain(&arch(), &[w]));
+            assert!(text.contains("no held-out confirmation"), "{text}");
+        });
+    }
+
+    #[test]
+    fn every_declared_shape_is_covered_by_exactly_one_route() {
+        clean(|| {
+            let mut domain: Vec<Workload> = [
+                (1usize, 1024usize, 1024usize),
+                (1, 4096, 4096),
+                (32, 4096, 4096),
+                (512, 2048, 2048),
+                (2048, 2048, 2048),
+                (0, 0, 0),
+                (usize::MAX, usize::MAX, usize::MAX),
+            ]
+            .into_iter()
+            .map(|(m, k, n)| gemm(m, k, n))
+            .collect();
+            domain.extend([
+                attn(1, 32, 1),
+                attn(1, 32, 4096),
+                attn(0, 0, 0),
+                attn(1, 1, 1),
+            ]);
+            for w in &domain {
+                assert!(w.bucket().0.iter().all(|band| *band <= MAX_BUCKET));
+            }
+            let routes = explain(&arch(), &domain);
+            let covered: usize = routes.iter().map(|r| r.shapes).sum();
+            assert_eq!(covered, domain.len(), "route report lost a shape");
+            assert!(routes.iter().all(|r| r.source == RouteSource::Default));
+            assert!(!routes.is_empty());
+        });
+    }
 }

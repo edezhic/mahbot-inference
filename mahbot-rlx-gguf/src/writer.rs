@@ -2,39 +2,12 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! GGUF v3 file writer. Serializes a sequence of metadata key/value
-//! pairs and tensors. Layout matches the live spec (see lib.rs
-//! parser): little-endian, alignment padding before the data
-//! segment, tensor data appended in declaration order.
+//! GGUF v3 file writer: metadata key/value pairs and tensors, little-endian,
+//! alignment padding before the data segment, tensor data in declaration order.
 //!
-//! Typical use is via [`super::quantize`](fn@super::quantize::quantize) feeding raw byte payloads
-//! into [`GgufWriter::add_tensor_bytes`], but the writer doesn't
-//! quantize itself — keeping float→quant and bytes→file as separate
-//! steps lets callers mix schemes per tensor without re-encoding.
-//!
-//! # Example
-//!
-//! ```ignore
-//! use mahbot_rlx_gguf::{GgmlType, GgufWriter, MetaValue, quantize};
-//!
-//! let w_floats: Vec<f32> = /* … */;
-//!
-//! let mut w = GgufWriter::new();
-//! w.set_arch("llama");
-//! w.set_meta("general.name", MetaValue::String("my-model".into()));
-//! w.add_tensor_bytes(
-//!     "token_embd.weight",
-//!     vec![4096, 32000],
-//!     GgmlType::Q4K,
-//!     quantize(&w_floats, GgmlType::Q4K)?,
-//! )?;
-//! w.write_to_path("out.gguf")?;
-//! # Ok::<(), anyhow::Error>(())
-//! ```
-//!
-//! The output round-trips through [`super::GgufFile::from_path`] +
-//! [`super::GgufFile::dequant_f32`] with no special handling — it's
-//! plain v3 GGUF and any GGUF-aware runtime can consume it.
+//! The writer does not quantize — callers pass payloads from
+//! [`quantize`](fn@quantize::quantize) — so float→quant and bytes→file stay
+//! separate steps and callers can mix schemes per tensor.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -45,10 +18,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::{DEFAULT_ALIGNMENT, GGUF_MAGIC, GgmlType, MetaValue, bytes_for_public};
 
-/// In-memory description of a tensor to be written. Bytes must
-/// already be in the storage layout for `dtype` (call
-/// [`crate::quantize`](fn@crate::quantize::quantize) for floats, pass-through for already-quantized
-/// tensors).
+/// Bytes must already be in the storage layout for `dtype`.
 pub struct TensorPayload {
     pub name: String,
     pub shape: Vec<usize>,
@@ -61,8 +31,6 @@ impl TensorPayload {
         self.shape.iter().product()
     }
 
-    /// Validate that `bytes.len()` matches the encoded size for
-    /// `shape` × `dtype`.
     pub fn validate(&self) -> Result<()> {
         let n = self.n_elements();
         let expected = bytes_for_public(self.dtype, n).ok_or_else(|| {
@@ -82,8 +50,6 @@ impl TensorPayload {
     }
 }
 
-/// GGUF v3 file writer. Build up metadata + tensors, then call
-/// [`GgufWriter::write`] / [`GgufWriter::write_to_path`].
 pub struct GgufWriter {
     metadata: BTreeMap<String, MetaValue>,
     tensors: Vec<TensorPayload>,
@@ -107,8 +73,7 @@ impl GgufWriter {
         }
     }
 
-    /// Set an alternative alignment. Persists as
-    /// `general.alignment` in the output file.
+    /// Persists as `general.alignment` in the output file.
     pub fn with_alignment(mut self, alignment: u64) -> Self {
         assert!(alignment.is_power_of_two() && alignment >= 8);
         self.alignment = alignment;
@@ -144,7 +109,6 @@ impl GgufWriter {
         })
     }
 
-    /// Write a complete GGUF v3 file to `path`.
     pub fn write_to_path<P: AsRef<Path>>(&self, path: P) -> Result<()> {
         let path = path.as_ref();
         let f = File::create(path).with_context(|| format!("creating {}", path.display()))?;
@@ -154,31 +118,24 @@ impl GgufWriter {
         Ok(())
     }
 
-    /// Stream the file into any seekable `Write` (e.g. a `Vec<u8>`
-    /// via `std::io::Cursor`).
     pub fn write<W: Write + Seek>(&self, w: &mut W) -> Result<()> {
-        // 1. Header
         w.write_all(&GGUF_MAGIC.to_le_bytes())?;
         w.write_all(&self.version.to_le_bytes())?;
         w.write_all(&(self.tensors.len() as u64).to_le_bytes())?;
-        // Always emit a general.alignment entry when non-default; we
-        // also keep whatever the user set explicitly.
+        // Emit `general.alignment` when non-default, unless the caller set it.
         let mut metadata = self.metadata.clone();
         if self.alignment != DEFAULT_ALIGNMENT && !metadata.contains_key("general.alignment") {
             metadata.insert("general.alignment".into(), MetaValue::U64(self.alignment));
         }
         w.write_all(&(metadata.len() as u64).to_le_bytes())?;
 
-        // 2. Metadata
         for (k, v) in &metadata {
             write_string(w, k)?;
             write_value(w, v)?;
         }
 
-        // 3. Tensor descriptors. Compute per-tensor data offsets
-        //    relative to the start of the data segment.
-        //    Offsets are aligned individually (each tensor's data
-        //    starts on an `alignment`-multiple within the segment).
+        // Tensor offsets are relative to the data segment, each aligned
+        // individually to an `alignment` multiple within the segment.
         let mut offsets: Vec<u64> = Vec::with_capacity(self.tensors.len());
         let mut cursor: u64 = 0;
         for t in &self.tensors {
@@ -197,13 +154,11 @@ impl GgufWriter {
             w.write_all(&off.to_le_bytes())?;
         }
 
-        // 4. Pad to alignment boundary before the data segment.
         let pos = w.stream_position()?;
         let pad = (self.alignment - (pos % self.alignment)) % self.alignment;
         write_zeros(w, pad as usize)?;
 
-        // 5. Tensor bytes, padded so each tensor starts at its
-        //    declared offset within the data segment.
+        // Pad so each tensor starts at its declared offset in the segment.
         let data_start = w.stream_position()?;
         let mut written: u64 = 0;
         for (t, &off) in self.tensors.iter().zip(&offsets) {
@@ -435,8 +390,7 @@ mod tests {
         let mut c = Cursor::new(buf.into_inner());
         let parsed = GgufFile::from_reader(&mut c).unwrap();
         let (out, _) = parsed.dequant_f32("w").unwrap();
-        // Q8_0 quant error scales with the per-block max — expect well
-        // under 1% relative on this small range.
+        // Q8_0 error scales with the per-block max; expect well under 1%.
         let max_err = x
             .iter()
             .zip(&out)

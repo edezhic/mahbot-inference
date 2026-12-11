@@ -2,8 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Attention builders: SDPA with custom or kernel-synthesized
-//! masks (plan #53).
+//! Attention builders: SDPA with custom or kernel-synthesized masks.
 
 use crate::op::MaskKind;
 use crate::{Graph, NodeId, Op, Shape};
@@ -72,10 +71,6 @@ impl Graph {
         )
     }
 
-    /// Scaled dot-product attention with a kernel-synthesized mask
-    /// (`None` / `Causal` / `SlidingWindow` / `Window`). Inputs are Q, K, V
-    /// only — no mask tensor is allocated or read in the inner loop. Use
-    /// `MaskKind::None` for a single un-padded sequence.
     pub fn attention_kind(
         &mut self,
         q: NodeId,
@@ -121,10 +116,6 @@ impl Graph {
         )
     }
 
-    /// Scaled dot-product attention with an additive bias tensor of shape
-    /// `[batch, num_heads, query_len, key_len]` added to the
-    /// `QK^T · scale` scores before softmax. Lets boxRPB / per-query
-    /// position biases reuse the fast `Op::Attention` kernel path.
     pub fn attention_bias(
         &mut self,
         q: NodeId,
@@ -138,9 +129,6 @@ impl Graph {
         self.attention_bias_opts(q, k, v, bias, num_heads, head_dim, shape, None, None)
     }
 
-    /// Like [`Self::attention_bias`] with optional score scale and logit softcap
-    /// (e.g. Gemma's `score_scale = 1.0` + final-attn-logit softcap, which the
-    /// bias-less variant would silently drop).
     #[allow(clippy::too_many_arguments)]
     pub fn attention_bias_opts(
         &mut self,
@@ -169,10 +157,6 @@ impl Graph {
         )
     }
 
-    /// Asymmetric SDPA where V/output per-head width (`v_head_dim`) differs from
-    /// the Q/K score width (`head_dim`). Q/K/V only (kernel-synthesized mask).
-    /// Used by MLA to skip zero-padding V up to `head_dim`. `shape` is the
-    /// output `[.., num_heads * v_head_dim]`.
     #[allow(clippy::too_many_arguments)]
     pub fn attention_kind_vdim(
         &mut self,

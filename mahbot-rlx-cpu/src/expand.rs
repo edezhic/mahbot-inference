@@ -2,33 +2,13 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Claim-then-expand for fused / region ops the CPU thunk path cannot run
-//! natively.
-//!
-//! CPU claims `FusedConvBiasAct`, `FusedTransformerLayer`, `TransformRegion`,
-//! and `BatchElementwiseRegion` for legalize / coverage
-//! (and so fusion may emit them). The catch-all compile arm is `Thunk::Nop`,
-//! so those nodes must be rewritten to primitives the existing thunks already
-//! execute — same pattern as `DecomposeFusionRegions`.
-//!
-//! `Op::If` / `Op::While` are claimed too; `LowerControlFlow` (fusion pipeline
-//! + `CpuBackend::compile`) expands them before thunks.
+//! Claim-then-expand for fused / region ops the CPU thunk path cannot run natively.
 
 use mahbot_rlx_fusion::Pass as _;
 use mahbot_rlx_ir::{Graph, NodeId, Op, OpKind};
 use std::collections::HashMap;
 
-/// OpKinds mahbot-rlx-cpu **claims but has no thunk arm for**. The catch-all compile
-/// arm is `Thunk::Nop`, so one of these reaching `compile_thunks` produces a
-/// zeroed output rather than an error.
-///
-/// This list is not documentation — [`expand_cpu_nop_fused`] dispatches on it,
-/// so it cannot drift from what actually gets expanded. It is also the input to
-/// `mahbot-rlx-runtime/tests/host_fallback_never_nops.rs`, which is the point: **every
-/// backend routing an op here to the CPU host fallback gets silent zeros**, and
-/// that composition is invisible to a per-backend test. One op shipped exactly
-/// that way — claimed, never lowered, routed to a host path that Nops it,
-/// reproducing identically on three drivers because the op never ran at all.
+/// OpKinds mahbot-rlx-cpu **claims but has no thunk arm for**.
 pub const NO_THUNK_ARM: &[OpKind] = &[
     // Rewritten to primitives by `expand_cpu_nop_fused`, below.
     OpKind::FusedConvBiasAct,
@@ -39,19 +19,14 @@ pub const NO_THUNK_ARM: &[OpKind] = &[
 ];
 
 /// The subset of [`NO_THUNK_ARM`] that [`expand_cpu_nop_fused`] itself inlines.
-/// The rest are handled by `DecomposeFusionRegions`.
 const INLINED_HERE: &[OpKind] = &[OpKind::FusedConvBiasAct, OpKind::FusedTransformerLayer];
 
 /// Expand claimed fused/region forms that would otherwise become `Thunk::Nop`.
-///
-/// Call after fusion / LIR→graph and before `compile_thunks` / memory plan.
 pub fn prepare_graph_for_thunks(graph: Graph) -> Graph {
     let graph = expand_cpu_nop_fused(graph);
     // I32 / U32 stay integers; f32-computing ops get casts around them.
     let graph = crate::int_storage::legalize_int_storage(graph);
-    // TransformRegion / BatchElementwiseRegion → ResizeNearest2x + ElementwiseRegion
-    // (+ Concat). Native FK keep is off for CPU by default; this still covers
-    // `RLX_NATIVE_FK_REGIONS=1` and hand-built region IR.
+    // TransformRegion / BatchElementwiseRegion → ResizeNearest2x + ElementwiseRegion (+ Concat).
     mahbot_rlx_fusion::DecomposeFusionRegions.run(graph)
 }
 
@@ -83,17 +58,8 @@ pub fn expand_cpu_nop_fused(g: Graph) -> Graph {
     out
 }
 
-/// A 3-D `FusedConvBiasAct` (no residual) as a **3-input** `Op::Conv3d`
-/// whose thunk adds the bias in its store, then its activation, if any.
-///
-/// Expanded the generic way it is `conv → Reshape(bias) → Expand → Add`, and
-/// the `Expand` of a parameter is precomputed and held for the whole run: one
-/// output-sized tensor per convolution. A 10-layer MeshNet over a 164×164×224
-/// crop planned a 2.4 GB arena that way, against ~0.25 GB of activations.
-/// The wgpu backend folds the same way (`fold_conv_bias_into_conv3d`).
-///
-/// Backend-private, as there: `Op::Conv3d` is two inputs in the IR contract,
-/// and this graph exists only between here and `compile_thunks`.
+/// A 3-D `FusedConvBiasAct` (no residual) as a **3-input** `Op::Conv3d` whose thunk adds the bias in
+/// its store, then its activation, if any.
 fn fold_conv3d_bias(
     out: &mut Graph,
     op: &Op,
@@ -190,7 +156,7 @@ mod tests {
     }
 
     #[test]
-    fn expand_removes_transform_and_batch_regions() {
+    fn the_regions_are_decomposed_before_thunks() {
         let mut g = Graph::new("fk");
         let x = const_f32(&mut g, &[1.0; 4], &[1, 1, 2, 2]);
         let tr = g.add_node(
@@ -239,10 +205,33 @@ mod tests {
                 .any(|n| matches!(n.op, Op::ElementwiseRegion { .. })),
             "BatchElementwiseRegion should become ElementwiseRegion slices"
         );
-    }
 
-    #[test]
-    fn a_3d_conv_bias_folds_into_the_conv() {
+        let mut g = Graph::new("fcba");
+        let x = const_f32(&mut g, &[1.0; 4], &[1, 1, 2, 2]);
+        let w = const_f32(&mut g, &[1.0], &[1, 1, 1, 1]);
+        let b = const_f32(&mut g, &[0.5], &[1]);
+        let y = g.add_node(
+            Op::FusedConvBiasAct {
+                kernel_size: vec![1, 1],
+                stride: vec![1, 1],
+                padding: vec![0, 0],
+                dilation: vec![1, 1],
+                groups: 1,
+                activation: Some(Activation::Relu),
+                has_residual: false,
+            },
+            vec![x, w, b],
+            Shape::new(&[1, 1, 2, 2], DType::F32),
+        );
+        g.set_outputs(vec![y]);
+        let out = prepare_graph_for_thunks(g);
+        assert!(
+            !out.nodes()
+                .iter()
+                .any(|n| matches!(n.op, Op::FusedConvBiasAct { .. })),
+            "FusedConvBiasAct must expand before thunks"
+        );
+
         let mut g = Graph::new("fcba3");
         let x = const_f32(&mut g, &[1.0; 8], &[1, 1, 2, 2, 2]);
         let w = const_f32(&mut g, &[2.0], &[1, 1, 1, 1, 1]);
@@ -278,36 +267,6 @@ mod tests {
             out.nodes()
                 .iter()
                 .any(|n| matches!(n.op, Op::Activation(Activation::Relu)))
-        );
-    }
-
-    #[test]
-    fn expand_removes_fused_conv_bias_act() {
-        let mut g = Graph::new("fcba");
-        // Minimal shapes: NCHW 1x1x2x2, 1x1x1x1 weight, bias [1].
-        let x = const_f32(&mut g, &[1.0; 4], &[1, 1, 2, 2]);
-        let w = const_f32(&mut g, &[1.0], &[1, 1, 1, 1]);
-        let b = const_f32(&mut g, &[0.5], &[1]);
-        let y = g.add_node(
-            Op::FusedConvBiasAct {
-                kernel_size: vec![1, 1],
-                stride: vec![1, 1],
-                padding: vec![0, 0],
-                dilation: vec![1, 1],
-                groups: 1,
-                activation: Some(Activation::Relu),
-                has_residual: false,
-            },
-            vec![x, w, b],
-            Shape::new(&[1, 1, 2, 2], DType::F32),
-        );
-        g.set_outputs(vec![y]);
-        let out = prepare_graph_for_thunks(g);
-        assert!(
-            !out.nodes()
-                .iter()
-                .any(|n| matches!(n.op, Op::FusedConvBiasAct { .. })),
-            "FusedConvBiasAct must expand before thunks"
         );
     }
 }

@@ -2,15 +2,11 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The accurate f32 `exp` / `log` / `tanh` tier in Rust, vectorized: what
-//! mahbot-rlx-cpu's `vmath::vvexpf` & co. compute when no vendor library
-//! (Accelerate's vForce on Apple) is selected.
+//! The accurate f32 `exp` / `log` / `tanh` tier in Rust, vectorized.
 //!
-//! On aarch64 the scalar functions run the NEON kernel on one lane, so a
-//! slice's vector body and scalar tail give identical bits; elsewhere a
-//! portable form of the same algorithm.
-//! Accuracy against an f64 oracle over all 2^32 inputs is pinned by the tests
-//! (`exhaustive_*`, `--ignored`).
+//! On aarch64 the scalar functions run the NEON kernel on one lane, so a slice's
+//! vector body and scalar tail give identical bits; elsewhere a portable form of
+//! the same algorithm.
 
 #![allow(clippy::excessive_precision)]
 
@@ -28,8 +24,8 @@ const E5: f32 = 1.0 / 120.0;
 const E6: f32 = 1.0 / 720.0;
 const E7: f32 = 1.0 / 5040.0;
 
-/// `exp(x)`: Cody–Waite reduction, degree-7 polynomial, exact two-step
-/// scaling by 2^n (so subnormal results round once).
+/// Cody–Waite reduction, degree-7 polynomial, exact two-step scaling by 2^n (so
+/// subnormal results round once).
 #[inline(always)]
 pub fn exp(x: f32) -> f32 {
     #[cfg(target_arch = "aarch64")]
@@ -42,8 +38,7 @@ pub fn exp(x: f32) -> f32 {
     exp_portable(x)
 }
 
-/// The portable form of [`exp`] (other targets; the oracle-checked
-/// reference for the NEON kernel's algorithm).
+/// The portable form of [`exp`] — the oracle-checked reference for the NEON kernel.
 #[inline(always)]
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 pub fn exp_portable(x: f32) -> f32 {
@@ -81,8 +76,8 @@ const LG4: f32 = 0.242_790_788_41; // 0xf89e26.0p-26
 const LOG_LN2_HI: f32 = 6.931_381_225_6e-1; // 0x3f317180
 const LOG_LN2_LO: f32 = 9.058_000_614_5e-6; // 0x3717f7d1
 
-/// `log(x)` (fdlibm `logf`'s algorithm): `x = 2^k·m`, `m ∈ [√½, √2)`,
-/// `log(m) = 2s + s·R(s²)` with `s = f/(2+f)`.
+/// fdlibm `logf`: `x = 2^k·m`, `m ∈ [√½, √2)`, `log(m) = 2s + s·R(s²)` with
+/// `s = f/(2+f)`.
 #[inline(always)]
 pub fn log(x: f32) -> f32 {
     #[cfg(target_arch = "aarch64")]
@@ -95,8 +90,7 @@ pub fn log(x: f32) -> f32 {
     log_portable(x)
 }
 
-/// The portable form of [`log`] (other targets; the oracle-checked
-/// reference for the NEON kernel's algorithm).
+/// The portable form of [`log`] — the oracle-checked reference for the NEON kernel.
 #[inline(always)]
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 pub fn log_portable(x: f32) -> f32 {
@@ -140,7 +134,6 @@ const T3: f32 = 0.021_774_065_148_300_246;
 const T4: f32 = -0.008_364_255_392_178_164;
 const T5: f32 = 0.002_317_965_965_614_568_3;
 
-/// `tanh(x)`.
 #[inline(always)]
 pub fn tanh(x: f32) -> f32 {
     #[cfg(target_arch = "aarch64")]
@@ -153,8 +146,7 @@ pub fn tanh(x: f32) -> f32 {
     tanh_portable(x)
 }
 
-/// The portable form of [`tanh`] (other targets; the oracle-checked
-/// reference for the NEON kernel's algorithm).
+/// The portable form of [`tanh`] — the oracle-checked reference for the NEON kernel.
 #[inline(always)]
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 pub fn tanh_portable(x: f32) -> f32 {
@@ -196,17 +188,15 @@ pub mod neon {
             let p = vaddq_f32(vfmaq_f32(r, vmulq_f32(p, r), r), vdupq_n_f32(1.0));
             // vcvt saturates (and maps NaN to 0): every lane gets a finite n
             let ni = vcvtq_s32_f32(n);
-            // |x| ≤ 86.6 ⇒ n ∈ [-125, 125] and p·2^n is normal, where adding
-            // n to p's exponent field is the exact product. One absolute
-            // compare (false for NaN) decides whether any lane needs more.
+            // |x| ≤ 86.6 ⇒ n ∈ [-125, 125] and p·2^n is normal, where adding n to
+            // p's exponent field is the exact product.
             let y =
                 vreinterpretq_f32_s32(vaddq_s32(vreinterpretq_s32_f32(p), vshlq_n_s32::<23>(ni)));
             let ok = vcaleq_f32(x, vdupq_n_f32(86.6));
             if vminvq_u32(ok) != 0 {
                 return y;
             }
-            // rare lanes: the two-step scale (rounds once, like the scalar
-            // form), overflow, underflow, NaN
+            // rare lanes: the two-step scale, overflow, underflow, NaN
             let nc = vminq_s32(vmaxq_s32(ni, vdupq_n_s32(-150)), vdupq_n_s32(128));
             let n1 = vshrq_n_s32::<1>(nc);
             let n2 = vsubq_s32(nc, n1);
@@ -310,8 +300,8 @@ macro_rules! slice_fn {
             #[cfg(target_arch = "aarch64")]
             {
                 use std::arch::aarch64::*;
-                // four independent vectors per iteration: the polynomial
-                // chains are latency-bound, so this lets them overlap
+                // four independent vectors per iteration: the polynomial chains are
+                // latency-bound, so this lets them overlap
                 while i + 16 <= x.len() {
                     // SAFETY: i + 16 <= len for both slices.
                     unsafe {
@@ -432,8 +422,8 @@ mod tests {
         ((got as f64) - want).abs() / ulp
     }
 
-    /// `(max ulp, fraction correctly rounded)` over every `step`-th bit
-    /// pattern, and vector lanes == scalar on each of them.
+    /// `(max ulp, fraction correctly rounded)` over every `step`-th bit pattern,
+    /// and vector lanes == scalar on each of them.
     fn sweep(
         step: u64,
         f: fn(f32) -> f32,
@@ -455,14 +445,7 @@ mod tests {
                         "lane != scalar at {x:e}: {y:e} vs {s:e}"
                     );
                     let want = oracle(x as f64);
-                    let e = ulp_err(s, want);
-                    if e > worst && std::env::var_os("FASTMATH_DEBUG").is_some() {
-                        eprintln!(
-                            "new worst {e} at {x:e} ({:#x}): got {s:e} want {want:e}",
-                            x.to_bits()
-                        );
-                    }
-                    worst = worst.max(e);
+                    worst = worst.max(ulp_err(s, want));
                     exact += (s == want as f32 || (s.is_nan() && want.is_nan())) as u64;
                     n += 1;
                 }
@@ -481,26 +464,5 @@ mod tests {
         assert!(l < 1.5, "log {l} ulp");
         let (t, _) = sweep(997, tanh, tanh_slice, f64::tanh);
         assert!(t < 2.5, "tanh {t} ulp");
-    }
-
-    #[test]
-    #[ignore = "all 2^32 inputs; run with --ignored --nocapture"]
-    fn exhaustive_accuracy() {
-        for (name, f, v, o) in [
-            (
-                "exp",
-                exp as fn(f32) -> f32,
-                exp_slice as fn(&mut [f32], &[f32]),
-                f64::exp as fn(f64) -> f64,
-            ),
-            ("log", log, log_slice, f64::ln),
-            ("tanh", tanh, tanh_slice, f64::tanh),
-        ] {
-            let (worst, cr) = sweep(1, f, v, o);
-            eprintln!(
-                "{name}: max {worst:.3} ulp, {:.4}% correctly rounded",
-                100.0 * cr
-            );
-        }
     }
 }

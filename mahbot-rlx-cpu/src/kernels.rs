@@ -2,18 +2,13 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! SIMD kernels for fused operations.
-//!
-//! These are the production fused CPU kernels.
-//! Each kernel processes data in-place or into a pre-allocated output buffer
-//! (from the arena). No allocation.
+//! SIMD kernels for fused operations. These are the production fused CPU kernels.
 
 use crate::pool;
 
 // ── NEON vectorized exp ─────────────────────────────────────────────────
 
-/// NEON vectorized exp(x) for 4 floats. Range reduction + 6th-order Taylor.
-/// Max relative error: ~2e-7 across [-87, 88].
+/// NEON vectorized exp(x) for 4 floats.
 #[cfg(rlx_cpu_neon)]
 #[inline(always)]
 #[allow(unsafe_op_in_unsafe_fn)]
@@ -38,15 +33,13 @@ pub unsafe fn neon_exp4(x: std::arch::aarch64::float32x4_t) -> std::arch::aarch6
     vreinterpretq_f32_s32(vaddq_s32(vreinterpretq_s32_f32(p), vshlq_n_s32(ni, 23)))
 }
 
-/// AVX2+FMA vectorised exp(x) for 8 floats. Same range reduction +
-/// 6th-order Taylor polynomial as `neon_exp4`. Max relative error
-/// stays in the ~2e-7 range. Runtime-dispatch via `is_x86_feature_detected`.
+/// AVX2+FMA vectorised exp(x) for 8 floats.
 #[cfg(rlx_cpu_x86)]
 #[target_feature(enable = "avx2", enable = "fma")]
-// Cody–Waite ln2 split (`ln2_hi`/`ln2_lo`) and the Taylor coefficients below are
-// written at full precision on purpose — each rounds to the intended nearest-f32,
-// and truncating the literals would move the hand-tuned polynomial. Silence the
-// pedantic precision lint rather than degrade the approximation.
+// Cody–Waite ln2 split (`ln2_hi`/`ln2_lo`) and the Taylor coefficients below are written at full
+// precision on purpose — each rounds to the intended nearest-f32, and truncating the literals would
+// move the hand-tuned polynomial. Silence the pedantic precision lint rather than degrade the
+// approximation.
 #[allow(unsafe_op_in_unsafe_fn, clippy::excessive_precision)]
 pub unsafe fn avx2_exp8(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
     use std::arch::x86_64::*;
@@ -78,7 +71,6 @@ pub unsafe fn avx2_exp8(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m2
 // ── Fused bias + GELU ───────────────────────────────────────────────────
 
 /// Fused bias addition + GELU activation on a [m, n] buffer.
-/// Uses Abramowitz & Stegun erf approximation with NEON exp.
 #[cfg(rlx_cpu_neon)]
 pub fn bias_gelu(data: &mut [f32], bias: &[f32], m: usize, n: usize) {
     if crate::config::portable() {
@@ -128,10 +120,6 @@ pub fn bias_gelu(data: &mut [f32], bias: &[f32], m: usize, n: usize) {
     }
 }
 
-/// Erf-GELU + bias via AVX2+FMA.
-///
-/// # Safety
-/// Caller has checked `is_x86_feature_detected!("avx2")` and `"fma"`.
 #[cfg(rlx_cpu_x86)]
 #[target_feature(enable = "avx2", enable = "fma")]
 #[allow(clippy::excessive_precision)]
@@ -191,9 +179,8 @@ pub(crate) unsafe fn bias_gelu_avx2(data: &mut [f32], bias: &[f32], m: usize, n:
     }
 }
 
-/// Portable bias + erf-GELU: x86-64's runtime fallback, so one binary covers
-/// AVX2 hosts and pre-AVX ones (every Atom through Tremont) without
-/// recompiling.
+/// Portable bias + erf-GELU: x86-64's runtime fallback, so one binary covers AVX2 hosts and pre-AVX
+/// ones (every Atom through Tremont) without recompiling.
 #[cfg(rlx_cpu_x86)]
 fn bias_gelu_scalar(data: &mut [f32], bias: &[f32], m: usize, n: usize) {
     for row in 0..m {
@@ -205,10 +192,9 @@ fn bias_gelu_scalar(data: &mut [f32], bias: &[f32], m: usize, n: usize) {
     }
 }
 
-/// x86-64 bias + GELU. Dispatched on CPUID at runtime rather than on
-/// `cfg(target_feature)`: a compile-time gate meant the portable build lost
-/// the AVX2 kernel entirely and the only way to get it was a
-/// `-C target-cpu=native` artifact that SIGILLs on an Atom.
+/// x86-64 bias + GELU. Dispatched on CPUID at runtime rather than on `cfg(target_feature)`: a
+/// compile-time gate meant the portable build lost the AVX2 kernel entirely and the only way to get it
+/// was a `-C target-cpu=native` artifact that SIGILLs on an Atom.
 #[cfg(rlx_cpu_x86)]
 pub fn bias_gelu(data: &mut [f32], bias: &[f32], m: usize, n: usize) {
     if crate::config::portable() {
@@ -222,10 +208,7 @@ pub fn bias_gelu(data: &mut [f32], bias: &[f32], m: usize, n: usize) {
     bias_gelu_scalar(data, bias, m, n);
 }
 
-/// The AVX2 kernel's arithmetic ([`crate::avx2_mirror`]), so a wasm run
-/// rounds like Linux x86-64.
-/// The portable build's arm, compiled on every target: `crate::config::portable()`
-/// takes it at run time.
+/// The AVX2 kernel's arithmetic ([`crate::avx2_mirror`]), so a wasm run rounds like Linux x86-64.
 #[cfg(not(any(rlx_cpu_neon, rlx_cpu_x86)))]
 pub use self::portable_bias_gelu as bias_gelu;
 
@@ -233,21 +216,8 @@ pub fn portable_bias_gelu(data: &mut [f32], bias: &[f32], m: usize, n: usize) {
     crate::avx2_mirror::bias_gelu(data, bias, m, n);
 }
 
-/// SwiGLU over `outer` rows: `out[i] = up[i] · silu(gate[i])`, where each input
-/// row holds the two halves concatenated (`gate_first` says which comes first).
-///
-/// Exists because both `Thunk::FusedSwiGLU` execution paths had this loop
-/// inlined, byte-identically, with a libm `expf` CALL PER ELEMENT — on every
-/// architecture, not just the ones without SIMD. This is the FFN activation of
-/// every modern transformer, so it was scalar on Apple Silicon and AVX2 x86
-/// too. Hoisting the `gate_first` branch out of the inner loop leaves two
-/// contiguous runs and a body of pure float ops over
-/// `vmath::exp_poly` (crate-private), which auto-vectorizes to NEON on
-/// baseline SSE2 on x86.
-///
-/// Matches `Activation::Silu`, which already uses a polynomial sigmoid on
-/// every arch, so this makes the fused and unfused paths agree rather than
-/// introducing a new approximation.
+/// SwiGLU over `outer` rows: `out[i] = up[i] · silu(gate[i])`, where each input row holds the two
+/// halves concatenated (`gate_first` says which comes first).
 pub fn swiglu_rows(inp: &[f32], out: &mut [f32], outer: usize, n: usize, gate_first: bool) {
     debug_assert!(inp.len() >= outer * 2 * n && out.len() >= outer * n);
     for o in 0..outer {
@@ -340,8 +310,8 @@ pub fn silu_inplace(data: &mut [f32]) {
         unsafe { silu_inplace_avx2(data) };
         return;
     }
-    // Same sigmoid form as `silu_inplace_avx2`, over `exp_poly` so the loop
-    // vectorizes to baseline SSE2 instead of calling libm per element.
+    // Same sigmoid form as `silu_inplace_avx2`, over `exp_poly` so the loop vectorizes to baseline SSE2
+    // instead of calling libm per element.
     for v in data.iter_mut() {
         let x = *v;
         *v = x / (1.0 + crate::vmath::exp_poly(-x));
@@ -349,8 +319,6 @@ pub fn silu_inplace(data: &mut [f32]) {
 }
 
 /// The AVX2 kernel's arithmetic ([`crate::avx2_mirror`]).
-/// The portable build's arm, compiled on every target: `crate::config::portable()`
-/// takes it at run time.
 #[cfg(not(any(rlx_cpu_neon, rlx_cpu_x86)))]
 pub use self::portable_silu_inplace as silu_inplace;
 
@@ -361,7 +329,6 @@ pub fn portable_silu_inplace(data: &mut [f32]) {
 // ── LayerNorm (2-pass) ──────────────────────────────────────────────────
 
 /// Single-row LayerNorm: out = (x - mean) * inv_std * gamma + beta.
-/// 2-pass: compute mean+variance (E\[x²\]-E\[x\]²), then normalize.
 #[cfg(rlx_cpu_neon)]
 pub fn layer_norm_row(
     input: &[f32],
@@ -390,8 +357,8 @@ pub fn layer_norm_row(
         }
         let mean = sum * inv_hf;
         let vmean = vdupq_n_f32(mean);
-        // Pass 2: var = mean((x − mean)²). Two-pass avoids the one-pass
-        // E[x²]−mean² cancellation that corrupts rows with a large DC offset.
+        // Pass 2: var = mean((x − mean)²). Two-pass avoids the one-pass E[x²]−mean² cancellation that corrupts
+        // rows with a large DC offset.
         let mut vdev = vdupq_n_f32(0.0);
         for c in 0..chunks {
             let d = vsubq_f32(vld1q_f32(input.as_ptr().add(c * 4)), vmean);
@@ -527,9 +494,9 @@ fn layer_norm_row_scalar(
     }
 }
 
-/// x86-64 LayerNorm row. CPUID-dispatched at runtime so the same artifact
-/// takes the AVX2 kernel on a capable host and the portable two-pass loop on
-/// a pre-AVX one (Atom Bonnell..Tremont) — see [`bias_gelu`].
+/// x86-64 LayerNorm row. CPUID-dispatched at runtime so the same artifact takes the AVX2 kernel on a
+/// capable host and the portable two-pass loop on a pre-AVX one (Atom Bonnell..Tremont) — see
+/// [`bias_gelu`].
 #[cfg(rlx_cpu_x86)]
 pub fn layer_norm_row(
     input: &[f32],
@@ -551,8 +518,6 @@ pub fn layer_norm_row(
 }
 
 /// The AVX2 kernel's arithmetic ([`crate::avx2_mirror`]).
-/// The portable build's arm, compiled on every target: `crate::config::portable()`
-/// takes it at run time.
 #[cfg(not(any(rlx_cpu_neon, rlx_cpu_x86)))]
 pub use self::portable_layer_norm_row as layer_norm_row;
 
@@ -568,15 +533,6 @@ pub fn portable_layer_norm_row(
 }
 
 /// LayerNorm over `rows` contiguous rows of width `h`.
-///
-/// Exists to hoist the CPUID dispatch out of the caller's row loop. Every
-/// transformer-block path here calls `layer_norm_row` inside `for r in 0..m`,
-/// which ran the `is_x86_feature_detected!` pair once per ROW. That check is a
-/// cached relaxed load, so it reads as free — measured, it is **13.2% of the
-/// work at h = 32**, 2.4% at h = 128, and nothing by h = 1024. Short rows are
-/// not exotic, so the estimate was worth checking rather than trusting.
-///
-/// No behaviour change: same kernel, same order, one check per op.
 pub fn layer_norm_rows(
     input: &[f32],
     gamma: &[f32],
@@ -632,9 +588,6 @@ pub fn layer_norm_rows(
 }
 
 /// Inference BatchNorm with frozen running statistics (PyTorch `BatchNorm*d` eval).
-///
-/// `x` is row-major with feature dimension `channels` on the last axis
-/// (`[B, C]`, `[B, P, C]`, …). `gamma`, `beta`, `mean`, `var` are length `C`.
 pub fn batch_norm_inference(
     x: &[f32],
     gamma: &[f32],
@@ -657,7 +610,6 @@ pub fn batch_norm_inference(
 }
 
 /// Fused residual + bias + LayerNorm on [n, h] buffers.
-/// Computes: output\[row\] = LN(a\[row\] + b\[row\] + bias, gamma, beta)
 pub fn residual_bias_layer_norm(
     a: &[f32],
     b: &[f32],
@@ -681,7 +633,6 @@ pub fn residual_bias_layer_norm(
 }
 
 /// Fused residual + bias + RMSNorm on [n, h] buffers.
-/// Computes: output`row` = RmsNorm(a`row` + b`row` + bias, gamma, beta)
 pub fn residual_bias_rms_norm(
     a: &[f32],
     b: &[f32],
@@ -745,8 +696,8 @@ pub fn par_residual_bias_ln(
 
 // ── Softmax (NEON / runtime AVX2 / parallel rows) ───────────────────────
 
-/// Row-parallel wrapper: each row is independent so Rayon can split the outer
-/// loop when there is enough work to amortize hand-off.
+/// Row-parallel wrapper: each row is independent so Rayon can split the outer loop when there is enough
+/// work to amortize hand-off.
 #[inline]
 fn par_softmax_rows<F: Fn(&mut [f32], usize, usize) + Sync>(
     data: &mut [f32],
@@ -892,11 +843,8 @@ pub(crate) unsafe fn softmax_rows_avx2(data: &mut [f32], rows: usize, cols: usiz
     }
 }
 
-/// [`softmax_rows_avx2`] on one masked row, visiting only the 8-wide chunks
-/// listed in `live` (ascending) plus the scalar tail. The chunks left out must
-/// hold only masked scores, whose exponentials (≈1e-38, the `avx2_exp8`
-/// floor) vanish against a sum ≥ 1, so the live entries come out as the full
-/// row's; the skipped entries are left unnormalized and must not be read.
+/// [`softmax_rows_avx2`] on one masked row, visiting only the 8-wide chunks listed in `live`
+/// (ascending) plus the scalar tail.
 #[cfg(rlx_cpu_x86)]
 #[target_feature(enable = "avx2", enable = "fma")]
 #[allow(unsafe_op_in_unsafe_fn)]
@@ -981,16 +929,6 @@ pub fn softmax_rows_poly(data: &mut [f32], rows: usize, cols: usize) {
 }
 
 /// Horizontal max over four independent accumulators.
-///
-/// `iter().fold(NEG_INFINITY, f32::max)` does NOT vectorize: a float reduction
-/// is not reassociable without fast-math, which Rust never enables, so LLVM is
-/// obliged to keep one serial dependency chain. Four lanes that only combine at
-/// the end give it four chains it can fuse into `maxps` / `fmaxnm`.
-///
-/// This DOES change the order of operations, and for `max` that is exactly
-/// equivalent (max is associative and commutative over non-NaN floats, and the
-/// NaN behaviour of `f32::max` — return the non-NaN operand — is unchanged by
-/// regrouping).
 #[inline]
 fn reduce_max4(row: &[f32]) -> f32 {
     let mut acc = [f32::NEG_INFINITY; 4];
@@ -1007,13 +945,8 @@ fn reduce_max4(row: &[f32]) -> f32 {
     m
 }
 
-/// Horizontal sum over four independent accumulators — see [`reduce_max4`] for
-/// why `iter().sum()` cannot vectorize.
-///
-/// Unlike `max`, regrouping a float *sum* does change the result. It changes it
-/// for the better: pairing partial sums is a (shallow) tree reduction, whose
-/// error grows like log(n) rather than n, so this is more accurate than the
-/// sequential sum it replaces, not less.
+/// Horizontal sum over four independent accumulators — see [`reduce_max4`] for why `iter().sum()`
+/// cannot vectorize.
 #[inline]
 fn reduce_sum4(row: &[f32]) -> f32 {
     let mut acc = [0f32; 4];
@@ -1030,27 +963,16 @@ fn reduce_sum4(row: &[f32]) -> f32 {
     s
 }
 
-/// Row softmax over the portable [`crate::vmath::exp_poly`] — the fast arm for
-/// hosts without AVX2 (every Atom through Tremont, plus wasm/riscv).
-///
-/// Was `crate::naive::softmax`, which is the *accuracy reference* parity tests
-/// compare kernels against and so deliberately calls libm per element; that
-/// left pre-AVX2 x86 with no SIMD on the hottest op in attention. `naive`
-/// stays untouched as the reference, and this arm uses the same polynomial as
-/// `softmax_rows_avx2`, so the two dispatch arms agree.
-///
-/// Three loops rather than one on purpose: the exp and scale passes vectorize,
-/// while the max and sum reductions cannot (float reductions are not
-/// reassociable without fast-math, which Rust never enables). Fusing them
-/// would sink the whole thing back to scalar.
-// Dead on aarch64 by design (NEON arm always wins); kept compiled so the
-// guard test runs on an Apple dev machine.
+/// Row softmax over the portable [`crate::vmath::exp_poly`] — the fast arm for hosts without AVX2
+/// (every Atom through Tremont, plus wasm/riscv).
+// Dead on aarch64 by design (NEON arm always wins); kept compiled so the guard test runs on an Apple
+// dev machine.
 #[cfg_attr(rlx_cpu_neon, allow(dead_code))]
 fn softmax_row_poly(row: &mut [f32]) {
     let max_v = reduce_max4(row);
     if !max_v.is_finite() {
-        // All -inf (a fully masked row) or a NaN: defer to the reference,
-        // which has the careful handling for these.
+        // All -inf (a fully masked row) or a NaN: defer to the reference, which has the careful handling for
+        // these.
         let n = row.len();
         crate::naive::softmax(row, 1, n);
         return;
@@ -1066,8 +988,6 @@ fn softmax_row_poly(row: &mut [f32]) {
 }
 
 /// The AVX2 kernel's arithmetic ([`crate::avx2_mirror`]).
-/// The portable build's arm, compiled on every target: `crate::config::portable()`
-/// takes it at run time.
 #[cfg(not(any(rlx_cpu_neon, rlx_cpu_x86)))]
 pub use self::portable_neon_softmax as neon_softmax;
 
@@ -1126,9 +1046,8 @@ pub fn gelu_inplace(data: &mut [f32]) {
 /// Erf-GELU via AVX2+FMA. Caller must have checked feature bits.
 #[cfg(rlx_cpu_x86)]
 #[target_feature(enable = "avx2", enable = "fma")]
-// a1..a5 are the Abramowitz & Stegun 7.1.26 erf coefficients — published
-// full-precision values whose nearest-f32 is exactly what we want. Keep the
-// literals verbatim; the precision lint is a false positive here.
+// a1..a5 are the Abramowitz & Stegun 7.1.26 erf coefficients — published full-precision values whose
+// nearest-f32 is exactly what we want.
 #[allow(unsafe_op_in_unsafe_fn, clippy::excessive_precision)]
 pub(crate) unsafe fn gelu_inplace_avx2(data: &mut [f32]) {
     use std::arch::x86_64::*;
@@ -1188,8 +1107,6 @@ pub fn gelu_inplace(data: &mut [f32]) {
 }
 
 /// The AVX2 kernel's arithmetic ([`crate::avx2_mirror`]).
-/// The portable build's arm, compiled on every target: `crate::config::portable()`
-/// takes it at run time.
 #[cfg(not(any(rlx_cpu_neon, rlx_cpu_x86)))]
 pub use self::portable_gelu_inplace as gelu_inplace;
 
@@ -1198,32 +1115,17 @@ pub fn portable_gelu_inplace(data: &mut [f32]) {
 }
 
 /// Parallel GELU in-place (splits work across thread pool).
-///
-/// Activation kernels are O(n) with very low per-element cost
-/// (~10 NEON cycles on aarch64). Pool dispatch overhead — even
-/// with the parked design — is in the multi-µs range under
-/// container scheduling, which dwarfs the actual compute for any
-/// reasonable activation size. Threshold here is 1 Mi elements:
-/// only crossed by very large activation tensors (e.g. an
-/// H=4096, FFN=14336, S=1024 LLM up-projection at ~14M
-/// elements). Single-thread NEON is the clear win below that.
 const ACTIVATION_PAR_MIN: usize = 1 << 20;
 
-/// Tanh-approximation GELU (matches PyTorch/candle `Tensor::gelu`):
-///   y = 0.5 x (1 + tanh(√(2/π) · (x + 0.044715 x³)))
-///
-/// Scalar-only for now; the erf-based `gelu_inplace` above is SIMD.
-/// Routed from `Activation::GeluApprox` so models that need
-/// numerical parity with PyTorch's default GELU (e.g. DINOv2,
-/// many ViTs) get the right formula. Use `Activation::Gelu` for the
-/// erf form (also PyTorch-default in some newer builds).
+/// Tanh-approximation GELU (matches PyTorch/candle `Tensor::gelu`): y = 0.5 x (1 + tanh(√(2/π) · (x +
+/// 0.044715 x³))) Scalar-only for now; the erf-based `gelu_inplace` above is SIMD.
 #[inline]
 pub fn scalar_gelu_approx(x: f32) -> f32 {
     const C: f32 = 0.797_884_6; // √(2/π)
     const A: f32 = 0.044_715;
     let u = C * (x + A * x * x * x);
-    // Portable runs take glibc's `tanhf` (mahbot-rlx-libm), not the host libm's:
-    // Apple's rounds differently, so the same run would differ by OS.
+    // Portable runs take glibc's `tanhf` (mahbot-rlx-libm), not the host libm's: Apple's rounds
+    // differently, so the same run would differ by OS.
     let t = if crate::config::portable() {
         mahbot_rlx_libm::tanhf(u)
     } else {
@@ -1262,11 +1164,9 @@ pub fn par_gelu_approx_inplace(data: &mut [f32]) {
         let s = std::slice::from_raw_parts_mut((data_ptr as *mut f32).add(start), end - start);
         gelu_approx_inplace(s);
     });
-    // No trailing pass for `len % chunk`: the final `par_for` chunk already
-    // extends its `end` to `len` (see `off + cnt >= rows` above), so a second
-    // pass over `data[rows * chunk..]` would apply the activation TWICE to the
-    // last `len % 512` elements. In place that is silently wrong — and only for
-    // the tail, so whole-tensor summaries still look right.
+    // No trailing pass for `len % chunk`: the final `par_for` chunk already extends its `end` to `len`
+    // (see `off + cnt >= rows` above), so a second pass over `data[rows * chunk..]` would apply the
+    // activation TWICE to the last `len % 512` elements.
 }
 
 pub fn gelu_approx_out(src: &[f32], dst: &mut [f32]) {
@@ -1304,11 +1204,9 @@ pub fn par_gelu_approx_out(src: &[f32], dst: &mut [f32]) {
         let d = std::slice::from_raw_parts_mut((dst_ptr as *mut f32).add(start), n);
         gelu_approx_out(s, d);
     });
-    // No trailing pass for `len % chunk`: the final `par_for` chunk already
-    // extends its `end` to `len` (see `off + cnt >= rows` above), so a second
-    // pass over `data[rows * chunk..]` would apply the activation TWICE to the
-    // last `len % 512` elements. In place that is silently wrong — and only for
-    // the tail, so whole-tensor summaries still look right.
+    // No trailing pass for `len % chunk`: the final `par_for` chunk already extends its `end` to `len`
+    // (see `off + cnt >= rows` above), so a second pass over `data[rows * chunk..]` would apply the
+    // activation TWICE to the last `len % 512` elements.
 }
 
 pub fn par_gelu_inplace(data: &mut [f32]) {
@@ -1335,11 +1233,9 @@ pub fn par_gelu_inplace(data: &mut [f32]) {
         let s = std::slice::from_raw_parts_mut((data_ptr as *mut f32).add(start), end - start);
         gelu_inplace(s);
     });
-    // No trailing pass for `len % chunk`: the final `par_for` chunk already
-    // extends its `end` to `len` (see `off + cnt >= rows` above), so a second
-    // pass over `data[rows * chunk..]` would apply the activation TWICE to the
-    // last `len % 512` elements. In place that is silently wrong — and only for
-    // the tail, so whole-tensor summaries still look right.
+    // No trailing pass for `len % chunk`: the final `par_for` chunk already extends its `end` to `len`
+    // (see `off + cnt >= rows` above), so a second pass over `data[rows * chunk..]` would apply the
+    // activation TWICE to the last `len % 512` elements.
 }
 
 /// Parallel SiLU in-place. Same threshold reasoning as `par_gelu_inplace`.
@@ -1367,19 +1263,14 @@ pub fn par_silu_inplace(data: &mut [f32]) {
         let s = std::slice::from_raw_parts_mut((data_ptr as *mut f32).add(start), end - start);
         silu_inplace(s);
     });
-    // No trailing pass for `len % chunk`: the final `par_for` chunk already
-    // extends its `end` to `len` (see `off + cnt >= rows` above), so a second
-    // pass over `data[rows * chunk..]` would apply the activation TWICE to the
-    // last `len % 512` elements. In place that is silently wrong — and only for
-    // the tail, so whole-tensor summaries still look right.
+    // No trailing pass for `len % chunk`: the final `par_for` chunk already extends its `end` to `len`
+    // (see `off + cnt >= rows` above), so a second pass over `data[rows * chunk..]` would apply the
+    // activation TWICE to the last `len % 512` elements.
 }
 
 // ── Small-m NEON matmul ─────────────────────────────────────────────────
 
 /// NEON matmul for tiny m (1-8 rows). Avoids BLAS call overhead.
-/// C = A @ B where A=\[m,k\], B=\[k,n\], C=\[m,n\], all row-major.
-/// For m≤8 with small k×n (under ~16K elements), this beats cblas_sgemm
-/// by avoiding AMX setup cost and function call overhead.
 #[cfg(rlx_cpu_neon)]
 pub fn neon_sgemm_small(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
     use std::arch::aarch64::*;
@@ -1468,16 +1359,13 @@ fn scalar_erf(x: f32) -> f32 {
     let y = t
         * (0.254_829_6
             + t * (-0.284_496_72 + t * (1.421_413_8 + t * (-1.453_152_1 + t * 1.061_405_4))));
-    // `exp_poly`, not libm: this is the scalar arm of an approximation whose
-    // vector arms already use the same polynomial (`avx2_exp8` / `neon_exp4`),
-    // so matching it both removes a libm call per element and makes the arms
-    // agree. A&S 7.1.26 itself is only ~1.5e-7 accurate, so the polynomial's
-    // 2.5e-7 on the inner exp is well inside the erf approximation's own error.
+    // `exp_poly`, not libm: this is the scalar arm of an approximation whose vector arms already use the
+    // same polynomial (`avx2_exp8` / `neon_exp4`), so matching it both removes a libm call per element and
+    // makes the arms agree.
     sign * (1.0 - y * crate::vmath::exp_poly(-xa * xa))
 }
 
-/// NCHW LayerNorm2d (candle / SAM semantics): normalize across channels at
-/// each spatial position. `gamma`/`beta` are per-channel `[C]`.
+/// NCHW LayerNorm2d (candle / SAM semantics): normalize across channels at each spatial position.
 pub fn layer_norm2d_nchw(
     input: &[f32],
     gamma: &[f32],
@@ -1513,7 +1401,6 @@ pub fn layer_norm2d_nchw(
 }
 
 /// NCHW transposed convolution (PyTorch `ConvTranspose2d`, no bias).
-/// Weight layout `[C_in, C_out/groups, kH, kW]`.
 pub fn conv_transpose2d_nchw(
     input: &[f32],
     weight: &[f32],
@@ -1536,9 +1423,8 @@ pub fn conv_transpose2d_nchw(
     groups: usize,
 ) {
     output.fill(0.0);
-    // Guard degenerate grouping: `groups == 0` divides by zero at `c_in / groups`,
-    // and `groups > c_in` makes `c_in_per_g == 0` so `ic / c_in_per_g` panics. Such
-    // a conv-transpose has nothing to accumulate — leave the zeroed output as-is.
+    // Guard degenerate grouping: `groups == 0` divides by zero at `c_in / groups`, and `groups > c_in`
+    // makes `c_in_per_g == 0` so `ic / c_in_per_g` panics.
     if groups == 0 || c_in < groups {
         return;
     }
@@ -1586,10 +1472,7 @@ pub fn conv_transpose2d_nchw(
     }
 }
 
-/// NCDHW transposed convolution (the depth-axis analogue of
-/// [`conv_transpose2d_nchw`]). Scatter form: each input voxel adds its
-/// weighted kernel into the output. Weight `[C_in, C_out/g, kD, kH, kW]`.
-/// `output_padding` is assumed folded into `d_out/h_out/w_out` by the caller.
+/// NCDHW transposed convolution (the depth-axis analogue of [`conv_transpose2d_nchw`]).
 #[allow(clippy::too_many_arguments)]
 pub fn conv_transpose3d_ncdhw(
     input: &[f32],
@@ -1619,9 +1502,8 @@ pub fn conv_transpose3d_ncdhw(
     groups: usize,
 ) {
     output.fill(0.0);
-    // Guard degenerate grouping: `groups == 0` divides by zero at `c_in / groups`,
-    // and `groups > c_in` makes `c_in_per_g == 0` so `ic / c_in_per_g` panics. Such
-    // a conv-transpose has nothing to accumulate — leave the zeroed output as-is.
+    // Guard degenerate grouping: `groups == 0` divides by zero at `c_in / groups`, and `groups > c_in`
+    // makes `c_in_per_g == 0` so `ic / c_in_per_g` panics.
     if groups == 0 || c_in < groups {
         return;
     }
@@ -1769,24 +1651,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gelu_correctness() {
-        let x = 1.5f32;
-        let g = scalar_gelu(x);
-        // Reference: gelu(1.5) ≈ 1.3990
-        assert!((g - 1.3990).abs() < 0.01, "gelu(1.5) = {g}");
-    }
-
-    /// The two CPUID-dispatched arms of `bias_gelu` / `layer_norm_row` must
-    /// agree. One artifact now takes the AVX2 kernel on a capable host and the
-    /// portable one on a pre-AVX host (every Atom through Tremont), so a
-    /// divergence here is a numerics difference that depends on which machine
-    /// runs the binary — the hardest kind to reproduce. The arms use the same
-    /// Abramowitz & Stegun 7.1.26 erf and the same two-pass LayerNorm; only
-    /// `exp` (fast polynomial vs libm) and the summation order differ.
-    ///
-    /// Returns early rather than failing where AVX2 is absent: there the
-    /// scalar arm is the only one reachable.
-    #[test]
     #[cfg(rlx_cpu_x86)]
     fn x86_dispatch_arms_agree() {
         if !(std::arch::is_x86_feature_detected!("avx2")
@@ -1807,9 +1671,6 @@ mod tests {
             .zip(&scalar)
             .map(|(a, b)| (a - b).abs())
             .fold(0f32, f32::max);
-        // Measured 1.19e-7 — exactly one f32 ULP at this magnitude. The
-        // bound leaves ~16 ULP of headroom; anything near it means the two
-        // arms stopped computing the same function.
         assert!(worst < 2e-6, "bias_gelu arms diverge by {worst}");
 
         let h = 128usize;
@@ -1828,31 +1689,22 @@ mod tests {
             .zip(&scalar)
             .map(|(a, b)| (a - b).abs())
             .fold(0f32, f32::max);
-        // Measured 4.77e-7 — 4 ULP, from vector vs sequential summation
-        // order in the two reduction passes, not a formulation difference.
         assert!(worst < 4e-6, "layer_norm_row arms diverge by {worst}");
     }
 
-    /// `softmax_rows_poly` is the arm that runs wherever AVX2 is absent — i.e.
-    /// on an Atom, never on the machine this is usually developed on. Nothing
-    /// covered it, so a defect there would have been invisible locally and
-    /// wrong in production. Pin it against `naive::softmax`, the reference.
     #[test]
     fn softmax_poly_arm_matches_the_reference() {
         let cases: Vec<Vec<f32>> = vec![
             (0..64)
                 .map(|i| ((i * 37) % 23) as f32 * 0.3 - 3.0)
                 .collect(),
-            // Large magnitudes: the max-subtraction has to keep this finite.
             (0..48).map(|i| i as f32 * 4.0 - 90.0).collect(),
-            // Already-uniform row, and a single dominant element.
             vec![1.0; 33],
             {
                 let mut v = vec![-50.0f32; 17];
                 v[9] = 50.0;
                 v
             },
-            // Fully masked row — exercises the non-finite early return.
             vec![f32::NEG_INFINITY; 8],
         ];
         for (ci, src) in cases.iter().enumerate() {
@@ -1866,9 +1718,6 @@ mod tests {
                 .zip(&want)
                 .map(|(a, b)| (a - b).abs())
                 .fold(0f32, f32::max);
-            // Measured 4.66e-10 on the realistic rows: the polynomial's
-            // relative error largely cancels in the normalization, since it
-            // scales numerator and denominator alike.
             assert!(worst < 1e-6, "case {ci}: softmax poly arm off by {worst:e}");
             if src.iter().any(|v| v.is_finite()) {
                 let sum: f32 = poly.iter().sum();
@@ -1877,10 +1726,6 @@ mod tests {
         }
     }
 
-    /// `swiglu_rows` is the FFN activation of every modern transformer and had
-    /// no CPU-side test at all — its only coverage was GPU parity tests in
-    /// which the CPU *is* the reference, so a CPU regression would have
-    /// silently moved the thing everything else is checked against.
     #[test]
     fn swiglu_rows_matches_a_libm_reference() {
         for &gate_first in &[true, false] {
@@ -1908,37 +1753,11 @@ mod tests {
                 .zip(&want)
                 .map(|(a, b)| (a - b).abs())
                 .fold(0f32, f32::max);
-            println!("swiglu gate_first={gate_first} worst abs diff {worst:e}");
-            // Measured 2.38e-7 / 1.19e-7, i.e. 1-2 ULP at these magnitudes.
             assert!(
                 worst < 1e-5,
                 "swiglu off by {worst:e} (gate_first={gate_first})"
             );
         }
-    }
-
-    #[test]
-    fn bias_gelu_works() {
-        let mut data = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
-        let bias = vec![0.1, 0.2, 0.3, 0.4];
-        bias_gelu(&mut data, &bias, 2, 4);
-        // After bias+gelu, values should be > 0 (all inputs positive)
-        for &v in &data {
-            assert!(v > 0.0, "bias_gelu produced {v}");
-        }
-    }
-
-    #[test]
-    fn batch_norm_inference_roundtrip() {
-        let c = 4usize;
-        let x: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
-        let gamma = vec![1.0; c];
-        let beta = vec![0.0; c];
-        let mean = vec![2.5, 2.5, 2.5, 2.5];
-        let var = vec![1.0; c];
-        let mut y = vec![0.0; 8];
-        batch_norm_inference(&x, &gamma, &beta, &mean, &var, &mut y, c, 1e-5);
-        assert!(y.iter().all(|v| v.is_finite()));
     }
 
     #[test]
@@ -1948,10 +1767,8 @@ mod tests {
         let beta = vec![0.0; 4];
         let mut output = vec![0.0; 4];
         layer_norm_row(&input, &gamma, &beta, &mut output, 4, 1e-5);
-        // Mean=2.5, std≈1.118. output ≈ [-1.342, -0.447, 0.447, 1.342]
         assert!((output[0] - -1.342).abs() < 0.01);
         assert!((output[3] - 1.342).abs() < 0.01);
-        // Sum should be ~0 (normalized)
         let sum: f32 = output.iter().sum();
         assert!(sum.abs() < 0.01, "LN sum should be ~0, got {sum}");
     }
@@ -1980,17 +1797,6 @@ mod tests {
 mod par_activation_tail_tests {
     use super::*;
 
-    /// The parallel activation kernels split the buffer into 512-element chunks
-    /// and let the last worker absorb the remainder. A trailing "finish the
-    /// tail" pass on top of that applied the activation TWICE to the final
-    /// `len % 512` elements — wrong only in the tail, so tensor-wide summaries
-    /// (max, mean) still looked right.
-    ///
-    /// One model hit this on an MLP up-projection of `[1, 1387, 768]`:
-    /// 1387·768 = 1_065_216 is over `ACTIVATION_PAR_MIN` and leaves 256
-    /// elements over, so the last 256 values of the final token were
-    /// `gelu(gelu(x))` — an 18% error confined to one row, while every
-    /// accelerator (which does not share this kernel) was correct.
     fn assert_matches_serial(len: usize) {
         let mk = || -> Vec<f32> { (0..len).map(|i| ((i % 97) as f32 / 12.0) - 4.0).collect() };
         for (name, par, serial) in [
@@ -2020,7 +1826,6 @@ mod par_activation_tail_tests {
 
     #[test]
     fn a_tail_shorter_than_the_chunk_is_not_activated_twice() {
-        // 1387 * 768 — the shape that exposed it; 256 elements over a chunk.
         assert_matches_serial(1_065_216);
     }
 

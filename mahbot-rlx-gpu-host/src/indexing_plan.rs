@@ -2,24 +2,9 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! When the ND-indexing host fallback is **not** needed.
-//!
-//! The rest of this crate stages ops to the host. This module is its inverse
-//! for the four ONNX indexing ops: given the [`IndexingThunk`] a backend was
-//! about to hand to mahbot-rlx-cpu, decide whether the WGSL kernel can run it on-device
-//! instead, and if so produce every scalar, offset and `meta` word the launch
-//! needs.
-//!
-//! It lives beside the fallback rather than in a backend because the decision is
-//! backend-agnostic — the arena is f32-uniform — and the host route was paying a
-//! full D2H → CPU → H2D round trip mid-graph for these ops. The shape arithmetic itself is in [`mahbot_rlx_gpu_dispatch::indexing`], which
-//! is dependency-free; this module is only the part that has to know what an
-//! `IndexingThunk` is.
-//!
-//! **Returning `None` is always safe** — it means the caller keeps the existing
-//! host route. Every guard below is a case where the on-device kernels do not
-//! reproduce the CPU kernel exactly, so declining is the correct answer rather
-//! than a missed optimisation to be chased later.
+//! When the ND-indexing host fallback is not needed: whether a WGSL kernel can run an
+//! `IndexingThunk` on-device instead, and the scalars and `meta` words the launch needs.
+//! Returning `None` is always safe — the caller keeps the host route.
 
 use mahbot_rlx_cpu::onnx_indexing::scatter_nd_reduction_to_attrs;
 use mahbot_rlx_cpu::thunk::{IndexingThunk, Thunk};
@@ -223,79 +208,22 @@ mod tests {
     use super::*;
     use mahbot_rlx_ir::ScatterNdReduction;
 
-    fn gather_nd_thunk(indices_i64: u8) -> IndexingThunk {
-        IndexingThunk(Thunk::GatherNd {
-            data: 0,
+    fn gather_nd_thunk(data: usize, indices_i64: u8) -> IndexingThunk {
+        let (data_shape, indices_shape) = (vec![2, 2, 2], vec![2, 1]);
+        let (data_len, indices_len, out_len) = (8, 2, 8);
+        let t = Thunk::GatherNd {
+            data,
             indices: 64,
             dst: 128,
-            data_shape: vec![2, 2, 2],
-            indices_shape: vec![2, 1],
-            data_len: 8,
-            indices_len: 2,
-            out_len: 8,
+            data_shape,
+            indices_shape,
+            data_len,
+            indices_len,
+            out_len,
             indices_i64,
             batch_dims: 0,
-        })
-    }
-
-    #[test]
-    fn plans_a_gather_nd() {
-        let l = plan_indexing(&gather_nd_thunk(0)).expect("planned");
-        assert_eq!(l.n, 8);
-        assert_eq!(l.data_off, 0);
-        assert_eq!(l.idx_off, 16);
-        assert_eq!(l.dst_off, 32);
-        assert!(l.prologue.is_none());
-        assert_eq!(
-            l.kind,
-            KernelKind::GatherNd {
-                k: 1,
-                slice: 4,
-                tuples_per_batch: 2,
-                batch_stride: 8,
-            }
-        );
-    }
-
-    #[test]
-    fn declines_packed_i64_indices() {
-        // The bug this whole path exists to avoid: reading float bits as i64.
-        assert!(plan_indexing(&gather_nd_thunk(1)).is_none());
-    }
-
-    #[test]
-    fn declines_non_f32_gather_elements() {
-        let t = IndexingThunk(Thunk::GatherElements {
-            data: 0,
-            indices: 64,
-            dst: 128,
-            data_shape: vec![3, 3],
-            indices_shape: vec![3, 3],
-            data_len: 9,
-            indices_len: 9,
-            out_len: 9,
-            indices_i64: 0,
-            data_elem_bytes: 8,
-            axis: 1,
-        });
-        assert!(plan_indexing(&t).is_none());
-    }
-
-    #[test]
-    fn declines_misaligned_operands() {
-        let t = IndexingThunk(Thunk::GatherNd {
-            data: 2, // not 4-aligned → not an f32 slot
-            indices: 64,
-            dst: 128,
-            data_shape: vec![2, 2, 2],
-            indices_shape: vec![2, 1],
-            data_len: 8,
-            indices_len: 2,
-            out_len: 8,
-            indices_i64: 0,
-            batch_dims: 0,
-        });
-        assert!(plan_indexing(&t).is_none());
+        };
+        IndexingThunk(t)
     }
 
     fn scatter_nd_thunk(reduction: ScatterNdReduction, dst: usize) -> IndexingThunk {
@@ -315,27 +243,44 @@ mod tests {
     }
 
     #[test]
-    fn plans_scatter_nd_and_its_prologue() {
-        let l = plan_indexing(&scatter_nd_thunk(ScatterNdReduction::None, 256)).expect("planned");
-        assert_eq!(l.n, 6);
-        assert_eq!(l.dst_len, 12);
-        // Not aliased → copy, and ScatterND never sanitises.
-        assert_eq!(
-            l.prologue,
-            Some(Prologue {
-                src_len: 12,
-                do_copy: 1,
-                do_sanitize: 0
-            })
-        );
+    fn plans_a_gather_nd_and_declines_operands_it_cannot_read() {
+        let l = plan_indexing(&gather_nd_thunk(0, 0)).expect("planned");
+        assert_eq!((l.n, l.data_off, l.idx_off, l.dst_off), (8, 0, 16, 32));
+        assert!(l.prologue.is_none());
+        assert!(matches!(l.kind, KernelKind::GatherNd { k: 1, .. }));
 
-        // Aliased dst → skip the copy, matching the CPU's `ptr::eq` check.
-        let l = plan_indexing(&scatter_nd_thunk(ScatterNdReduction::None, 0)).expect("planned");
-        assert_eq!(l.prologue.map(|p| p.do_copy), Some(0));
+        assert!(plan_indexing(&gather_nd_thunk(0, 1)).is_none());
+        assert!(plan_indexing(&gather_nd_thunk(2, 0)).is_none());
+        let t = IndexingThunk(Thunk::GatherElements {
+            data: 0,
+            indices: 64,
+            dst: 128,
+            data_shape: vec![3, 3],
+            indices_shape: vec![3, 3],
+            data_len: 9,
+            indices_len: 9,
+            out_len: 9,
+            indices_i64: 0,
+            data_elem_bytes: 8,
+            axis: 1,
+        });
+        assert!(plan_indexing(&t).is_none());
     }
 
     #[test]
-    fn scatter_elements_prologue_sanitises() {
+    fn scatter_prologues_copy_only_when_needed_and_sanitise_only_for_elements() {
+        let l = plan_indexing(&scatter_nd_thunk(ScatterNdReduction::None, 256)).expect("planned");
+        assert_eq!(l.n, 6);
+        assert_eq!(l.dst_len, 12);
+        let want = Prologue {
+            src_len: 12,
+            do_copy: 1,
+            do_sanitize: 0,
+        };
+        assert_eq!(l.prologue, Some(want));
+        let l = plan_indexing(&scatter_nd_thunk(ScatterNdReduction::None, 0)).expect("planned");
+        assert_eq!(l.prologue.map(|p| p.do_copy), Some(0));
+
         let t = IndexingThunk(Thunk::ScatterElements {
             data: 0,
             indices: 64,
@@ -361,12 +306,9 @@ mod tests {
             ScatterNdReduction::Max,
             ScatterNdReduction::Min,
         ] {
-            assert!(
-                plan_indexing(&scatter_nd_thunk(r, 256)).is_none(),
-                "{r:?} must stay on the host"
-            );
+            let planned = plan_indexing(&scatter_nd_thunk(r, 256));
+            assert!(planned.is_none(), "{r:?} must stay on the host");
         }
-        // Add is on-device.
         assert!(plan_indexing(&scatter_nd_thunk(ScatterNdReduction::Add, 256)).is_some());
     }
 }

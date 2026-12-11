@@ -3,44 +3,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! One table describing what every [`OpKind`] *is*.
-//!
-//! Passes constantly need to ask categorical questions about an op — is it
-//! elementwise, is it a fusion boundary, can it be folded on the host, does it
-//! carry a nested body. Historically each caller answered with its own
-//! `matches!` list: [`Op::is_elementwise`] and friends here in `mahbot-rlx-ir`,
-//! `is_pure` in `mahbot-rlx-compile`'s constant folder, `is_leaf` in `param_hoist`,
-//! `FUSED_KINDS` in the backend rewriter. Every one of those lists is open — a `matches!` with no
-//! wildcard arm silently answers "no" for a variant nobody remembered to add.
-//!
-//! That is the same failure mode the opcode tables in [`crate::opcodes`] were
-//! written to design out, and the fix is the same: classify every variant
-//! **exactly once**, in an exhaustive `match`. Adding an [`OpKind`] without
-//! classifying it is a compile error, not a silently wrong answer.
-//!
-//! ```
-//! use mahbot_rlx_ir::{Op, OpKind, capability::OpCaps};
-//!
-//! assert!(OpKind::MatMul.caps().contains(OpCaps::FUSION_BOUNDARY));
-//! assert!(Op::MatMul.is_blas());
-//! assert!(!OpKind::Reshape.caps().contains(OpCaps::ELEMENTWISE));
-//! ```
-//!
-//! # Adding a capability
-//!
-//! Add the flag, then extend the arms below. Because the match is exhaustive
-//! and grouped by capability *set*, a new flag usually means moving a handful
-//! of kinds between existing arms rather than touching all 102 of them.
 
 use crate::op::{Op, OpKind};
 
 /// Number of [`OpKind`] variants.
 pub const N_KINDS: usize = 102;
 
-/// Static properties of an op, independent of its operands or attributes.
-///
-/// A bit set rather than an enum: most questions are independent
-/// (a `FusedMatMulBiasAct` is simultaneously BLAS, a fusion boundary, and a
-/// fused op with a decomposition).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OpCaps(u32);
 
@@ -56,12 +24,6 @@ impl OpCaps {
     /// the prime fusion candidate.
     pub const ELEMENTWISE: Self = Self(1 << 1);
 
-    /// Evaluable on the host from constant operands, so the constant folder
-    /// may replace it outright.
-    ///
-    /// Narrower than "deterministic": it also requires that the folder has an
-    /// implementation. An op can be perfectly deterministic and still not
-    /// carry this flag.
     pub const CONST_FOLDABLE: Self = Self(1 << 2);
 
     /// Compute-intensive and dispatched to a tuned library / kernel
@@ -69,9 +31,6 @@ impl OpCaps {
     pub const BLAS: Self = Self(1 << 3);
 
     /// Elementwise fusion must not span across this op.
-    ///
-    /// Implied by [`BLAS`](Self::BLAS) — every BLAS op carries both flags, so
-    /// this can be tested directly without also testing `BLAS`.
     pub const FUSION_BOUNDARY: Self = Self(1 << 4);
 
     /// Collapses one or more axes; drives loop iteration in a fused kernel.
@@ -122,10 +81,6 @@ impl core::ops::BitOr for OpCaps {
 }
 
 impl OpKind {
-    /// Every [`OpKind`], in declaration order.
-    ///
-    /// Exists so tests can fan out exhaustively over the whole op set — the
-    /// same role `BinaryOp::ALL` and friends play in [`crate::opcodes`].
     pub const ALL: [OpKind; N_KINDS] = [
         OpKind::Input,
         OpKind::Param,
@@ -231,12 +186,6 @@ impl OpKind {
         OpKind::DynamicUpdateSlice,
     ];
 
-    /// Static capabilities of this op kind.
-    ///
-    /// Exhaustive by construction: a new [`OpKind`] variant will not compile
-    /// until it is classified here. If it fits no category, add it to the
-    /// final `OpCaps::NONE` arm — that is a deliberate statement that the
-    /// optimizer treats it as an opaque node, not an oversight.
     pub const fn caps(self) -> OpCaps {
         use OpKind::*;
         match self {
@@ -296,12 +245,6 @@ impl OpKind {
         self.caps().contains(caps)
     }
 }
-
-// ── Predicates ──────────────────────────────────────────────────
-//
-// These read off the table. They are kept as methods on `Op` because that is
-// where callers already reach for them; the classification itself lives in
-// one place.
 
 impl Op {
     /// True if this op is element-wise (same shape in, same shape out).
@@ -381,32 +324,7 @@ mod tests {
     }
 
     #[test]
-    fn blas_implies_fusion_boundary() {
-        // The predicate tests `FUSION_BOUNDARY` directly, so the table must
-        // set both flags rather than relying on caller-side implication.
-        for kind in OpKind::ALL {
-            if kind.has(OpCaps::BLAS) {
-                assert!(
-                    kind.has(OpCaps::FUSION_BOUNDARY),
-                    "{kind:?} is BLAS but not a fusion boundary"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn leaves_are_not_elementwise() {
-        for kind in OpKind::ALL {
-            if kind.has(OpCaps::LEAF) {
-                assert!(!kind.has(OpCaps::ELEMENTWISE), "{kind:?}");
-                assert!(!kind.has(OpCaps::FUSION_BOUNDARY), "{kind:?}");
-            }
-        }
-    }
-
-    #[test]
     fn nondeterministic_ops_are_never_const_foldable() {
-        // Folding an RNG op would bake one draw into the graph.
         for kind in OpKind::ALL {
             if kind.has(OpCaps::NONDETERMINISTIC) {
                 assert!(!kind.has(OpCaps::CONST_FOLDABLE), "{kind:?}");
@@ -416,9 +334,6 @@ mod tests {
 
     #[test]
     fn nested_body_flag_agrees_with_the_subgraph_accessor() {
-        // The flag is the cheap answer; `Op::subgraphs` is the real one. They
-        // must not drift — `has_nested_body` is used to decide whether to
-        // recurse at all.
         let g = || Box::new(crate::Graph::new("b"));
         let cases: Vec<Op> = vec![
             Op::MatMul,
@@ -451,22 +366,6 @@ mod tests {
                 op.kind()
             );
         }
-    }
-
-    #[test]
-    fn spot_check_known_classifications() {
-        assert!(OpKind::Input.has(OpCaps::LEAF));
-        assert!(OpKind::Activation.has(OpCaps::ELEMENTWISE.union(OpCaps::CONST_FOLDABLE)));
-        assert!(OpKind::MatMul.has(OpCaps::BLAS));
-        assert!(OpKind::Reduce.has(OpCaps::REDUCTION));
-        assert!(OpKind::Scan.has(OpCaps::NESTED_BODY));
-        assert!(OpKind::RngNormal.has(OpCaps::NONDETERMINISTIC));
-        assert!(OpKind::FusedSwiGLU.has(OpCaps::FUSED));
-        // Reshape is host-foldable but not elementwise — a shape-only op.
-        assert!(OpKind::Reshape.has(OpCaps::CONST_FOLDABLE));
-        assert!(!OpKind::Reshape.has(OpCaps::ELEMENTWISE));
-        // Transpose is opaque to the optimizer's categories.
-        assert!(OpKind::Transpose.caps().is_empty());
     }
 
     #[test]

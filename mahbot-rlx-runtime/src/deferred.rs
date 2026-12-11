@@ -3,17 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Dynamic-shape support that works on EVERY backend.
-//!
-//! When [`crate::Session::compile`] is handed a graph with `Dim::Dynamic` dims, it
-//! wraps it in a [`DeferredExecutable`] instead of compiling immediately. On each
-//! `run`, the concrete shape is inferred from the input lengths, the graph is
-//! specialized to a fully-static graph ([`specialize`]),
-//! and compiled through the normal backend pipeline. The most recent
-//! specialization is cached, so repeated runs at the same shape pay no recompile.
-//!
-//! Because the backend only ever sees a static graph, this gives the processor —
-//! whose kernel dispatch handles no dynamic dims — multiple-shape support for
-//! free.
 
 use crate::backend::{Backend, ExecutableGraph};
 use mahbot_rlx_driver::Device;
@@ -29,8 +18,6 @@ pub(crate) struct DeferredExecutable {
     backend: Box<dyn Backend>,
     options: crate::CompileOptions,
     device: Device,
-    /// Params replayed against every fresh specialization (set_param is usually
-    /// called once, before the first run, so we must remember them).
     params: Vec<(String, Vec<f32>)>,
     typed_params: Vec<(String, Vec<u8>, mahbot_rlx_ir::DType)>,
     rng: mahbot_rlx_ir::RngOptions,
@@ -64,8 +51,6 @@ impl DeferredExecutable {
         {
             return;
         }
-        // Bind, take shape attributes (Reshape / Expand targets) from the
-        // bound node shapes, then re-infer every shape.
         let resolved = specialize(&self.graph, &binding);
         let module = GraphModule::from_graph(resolved);
         let mut inner = self
@@ -181,9 +166,6 @@ impl ExecutableGraph for DeferredExecutable {
     }
 
     fn clone_box(&self) -> Box<dyn ExecutableGraph> {
-        // A specialization could be cloned, but the unresolved graph + backend
-        // cannot be re-created here. Deferred graphs aren't on any clone path
-        // today; fail loudly rather than silently dropping the dynamic wrapper.
         panic!("DeferredExecutable (dynamic-shape graph) does not support clone_box");
     }
 }

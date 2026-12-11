@@ -3,16 +3,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! What the ceiling rule's host route may stage, in its own process.
-//!
-//! `RLX_WGPU_ALL_PARAMS_WEIGHT` parks every parameter, which sends a listed op
-//! that reads one to the generic host route (`ceiling_parked.rs`) — and that route
-//! stages every operand as one f32 lane per element. A parked `F16` parameter is
-//! stored that way (the typed upload widens it, and the weight buffer sizes its
-//! slot `ne * 4`), so it must run and compute the widened values; a parked *packed*
-//! `U8` one is stored at a byte per element, so it must be refused loudly rather
-//! than read four times past its length. One test per file: the flag is
-//! process-global.
 
+mod common;
 use mahbot_rlx_ir::{DType, Graph, Shape};
 use mahbot_rlx_runtime::{Device, Session};
 use mahbot_rlx_wgpu::backend::WgpuExecutable;
@@ -22,16 +14,10 @@ const COLS: usize = 64;
 
 #[test]
 fn a_packed_parameter_is_refused_and_a_widened_one_is_staged() {
-    if mahbot_rlx_ir::env::skip_unless_device("wgpu", true, mahbot_rlx_wgpu::is_available()) {
-        eprintln!("no wgpu adapter — skipping");
+    if common::no_device() {
         return;
     }
-    // SAFETY: one test per file, so nothing else in this process reads it. The flag
-    // only makes the split planner park every parameter.
     unsafe { std::env::set_var("RLX_WGPU_ALL_PARAMS_WEIGHT", "1") };
-
-    // Packed: one stored byte per element, so the f32-lane staging would read three
-    // quarters of the operand from whatever follows it.
     let mut gp = Graph::new("parked-packed");
     let p = gp.param("p", Shape::new(&[ROWS, COLS], DType::U8));
     let cp = gp.cumsum(p, -1, false, Shape::new(&[ROWS, COLS], DType::U8));
@@ -59,10 +45,6 @@ fn a_packed_parameter_is_refused_and_a_widened_one_is_staged() {
         msg.contains("the upload stores it raw"),
         "the refusal must state why this parameter cannot be staged; got: {msg}"
     );
-
-    // Widened: the same geometry with the two-byte dtype whose typed upload arm
-    // widens it to one f32 lane per element, which the weight buffer's `ne * 4` slot
-    // holds — so this must run, on the host route, over the widened values.
     let v: Vec<f32> = (0..ROWS * COLS).map(|i| (i % 16) as f32 * 0.25).collect();
     let f16: Vec<f32> = v.iter().map(|x| half::f16::from_f32(*x).to_f32()).collect();
     let mut want = vec![0.0f32; f16.len()];
@@ -80,8 +62,6 @@ fn a_packed_parameter_is_refused_and_a_widened_one_is_staged() {
         g.set_outputs(vec![c]);
         g
     };
-    // The direct entry makes the route visible: a parked parameter must reach the host
-    // route, or the value assertion below says nothing about the staging.
     let direct = WgpuExecutable::compile(build("parked-f16"));
     assert!(
         direct.ceiling_hosted_steps() >= 1,
@@ -89,7 +69,6 @@ fn a_packed_parameter_is_refused_and_a_widened_one_is_staged() {
          that, this case proves nothing",
         direct.ceiling_hosted_steps()
     );
-    // And through `set_param_typed`, which is the arm the rule is about.
     let session = Session::new(Device::Gpu);
     let mut exe = session.compile(build("parked-f16-typed"));
     let bytes: Vec<u8> = f16

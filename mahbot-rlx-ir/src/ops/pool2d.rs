@@ -8,11 +8,6 @@ use crate::op::ReduceOp;
 use crate::{Graph, NodeId, Op};
 
 impl Graph {
-    /// 2-D pooling over NCHW (`Op::Pool`). Channels pass through; only the two
-    /// spatial axes shrink.
-    ///
-    /// `kind` selects the reduction — [`ReduceOp::Max`] and [`ReduceOp::Mean`]
-    /// are the ones backends lower.
     pub fn pool2d(
         &mut self,
         input: NodeId,

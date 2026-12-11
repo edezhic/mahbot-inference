@@ -40,9 +40,7 @@ impl BlockStage for GatherFromInputStage {
         let w_shape = ctx.hir().node(embed_w).shape.clone();
         let mut dims: Vec<mahbot_rlx_ir::Dim> = indices_shape.dims().to_vec();
         dims.push(w_shape.dim(1));
-        // Gather output carries the TABLE's dtype, not the index dtype —
-        // mixing these produced corrupt embeddings on backends that
-        // honor declared dtypes.
+        // Gather output carries the TABLE's dtype, not the index dtype — mixing these produced corrupt embeddings on backends that honor declared dtypes.
         let out_shape = mahbot_rlx_ir::Shape::from_dims(&dims, w_shape.dtype());
 
         let mut gb = HirMut::new(ctx.hir());

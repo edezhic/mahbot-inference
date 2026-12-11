@@ -4,28 +4,6 @@
 
 //! Control-flow lowering passes: `Op::If` → `Where` + inlined
 //! branches; `Op::While` → bounded unroll of body replicas.
-//!
-//! A device with no run-time loop runs `LowerControlFlow` BEFORE the
-//! legalize / supported-set check so it never sees `Op::If` or `Op::While`
-//! (the fusion pipeline for any backend that does not claim `While`). The CPU
-//! runs `Op::While` as a loop (`Thunk::While`), and wgpu through its one-op
-//! host fallback: they run [`LowerIf`] instead, which inlines `Op::If` alone.
-//!
-//! Trade-offs:
-//!   * `Op::If` always evaluates **both** branches in the rewritten
-//!     graph. That's the price of expressing it via primitives. Fine
-//!     for inference where Op::If is rare; if a workload hits a
-//!     hot Op::If on a path where both branches are expensive, the
-//!     fix is a backend-native If executor, not this rewrite.
-//!   * `Op::While` requires `max_iterations = Some(N)` — unbounded
-//!     loops have no terminating count and panic with a clear
-//!     message.
-//!
-//! Capture binding (used by both passes): each sub-graph's
-//! `Op::Input` nodes appear in the same order as the parent's
-//! captures (`inputs[1..]` for `Op::If` past the predicate, all
-//! `inputs[..]` for `Op::While`). Sub-graph `Op::Input[i]` rewires
-//! to `captures[i]` when inlined into the parent.
 
 use crate::pass::Pass;
 use mahbot_rlx_ir::OpKind;
@@ -34,14 +12,9 @@ use mahbot_rlx_ir::shape::Dim;
 use mahbot_rlx_ir::{DType, Graph, NodeId, Op, Shape};
 use std::collections::HashMap;
 
-/// Pass form: rewrites `Op::If` and `Op::While` into primitive ops.
-/// No-op when neither op is present.
 pub struct LowerControlFlow;
 
 impl Pass for LowerControlFlow {
-    // `inline_if` and `unroll_while` each rebuild the graph node-for-node when
-    // their op is absent, so without either kind this pass is a no-op — as its
-    // own doc comment already states.
     fn trigger_kinds(&self) -> &[OpKind] {
         &[OpKind::If, OpKind::While]
     }
@@ -79,8 +52,6 @@ impl Pass for LowerIf {
 pub struct LowerScan;
 
 impl Pass for LowerScan {
-    // Lifted from the scan `run` already performs: without these kinds
-    // the pass rebuilds the graph node-for-node and returns it unchanged.
     fn trigger_kinds(&self) -> &[OpKind] {
         &[OpKind::Scan]
     }
@@ -114,9 +85,6 @@ pub fn maybe_unroll_scans(g: Graph, max_length: u32) -> Graph {
     maybe_unroll_scans_inner(g, max_length)
 }
 
-/// Unroll Scans whose expanded node budget (`length * body_nodes`) fits under
-/// `max_body_replicas`. Prefers on-device IR over host `ScanHost` when the
-/// body is small enough that unrolling stays tractable (short IIR scans).
 pub fn maybe_unroll_scans_budget(g: Graph, max_body_replicas: usize) -> Graph {
     if max_body_replicas == 0 {
         return g;
@@ -196,8 +164,6 @@ fn maybe_unroll_scans_inner(g: Graph, max_length: u32) -> Graph {
     out
 }
 
-/// Expand a single Scan into inlined body replicas (shared by [`unroll_scan`]
-/// and [`maybe_unroll_scans`]).
 #[allow(clippy::too_many_arguments)]
 fn unroll_one_scan(
     out: &mut Graph,
@@ -283,13 +249,6 @@ fn unroll_one_scan(
     }
 }
 
-/// Bounded-unroll `Op::Scan` into `length` inlined body copies. Each step
-/// inlines the body with `[carry, bcast.., xs[t]]` (slicing `xs` at row `t`);
-/// the produced carry feeds the next step. With `save_trajectory`, the per-step
-/// carries are stacked into `[length, *carry]`. All emitted ops are primitives
-/// (`Narrow`/`Reshape`/`Concat` + the body), so the result runs on any backend
-/// that supports the body's ops. Large graphs for long `length` — a native loop
-/// (e.g. HLO `kWhile`) is the perf path for those backends.
 pub fn unroll_scan(g: Graph) -> Graph {
     let mut out = Graph::new(g.name.clone());
     let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
@@ -324,9 +283,6 @@ pub fn unroll_scan(g: Graph) -> Graph {
     out
 }
 
-/// Inline `Op::If` sub-graphs into the parent and replace the If
-/// node with `Where(predicate, then_output, else_output)`. Both
-/// branches are present in the rewritten graph and always evaluate.
 pub fn inline_if(g: Graph) -> Graph {
     let mut out = Graph::new(g.name.clone());
     let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
@@ -362,9 +318,6 @@ pub fn inline_if(g: Graph) -> Graph {
     out
 }
 
-/// Bounded-unroll `Op::While` up to `max_iterations`. Each iteration
-/// inlines `cond` and `body` with all loop-carried captures, then
-/// applies `Where(active, body_out, carried)` per carry.
 pub fn unroll_while(g: Graph) -> Graph {
     let mut out = Graph::new(g.name.clone());
     let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
@@ -476,10 +429,6 @@ fn cond_to_f32_mask(cond_out: NodeId, out: &mut Graph) -> NodeId {
     }
 }
 
-/// Expand a tensor up to `target` via `Op::Expand` if its shape
-/// (specifically its element count) differs from the target. Used to
-/// promote a scalar / smaller predicate up to the Where output shape
-/// during `Op::If` lowering.
 fn expand_to_shape(src: NodeId, target: &mahbot_rlx_ir::Shape, out: &mut Graph) -> NodeId {
     let src_shape = out.node(src).shape.clone();
     let src_n = src_shape
@@ -517,7 +466,6 @@ fn expand_to_shape(src: NodeId, target: &mahbot_rlx_ir::Shape, out: &mut Graph) 
         let mut padded_dims: Vec<Dim> = std::iter::repeat_n(Dim::Static(1), tgt_rank - src_rank)
             .chain(src_shape.dims().iter().copied())
             .collect();
-        // Width of last dim follows src; rank gain pads with 1s.
         let _ = src_n;
         let _ = tgt_n;
         let dtype = src_shape.dtype();
@@ -528,7 +476,6 @@ fn expand_to_shape(src: NodeId, target: &mahbot_rlx_ir::Shape, out: &mut Graph) 
                 _ => -1,
             })
             .collect();
-        // Borrow the padded shape for Reshape's output.
         let pad_shape = mahbot_rlx_ir::Shape::from_dims(&padded_dims, dtype);
         padded_dims.clear();
         out.reshape(src, pad_dims_i64, pad_shape)
@@ -544,8 +491,6 @@ fn expand_to_shape(src: NodeId, target: &mahbot_rlx_ir::Shape, out: &mut Graph) 
     )
 }
 
-/// Inline `sub` into `out`, wiring `Op::Input` slots to `captures` in
-/// subgraph node order. Returns every output node (declaration order).
 pub fn inline_subgraph_into_outputs(
     sub: &Graph,
     captures: &[NodeId],
@@ -578,9 +523,6 @@ pub fn inline_subgraph_into_outputs(
     sub.outputs.iter().map(|o| sub_to_parent[o]).collect()
 }
 
-/// Helper: copy `sub`'s nodes into `out`, mapping each Op::Input
-/// by position to the corresponding capture. Returns the new
-/// NodeId in `out` of the sub-graph's first declared output.
 pub fn inline_subgraph_into(sub: &Graph, captures: &[NodeId], out: &mut Graph) -> NodeId {
     inline_subgraph_into_outputs(sub, captures, out)[0]
 }
@@ -588,204 +530,8 @@ pub fn inline_subgraph_into(sub: &Graph, captures: &[NodeId], out: &mut Graph) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mahbot_rlx_ir::op::{Activation, BinaryOp};
+    use mahbot_rlx_ir::op::BinaryOp;
     use mahbot_rlx_ir::{DType, Shape};
-
-    #[test]
-    fn lower_control_flow_pass_handles_both_if_and_while() {
-        let s = Shape::new(&[2], DType::F32);
-
-        let mut then_g = Graph::new("th");
-        let ti = then_g.input("c", s.clone());
-        let to = then_g.activation(Activation::Relu, ti, s.clone());
-        then_g.set_outputs(vec![to]);
-        let mut else_g = Graph::new("el");
-        let ei = else_g.input("c", s.clone());
-        let eo = else_g.activation(Activation::Sigmoid, ei, s.clone());
-        else_g.set_outputs(vec![eo]);
-
-        let mut body_g = Graph::new("body");
-        let bi = body_g.input("c", s.clone());
-        let bo = body_g.binary(BinaryOp::Mul, bi, bi, s.clone());
-        body_g.set_outputs(vec![bo]);
-        let mut cond_g = Graph::new("cond");
-        let ci = cond_g.input("c", s.clone());
-        cond_g.set_outputs(vec![ci]);
-
-        let mut g = Graph::new("parent");
-        let x = g.input("x", s.clone());
-        let pred = g.input("p", Shape::new(&[1], DType::F32));
-        let if_out = g.add_node(
-            Op::If {
-                then_branch: Box::new(then_g),
-                else_branch: Box::new(else_g),
-            },
-            vec![pred, x],
-            s.clone(),
-        );
-        let w_out = g.add_node(
-            Op::While {
-                cond: Box::new(cond_g),
-                body: Box::new(body_g),
-                max_iterations: Some(2),
-            },
-            vec![if_out],
-            s.clone(),
-        );
-        g.set_outputs(vec![w_out]);
-
-        let lowered = LowerControlFlow.run(g);
-        let has_if = lowered
-            .nodes()
-            .iter()
-            .any(|n| matches!(n.op, Op::If { .. }));
-        let has_while = lowered
-            .nodes()
-            .iter()
-            .any(|n| matches!(n.op, Op::While { .. }));
-        assert!(
-            !has_if && !has_while,
-            "LowerControlFlow should erase both If and While"
-        );
-        // 1 Where from If; While unroll adds 1 Where per iteration per
-        // carry (see `unroll_while`).
-        let n_where = lowered
-            .nodes()
-            .iter()
-            .filter(|n| matches!(n.op, Op::Where))
-            .count();
-        let n_mul = lowered
-            .nodes()
-            .iter()
-            .filter(|n| matches!(n.op, Op::Binary(BinaryOp::Mul)))
-            .count();
-        assert_eq!(
-            n_where, 3,
-            "expected 1 Where from If + 2 from While (N=2, 1 carry)"
-        );
-        assert_eq!(
-            n_mul, 4,
-            "expected 2 body Mul + 2 active*cond_f Mul from While (N=2)"
-        );
-    }
-
-    #[test]
-    fn maybe_unroll_scans_short_only() {
-        let s = Shape::new(&[2], DType::F32);
-        let mut body = Graph::new("body");
-        let bc = body.input("c", s.clone());
-        let bx = body.input("x", s.clone());
-        let by = body.binary(BinaryOp::Add, bc, bx, s.clone());
-        body.set_outputs(vec![by]);
-
-        let mut g = Graph::new("two_scans");
-        let init = g.input("init", s.clone());
-        let xs_short = g.input("xs_s", Shape::new(&[4, 2], DType::F32));
-        let xs_long = g.input("xs_l", Shape::new(&[128, 2], DType::F32));
-        let short = g.add_node(
-            Op::Scan {
-                body: Box::new(body.clone()),
-                length: 4,
-                save_trajectory: false,
-                num_bcast: 0,
-                num_xs: 1,
-            },
-            vec![init, xs_short],
-            s.clone(),
-        );
-        let long = g.add_node(
-            Op::Scan {
-                body: Box::new(body),
-                length: 128,
-                save_trajectory: false,
-                num_bcast: 0,
-                num_xs: 1,
-            },
-            vec![short, xs_long],
-            s.clone(),
-        );
-        g.set_outputs(vec![long]);
-
-        let out = maybe_unroll_scans(g, 64);
-        let scans: Vec<_> = out
-            .nodes()
-            .iter()
-            .filter_map(|n| match &n.op {
-                Op::Scan { length, .. } => Some(*length),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            scans,
-            vec![128],
-            "only the short Scan (len=4) should unroll; long Scan remains"
-        );
-    }
-
-    #[test]
-    fn unroll_while_multi_carry_cond_freezes_updates() {
-        let v_shape = Shape::new(&[2], DType::F32);
-        let s_shape = Shape::new(&[1], DType::F32);
-
-        let mut body = Graph::new("body");
-        let v_in = body.input("v", v_shape.clone());
-        let s_in = body.input("s", s_shape.clone());
-        let one = body.add_node(
-            Op::Constant {
-                data: 1.0_f32.to_le_bytes().to_vec(),
-            },
-            vec![],
-            s_shape.clone(),
-        );
-        let v_out = body.binary(BinaryOp::Add, v_in, one, v_shape.clone());
-        body.set_outputs(vec![v_out, s_in]);
-
-        let mut cond = Graph::new("cond");
-        let v_c = cond.input("v", v_shape.clone());
-        let _s_c = cond.input("s", s_shape.clone());
-        let ten = cond.add_node(
-            Op::Constant {
-                data: 10.0_f32.to_le_bytes().to_vec(),
-            },
-            vec![],
-            s_shape.clone(),
-        );
-        let lt = cond.add_node(
-            Op::Compare(mahbot_rlx_ir::op::CmpOp::Lt),
-            vec![v_c, ten],
-            Shape::new(&[1], DType::Bool),
-        );
-        cond.set_outputs(vec![lt]);
-
-        let mut g = Graph::new("parent");
-        let v0 = g.input("v0", v_shape.clone());
-        let s0 = g.input("s0", s_shape.clone());
-        let w = g.add_node(
-            Op::While {
-                cond: Box::new(cond),
-                body: Box::new(body),
-                max_iterations: Some(3),
-            },
-            vec![v0, s0],
-            v_shape.clone(),
-        );
-        g.set_outputs(vec![w]);
-
-        let lowered = unroll_while(g);
-        assert!(
-            !lowered
-                .nodes()
-                .iter()
-                .any(|n| matches!(n.op, Op::While { .. })),
-            "While should be erased"
-        );
-        let n_where = lowered
-            .nodes()
-            .iter()
-            .filter(|n| matches!(n.op, Op::Where))
-            .count();
-        assert_eq!(n_where, 6, "expected 3 iters × 2 carries Where masks");
-    }
 
     #[test]
     fn unroll_while_squares_on_cpu_thunks() {

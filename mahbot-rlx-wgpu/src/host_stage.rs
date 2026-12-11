@@ -7,9 +7,6 @@
 use crate::buffer::Arena;
 use mahbot_rlx_gpu_host::DeviceArena;
 
-/// Wraps a wgpu arena + device/queue so shared `mahbot_rlx_gpu_host::run_*` kernels
-/// can stage bytes. Whole-arena ops use `size_bytes`; span ops that only call
-/// `dtoh`/`htod` on bounded ranges may pass `size_bytes: 0`.
 pub struct WgpuArena<'a> {
     pub arena: &'a Arena,
     pub device: &'a wgpu::Device,
@@ -22,9 +19,7 @@ impl DeviceArena for WgpuArena<'_> {
         self.size_bytes
     }
 
-    fn sync(&mut self) {
-        // read_bytes_range already submits + polls; nothing extra required.
-    }
+    fn sync(&mut self) {}
 
     fn dtoh(&mut self, byte_off: usize, dst: &mut [u8]) {
         let got = self

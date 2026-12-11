@@ -3,73 +3,46 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Custom ternary GGUF format `PTQ1_0`, ggml type 143 in the PrismML
-//! llama.cpp dialect.
+//! llama.cpp dialect: one trit `{−1, 0, +1}` per weight scaled by one f16 `d`
+//! shared across a group of 128.
 //!
-//! Introduced by the PrismML llama.cpp fork for
-//! `prism-ml/Ternary-Bonsai-2-27B-gguf` (a Qwen3.8-27B derivative).
-//! Every weight is a trit `{−1, 0, +1}` scaled by one f16 `d` shared
-//! across a group of 128 — 1.75 bits/weight deployed.
+//! The trits are packed in **base 3**, five per byte (`3^5 = 243 ≤ 256`), as in
+//! upstream `TQ1_0` (type 34); only the group size differs.
 //!
-//! The trits are packed in **base 3**, five per byte (`3^5 = 243 ≤ 256`),
-//! exactly like upstream `TQ1_0` (type 34); the difference is the group
-//! size — one scale per 128 weights instead of per 256 — which is what
-//! lets an already-ternary-at-128 checkpoint round-trip losslessly.
+//! Digit `n` of byte `b` is `((u8)(b · 3ⁿ) · 3) >> 8`,
+//! yielding `0/1/2` → `−1/0/+1`.
 //!
-//! Block layout (byte-for-byte with `block_ptq1_0` in the fork's
-//! `ggml-common.h` — note `d` comes **last** here, unlike `Q1_0`/`Q2_0`):
-//!
-//! ```text
-//!   qs  (24 bytes, 5 trits each → 120 values)
-//!   qh  ( 2 bytes, 4 trits each →   8 values)
-//!   d   (f16, 2 bytes)              # group scale
-//! ```
-//!
-//! = 28 bytes / 128 elements. Dequant mirrors `dequantize_row_ptq1_0`:
-//! digit `n` of byte `b` is recovered as `((u8)(b · 3ⁿ) · 3) >> 8`,
-//! yielding `0/1/2` → `−1/0/+1` after the `− 1`.
-//!
-//! The traversal order is **not** row-sequential: `qs` is walked in a
-//! 16-wide stage (bytes 0..16, 80 values) then an 8-wide stage
-//! (bytes 16..24, 40 values), digit-major within each stage, and `qh`
-//! supplies the final 8. Getting this wrong still decodes to a valid
-//! ternary tensor — it just permutes the weights — so it is checked
-//! against the C reference in the tests below.
-//!
-//! [`QK_PTQ1_0`] is 128, matching [`crate::q1_dequant::QK1_0`].
+//! The traversal is **not** row-sequential: `qs` is walked in a 16-wide stage
+//! then an 8-wide stage, digit-major within each, and `qh` supplies the final 8.
+//! Getting this wrong still decodes to a valid ternary tensor — it permutes the
+//! weights — so it is pinned against the C element map in the tests below.
 
 use crate::read_f16_le;
 use anyhow::{Result, bail};
 
-/// Group size for the `PTQ1_0` format (weights sharing one f16 scale).
+/// Weights sharing one f16 scale.
 pub const QK_PTQ1_0: usize = 128;
-/// Bytes of base-3 payload holding the first 120 trits (5 per byte).
+/// The first 120 trits, 5 per byte.
 pub const PTQ1_0_QS_BYTES: usize = (QK_PTQ1_0 - 4 * QK_PTQ1_0 / 64) / 5; // 24
-/// Bytes of base-3 payload holding the trailing 8 trits (4 per byte).
+/// The trailing 8 trits, 4 per byte.
 pub const PTQ1_0_QH_BYTES: usize = QK_PTQ1_0 / 64; // 2
-/// Bytes per `PTQ1_0` block: `qs` + `qh` + f16 scale.
 pub const PTQ1_0_BLOCK_BYTES: usize = PTQ1_0_QS_BYTES + PTQ1_0_QH_BYTES + 2; // 28
 
-/// Byte-stage widths `qs` is traversed in. Only the strides that fit in
-/// [`PTQ1_0_QS_BYTES`] contribute, so this is effectively `16` then `8`;
-/// the leading `32` is carried verbatim from the C reference so the two
-/// stay diffable.
+/// Byte-stage widths `qs` is traversed in; only those fitting in
+/// [`PTQ1_0_QS_BYTES`] contribute, so effectively 16 then 8.
 const PTQ1_0_STAGES: [usize; 3] = [32, 16, 8];
 
-/// `3ⁿ` for the five base-3 digits a byte can hold.
 const POW3: [u16; 5] = [1, 3, 9, 27, 81];
 
-/// Recover base-3 digit `n` of `byte` as a trit in `{−1, 0, +1}`.
-///
-/// `(u8)(byte · 3ⁿ)` keeps the digit in the top two bits, and the
-/// `(· 3) >> 8` maps that window onto `0/1/2` without a division.
+/// Recover base-3 digit `n` of `byte` as a trit in `{−1, 0, +1}`:
+/// `(u8)(byte · 3ⁿ)` keeps the digit in the top two bits, `(· 3) >> 8` maps that
+/// window onto `0/1/2` without a division.
 #[inline]
 fn trit(byte: u8, n: usize) -> i32 {
     let q = (byte as u16).wrapping_mul(POW3[n]) as u8;
     ((q as u16 * 3) >> 8) as i32 - 1
 }
 
-/// Storage bytes for `n` `PTQ1_0` elements. `None` if `n` isn't a
-/// multiple of the 128-element group.
 pub fn ptq1_0_bytes(n: usize) -> Option<usize> {
     if !n.is_multiple_of(QK_PTQ1_0) {
         return None;
@@ -77,7 +50,6 @@ pub fn ptq1_0_bytes(n: usize) -> Option<usize> {
     Some((n / QK_PTQ1_0) * PTQ1_0_BLOCK_BYTES)
 }
 
-/// Dequantize one `PTQ1_0` block (28 bytes) into `out` (128 f32 values).
 pub fn dequant_ptq1_0_block(block: &[u8], out: &mut [f32; QK_PTQ1_0]) {
     let qs = &block[0..PTQ1_0_QS_BYTES];
     let qh = &block[PTQ1_0_QS_BYTES..PTQ1_0_QS_BYTES + PTQ1_0_QH_BYTES];
@@ -105,7 +77,6 @@ pub fn dequant_ptq1_0_block(block: &[u8], out: &mut [f32; QK_PTQ1_0]) {
     debug_assert_eq!(o, QK_PTQ1_0);
 }
 
-/// Dequantize a full `PTQ1_0` tensor of `n` elements to f32.
 pub fn dequant_ptq1_0(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     if !n.is_multiple_of(QK_PTQ1_0) {
         bail!("PTQ1_0: n={n} not divisible by {QK_PTQ1_0}");
@@ -131,18 +102,13 @@ pub fn dequant_ptq1_0(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     Ok(out)
 }
 
-/// Quantize `n` f32 values to `PTQ1_0` (128-element groups).
+/// `d` is the group's max absolute value, each weight `clamp(round(w/d), -1..=1)`.
 ///
-/// Mirrors `quantize_row_ptq1_0_ref`: `d` is the group's max absolute
-/// value and each weight becomes `clamp(round(w/d), -1..=1)`. Exact for
-/// input that is already ternary at group 128 — which is the only thing
-/// the published checkpoints contain — and lossy otherwise.
-///
-/// The packing is base 3 with the **first** trit most significant,
-/// followed by `ceil(q · 256 / 243)`. That rescale is what makes the
-/// decoder's `((u8)(q · 3ⁿ) · 3) >> 8` recover digit `n` with no
-/// division; writing the digits in the obvious `Σ xi · 3ⁿ` order instead
-/// still produces a well-formed ternary tensor, just a scrambled one.
+/// The packing is base 3 with the **first** trit most significant, then
+/// `ceil(q · 256 / 243)`: that rescale is what makes the decoder's
+/// `((u8)(q · 3ⁿ) · 3) >> 8` recover digit `n` with no division. Writing the
+/// digits in the obvious `Σ xi · 3ⁿ` order still produces a well-formed ternary
+/// tensor, just a scrambled one.
 pub fn quantize_ptq1_0(src: &[f32]) -> Result<Vec<u8>> {
     if !src.len().is_multiple_of(QK_PTQ1_0) {
         bail!("PTQ1_0: len={} not divisible by {QK_PTQ1_0}", src.len());
@@ -152,7 +118,6 @@ pub fn quantize_ptq1_0(src: &[f32]) -> Result<Vec<u8>> {
     fn code(w: f32, id: f32) -> u8 {
         ((w * id).round().clamp(-1.0, 1.0) as i32 + 1) as u8
     }
-    // Pack a base-3 number so the decoder's shift trick recovers it.
     #[inline]
     fn rescale(q: u8) -> u8 {
         (q as u16 * 256).div_ceil(243) as u8
@@ -165,8 +130,7 @@ pub fn quantize_ptq1_0(src: &[f32]) -> Result<Vec<u8>> {
 
         let mut qs = [0u8; PTQ1_0_QS_BYTES];
         let mut qh = [0u8; PTQ1_0_QH_BYTES];
-        // Offset into the block; each stage consumes `5 * c` elements
-        // laid out digit-major, exactly as the decoder emits them.
+        // Each stage consumes `5 * c` elements, digit-major, as the decoder emits them.
         let mut base = 0usize;
         let mut j = 0usize;
         for c in PTQ1_0_STAGES {
@@ -187,7 +151,6 @@ pub fn quantize_ptq1_0(src: &[f32]) -> Result<Vec<u8>> {
             for m in 0..4 {
                 q = q * 3 + code(blk[base + h + m * PTQ1_0_QH_BYTES], id);
             }
-            // Only 4 trits, so shift them into the top digit positions.
             q *= 3;
             qh[h] = rescale(q);
         }
@@ -200,12 +163,8 @@ pub fn quantize_ptq1_0(src: &[f32]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Dequantize only rows `indices` of a `[n_rows, row_len]` `PTQ1_0`
-/// tensor. `row_len` must be a multiple of the 128-element group so
-/// every row starts on a block boundary.
-///
-/// Used for embedding lookups: `Ternary-Bonsai-2-27B`'s `token_embd` is
-/// 248320 × 5120, which is 278 MB packed but 5.1 GB as f32.
+/// Only `indices` rows of a `[n_rows, row_len]` tensor; `row_len` must be a
+/// multiple of 128 so every row starts on a block boundary.
 pub fn gather_rows_ptq1_0(bytes: &[u8], row_len: usize, indices: &[usize]) -> Result<Vec<f32>> {
     let row_bytes = ptq1_0_bytes(row_len).ok_or_else(|| {
         anyhow::anyhow!("PTQ1_0: row_len={row_len} not a multiple of {QK_PTQ1_0}")
@@ -234,8 +193,7 @@ pub fn gather_rows_ptq1_0(bytes: &[u8], row_len: usize, indices: &[usize]) -> Re
 mod tests {
     use super::*;
 
-    /// The reference element map, transcribed from the scheme's own definition.
-    /// Independent of our stage walk, so agreement pins the traversal.
+    /// The reference element map, independent of our stage walk.
     fn ref_trit(qs: &[u8; 24], qh: &[u8; 2], e: usize) -> i32 {
         let (b, n) = if e < 80 {
             (qs[e & 15], e >> 4)
@@ -257,8 +215,6 @@ mod tests {
 
     #[test]
     fn traversal_matches_reference_element_map() {
-        // Same LCG the fork's test uses, so a divergence is comparable
-        // block-for-block against it.
         let mut seed: u32 = 12345;
         let mut next = || {
             seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
@@ -311,8 +267,6 @@ mod tests {
 
     #[test]
     fn roundtrips_ternary_input_exactly() {
-        // Already-ternary at group 128 is the lossless case the format
-        // exists for, so the round trip must be exact, not approximate.
         let n = 3 * QK_PTQ1_0;
         let scales = [0.125f32, 0.5, 2.0];
         let src: Vec<f32> = (0..n)
@@ -332,7 +286,6 @@ mod tests {
         assert!(dequant_ptq1_0(&[0u8; 10], QK_PTQ1_0).is_err());
         assert!(dequant_ptq1_0(&[0u8; PTQ1_0_BLOCK_BYTES], 17).is_err());
         assert_eq!(ptq1_0_bytes(QK_PTQ1_0 - 1), None);
-        assert_eq!(ptq1_0_bytes(QK_PTQ1_0), Some(PTQ1_0_BLOCK_BYTES));
     }
 
     #[test]

@@ -14,16 +14,9 @@ pub struct RopeTablesStage {
     pub half_dim: usize,
     pub cos_data: Vec<f32>,
     pub sin_data: Vec<f32>,
-    /// When `Some(slot)`, push the (cos, sin) HIR ids into
-    /// `state.named["{slot}_cos"]` / `"{slot}_sin"` instead of the
-    /// default `state.rope_cos`/`state.rope_sin`. Self-attention
-    /// blocks opt into the named slot via
-    /// `SelfAttnPrefillSpec::rope_table`. Used by Gemma 4 which
-    /// ships split sliding/full RoPE thetas.
+    /// When `Some(slot)`, push the (cos, sin) HIR ids into `state.named["{slot}_cos"]` / `"{slot}_sin"` instead of the default `state.rope_cos`/`state.rope_sin`.
     pub named_slot: Option<String>,
-    /// The tables in f64, from [`Self::with_f64`] when this process computes
-    /// in f64; emitted through [`FlowCtx::synth_param_f64`] so they stay exact
-    /// once the graph is promoted.
+    /// The tables in f64, from [`Self::with_f64`] when this process computes in f64; emitted through [`FlowCtx::synth_param_f64`] so they stay exact once the graph is promoted.
     pub f64_data: Option<(Vec<f64>, Vec<f64>)>,
 }
 
@@ -46,8 +39,7 @@ impl RopeTablesStage {
         }
     }
 
-    /// `[max_positions, inv_freq.len()]` tables, `cos(pos · inv_freq[i])`,
-    /// carrying their f64 residual (see [`Self::with_f64`]).
+    /// `[max_positions, inv_freq.len()]` tables, `cos(pos · inv_freq[i])`, carrying their f64 residual (see [`Self::with_f64`]).
     pub fn from_inv_freq(max_positions: usize, inv_freq: &[f64]) -> Self {
         let (cos, sin): (Vec<f64>, Vec<f64>) = (0..max_positions)
             .flat_map(|p| inv_freq.iter().map(move |&f| (p as f64 * f).sin_cos()))
@@ -65,8 +57,7 @@ impl RopeTablesStage {
         self
     }
 
-    /// Tables from f64 values: f32 as usual and, when this process computes
-    /// in f64, the f64 values too (see [`Self::f64_data`]).
+    /// Tables from f64 values: f32 as usual and, when this process computes in f64, the f64 values too (see [`Self::f64_data`]).
     pub fn with_f64(mut self, cos: &[f64], sin: &[f64]) -> Self {
         self.cos_data = cos.iter().map(|&x| x as f32).collect();
         self.sin_data = sin.iter().map(|&x| x as f32).collect();
@@ -74,11 +65,7 @@ impl RopeTablesStage {
         self
     }
 
-    /// Bake per-token MRoPE (Qwen-VL / Qwen3.5) cos/sin tables from explicit
-    /// 3-D positions and publish them like any other RoPE table. `positions[t]
-    /// = [pt, ph, pw, pe]` (len = seq, or batch·seq for per-batch-distinct
-    /// positions). Feeds the existing per-token [`mahbot_rlx_ir::op::Op::Rope`] path —
-    /// no MRoPE-specific op is needed. See [`crate::rope::build_mrope_tables`].
+    /// Bake per-token MRoPE (Qwen-VL / Qwen3.5) cos/sin tables from explicit 3-D positions and publish them like any other RoPE table.
     #[allow(clippy::too_many_arguments)]
     pub fn mrope(
         rope_theta: f64,
@@ -98,8 +85,7 @@ impl RopeTablesStage {
             interleaved,
         );
         let max_positions = positions.len();
-        // Table row stride now matches `build_mrope_tables` (n_rot/2), which the
-        // RoPE kernel indexes by. Equals head_dim/2 for full rope.
+        // Table row stride now matches `build_mrope_tables` (n_rot/2), which the RoPE kernel indexes by.
         let half_dim = n_rot / 2;
         match named_slot {
             Some(slot) => Self::param_named(slot, max_positions, half_dim, cos_data, sin_data),
@@ -107,8 +93,7 @@ impl RopeTablesStage {
         }
     }
 
-    /// Variant that publishes the tables under a named slot (for
-    /// per-layer RoPE) rather than the default flow-state handles.
+    /// Variant that publishes the tables under a named slot (for per-layer RoPE) rather than the default flow-state handles.
     pub fn param_named(
         slot: impl Into<String>,
         max_positions: usize,

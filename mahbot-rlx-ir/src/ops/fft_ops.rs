@@ -3,11 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! gpu-fft-shaped graph helpers: real-input FFT, spectrum split/merge, PSD, STFT.
-//!
-//! These methods compose primitive ops (`Op::Fft`, `narrow`, `concat`, …) into
-//! NumPy/JAX-style signal-processing building blocks. A backend that cannot
-//! lower the full subgraph still executes the underlying `Op::Fft` nodes via
-//! thunks or host fallback.
 
 use crate::infer::GraphExt as _;
 use crate::{DType, Graph, NodeId, Op, Shape, fft::FftNorm};
@@ -79,10 +74,6 @@ impl Graph {
         self.split_spectrum(spectrum)
     }
 
-    /// Real-input FFT with half-spectrum output (`n_pad/2 + 1` complex bins).
-    ///
-    /// The input is zero-padded to the next power of two along the last axis
-    /// before the transform, matching NumPy `rfft` padding semantics.
     pub fn rfft(&mut self, x: NodeId, norm: FftNorm) -> (NodeId, NodeId) {
         let (re, im) = self.fft_real(x, norm);
         let rank = self.shape(re).rank();
@@ -95,10 +86,6 @@ impl Graph {
         )
     }
 
-    /// Inverse real FFT from half-spectrum `(re, im)` with Hermitian symmetry.
-    ///
-    /// Mirrors the conjugate half of the spectrum (excluding DC and Nyquist) before
-    /// calling `ifft_spectrum`, then truncates to length `n`.
     pub fn irfft(&mut self, re_half: NodeId, im_half: NodeId, n: usize, norm: FftNorm) -> NodeId {
         assert_eq!(
             *self.shape(re_half),
@@ -135,9 +122,6 @@ impl Graph {
     }
 
     /// 1D convolution via the convolution theorem (`rfft` → complex multiply → `irfft`).
-    ///
-    /// Both inputs are zero-padded to at least `n_fft` (or the next power of two covering
-    /// `len(a) + len(b) - 1` when `n_fft` is small).
     pub fn fft_conv1d(&mut self, a: NodeId, b: NodeId, n_fft: usize, norm: FftNorm) -> NodeId {
         let n_fft = n_fft.max(crate::fft::next_pow2(
             self.shape(a).dim(self.shape(a).rank() - 1).unwrap_static()
@@ -161,11 +145,6 @@ impl Graph {
     }
 
     fn reverse_last_axis(&mut self, x: NodeId) -> NodeId {
-        // `Op::Reverse` is batch-general (flips only the listed axis, per row)
-        // and lowers on every backend. A previous `Op::Gather`-with-index
-        // implementation reversed the flattened last axis and so corrupted every
-        // batch row but the first — the irfft mirror bug for any rank ≥ 2 real
-        // spectrum (multi-channel `fft_conv1d`, framed convolution, …).
         let last = self.shape(x).rank() - 1;
         self.reverse(x, vec![last])
     }

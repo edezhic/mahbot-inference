@@ -14,8 +14,7 @@ use crate::context::FlowCtx;
 use crate::stage::FlowStage;
 use crate::value::FlowValue;
 
-/// Apply [`Op::AdaLayerNorm`](mahbot_rlx_ir::Op::AdaLayerNorm) using named modulation inputs already bound in
-/// [`FlowCtx`] state (`scale_input` / `shift_input`).
+/// Apply [`Op::AdaLayerNorm`](mahbot_rlx_ir::Op::AdaLayerNorm) using named modulation inputs already bound in [`FlowCtx`] state (`scale_input` / `shift_input`).
 #[derive(Debug, Clone)]
 pub struct AdaLayerNormStage {
     pub scale_input: String,
@@ -60,8 +59,7 @@ impl BlockStage for AdaLayerNormStage {
     }
 }
 
-/// Apply [`Op::GatedResidual`](mahbot_rlx_ir::Op::GatedResidual): `residual + gate · y` where `y` is the active
-/// tensor and `residual` was saved via [`super::ResidualSaveStage`].
+/// Apply [`Op::GatedResidual`](mahbot_rlx_ir::Op::GatedResidual): `residual + gate · y` where `y` is the active tensor and `residual` was saved via [`super::ResidualSaveStage`].
 #[derive(Debug, Clone)]
 pub struct GatedResidualStage {
     pub gate_input: String,
@@ -101,9 +99,6 @@ impl BlockStage for GatedResidualStage {
 }
 
 /// One DiT-style sublayer: residual-save → adaLN → linear → gated residual.
-///
-/// Modulation tensors must already be bound as graph inputs named
-/// `{prefix}.scale`, `{prefix}.shift`, `{prefix}.gate`.
 pub fn dit_ada_gated_linear(
     prefix: impl Into<String>,
     weight_key: impl Into<String>,

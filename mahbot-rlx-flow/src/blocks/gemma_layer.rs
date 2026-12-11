@@ -24,9 +24,7 @@ pub enum GemmaLayerStyle {
 }
 
 impl GemmaLayerStyle {
-    /// Gemma 2/3/4 normalize the attention output (`post_attention_layernorm`)
-    /// and the FFN output, and use `pre_feedforward_layernorm` before the FFN;
-    /// Gemma 1 uses `post_attention_layernorm` as its pre-FFN norm.
+    /// Gemma 2/3/4 normalize the attention output (`post_attention_layernorm`) and the FFN output, and use `pre_feedforward_layernorm` before the FFN; Gemma 1 uses `post_attention_layernorm` as its pre-FFN norm.
     pub fn sandwich_norms(self) -> bool {
         self != GemmaLayerStyle::Gemma
     }
@@ -41,10 +39,7 @@ impl GemmaLayerStyle {
     }
 }
 
-/// Build prefill self-attention spec for one layer. `n_rot` controls
-/// the rotary slice — pass `head_dim` for plain RoPE, or
-/// `(head_dim * partial_rotary_factor)` for Gemma 4 full-attention
-/// p-RoPE.
+/// Build prefill self-attention spec for one layer.
 pub fn gemma_attn_spec(
     layer: usize,
     num_heads: usize,
@@ -111,12 +106,7 @@ pub fn gemma_prefill_layer_composed(
         )));
 
     if let Some(sink) = kv_sink {
-        // Mirror the SelfAttn block's per-layer rope + k_eq_v
-        // configuration so the cached K/V match what the attention
-        // step will recompute. Gemma 4 full-attention layers use
-        // partial rotary (n_rot < head_dim) and a named "global"
-        // rope table; without honouring both here, the prefill K
-        // export drifts from the runtime attention K.
+        // Mirror the SelfAttn block's per-layer rope + k_eq_v configuration so the cached K/V match what the attention step will recompute.
         let mut tap = GemmaKvTapStage::layer(layer_idx, attn.head_dim, eps, sink);
         if attn.n_rot != attn.head_dim {
             tap = tap.with_n_rot(attn.n_rot);
@@ -166,9 +156,7 @@ pub fn gemma_prefill_layer_composed(
     }
 
     stack = stack.residual_add();
-    // Gemma 4 scales each layer's output by a stored scalar; without it the
-    // residual stream grows layer over layer. Absent from Gemma 4 GGUFs (they
-    // ship `output_scale`) and from earlier generations.
+    // Gemma 4 scales each layer's output by a stored scalar; without it the residual stream grows layer over layer.
     if style == GemmaLayerStyle::Gemma4 {
         stack = stack.stage(FlowStage::LayerScale(LayerScaleStage::optional(format!(
             "{prefix}.layer_scalar"

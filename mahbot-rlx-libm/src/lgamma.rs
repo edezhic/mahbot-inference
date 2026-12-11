@@ -2,9 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! glibc 2.43's `lgamma`: CORE-MATH's correctly rounded binary64 `lgamma`
-//! (`sysdeps/ieee754/dbl-64/e_lgamma_r.c`, MIT), statement for statement.
-//! [`lgamma_r`] also gives the sign of Γ(x), as glibc's `lgamma_r` does.
+//! glibc 2.43's `lgamma`: CORE-MATH's, statement for statement.
 
 #[path = "lgamma_data.rs"]
 mod data;
@@ -17,12 +15,11 @@ fn d(b: u64) -> f64 {
     f64::from_bits(b)
 }
 
-/// glibc `lgamma`.
 pub fn lgamma(x: f64) -> f64 {
     lgamma_r(x).0
 }
 
-/// glibc `lgamma_r`: `(log|Γ(x)|, sign of Γ(x))`.
+/// `(log|Γ(x)|, sign of Γ(x))`.
 pub fn lgamma_r(x: f64) -> (f64, i32) {
     let t = x.to_bits();
     let nx = t << 1;
@@ -228,8 +225,7 @@ fn lgamma_accurate(x: f64) -> f64 {
     } else {
         fll = 0.0;
         let neg = sx < 0.0;
-        // `fl = sumdd(fl, fll, a, b)` then `fh = twosum(fh, h)` then fold the
-        // twosum error back in: the step every branch repeats.
+        // The step every branch repeats.
         let add = |fh: f64, fl: f64, fll: f64, h: f64, l: f64, ll: f64| {
             let (fl, fll) = sumdd(fl, fll, l, ll);
             let (fh, e) = twosum(fh, h);
@@ -327,7 +323,6 @@ fn lgamma_accurate(x: f64) -> f64 {
     }
     let _ = fll;
     if fh.abs() < 0.375 {
-        // near the roots of lgamma below -2
         const SX_BND: f64 = f64::from_bits(0xc004e147ae147ae1);
         // (|fh| bound, sx window, scale, k) per root
         const ROOTS: [(u64, f64, f64, i32, usize); 17] = [
@@ -371,7 +366,6 @@ fn lgamma_accurate(x: f64) -> f64 {
             }
         }
     }
-    // `unsigned ft`: the low 32 bits only
     let ft = (fl.to_bits().wrapping_add(2) & (u64::MAX >> 12)) as u32;
     if ft <= 2 {
         return database(sx, fh + fl);
@@ -401,7 +395,7 @@ fn logd(x: f64) -> (f64, f64) {
     (lh, ll)
 }
 
-/// `x`'s significand bits (subnormals normalized) and unbiased exponent.
+/// `x`'s significand bits and unbiased exponent.
 fn split(x: f64) -> (u64, i32) {
     let mut t = x.to_bits();
     let mut ex = (t >> 52) as i32;
@@ -413,7 +407,7 @@ fn split(x: f64) -> (u64, i32) {
     (t & (u64::MAX >> 12), ex - 0x3ff)
 }
 
-/// The two-level table index of `t` (significand bits), and `t` made `[1, 2)`.
+/// The two-level table index of `t`, and `t` made `[1, 2)`.
 fn index(b: &[(u16, i16)], t: &mut u64) -> (usize, usize) {
     let i = (*t >> (52 - 5)) as usize;
     let dd = (*t & (u64::MAX >> 17)) as i64;
@@ -515,7 +509,7 @@ fn sinpipid_accurate(x: f64) -> (f64, f64) {
     fastsum(sh, sl, ch, cl)
 }
 
-/// `(l0x, *xl, *e)` of `as_lgamma_asym_accurate(xh, &xl, &e)`.
+/// `(l0x, xl, e)`.
 fn lgamma_asym_accurate(xh: f64, xl: f64) -> (f64, f64, f64) {
     let (mut l0, mut l1, mut l2) = logd_accurate(xh);
     let (l0x, l1x, l2x);

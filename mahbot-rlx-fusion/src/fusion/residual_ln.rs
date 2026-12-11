@@ -12,28 +12,13 @@ use mahbot_rlx_ir::op::*;
 use mahbot_rlx_ir::*;
 use std::collections::HashMap;
 
-// ── Helper: graph rewriter ──────────────────────────────────────────────
-
 use crate::graph_rewrite::Rewriter;
-
-// ── Pass 1: MatMul + Bias + Activation → FusedMatMulBiasAct ─────────────
 
 use super::*;
 use mahbot_rlx_ir::OpKind;
 
-/// Fuses `add(x, residual) → layer_norm` into FusedResidualLN.
-///
-/// Also detects `add(x, residual) → add(bias) → layer_norm` for the
-/// bias variant (used in BERT's output projection).
 pub struct FuseResidualLN;
 
-/// `FusedResidualLN` computes `LayerNorm(x + residual)` as one elementwise
-/// pass and infers its output shape from operand 0 (`unary_shape(in_shape(0))`).
-/// That only holds when both `Add` operands already carry the full output shape.
-/// A conditioning-add — e.g. a `[1,1,512]` global bias broadcast over a
-/// `[1,83,512]` stream (ChatterBox S3Gen) — has a broadcast operand, so folding
-/// it would infer a `[1,1,512]` output and fail the IR verifier. Only fuse when
-/// both operands match the `Add` output shape (a true same-shape residual).
 fn add_operands_match_output(graph: &Graph, add: &mahbot_rlx_ir::Node) -> bool {
     if add.inputs.len() != 2 {
         return false;
@@ -44,12 +29,6 @@ fn add_operands_match_output(graph: &Graph, add: &mahbot_rlx_ir::Node) -> bool {
 }
 
 impl FuseResidualLN {
-    /// The pass body, parameterised over where its use-counts come from.
-    ///
-    /// `shared` carries the pipeline-wide relation when one is cached, so a
-    /// run of ~20 fusion passes builds it once rather than once per pass.
-    /// `None` falls back to a deferred per-pass build, which is what a direct
-    /// `pass.run(graph)` call gets.
     fn fuse_with(&self, graph: Graph, shared: Option<&UseCounts>) -> PassResult {
         let uses = LazyUseCounts::from_shared(shared, &graph);
 
@@ -64,7 +43,6 @@ impl FuseResidualLN {
         for &oid in &graph.outputs {
             is_output.insert(oid, ());
         }
-        // Pre-scan: find all Add nodes consumed by LayerNorm
         let mut fused_away: HashMap<NodeId, ()> = HashMap::new();
         for node in graph.nodes() {
             if let Op::LayerNorm { .. } = &node.op {
@@ -80,10 +58,6 @@ impl FuseResidualLN {
             }
         }
 
-        // Nothing matched: hand back the original graph instead of rebuilding
-        // it node-for-node into an identical copy. On a graph that merely
-        // *contains* this pass's anchor op without the full pattern, that
-        // rebuild was the pass's entire cost.
         if fused_away.is_empty() {
             return PassResult::unchanged(graph);
         }
@@ -159,5 +133,3 @@ impl Pass for FuseResidualLN {
         self.fuse_with(graph, Some(shared))
     }
 }
-
-// ── Pass 2b: Add(residual) + RmsNorm → FusedResidualRmsNorm ─────────────

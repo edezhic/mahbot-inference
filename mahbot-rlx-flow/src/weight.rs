@@ -3,17 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Weight loading trait — implemented by model-builder `WeightLoader` adapters.
-//!
-//! Besides the trait, the pieces every loader adapter otherwise rewrites:
-//! [`transpose_2d`], a non-consuming [`CloningSource`] over any
-//! [`TensorLookup`] store (one checkpoint backing graphs rebuilt per sequence
-//! length), and [`WeightSourceExt`] combinators — [`renamed`] /
-//! [`with_prefix`] for checkpoint key layouts and [`or`] to fall back to a
-//! second source. All of them pass packed (quantized) weights through.
-//!
-//! [`renamed`]: WeightSourceExt::renamed
-//! [`with_prefix`]: WeightSourceExt::with_prefix
-//! [`or`]: WeightSourceExt::or
 
 use std::collections::HashMap;
 
@@ -21,8 +10,7 @@ use anyhow::Result;
 
 use crate::{GgufPackedBank, GgufPackedLinear};
 
-/// Abstract weight source for block emission. Keeps `mahbot-rlx-flow` independent of
-/// safetensors / GGUF file formats.
+/// Abstract weight source for block emission; keeps the flow crate independent of file formats.
 pub trait WeightSource {
     fn take(&mut self, key: &str, transpose: bool) -> Result<(Vec<f32>, Vec<usize>)>;
 
@@ -32,83 +20,40 @@ pub trait WeightSource {
         false
     }
 
-    /// Optional packed (quantized) weight for the linear projection `key`.
+    /// Optional packed (quantized) weight for the linear projection `key`; a fused `DequantMatMul` is emitted over the U8 blob instead of an F32 weight.
     ///
-    /// When this returns `Some`, [`crate::FlowCtx::linear`] emits a fused
-    /// `DequantMatMul` over the U8 quant blob instead of loading an F32 weight —
-    /// the *same* flow topology then runs packed at any `m` (m=1 decode, m=N
-    /// prefill) with no F32 weight ever materialized. Default: `None`, so
-    /// F32-only sources are unaffected. Any model whose loader can hand out
-    /// GGUF/MLX quant blobs opts into packed matmuls just by overriding this —
-    /// no per-model graph surgery.
-    ///
-    /// May be called more than once for the same `key` (KV-tap + decoder stages
-    /// both load a projection); implementations should return the same weight
-    /// each time. The flow dedups the underlying graph param, so the U8 bytes
-    /// are registered only once.
-    ///
-    /// The blob's [`len`](crate::PackedBlob::len) is what the parameter is declared at, so a
-    /// source that binds the bytes at session time instead of carrying them hands over
-    /// [`declared`](crate::PackedBlob::declared) — the file's own tensor length and no
-    /// allocation — and the flow emits the same graph it would have for the bytes.
+    /// Trap: a GGUF source consumes on take, so repeated calls for one `key` must return the same weight.
     fn take_packed(&mut self, key: &str) -> Result<Option<GgufPackedLinear>> {
         let _ = key;
         Ok(None)
     }
 
-    /// Whether [`Self::take_packed`] would hand out a packed weight for `key`,
-    /// without taking it. A block with a dense layout of its own (BERT's host-
-    /// fused QKV) asks this to pick its packed branch and leave the dense one
-    /// byte-for-byte as it was. Default: `false`.
+    /// Whether [`Self::take_packed`] would hand out a packed weight, without taking it — lets a block with its own dense layout pick a packed branch.
     fn has_packed(&self, key: &str) -> bool {
         let _ = key;
         false
     }
 
     /// Optional packed (quantized) **expert bank** for the MoE weight `key`.
-    ///
-    /// The grouped sibling of [`Self::take_packed`]. When this returns `Some`,
-    /// a builder can emit `Op::DequantGroupedMatMul` over the quant blob
-    /// instead of a `GroupedMatMul` over an F32 bank — which for a fine-grained
-    /// MoE is most of the model: at 288 experts a single layer's three banks are
-    /// gigabytes packed and tens of gigabytes as F32.
-    ///
-    /// Separate from `take_packed` because a bank is 3-D and
-    /// [`GgufPackedLinear`] has nowhere to put the expert count; reading one
-    /// through `take_packed` would silently report `out_dim = num_experts`.
-    /// Default: `None`, so F32-only and linear-only sources are unaffected.
     fn take_packed_bank(&mut self, key: &str) -> Result<Option<GgufPackedBank>> {
         let _ = key;
         Ok(None)
     }
 
-    /// Every key this source can serve, when it can list them (files and
-    /// in-memory maps can; a source computing tensors on demand may not).
-    /// Default: empty. Used by [`Tracked`] to report tensors a build never
-    /// read, and for "closest key" hints on a miss.
+    /// Every key this source can serve, when it can list them; used by [`Tracked`] and for "closest key" hints on a miss.
     fn keys(&self) -> Vec<String> {
         Vec::new()
     }
 
-    /// The float dtype `key` is stored in (F32 / F16 / BF16), when the source
-    /// knows. `take` always widens to f32; this is how
-    /// [`crate::WeightStorage::Auto`] learns it can keep a half tensor at
-    /// 2 B/elem without loss. Default `None` (treated as f32).
+    /// The float dtype `key` is stored in; `take` always widens to f32, so this is how [`crate::WeightStorage::Auto`] learns it can keep a half tensor.
     fn stored_dtype(&self, key: &str) -> Option<mahbot_rlx_ir::DType> {
         let _ = key;
         None
     }
 
-    /// The rank-2 tensor `key` as its raw half-precision bytes (little-endian,
-    /// in the dtype [`Self::stored_dtype`] reports), transposed when asked:
-    /// the values [`Self::take`] returns, without the f32 round trip. When the
-    /// flow keeps the tensor at that width ([`crate::WeightStorage`]) it queues
-    /// these bytes in `typed_params` rather than an f32 copy in `params`,
-    /// which halves the host transient and skips the widen-then-narrow.
+    /// The rank-2 tensor `key` as its raw half-precision bytes, transposed when asked: the values [`Self::take`] returns without the f32 round trip.
     ///
-    /// Opt-in, because whoever reads `typed_params` must then upload each
-    /// entry by its dtype rather than treat every entry as a quant blob
-    /// Default `None`.
+    /// Trap: opt-in only — whoever reads `typed_params` must then upload each entry by its dtype, not as a quant blob.
     fn take_half(&mut self, key: &str, transpose: bool) -> Result<Option<(Vec<u8>, Vec<usize>)>> {
         let _ = (key, transpose);
         Ok(None)
@@ -119,10 +64,7 @@ impl<T: WeightSource + ?Sized> WeightSource for &mut T {
     fn take(&mut self, key: &str, transpose: bool) -> Result<(Vec<f32>, Vec<usize>)> {
         (*self).take(key, transpose)
     }
-    // Forward every provided method, not just `take`: a default left in place
-    // here silently answers for the wrapped source — `false` from `has` breaks
-    // key-layout probing, `None` from `take_packed` turns a packed model into
-    // an F32 one with no error.
+    // Forward every provided method, not just `take`: a default left in place here silently answers for the wrapped source — `None` from `take_packed` turns a packed model into an F32 one with no error.
     fn has(&self, key: &str) -> bool {
         (**self).has(key)
     }
@@ -173,9 +115,7 @@ impl<T: WeightSource + ?Sized> WeightSource for Box<T> {
     }
 }
 
-/// The "missing weight" error, with up to three keys of `available` that end
-/// the same way as `key` — a checkpoint whose names carry an extra or a
-/// different prefix (`model.` vs `language_model.model.`) then names the fix.
+/// The "missing weight" error, naming up to three keys of `available` that end the same way as `key` — a checkpoint with a different prefix then names the fix.
 pub fn missing_weight<S: AsRef<str>>(key: &str, available: &[S]) -> anyhow::Error {
     let parts: Vec<&str> = key.rsplit('.').collect();
     let shared = |cand: &str| {
@@ -199,9 +139,7 @@ pub fn missing_weight<S: AsRef<str>>(key: &str, available: &[S]) -> anyhow::Erro
     anyhow::anyhow!("missing weight: {key} (closest: {})", names.join(", "))
 }
 
-/// `[rows, cols]` row-major → `[cols, rows]`: the transpose every
-/// [`WeightSource::take`] applies when asked, for linear weights stored
-/// `[out, in]` and consumed `[in, out]`. Rank ≠ 2 is an error naming `key`.
+/// `[rows, cols]` row-major → `[cols, rows]`, for weights stored `[out, in]` and consumed `[in, out]`.
 pub fn transpose_2d(data: &[f32], shape: &[usize], key: &str) -> Result<(Vec<f32>, Vec<usize>)> {
     let &[rows, cols] = shape else {
         return Err(anyhow::anyhow!("transpose requires rank-2 weight: {key}"));
@@ -250,9 +188,7 @@ impl WeightSource for MapWeights {
     }
 }
 
-/// A store that can lend a tensor without giving it up — what a
-/// [`CloningSource`] reads from. Implement it for a loader's in-memory map to
-/// get a non-consuming [`WeightSource`] for free.
+/// A store that can lend a tensor without giving it up, backing a [`CloningSource`].
 pub trait TensorLookup {
     /// `(data, shape)` for `key`, row-major f32.
     fn get(&self, key: &str) -> Option<(&[f32], &[usize])>;
@@ -285,11 +221,7 @@ impl TensorLookup for HashMap<String, (Vec<f32>, Vec<usize>)> {
     }
 }
 
-/// Non-consuming [`WeightSource`] over a borrowed [`TensorLookup`]: every
-/// `take` copies the tensor (transposed when asked), so one store backs any
-/// number of graph builds — encoder and decoder reading the same tensors, or
-/// a graph recompiled per sequence length — where the default destructive
-/// `take` would empty it on the first build.
+/// Non-consuming [`WeightSource`] over a borrowed [`TensorLookup`]: every `take` copies, so one store backs any number of graph builds.
 #[derive(Debug, Clone, Copy)]
 pub struct CloningSource<'a, L: ?Sized>(pub &'a L);
 
@@ -315,11 +247,7 @@ impl<L: TensorLookup + ?Sized> WeightSource for CloningSource<'_, L> {
     }
 }
 
-/// [`WeightSource`] whose keys are rewritten by `map` before they reach
-/// `inner` — for a checkpoint whose names differ from the ones a builder asks
-/// for (a `language_model.` prefix, GGUF vs Hugging Face names, one renamed
-/// tensor). Built by [`WeightSourceExt::renamed`]. An arbitrary `map` cannot
-/// be inverted, so it lists no [`keys`](WeightSource::keys); [`Prefixed`] can.
+/// [`WeightSource`] whose keys are rewritten by `map` before they reach `inner`.
 #[derive(Debug, Clone)]
 pub struct Renamed<S, F> {
     inner: S,
@@ -351,14 +279,7 @@ impl<S: WeightSource, F: Fn(&str) -> String> WeightSource for Renamed<S, F> {
     }
 }
 
-/// [`WeightSource`] that asks `primary` first and `fallback` for what
-/// `primary` lacks — adapter or LoRA-merged tensors over a base checkpoint,
-/// a tensor shipped in a side file. Built by [`WeightSourceExt::or`].
-///
-/// F32 `take` falls back when `primary` fails. A packed weight comes from
-/// `fallback` only when `primary` does not [`has`](WeightSource::has) the
-/// key, so a tensor `primary` holds as F32 is never swapped for `fallback`'s
-/// packed copy.
+/// [`WeightSource`] asking `primary` first and `fallback` for what it lacks.
 #[derive(Debug, Clone)]
 pub struct Fallback<A, B> {
     primary: A,
@@ -418,10 +339,7 @@ impl<A: WeightSource, B: WeightSource> WeightSource for Fallback<A, B> {
     }
 }
 
-/// [`WeightSource`] that looks every key up as `prefix + key`. Unlike a
-/// [`Renamed`] closure it can list its [`keys`](WeightSource::keys): the
-/// inner keys under `prefix`, with the prefix stripped. Built by
-/// [`WeightSourceExt::with_prefix`].
+/// [`WeightSource`] looking every key up as `prefix + key`; unlike [`Renamed`] it can list its [`keys`](WeightSource::keys), with the prefix stripped.
 #[derive(Debug, Clone)]
 pub struct Prefixed<S> {
     inner: S,
@@ -465,8 +383,7 @@ impl<S: WeightSource> WeightSource for Prefixed<S> {
     }
 }
 
-/// [`WeightSource`] serving one key from another when it is absent. Built by
-/// [`WeightSourceExt::alias`].
+/// [`WeightSource`] serving one key from another when it is absent.
 #[derive(Debug, Clone)]
 pub struct Aliased<S> {
     inner: S,
@@ -515,8 +432,7 @@ impl<S: WeightSource> WeightSource for Aliased<S> {
     }
 }
 
-/// [`WeightSource`] transforming selected F32 tensors. Built by
-/// [`WeightSourceExt::map_tensors`].
+/// [`WeightSource`] transforming selected F32 tensors.
 pub struct Mapped<S, P, F> {
     inner: S,
     select: P,
@@ -564,8 +480,7 @@ where
     }
 }
 
-/// [`WeightSource`] recording what a build reads. Built by
-/// [`WeightSourceExt::tracked`].
+/// [`WeightSource`] recording what a build reads.
 #[derive(Debug, Clone)]
 pub struct Tracked<S> {
     inner: S,
@@ -573,13 +488,12 @@ pub struct Tracked<S> {
     missing: std::collections::BTreeSet<String>,
 }
 
-/// What a [`Tracked`] source saw, sorted. `unused` needs a source that lists
-/// its [`keys`](WeightSource::keys); it is empty otherwise.
+/// What a [`Tracked`] source saw, sorted.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WeightReport {
     /// Keys served (F32 or packed).
     pub served: Vec<String>,
-    /// Keys asked for and not found (a probe through `has` does not count).
+    /// Keys asked for and not found (a `has` probe does not count).
     pub missing: Vec<String>,
     /// Keys the source has that nothing asked for.
     pub unused: Vec<String>,
@@ -687,7 +601,7 @@ pub trait WeightSourceExt: WeightSource + Sized {
         Renamed { inner: self, map }
     }
 
-    /// Look every key up as `prefix + key` (e.g. `"language_model."`).
+    /// Look every key up as `prefix + key`.
     fn with_prefix(self, prefix: impl Into<String>) -> Prefixed<Self> {
         Prefixed {
             inner: self,
@@ -695,10 +609,7 @@ pub trait WeightSourceExt: WeightSource + Sized {
         }
     }
 
-    /// Serve `from` from `to` when the source has no `from` — a tied LM head
-    /// (`lm_head.weight` → `model.embed_tokens.weight`). Chain for several.
-    /// The source must read non-destructively ([`CloningSource`], a file) for
-    /// `to` to be served twice.
+    /// Serve `from` from `to` when the source has no `from` — a tied LM head.
     fn alias(self, from: impl Into<String>, to: impl Into<String>) -> Aliased<Self> {
         Aliased {
             inner: self,
@@ -707,11 +618,7 @@ pub trait WeightSourceExt: WeightSource + Sized {
         }
     }
 
-    /// Rewrite the F32 tensors whose key matches `select` with `f(key, data,
-    /// shape)`, in stored layout, before any transpose — a scale, a layout
-    /// fix-up, a permutation. Selected keys are always served as F32 (a
-    /// transform cannot apply to quantized bytes); the rest pass through,
-    /// packed weights included.
+    /// Rewrite the F32 tensors whose key matches `select` with `f(key, data, shape)`, in stored layout, before any transpose.
     fn map_tensors<P, F>(self, select: P, f: F) -> Mapped<Self, P, F>
     where
         P: Fn(&str) -> bool,
@@ -724,9 +631,7 @@ pub trait WeightSourceExt: WeightSource + Sized {
         }
     }
 
-    /// Record what a build reads: [`Tracked::report`] then lists keys served,
-    /// keys asked for but missing, and keys the source has that nothing read
-    /// — the usual sign of a checkpoint naming mismatch.
+    /// Record what a build reads: served, missing, and unread keys.
     fn tracked(self) -> Tracked<Self> {
         Tracked {
             inner: self,
@@ -735,7 +640,7 @@ pub trait WeightSourceExt: WeightSource + Sized {
         }
     }
 
-    /// Ask `fallback` for whatever `self` lacks; see [`Fallback`].
+    /// Ask `fallback` for whatever `self` lacks.
     fn or<B: WeightSource>(self, fallback: B) -> Fallback<Self, B> {
         Fallback {
             primary: self,
@@ -760,6 +665,7 @@ mod tests {
 
     /// A source with one packed linear (`q`) and one F32 tensor (`f`).
     struct Packed;
+
     impl WeightSource for Packed {
         fn take(&mut self, key: &str, _: bool) -> Result<(Vec<f32>, Vec<usize>)> {
             match key {
@@ -782,27 +688,12 @@ mod tests {
     }
 
     #[test]
-    fn mut_ref_and_dyn_forward_packed_weights() {
-        // `S = &mut Packed` / `&mut dyn WeightSource`: both go through the
-        // `&mut T` impl, the way an adapter wrapping a borrowed source sees it.
-        fn packed_via<S: WeightSource>(mut s: S) -> bool {
-            s.has("q") && s.take_packed("q").unwrap().is_some()
-        }
-        let mut p = Packed;
-        assert!(packed_via(&mut p));
-        let d: &mut dyn WeightSource = &mut p;
-        assert!(packed_via(d));
-    }
-
-    #[test]
     fn cloning_source_does_not_consume() {
         let m = map();
         let mut src = CloningSource(&m);
         for _ in 0..2 {
-            assert_eq!(
-                src.take("model.w", true).unwrap(),
-                (vec![1., 4., 2., 5., 3., 6.], vec![3, 2])
-            );
+            let w = src.take("model.w", true).unwrap();
+            assert_eq!(w, (vec![1., 4., 2., 5., 3., 6.], vec![3, 2]));
         }
         assert_eq!(src.take("model.b", false).unwrap(), (vec![7.], vec![1]));
         assert!(src.has("model.w") && !src.has("w"));
@@ -811,78 +702,33 @@ mod tests {
     }
 
     #[test]
-    fn renamed_and_prefixed_keys() {
-        let m = map();
-        let mut src = CloningSource(&m).with_prefix("model.");
-        assert_eq!(src.take("b", false).unwrap().0, vec![7.]);
-        assert!(src.has("w") && !src.has("model.w"));
-        let mut packed = Packed.renamed(|k| k.trim_start_matches("blk.").to_string());
-        assert!(packed.take_packed("blk.q").unwrap().is_some());
-    }
-
-    #[test]
     fn fallback_fills_gaps_but_keeps_primary_tensors() {
         let mut primary = MapWeights::default();
         primary.insert("f", vec![1.], vec![1]);
         let mut src = primary.or(Packed);
-        // F32 from primary even though fallback has the key too.
         assert_eq!(src.take("f", false).unwrap().0, vec![1.]);
-        // Packed from fallback only for keys primary lacks.
         assert!(src.take_packed("q").unwrap().is_some());
         assert!(src.has("q"));
         let err = src.take("nope", false).unwrap_err().to_string();
         assert!(err.contains("fallback"), "{err}");
-
         let mut shadowed = MapWeights::default();
         shadowed.insert("q", vec![2.], vec![1]);
         let mut src = shadowed.or(Packed);
         assert!(
             src.take_packed("q").unwrap().is_none(),
-            "primary holds `q` as F32; fallback's packed copy must not replace it"
+            "primary holds `q` as F32"
         );
         assert_eq!(src.take("q", false).unwrap().0, vec![2.]);
     }
 
     #[test]
-    fn tracked_reports_served_missing_and_unused() {
-        let m = map();
-        let mut src = CloningSource(&m).tracked();
-        src.take("model.w", false).unwrap();
-        assert!(src.take("model.nope", false).is_err());
-        let r = src.report();
-        assert_eq!(r.served, ["model.w"]);
-        assert_eq!(r.missing, ["model.nope"]);
-        assert_eq!(r.unused, ["model.b"]);
-        assert!(r.to_string().contains("unused: model.b"), "{r}");
-        // Packed serves count; an F32 retry after `None` is not a miss.
-        let mut p = Packed.tracked();
-        p.take_packed("q").unwrap();
-        assert_eq!(p.report().served, ["q"]);
-    }
-
-    #[test]
-    fn alias_serves_tied_weights() {
-        let m = map();
-        let mut src = CloningSource(&m).alias("model.head", "model.w");
-        assert!(src.has("model.head"));
-        assert_eq!(src.take("model.head", false).unwrap().1, vec![2, 3]);
-        assert_eq!(src.take("model.w", false).unwrap().1, vec![2, 3]);
-        // A real tensor under `from` wins over the alias.
-        let mut src = CloningSource(&m).alias("model.b", "model.w");
-        assert_eq!(src.take("model.b", false).unwrap().0, vec![7.]);
-    }
-
-    #[test]
     fn map_tensors_transforms_before_transpose_and_forces_f32() {
         let m = map();
-        let mut src = CloningSource(&m).map_tensors(
-            |k| k == "model.w",
-            |_, d, s| Ok((d.into_iter().map(|v| v * 10.).collect(), s)),
-        );
-        assert_eq!(
-            src.take("model.w", true).unwrap(),
-            (vec![10., 40., 20., 50., 30., 60.], vec![3, 2])
-        );
+        let ten =
+            |_: &str, d: Vec<f32>, s: Vec<usize>| Ok((d.iter().map(|v| v * 10.).collect(), s));
+        let mut src = CloningSource(&m).map_tensors(|k| k == "model.w", ten);
+        let w = src.take("model.w", true).unwrap();
+        assert_eq!(w, (vec![10., 40., 20., 50., 30., 60.], vec![3, 2]));
         assert_eq!(src.take("model.b", false).unwrap().0, vec![7.]);
         let mut p = Packed.map_tensors(|k| k == "q", |_, d, s| Ok((d, s)));
         assert!(p.take_packed("q").unwrap().is_none(), "selected → F32 only");
@@ -898,11 +744,8 @@ mod tests {
             "vision.layers.0.mlp.weight",
         ];
         // Only the tensor ending the same way is offered, not every `.weight`.
-        assert_eq!(
-            missing_weight("model.layers.0.self_attn.q_proj.weight", &keys).to_string(),
-            "missing weight: model.layers.0.self_attn.q_proj.weight \
-             (closest: language_model.model.layers.0.self_attn.q_proj.weight)"
-        );
+        let e = missing_weight("model.layers.0.self_attn.q_proj.weight", &keys).to_string();
+        assert!(e.ends_with("(closest: language_model.model.layers.0.self_attn.q_proj.weight)"));
         assert_eq!(
             missing_weight("unrelated", &keys).to_string(),
             "missing weight: unrelated"

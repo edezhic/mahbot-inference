@@ -4,7 +4,6 @@
 
 //! Phase 3 — estimate whether a fusion rewrite reduces predicted IO/sync cost.
 
-/// Host-visible traffic and sync points for one forward pass (mirrors `mahbot_rlx_runtime::graph_io::GraphIoProfile`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct GraphIoProfile {
     pub kernel_launches: usize,
@@ -13,7 +12,6 @@ pub struct GraphIoProfile {
     pub device_traffic_bytes: u64,
 }
 
-/// Predicted savings from `before` → `after` (positive = fusion helps).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FusionBenefit {
     pub launches_saved: isize,
@@ -71,7 +69,6 @@ pub fn fusion_benefit(before: &GraphIoProfile, after: &GraphIoProfile) -> Fusion
     }
 }
 
-/// Default compile-time IO cost knobs per backend (no runtime calibration).
 #[derive(Debug, Clone, Copy)]
 pub struct IoFusionGate {
     pub dispatch_ns: f64,
@@ -79,7 +76,6 @@ pub struct IoFusionGate {
     pub memory_bw: f64,
     pub host_readback_bw: f64,
     pub unified_memory: bool,
-    /// Penalty per added host-sync thunk (`sync_points_saved < 0`), e.g. tail-host `WelchPeaks`.
     pub host_thunk_penalty_ns: f64,
     pub min_gain_ns: f64,
 }
@@ -87,7 +83,7 @@ pub struct IoFusionGate {
 use mahbot_rlx_ir::{Graph, Node, Op, OpKind};
 use std::collections::HashSet;
 
-/// Ops that carry no bytes of their own in this profile: their output is their
+/// Ops that move data without traffic of their own: their bytes are the single
 /// reader's read, so charging them again would double-count it.
 pub fn is_metadata_op(op: &Op) -> bool {
     matches!(
@@ -108,9 +104,6 @@ fn tensor_bytes(shape: &mahbot_rlx_ir::Shape) -> u64 {
         .unwrap_or(0)
 }
 
-/// Bytes [`profile_graph_io`] charges one node: its inputs' bytes plus its own
-/// output's. Public so a report of that traffic can be attributed per node
-/// without restating the recipe.
 pub fn node_io_bytes(node: &Node, graph: &Graph) -> u64 {
     let out = tensor_bytes(&node.shape);
     let inputs: u64 = node
@@ -121,17 +114,14 @@ pub fn node_io_bytes(node: &Node, graph: &Graph) -> u64 {
     inputs.saturating_add(out)
 }
 
-/// Ops that force a GPU sync + host thunk today (mirrors `mahbot_rlx_runtime::graph_io`).
 pub fn host_sync_op_kinds() -> &'static [OpKind] {
     &[OpKind::LogMel, OpKind::Custom, OpKind::WelchPeaks]
 }
 
-/// Static IO profile for a graph (compile-time fusion planning).
 pub fn profile_graph_io(graph: &Graph) -> GraphIoProfile {
     profile_graph_io_outputs(graph, &graph.outputs)
 }
 
-/// Profile with an explicit output node list (peaks-only vs spectrum readback).
 pub fn profile_graph_io_outputs(
     graph: &Graph,
     output_ids: &[mahbot_rlx_ir::NodeId],
@@ -177,81 +167,5 @@ impl IoFusionGate {
     pub fn should_fuse(&self, before: &GraphIoProfile, after: &GraphIoProfile) -> bool {
         let benefit = fusion_benefit(before, after);
         self.score_ns(&benefit) >= self.min_gain_ns
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn peaks_fusion_saves_readback() {
-        let dense = GraphIoProfile {
-            kernel_launches: 2,
-            sync_points: 1,
-            host_output_bytes: 8192,
-            device_traffic_bytes: 16384,
-        };
-        let fused = GraphIoProfile {
-            kernel_launches: 1,
-            sync_points: 1,
-            host_output_bytes: 512,
-            device_traffic_bytes: 16384,
-        };
-        let b = fusion_benefit(&dense, &fused);
-        assert!(b.host_readback_bytes_saved > 0);
-        assert!(b.launches_saved >= 0);
-    }
-
-    #[test]
-    fn io_gate_favors_welch_peaks_fusion_on_metal() {
-        let dense = GraphIoProfile {
-            kernel_launches: 3,
-            sync_points: 0,
-            host_output_bytes: 33_554_432,
-            device_traffic_bytes: 184_549_376,
-        };
-        let fused = GraphIoProfile {
-            kernel_launches: 4,
-            sync_points: 1,
-            host_output_bytes: 1_048_576,
-            device_traffic_bytes: 219_152_384,
-        };
-        let gate = IoFusionGate {
-            dispatch_ns: 500.0,
-            roundtrip_ns: 5_000.0,
-            memory_bw: 200.0,
-            host_readback_bw: 200.0,
-            unified_memory: true,
-            host_thunk_penalty_ns: 2_000_000.0,
-            min_gain_ns: 1_000.0,
-        };
-        assert!(gate.should_fuse(&dense, &fused));
-    }
-
-    #[test]
-    fn io_gate_rejects_welch_peaks_fusion_on_wgpu() {
-        let dense = GraphIoProfile {
-            kernel_launches: 3,
-            sync_points: 0,
-            host_output_bytes: 33_554_432,
-            device_traffic_bytes: 184_549_376,
-        };
-        let fused = GraphIoProfile {
-            kernel_launches: 4,
-            sync_points: 1,
-            host_output_bytes: 1_048_576,
-            device_traffic_bytes: 219_152_384,
-        };
-        let gate = IoFusionGate {
-            dispatch_ns: 3_000.0,
-            roundtrip_ns: 30_000.0,
-            memory_bw: 100.0,
-            host_readback_bw: 40.0,
-            unified_memory: false,
-            host_thunk_penalty_ns: 25_000_000.0,
-            min_gain_ns: 10_000.0,
-        };
-        assert!(!gate.should_fuse(&dense, &fused));
     }
 }

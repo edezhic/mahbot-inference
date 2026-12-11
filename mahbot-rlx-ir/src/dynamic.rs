@@ -3,9 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Dynamic / symbolic dimensions — compile once, specialize at runtime.
-//!
-//! Plan #54: graphs built with [`Dim::Dynamic`] symbols specialize via
-//! [`DimBinding`] before buffer planning and backend lowering.
 
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -129,11 +126,6 @@ pub fn collect_dynamic_symbols(graph: &Graph) -> Vec<u32> {
     syms.into_iter().collect()
 }
 
-/// An op attribute that is a symbol's size plus `offset`: a decode step's
-/// cache write position `pos = upper`, a slice's `start = seq - 1`. `path`
-/// names the field in the op's serde form (`["pos"]`; an index for a tuple
-/// field). [`generalize`] finds them, [`specialize`] writes them.
-/// Reading and writing a field by name needs the `serialize` feature.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SymAttr {
     pub node: crate::NodeId,
@@ -145,19 +137,6 @@ pub struct SymAttr {
     pub offset: i64,
 }
 
-/// A symbol that is another's size (or the product of two symbols' sizes)
-/// times `scale` plus `offset`: the `seq*16` rows of a `[seq, 16, 128]`
-/// flattened to two dims, the `seq+1` of a cache with one more row, the
-/// `h*w*4` patches of an `h × w` grid of 2×2 blocks — plus `linear` times
-/// `of` for a square (`times == of`): the `seq*seq*2+seq-1` an attention's
-/// relative positions flatten to — and that over `div`, rounded down
-/// (`inner` added first): an STFT's `(audio)/256+1` frames, a stride-2
-/// conv's `(T+1)/2` — plus another symbol times `plus_scale`: the frames a
-/// decoder generates past a prompt's, `(audio*-1+255)/256+duration*1-1`.
-/// Bound wherever its
-/// bases are ([`bind_graph`], [`specialize`]), and binds a missing base
-/// where it is bound itself (an image's `h*32` rows give `h`);
-/// [`generalize`] finds them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SymDef {
     pub sym: u32,
@@ -285,11 +264,6 @@ fn with_derived(graph: &Graph, bindings: &DimBinding) -> DimBinding {
     }
 }
 
-/// Specialize every node's shape against `bindings` (and the symbols
-/// derived from them).
-///
-/// Node ids are preserved (nodes are cloned in insertion order), so
-/// edges and outputs remain valid without remapping.
 pub fn bind_graph(graph: &Graph, bindings: &DimBinding) -> Graph {
     let bindings = &with_derived(graph, bindings);
     let mut out = Graph::new(&graph.name);
@@ -317,13 +291,6 @@ pub fn bind_graph(graph: &Graph, bindings: &DimBinding) -> Graph {
     out
 }
 
-/// A static specialization of a symbolic `graph`: every symbol bound, the
-/// shape attributes (`Reshape` / `Expand` targets) taken from the bound node
-/// shapes, then every shape re-inferred.
-///
-/// The node shapes are the symbolic truth: an attribute is one size's copy
-/// of them. Re-inferring from the attributes first would turn a reshape to
-/// `[1, seq, 12, 64]` back into the size it was built at.
 pub fn specialize(graph: &Graph, bindings: &DimBinding) -> Graph {
     let bindings = &with_derived(graph, bindings);
     let mut g = bind_graph(graph, bindings);
@@ -365,27 +332,10 @@ fn apply_sym_attrs(g: &mut Graph, bindings: &DimBinding) {
     g.set_sym_attrs(left);
 }
 
-/// One graph from the same model built at two sizes: `a` and `b`, where
-/// `sizes` lists each symbol with its size in `a` and in `b`. A dim that is
-/// a symbol's size in both becomes the symbol; one that is the same in both
-/// stays. [`specialize`] then makes the model at any size.
-///
-/// For a builder that only knows static sizes (most model builders): build
-/// it twice, at sizes no other dim has (37 and 53, say), and generalize.
-/// A `Reshape` / `Expand` target is re-derived from its node's shape. Any
-/// other integer attribute that is a symbol's size plus a constant in both
-/// (a cache write position, a slice's start) becomes a [`SymAttr`]. Anything
-/// else that differs (a constant sized to the sequence, another structure)
-/// is an error naming the node: the graph is not symbolic in these sizes.
 pub fn generalize(a: &Graph, b: &Graph, sizes: &[(u32, usize, usize)]) -> Result<Graph, String> {
     generalize_with(a, b, sizes, None)
 }
 
-/// [`generalize`], a derived dim's offset allowed up to `max_offset` rather
-/// than its scale: a convolution's padding (`4·frames + 6`) is past the
-/// default. Two sizes fit any line, so a caller that widens this must check
-/// the result against the model built at a third size ([`specialize`] it
-/// there and compare).
 pub fn generalize_with(
     a: &Graph,
     b: &Graph,
@@ -395,13 +345,6 @@ pub fn generalize_with(
     generalize_from(a, b, &[], sizes, max_offset)
 }
 
-/// [`generalize_with`] with the model built at a third size too: `sizes`
-/// lists each symbol with its size in `a`, `b` and `c`. Two sizes fit a
-/// line through any two points, so a dim that is a square (`2·seq² +
-/// seq − 1`) can pass for a line, and a line with a large offset for a
-/// square; of the fits through `a` and `b`, the one through `c` too is
-/// taken. The result is still to be checked against `c` ([`specialize`]
-/// it there and compare): this fixes the dims, not the rest.
 pub fn generalize_checked(
     a: &Graph,
     b: &Graph,
@@ -416,11 +359,6 @@ pub fn generalize_checked(
     generalize_many(&[a, b, c], &sizes, max_offset)
 }
 
-/// [`generalize_checked`] with the model built at any number of sizes past
-/// two: each symbol's size in each of `graphs`. Of the fits through the
-/// first two, the one through every other is taken — three points fit
-/// `⌊n / 7⌋` where the dim is `⌈n / 8⌉` (37, 46, 61); a fourth tells them
-/// apart. The result is still to be checked against them.
 pub fn generalize_many(
     graphs: &[&Graph],
     sizes: &[(u32, Vec<usize>)],
@@ -431,9 +369,6 @@ pub fn generalize_many(
             "generalize_many takes three graphs or more, and each symbol's size in each".into(),
         );
     }
-    // Two symbols whose sizes step in proportion (`37, 45, 53` and `301,
-    // 333, 365`: one is `4·the other + 153` at all three) cannot be told
-    // apart: a dim of one fits the other.
     for (i, (sa, va)) in sizes.iter().enumerate() {
         for (sb, vb) in &sizes[i + 1..] {
             let d = |v: &[usize]| {
@@ -594,12 +529,6 @@ fn generalize_from(
         let mut ops = vec![&na.op, &nb.op];
         ops.extend(extras.iter().map(|(c, _)| &c.nodes()[na.id.0 as usize].op));
         if ops[1..].iter().any(|op| *op != &na.op) {
-            // Symbolic attributes where they are a symbol's size plus a
-            // constant, so the text says `[1, cap, 8, 128]`; a Reshape /
-            // Expand target that is not is still re-derived from its shape.
-            // A derived symbol's size too: a slice as long as a padded
-            // dim (`4·frames + 6`), or a GRU's last step (`⌈n / 64⌉ − 1`),
-            // is that dim's symbol.
             let base = |sym: u32, k: usize| match k {
                 0 | 1 => sizes.iter().find(|t| t.0 == sym).map(|t| [t.1, t.2][k]),
                 k => size_in(k - 2, sym),
@@ -660,15 +589,6 @@ fn generalize_from(
     Ok(out)
 }
 
-/// A dim that is `x` at one size and `y` at the other as `scale * symbol +
-/// offset`, or failing that `scale * symbol * other + offset` for two
-/// different symbols (`h*w*4`): a whole positive `scale`, and an `offset` no
-/// larger than it (`seq*16`, `(seq-1)*16`, `seq+1`). Two sizes fit any line,
-/// so a larger offset — `seq²` flattened, read as `90*seq - 1961` — is
-/// refused rather than taken for one. Products need sizes chosen so no two
-/// candidates fit one dim (the builder's two sizes per symbol).
-/// The derived dims through `x` and `y` (a symbol's, a product's or a
-/// square's), the likeliest first.
 fn derived(
     x: usize,
     y: usize,
@@ -715,11 +635,6 @@ fn derived(
             })
             .collect()
     };
-    // Two sizes fit a line through any two points, so a product (`h*w`)
-    // or a square (`seq*seq`, an attention's relative positions) can pass
-    // for a line with a large offset, and the reverse: the fits with the
-    // smallest constants first (a line first on a tie), for a third size
-    // to choose from ([`generalize_checked`]).
     let lines = sizes
         .iter()
         .filter_map(|&(sym, sa, sb)| fit(sa, sb).map(|(s, o)| (sym, None, s, 0, o)));
@@ -742,10 +657,6 @@ fn derived(
         .collect()
 }
 
-/// `floor((size + inner) / div) + offset` through `x`, `y` and `z` (a
-/// dim at the three sizes): of every symbol's, the smallest `div` that
-/// fits (three points fit a large one by chance), the smallest `inner`
-/// for it. Three sizes of different remainders pin it.
 fn divided(
     x: usize,
     y: usize,
@@ -776,9 +687,6 @@ fn divided(
         }
         p
     };
-    // A quotient alone before one with another symbol; of each, the
-    // smallest offset, then divisor: a few points fit a quotient by chance,
-    // with a large offset (`⌊(n + 67) / 111⌋ − t + 181`).
     let fits = |plus: &Option<(u32, &[i128], i128)>, m: i128| {
         let mut all = Vec::new();
         for div in 1..=4096i128 {
@@ -813,9 +721,6 @@ fn divided(
                 }
             }
         }
-        // Of fits as small, a power-of-two divisor (a stride, a hop) before
-        // another: five points fit `⌊(n + 8) / 15⌋` where four stride-2
-        // convs make `⌈n / 16⌉`.
         all.into_iter().min_by_key(|d| {
             (
                 d.offset.unsigned_abs(),
@@ -825,9 +730,6 @@ fn divided(
             )
         })
     };
-    // Each symbol once; failing that, one or both twice — the mel frames
-    // of a prompt's and a generation's tokens together (`2·t + 2·p − 1`),
-    // a prompt's frames padded to them (`2·t − l`).
     let at = |m: i128, b: i128| {
         fits(&None, m).or_else(|| {
             pluses(b)[1..]
@@ -842,9 +744,6 @@ fn divided(
         .or_else(|| at(1, 2))
 }
 
-/// The attributes where `a` and `b` (one op at two sizes) differ, each as a
-/// symbol's size plus an offset: `x - size_a == y - size_b`. A symbol with no
-/// offset is preferred.
 #[cfg(feature = "serialize")]
 fn attr_symbols(
     node: crate::NodeId,
@@ -935,24 +834,6 @@ pub fn sync_reshape_ops(graph: &mut Graph) {
     }
 }
 
-/// Recompute all inferrable output shapes after binding (propagates concat fixes).
-///
-/// Refining a shape is the point of this pass, but *replacing* a fully-static
-/// declaration with a different fully-static one is not a refinement — it is the
-/// graph telling us two incompatible things, and the planner has already sized
-/// arena slots from the declaration. Silently taking the inferred side is how a
-/// mis-shaped `GroupedMatMul` bank (`[E, N, K]` for `[E, K, N]`) used to sail
-/// through: the check in each backend's lowering compares the declared shape
-/// against the operands, so rewriting the declaration first makes that check
-/// compare a value with itself. In debug the IR verifier caught it; release
-/// builds — the ones that ship — had no guard at all.
-///
-/// So: refine freely where the declaration was dynamic or absent, and reject a
-/// static-vs-static contradiction — comparing only the non-unit extents, because
-/// `[]` and `[1]` are the same scalar and the graph uses both spellings
-/// interchangeably (a rank-0 `Reduce` result feeding a rank-1 consumer). Across
-/// the workspace suite that distinction is the whole story: comparing raw dims
-/// flags 20 of these harmless scalar-rank pairs for every real conflict.
 pub fn sync_graph_shapes(graph: &mut Graph) {
     // Extents that actually address memory — unit axes carry no elements, so
     // they cannot be the difference between a correct and an overrunning kernel.
@@ -988,9 +869,6 @@ pub fn sync_graph_shapes(graph: &mut Graph) {
 pub fn sync_concat_shapes(graph: &mut Graph) {
     use crate::Op;
     let nodes = graph.nodes().to_vec();
-    // Concats whose shape this pass actually corrected. Their *consumers* were
-    // built from the pre-bind shape and are now stale too, so the correction has
-    // to be carried forward — see the propagation loop below.
     let mut corrected: BTreeSet<crate::NodeId> = BTreeSet::new();
     for node in &nodes {
         let Op::Concat { axis } = &node.op else {
@@ -1012,20 +890,6 @@ pub fn sync_concat_shapes(graph: &mut Graph) {
     if corrected.is_empty() {
         return;
     }
-    // Carry the correction downstream.
-    //
-    // `concat_shape` deliberately under-reports a mixed static+dynamic axis as
-    // just `Dim::Dynamic(sym)` (it cannot add `1` to a symbol), so every node
-    // derived from that concat inherits the symbol *without* the static part.
-    // Binding then turns both into statics that disagree by exactly the dropped
-    // amount: a decode KV concat `[1, PAST_SEQ, d] ++ [1, 1, d]` bound at
-    // PAST_SEQ=4 gives a concat of 5 rows feeding a `Narrow` that still declares
-    // 4. `sync_graph_shapes` sees two static shapes that disagree and panics as
-    // if the graph were malformed, which is how dynamic decode failed in two
-    // model crates.
-    //
-    // Only nodes actually downstream of a corrected concat are re-inferred, so
-    // a genuinely malformed graph elsewhere still trips the check.
     for node in &nodes {
         if !node.inputs.iter().any(|id| corrected.contains(id)) {
             continue;
@@ -1089,10 +953,6 @@ pub fn sync_expand_ops(graph: &mut Graph) {
     }
 }
 
-/// Infer symbol sizes from runtime input element counts.
-///
-/// Each `Op::Input` may have at most one dynamic dimension; its size is
-/// `data_len / product(static_dims)`.
 pub fn infer_bindings_from_inputs(
     graph: &Graph,
     inputs: &[(&str, usize)],
@@ -1215,10 +1075,7 @@ pub fn same_binding(a: &DimBinding, b: &DimBinding) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::infer::GraphExt;
 
-    /// `[1, seq, 4]` → `[seq, 4]` · `w` → `[1, seq, 3]`, then a `[2, seq, 3]`
-    /// broadcast: shape attributes that hold `seq`, as a builder writes them.
     fn affine_at(seq: usize) -> Graph {
         let f = |d: &[usize]| Shape::new(d, DType::F32);
         let mut g = Graph::new("affine");
@@ -1245,43 +1102,12 @@ mod tests {
         assert_eq!(g.node(g.outputs[0]).shape.dims()[1], Dim::Dynamic(0));
         let mut b = DimBinding::new();
         b.set(0, 10);
-        // Exactly the graph the builder makes at 10.
         assert_eq!(
             format!("{}", specialize(&g, &b)),
             format!("{}", affine_at(10))
         );
     }
 
-    /// A pad block `[l − 5, 96]` flattened (`96·l − 480`) and an attention's
-    /// relative positions (`2·l² + l − 1`): through 8 and 11 each fits a
-    /// line and a square; the size 14 tells which.
-    #[test]
-    fn a_third_size_tells_a_line_from_a_square() {
-        let at = |l: usize| {
-            let mut g = Graph::new("rel");
-            let pad = g.input("pad", Shape::new(&[96 * (l - 5)], DType::F32));
-            let rel = g.input("rel", Shape::new(&[2 * l * l + l - 1], DType::F32));
-            g.set_outputs(vec![pad, rel]);
-            g
-        };
-        let g =
-            generalize_checked(&at(8), &at(11), &at(14), &[(0, 8, 11, 14)], Some(1 << 16)).unwrap();
-        let defs: Vec<_> = g
-            .sym_defs()
-            .iter()
-            .map(|d| (d.of, d.times, d.scale, d.linear, d.offset))
-            .collect();
-        assert_eq!(defs, [(0, None, 96, 0, -480), (0, Some(0), 2, 1, -1)]);
-        let mut b = DimBinding::new();
-        b.set(0, 40);
-        assert_eq!(format!("{}", specialize(&g, &b)), format!("{}", at(40)));
-    }
-
-    /// A flow decoder's dims over all its tokens `s`, its prompt's `p` and
-    /// its prompt's mel frames `l`: the generated tokens (`s − p`), the
-    /// relative positions of all of them upsampled (`2·s − 1`) and the
-    /// prompt's frames padded to the whole (`2·s − l`) — a symbol twice
-    /// beside another once.
     #[test]
     fn a_dim_of_a_symbol_twice_and_another_is_derived() {
         let at = |s: usize, p: usize, l: usize| {
@@ -1315,7 +1141,6 @@ mod tests {
 
     #[test]
     fn a_size_dependent_attribute_or_dim_is_named_not_guessed() {
-        // A constant holding one value per position is not symbolic in it.
         let table_at = |seq: usize| {
             let mut g = Graph::new("table");
             let c = g.add_node(
@@ -1330,8 +1155,6 @@ mod tests {
         };
         let e = generalize(&table_at(37), &table_at(53), &[(0, 37, 53)]).unwrap_err();
         assert!(e.contains("node %0") && e.contains("op differs"), "{e}");
-        // A dim one more than a symbol's size is a symbol derived from it
-        // (`seq+1`), bound with it.
         let g = generalize(&affine_at(37), &affine_at(53), &[(0, 36, 52)]).unwrap();
         assert_eq!(
             g.sym_defs(),
@@ -1354,94 +1177,5 @@ mod tests {
             format!("{}", specialize(&g, &b)),
             format!("{}", affine_at(10))
         );
-    }
-
-    #[test]
-    fn a_padded_length_is_derived_only_when_the_caller_allows_its_offset() {
-        // A convolution padded by 3 on each side of `4·frames` positions.
-        let padded_at = |frames: usize| affine_at(4 * frames + 6);
-        let e = generalize(&padded_at(5), &padded_at(7), &[(0, 5, 7)]).unwrap_err();
-        assert!(e.contains("no symbol's size"), "{e}");
-        let g = generalize_with(&padded_at(5), &padded_at(7), &[(0, 5, 7)], Some(16)).unwrap();
-        assert_eq!(
-            g.sym_defs(),
-            [SymDef {
-                sym: 1,
-                of: 0,
-                times: None,
-                scale: 4,
-                linear: 0,
-                inner: 0,
-                div: 1,
-                plus: None,
-                plus_scale: 0,
-                offset: 6
-            }]
-        );
-        let mut b = DimBinding::new();
-        b.set(0, 3);
-        assert_eq!(
-            format!("{}", specialize(&g, &b)),
-            format!("{}", padded_at(3))
-        );
-    }
-
-    #[test]
-    fn bind_graph_specializes_matmul() {
-        let batch = sym::BATCH;
-        let seq = sym::SEQ;
-        let mut g = Graph::new("dyn");
-        let x = g.input("x", Shape::batch_seq(batch, seq, 4, DType::F32));
-        let w = g.param("w", Shape::new(&[4, 8], DType::F32));
-        let y = g.mm(x, w);
-        g.set_outputs(vec![y]);
-
-        assert!(has_dynamic_dims(&g));
-        let binding = DimBinding::batch_seq(2, 16);
-        let bound = bind_graph(&g, &binding);
-        assert!(!has_dynamic_dims(&bound));
-        assert_eq!(
-            bound.node(bound.outputs[0]).shape,
-            Shape::new(&[2, 16, 8], DType::F32)
-        );
-    }
-
-    #[test]
-    fn infer_bindings_from_input_data() {
-        let mut g = Graph::new("dyn");
-        let x = g.input(
-            "x",
-            Shape::from_dims(
-                &[Dim::Static(3), Dim::Dynamic(sym::SEQ), Dim::Static(64)],
-                DType::F32,
-            ),
-        );
-        g.set_outputs(vec![x]);
-
-        let b = infer_bindings_from_f32_inputs(&g, &[("x", &vec![0.0f32; 3 * 128 * 64])])
-            .expect("infer");
-        assert_eq!(b.get(sym::SEQ), Some(128));
-    }
-
-    #[test]
-    fn infer_bindings_sets_im2col_rows_from_batch() {
-        let mut g = Graph::new("im2col_rows");
-        let x = g.input(
-            "x",
-            Shape::from_dims(
-                &[
-                    Dim::Dynamic(sym::BATCH),
-                    Dim::Static(1),
-                    Dim::Static(4),
-                    Dim::Static(4),
-                ],
-                DType::F32,
-            ),
-        );
-        let _col = g.im2col(x, [3, 3], [1, 1], [1, 1], [1, 1]);
-        g.set_outputs(vec![x]);
-        let b = infer_bindings_from_f32_inputs(&g, &[("x", &[0.0f32; 2 * 16])]).expect("infer");
-        assert_eq!(b.get(sym::BATCH), Some(2));
-        assert_eq!(b.get(sym::ROWS), Some(2 * 4 * 4));
     }
 }

@@ -2,13 +2,8 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! `sgemm_general` — every transpose pair, `alpha`/`beta` mix and padded
-//! leading dimension — against an f64 reference written out here.
-//!
-//! The reference is independent of every GEMM in the crate on purpose: in a
-//! BLAS-less build `sgemm_general` IS the fallback (the loop nest), so comparing
-//! it to another mahbot-rlx-cpu entry point would compare the fallback with
-//! itself.
+//! `sgemm_general` — every transpose pair, `alpha`/`beta` mix and padded leading dimension — against an
+//! f64 reference written out here.
 
 use mahbot_rlx_cpu::blas::sgemm_general;
 
@@ -69,8 +64,6 @@ fn sgemm_general_matches_f64_reference() {
         for ta in [false, true] {
             for tb in [false, true] {
                 for &(alpha, beta) in &scales {
-                    // Padded leading dims, so a stride mix-up reads the wrong
-                    // elements instead of silently landing on the right ones.
                     let lda = if ta { m } else { k } + 3;
                     let ldb = if tb { k } else { n } + 5;
                     let ldc = n + 2;
@@ -78,7 +71,6 @@ fn sgemm_general_matches_f64_reference() {
                     let b = fill(if tb { n } else { k } * ldb, 2);
                     let mut c = fill(m * ldc, 3);
                     if beta == 0.0 {
-                        // CBLAS must not read C when beta == 0.
                         c.iter_mut().step_by(7).for_each(|v| *v = f32::NAN);
                     }
                     let want = reference(
@@ -112,7 +104,6 @@ fn sgemm_general_matches_f64_reference() {
                         for j in 0..ldc {
                             let (got, exp) = (c[i * ldc + j], want[i * ldc + j]);
                             if j >= n {
-                                // Padding columns are outside C: untouched.
                                 assert!(
                                     got.to_bits() == (exp as f32).to_bits() || got.is_nan(),
                                     "padding written at ({i},{j})"

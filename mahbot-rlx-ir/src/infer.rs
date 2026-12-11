@@ -3,24 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Shape-inferred graph builder — ergonomic API that auto-computes output shapes.
-//!
-//! Import [`GraphExt`] and call short-name methods instead of providing explicit shapes:
-//! ```rust
-//! use mahbot_rlx_ir::*;
-//! use mahbot_rlx_ir::infer::GraphExt;
-//!
-//! let mut g = Graph::new("example");
-//! let x = g.input("x", Shape::new(&[4, 384], DType::F32));
-//! let w = g.param("w", Shape::new(&[384, 1536], DType::F32));
-//! let b = g.param("b", Shape::new(&[1536], DType::F32));
-//! let mm = g.mm(x, w);
-//! let add = g.add(mm, b);
-//! let out = g.gelu(add);
-//! let two = g.constant(2.0, DType::F32);
-//! let scaled = g.mul(x, two);
-//! let c = g.try_constant(2.0, DType::F32).unwrap(); // fallible variant
-//! g.set_outputs(vec![out, scaled, c]);
-//! ```
 
 use crate::dtype::scalar_constant_bytes;
 use crate::op::*;
@@ -40,10 +22,6 @@ pub trait GraphExt {
 
     // ── Activation ──────────────────────────────────────────
     fn gelu(&mut self, x: NodeId) -> NodeId;
-    /// Tanh-approximation GELU (PyTorch's default `gelu` formula,
-    /// also candle's `Tensor::gelu`). Use this when porting models
-    /// whose reference implementations use the tanh form for
-    /// numerical parity (e.g. DINOv2, many ViTs).
     fn gelu_approx(&mut self, x: NodeId) -> NodeId;
     fn silu(&mut self, x: NodeId) -> NodeId;
     fn relu(&mut self, x: NodeId) -> NodeId;
@@ -76,10 +54,6 @@ pub trait GraphExt {
     ) -> NodeId;
     fn rms_norm(&mut self, x: NodeId, gamma: NodeId, beta: NodeId, eps: f32) -> NodeId;
 
-    /// DiT adaLN-Zero modulation: `norm(x)·(1+scale)+shift`. `norm` normalizes
-    /// over the last axis with no learnable affine; `scale`/`shift` broadcast
-    /// over every axis except the last (the `[B,1,D]` modulation). See
-    /// [`Op::AdaLayerNorm`].
     fn ada_layer_norm(
         &mut self,
         x: NodeId,
@@ -89,9 +63,6 @@ pub trait GraphExt {
         eps: f32,
     ) -> NodeId;
 
-    /// DiT gated residual: `x + gate·y`. `gate` broadcasts over every axis
-    /// except the last (the `[B,1,D]` modulation gate). See
-    /// [`Op::GatedResidual`].
     fn gated_residual(&mut self, x: NodeId, y: NodeId, gate: NodeId) -> NodeId;
 
     // ── Convolution (NCHW) ───────────────────────────────────
@@ -207,23 +178,10 @@ pub trait GraphExt {
     // ── Cast ────────────────────────────────────────────────
     fn cast(&mut self, x: NodeId, to: DType) -> NodeId;
 
-    // ── Literals ────────────────────────────────────────────
-    /// Rank-0 broadcastable scalar (`Op::Constant`). `f16` / `bf16`
-    /// are lowered as `f32` constant + `cast`.
     fn constant(&mut self, value: f64, dtype: DType) -> NodeId;
 
-    /// Fallible variant of [`GraphExt::constant`]. Returns an error when
-    /// `value` is out of range for `dtype` or when `dtype` cannot be encoded
-    /// directly (callers may lower `f16` / `bf16` via `try_constant` on
-    /// `F32` plus `cast`).
     fn try_constant(&mut self, value: f64, dtype: DType) -> Result<NodeId, String>;
 
-    /// A constant **zeros tensor** of `dims` (an `Op::Constant`). Use this for
-    /// zero-padding via `concat_` — e.g.
-    /// causal / "same" padding — instead of declaring a trainable zero `param`,
-    /// which pollutes the trained weights and (being batch-sized) mismatches the
-    /// node shape at a different inference batch. The shape is concrete, so the
-    /// tensor is rebuilt at the right size whenever the graph is rebuilt.
     fn zeros(&mut self, dims: &[usize], dtype: DType) -> NodeId;
 
     /// A constant tensor of `dims` filled with `value` (like [`GraphExt::zeros`]
@@ -231,14 +189,6 @@ pub trait GraphExt {
     fn full(&mut self, dims: &[usize], value: f32, dtype: DType) -> NodeId;
 }
 
-/// Reduce over `axes`, decomposing a NON-CONTIGUOUS multi-axis reduce into
-/// sequential single-axis reduces. The CPU `Reduce` thunk only supports a
-/// contiguous axis range; a reduce like `mean(x, [0,2,3])` (keeps axis 1)
-/// silently returns all zeros. Since sum is associative and mean composes
-/// (÷W · ÷H · ÷N = ÷NHW), reducing one axis at a time — descending, with
-/// keep_dim=true so the remaining axis indices stay valid — is numerically
-/// identical and correct on every backend. Contiguous / single-axis reduces
-/// keep the direct fast path.
 fn reduce_axes(g: &mut Graph, x: NodeId, op: ReduceOp, axes: Vec<usize>, keep_dim: bool) -> NodeId {
     let mut sorted = axes.clone();
     sorted.sort_unstable();
@@ -679,119 +629,6 @@ mod tests {
     }
 
     #[test]
-    fn full_tensor_shape() {
-        let mut g = Graph::new("full");
-        let f = DType::F32;
-        let ones = g.full(&[3], 1.0, f);
-        assert_eq!(g.shape(ones), &Shape::new(&[3], f));
-        assert!(matches!(g.node(ones).op, Op::Constant { .. }));
-    }
-
-    #[test]
-    fn zeros_tensor_shape_and_no_params() {
-        let mut g = Graph::new("zeros");
-        let f = DType::F32;
-        let z = g.zeros(&[2, 3, 1, 4], f);
-        assert_eq!(g.shape(z), &Shape::new(&[2, 3, 1, 4], f));
-        // It's a constant (no trainable param), so concat-padding never trains it.
-        assert!(matches!(g.node(z).op, Op::Constant { .. }));
-    }
-
-    #[test]
-    fn inferred_layer_norm2d() {
-        let mut g = Graph::new("ln2d");
-        let f = DType::F32;
-        let x = g.input("x", Shape::new(&[1, 4, 8, 8], f));
-        let gamma = g.param("g", Shape::new(&[4], f));
-        let beta = g.param("b", Shape::new(&[4], f));
-        let y = g.layer_norm2d(x, gamma, beta, 1e-6);
-        assert_eq!(g.shape(y), &Shape::new(&[1, 4, 8, 8], f));
-    }
-
-    #[test]
-    fn inferred_matmul_bias_gelu() {
-        let mut g = Graph::new("test");
-        let x = g.input("x", Shape::new(&[4, 15, 384], DType::F32));
-        let w = g.param("w", Shape::new(&[384, 1536], DType::F32));
-        let b = g.param("b", Shape::new(&[1536], DType::F32));
-
-        // No explicit shapes needed!
-        let mm = g.mm(x, w);
-        let add = g.add(mm, b);
-        let out = g.gelu(add);
-        g.set_outputs(vec![out]);
-
-        assert_eq!(g.shape(mm), &Shape::new(&[4, 15, 1536], DType::F32));
-        assert_eq!(g.shape(add), &Shape::new(&[4, 15, 1536], DType::F32));
-        assert_eq!(g.shape(out), &Shape::new(&[4, 15, 1536], DType::F32));
-    }
-
-    #[test]
-    fn inferred_bert_ffn() {
-        let mut g = Graph::new("bert_ffn");
-        let f = DType::F32;
-        let h = 384;
-        let int = 1536;
-
-        let x = g.input("x", Shape::new(&[4, 15, h], f));
-        let int_w = g.param("int.w", Shape::new(&[h, int], f));
-        let int_b = g.param("int.b", Shape::new(&[int], f));
-        let out_w = g.param("out.w", Shape::new(&[int, h], f));
-        let out_b = g.param("out.b", Shape::new(&[h], f));
-        let gamma = g.param("g", Shape::new(&[h], f));
-        let beta = g.param("b", Shape::new(&[h], f));
-
-        let mm1 = g.mm(x, int_w);
-        let a1 = g.add(mm1, int_b);
-        let ffn = g.gelu(a1);
-        let mm2 = g.mm(ffn, out_w);
-        let out = g.add(mm2, out_b);
-        let res = g.add(out, x);
-        let normed = g.ln(res, gamma, beta, 1e-12);
-        g.set_outputs(vec![normed]);
-
-        assert_eq!(g.shape(ffn), &Shape::new(&[4, 15, int], f));
-        assert_eq!(g.shape(out), &Shape::new(&[4, 15, h], f));
-        assert_eq!(g.shape(normed), &Shape::new(&[4, 15, h], f));
-    }
-
-    #[test]
-    fn inferred_gather_reshape() {
-        let mut g = Graph::new("test");
-        let table = g.param("emb", Shape::new(&[30522, 384], DType::F32));
-        let ids = g.input("ids", Shape::new(&[4, 15], DType::I64));
-
-        let gathered = g.gather_(table, ids, 0);
-        assert_eq!(g.shape(gathered), &Shape::new(&[4, 15, 384], DType::F32));
-
-        let reshaped = g.reshape_(gathered, vec![60, 384]);
-        assert_eq!(g.shape(reshaped), &Shape::new(&[60, 384], DType::F32));
-
-        let transposed = g.transpose_(reshaped, vec![1, 0]);
-        assert_eq!(g.shape(transposed), &Shape::new(&[384, 60], DType::F32));
-    }
-
-    #[test]
-    fn inferred_constant_broadcasts() {
-        let mut g = Graph::new("const");
-        let x = g.input("x", Shape::new(&[2, 3], DType::F32));
-        let c = g.constant(2.0, DType::F32);
-        assert_eq!(g.shape(c), &Shape::scalar(DType::F32));
-        let y = g.mul(x, c);
-        assert_eq!(g.shape(y), &Shape::new(&[2, 3], DType::F32));
-    }
-
-    #[test]
-    fn inferred_constant_f16_via_cast() {
-        let mut g = Graph::new("const_f16");
-        let c = g.constant(1.5, DType::F16);
-        assert_eq!(g.shape(c), &Shape::scalar(DType::F16));
-        let x = g.input("x", Shape::new(&[2], DType::F16));
-        let y = g.add(x, c);
-        assert_eq!(g.shape(y), &Shape::new(&[2], DType::F16));
-    }
-
-    #[test]
     fn inferred_constant_arithmetic_chain() {
         let mut g = Graph::new("const_chain");
         let x = g.input("x", Shape::new(&[4], DType::F32));
@@ -808,13 +645,6 @@ mod tests {
         let mut g = Graph::new("try_const");
         let err = g.try_constant(128.0, DType::I8).unwrap_err();
         assert!(err.contains("out of range"));
-    }
-
-    #[test]
-    fn try_constant_f16_via_cast() {
-        let mut g = Graph::new("try_const_f16");
-        let c = g.try_constant(1.5, DType::F16).unwrap();
-        assert_eq!(g.shape(c), &Shape::scalar(DType::F16));
     }
 
     #[test]

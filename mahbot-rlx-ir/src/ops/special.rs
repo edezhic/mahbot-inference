@@ -2,17 +2,11 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Specialised builders: SSM selective scan + space for future
-//! exotic ops (plan #53).
+//! Specialised builders: SSM selective scan and custom-op handles.
 
 use crate::shape::Dim;
 use crate::{DType, Graph, NodeId, Op, Shape};
 
-/// Handle to a multi-output [`Op::CustomFn`] built via
-/// [`Graph::custom_fn_multi`]. Internally the op produces a flat 1-D
-/// concatenated output; this handle remembers each sub-output's
-/// offset + original shape so [`Self::output`] can materialize
-/// component `i` lazily via `Op::Narrow` + `Op::Reshape`.
 #[derive(Debug, Clone)]
 pub struct MultiOutputHandle {
     /// NodeId of the wrapped Op::CustomFn (1-D F32, length =
@@ -32,9 +26,6 @@ impl MultiOutputHandle {
     }
 
     /// Materialize sub-output `idx` as an outer-graph NodeId.
-    /// Internally: `Op::Narrow(source, axis=0, start=offsets[idx],
-    /// len=numel(sub_shapes[idx]))` → `Op::Reshape` back to the
-    /// declared shape.
     pub fn output(&self, g: &mut Graph, idx: usize) -> NodeId {
         assert!(idx < self.sub_shapes.len(), "output index out of range");
         let sub = &self.sub_shapes[idx];
@@ -74,9 +65,6 @@ impl MultiOutputHandle {
 }
 
 impl Graph {
-    /// Mamba-style selective scan: y = SSM(x, Δ, A, B, C).
-    /// Inputs: x \[b,s,h\], delta \[b,s,h\], a \[h,n\], b \[b,s,n\], c \[b,s,n\].
-    /// Output \[b,s,h\]. n is the state size.
     pub fn selective_scan(
         &mut self,
         x: NodeId,
@@ -95,12 +83,6 @@ impl Graph {
         )
     }
 
-    /// Gated DeltaNet linear-attention scan (Qwen3.5/3.6 trunk,
-    /// Qwen3-Next, Kimi-Linear). See [`Op::GatedDeltaNet`] for the
-    /// recurrence math. All five inputs are `f32`. Shapes:
-    /// `q,k,v`: `[b, s, h_v, n]`; `g,beta`: `[b, s, h_v]`. Output:
-    /// `[b, s, h_v, n]`. State is implicit (reset per batch) unless
-    /// `carry_state` is set — then pass `state` as a sixth input.
     pub fn gated_delta_net(
         &mut self,
         q: NodeId,
@@ -197,10 +179,6 @@ impl Graph {
         )
     }
 
-    /// Multi-layer (optionally bidirectional) LSTM with packed weights.
-    /// See [`Op::Lstm`] for the gate math, weight packing, and shapes.
-    /// Output `shape` = `[batch, seq, D*hidden]` (`D = 2` iff
-    /// `bidirectional`). Initial `h0`/`c0` are zero.
     #[allow(clippy::too_many_arguments)]
     pub fn lstm(
         &mut self,
@@ -255,9 +233,6 @@ impl Graph {
         )
     }
 
-    /// Multi-layer (optionally bidirectional) GRU. Inputs
-    /// `[x, w_ih, w_hh, b_ih, b_hh]` (`+ [h0]` when `carry`). See
-    /// [`Op::Gru`]. Output `shape` = `[batch, seq, D*hidden]`.
     #[allow(clippy::too_many_arguments)]
     pub fn gru(
         &mut self,
@@ -290,9 +265,6 @@ impl Graph {
         )
     }
 
-    /// Multi-layer (optionally bidirectional) Elman RNN. Inputs
-    /// `[x, w_ih, w_hh, bias]` (`+ [h0]` when `carry`). `relu` selects the
-    /// activation (else tanh). See [`Op::Rnn`]. Output `[batch, seq, D*hidden]`.
     #[allow(clippy::too_many_arguments)]
     pub fn rnn(
         &mut self,
@@ -350,9 +322,6 @@ impl Graph {
         )
     }
 
-    /// Bounded scan returning the final carry. Body must have exactly
-    /// one `Op::Input` (the carry) and one output, both same shape as
-    /// `init`. Output shape matches `init`.
     pub fn scan(&mut self, init: NodeId, body: Graph, length: u32) -> NodeId {
         let init_shape = self.shape(init).clone();
         self.push(
@@ -369,11 +338,6 @@ impl Graph {
         )
     }
 
-    /// Bounded scan with per-step `xs` inputs returning the final carry.
-    /// Body has `1 + xs.len()` Op::Inputs in NodeId construction order
-    /// (first declared is the carry; the remaining match `xs` in order).
-    /// Each `xs[i]` has shape `[length, *per_step_shape_i]`; the body
-    /// sees a `per_step_shape_i` slice on iteration `t`.
     pub fn scan_with_xs(
         &mut self,
         init: NodeId,
@@ -398,14 +362,6 @@ impl Graph {
         )
     }
 
-    /// Bounded scan with per-step `xs` inputs returning the STACKED
-    /// trajectory (`save_trajectory = true`). Body input convention
-    /// matches [`Self::scan_with_xs`]: `1 + xs.len()` `Op::Input`s in
-    /// NodeId order (carry first, then the xs in order). Each `xs[i]`
-    /// has shape `[length, *per_step_shape_i]`; the body sees the
-    /// `per_step_shape_i` slice on iteration `t`. Output shape is
-    /// `[length, *init.shape]` — row `t` is the carry after step
-    /// `t+1`, so this is `scan_with_xs` that keeps every step.
     pub fn scan_trajectory_with_xs(
         &mut self,
         init: NodeId,
@@ -437,10 +393,6 @@ impl Graph {
     }
 
     /// User-defined sub-graph — see [`Op::CustomFn`].
-    ///
-    /// `inputs.len()` must equal the number of `Op::Input` nodes in
-    /// `fwd_body`. Output shape is inferred from `fwd_body`'s declared
-    /// output.
     pub fn custom_fn(&mut self, inputs: Vec<NodeId>, fwd_body: Graph) -> NodeId {
         let n_in = inputs.len();
         // Count fwd_body's primal Inputs.
@@ -472,32 +424,12 @@ impl Graph {
         )
     }
 
-    /// Multi-output `custom_fn` via the **concat-with-Narrow** design:
-    /// rewrites `fwd_body` to flatten + concat its `K` declared outputs
-    /// into a single 1-D F32 output, wraps that as [`Op::CustomFn`],
-    /// and returns a [`MultiOutputHandle`] the caller uses to extract
-    /// each sub-output via `Op::Narrow` + `Op::Reshape`.
-    ///
-    /// Per PLAN line 484, this avoids rewriting rlx's "1 Op = 1 output"
-    /// IR contract: the wrapped Op::CustomFn still has one output (the
-    /// flat concat), and `MultiOutputHandle::output(g, i)` materializes
-    /// component `i` lazily on the outer graph.
-    ///
-    /// Constraints (MVP):
-    /// - All sub-outputs must be `DType::F32`. Tuples-of-mixed-dtype
-    ///   need either a per-dtype split or a future tuple-type
-    ///   extension.
-    /// - All sub-output shapes must be statically known (no
-    ///   `Dim::Dynamic`).
     pub fn custom_fn_multi(
         &mut self,
         inputs: Vec<NodeId>,
         mut fwd_body: Graph,
     ) -> MultiOutputHandle {
         use crate::op::BinaryOp;
-        // Snapshot the original outputs + their shapes BEFORE
-        // appending concat ops. Outputs land at the end of the graph;
-        // we'll replace them.
         let original_outputs = fwd_body.outputs.clone();
         assert!(
             !original_outputs.is_empty(),
@@ -567,10 +499,6 @@ impl Graph {
         }
     }
 
-    /// Bounded scan returning the stacked trajectory.
-    /// Output shape is `[length, *init.shape]` — row `t` is the carry
-    /// after step `t+1`, so row `length-1` equals the result of plain
-    /// [`Self::scan`].
     pub fn scan_trajectory(&mut self, init: NodeId, body: Graph, length: u32) -> NodeId {
         let init_shape = self.shape(init).clone();
         let mut traj_dims: Vec<crate::Dim> = Vec::with_capacity(init_shape.rank() + 1);

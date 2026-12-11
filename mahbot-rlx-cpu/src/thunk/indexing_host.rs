@@ -2,18 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Native ScatterNd / ScatterElements / GatherNd / GatherElements host path
-//! for GPU backends.
-//!
-//! CPU already lowers these to [`Thunk::ScatterNd`] (etc.) and runs
-//! [`crate::onnx_indexing`] in-place. GPU backends previously wrapped them in
-//! [`super::HostOpDesc`], which rebuilds a mini-graph per call and stages every
-//! input as `f32` — wrong for `I64` indices and expensive for F5-style graphs
-//! with dozens of scatters per step.
-//!
-//! This module exposes the same native thunks with outer-arena byte offsets so
-//! so a GPU backend runs them on unified memory or stages only the
-//! touched span.
+//! Native ScatterNd / ScatterElements / GatherNd / GatherElements host path for GPU backends.
 
 use super::Thunk;
 use super::ops::{exec_gather_elements, exec_gather_nd, exec_scatter_elements, exec_scatter_nd};
@@ -298,9 +287,8 @@ fn rebase_indexing_thunk(thunk: Thunk, lo: usize) -> Thunk {
     }
 }
 
-/// Contiguous host span covering every region an indexing thunk touches, with
-/// offsets rebased to the span start (wgpu readback mirror of
-/// [`super::HostOpSpan`]).
+/// Contiguous host span covering every region an indexing thunk touches, with offsets rebased to the
+/// span start (wgpu readback mirror of [`super::HostOpSpan`]).
 #[derive(Clone)]
 pub struct IndexingHostSpan {
     pub lo: usize,
@@ -454,10 +442,6 @@ pub fn remap_indexing_thunk_offsets(thunk: Thunk, mut map: impl FnMut(usize) -> 
 }
 
 /// Max contiguous span (bytes) before discrete GPUs switch to packed region staging.
-///
-/// F5 DiT ScatterNd often places `data` near arena start and `dst` near the end
-/// — a contiguous mirror would be multi-GiB on wgpu; packing keeps PCIe
-/// traffic proportional to the touched tensors only.
 pub const INDEXING_CONTIGUOUS_SPAN_CAP: usize = 512 * 1024 * 1024;
 
 /// Run a native indexing thunk against a raw byte arena.
@@ -475,8 +459,8 @@ pub unsafe fn execute_indexing_thunk_on_bytes(base: *mut u8, thunk: &Thunk) {
     }
 }
 
-/// Opaque wrapper so GPU backends can store a native indexing [`Thunk`] in
-/// `Debug`-derived enums without requiring `Thunk: Debug`.
+/// Opaque wrapper so GPU backends can store a native indexing [`Thunk`] in `Debug`-derived enums
+/// without requiring `Thunk: Debug`.
 #[derive(Clone)]
 pub struct IndexingThunk(pub Thunk);
 
@@ -499,9 +483,7 @@ impl IndexingThunk {
         &self.0
     }
 
-    /// For f32-uniform GPU arenas (wgpu): I64 index tensors are
-    /// stored as f32 slots. Force the f32→i64 reader so ScatterNd does not
-    /// reinterpret float bits as i64 (that bug drifted F5 DiT vs CPU).
+    /// For f32-uniform GPU arenas (wgpu): I64 index tensors are stored as f32 slots.
     pub fn force_indices_f32(mut self) -> Self {
         self.0 = force_indexing_indices_f32(self.0);
         self
@@ -632,9 +614,6 @@ macro_rules! rlx_execute_indexing_on_bytes {
 }
 
 /// D2H → native indexing thunk → H2D staging for discrete-GPU f32 arenas.
-///
-/// Runs against the full arena with original byte offsets (I64 index buffers
-/// stay intact in the byte view of the f32 host mirror).
 #[macro_export]
 macro_rules! rlx_indexing_stage_d2h {
     (

@@ -12,10 +12,7 @@
 // from the f32 arena and downcast to f16 as it lands in workgroup staging, B
 // (weights) is read as f16 straight out of the f16 shadow buffer, and the
 // hardware MMA accumulates in f32. Nothing is materialised: there is no
-// `Step::CastF32ToF16` pre-pass, which is what made the f16 cooperative path
-// regress BERT end-to-end (see the END-TO-END PERF NOTE in
-// `matmul_coop16.wgsl`) — the cast costs A's bytes again in bandwidth and loses
-// to the matmul it enables.
+// `Step::CastF32ToF16` pre-pass.
 //
 // ── THE DENSE ATTENTION ROUTE'S USE ────────────────────────────────────────
 //
@@ -29,81 +26,16 @@
 // documents, which is why the route keeps its Kᵀ and V′ transposes rather than
 // teaching the kernel a second convention.
 //
-// Measured on Apple M3 Pro (14-core GPU, wgpu 30 over Metal), one dispatch per
-// chunk of 2 048 rows, batch = 4 `(batch, head)` tiles, median of 9 after 3
-// warm-ups, TFLOP/s:
-//
-//   scores (m 2048, k 512, n 8192)   3.59      out (m 2048, k 8192, n 512)   3.47
-//   scores (m 8192, k 512, n 8192)   3.67      out (m 8192, k 8192, n 512)   3.58
-//
-// The route walks the row extent in chunks so its score matrix fits the 512 MiB
-// scratch cap, which is what the two rows above price: 3.59 at the chunk against
-// 3.67 whole. Its whole dense step — the transposes, the two f16 casts, four
-// chunks of both multiplies and the softmax — reads 230 ms at the encoder's
-// geometry with host I/O included, against the band kernel's ~535 ms at the same
-// shape (that kernel's own header), and the stand's `embed.8192` cell moves
-// 3 589 → 2 312 ms with four such layers in it. What this does *not* establish:
-// that a different tile would not be faster for the value multiply's short, wide
-// `n = 512`; only the 64×64 form above was tried at the route's shapes, and a
-// 64×128 four-subgroup form measured 2.7–2.9 TFLOP/s there under the f32-operand
-// variant this route started from, which is why it was not carried over.
-//
 // ── THE TILE, AND WHAT IT WAS MEASURED AT ───────────────────────────────────
 //
 // 64×64 per workgroup over TWO 32-wide subgroups, each owning a 64×32 half and
 // 32 8×8 f32 accumulators — eight row sub-tiles by four column sub-tiles, twice
 // the per-subgroup accumulator file of `matmul_coop_f32.wgsl` and of the four-
-// subgroup form this replaced. Two things about that shape are load-bearing, and
-// both were measured (see the table below): 32 accumulators per subgroup is what
-// buys the MMA-to-operand-load ratio, and the 64×64 tile at a 32-deep K stage is
-// what keeps the two ping-pong A buffers at 8 KiB in total, small enough that
-// several workgroups stay resident per GPU core (32 KiB of workgroup storage per
-// core would make that four).
-//
-// Measured on Apple M3 Pro (14-core GPU, wgpu 30 over Metal), the text tower's
-// projections, best of 7 after 3 warm-ups, ONE dispatch with no readback,
-// TFLOP/s at m = 8192, k, n as the tower presents them:
-//
-//   shape                     this kernel   previous form   matmul_coop16
-//   512→1024                      3.32          2.40            2.39
-//   512→2048                      3.50          2.47            2.51
-//   512→512                       3.07          2.24            2.19
-//   1024→512                      3.38          2.36            2.43
-//   2048→512                      3.55          2.44            2.57
-//   512→12288 (PLE)               3.66          2.56            2.59
-//
-// Five things that table settles, and one it does not:
-//
-//   * The previous form — one 32×32 quadrant per subgroup, four subgroups, a
-//     single 4 KiB A stage refilled under a barrier — is the column to read the
-//     gain against: +37% to +45% per shape.
-//   * The accumulator count, not the tile, is the lever: 32 per subgroup at
-//     64×64 (two subgroups) measured 3.13–3.73, while 16 per subgroup at the
-//     same 64×64 tile (four subgroups) measured 3.03–3.56 and 16 per subgroup
-//     at 32×256 measured 3.26–3.53. A 32×32 quadrant is one operand load too
-//     many per MMA.
-//   * The occupancy term is workgroup storage, and it is sharp. 8 KiB of A
-//     stage — this form — is the fastest point measured; 16 KiB (a 64-deep K
-//     stage at 64 rows, or a 128-row tile) collapses to 0.6–2.6 TFLOP/s, which is
-//     the same cliff the original 16 KiB f32 output tile fell off at 0.35
-//     TFLOP/s. The residency count itself is inferred from that cliff, not read
-//     off a counter.
-//   * Staging B into workgroup memory loses. B is already f16 in its own buffer
-//     and the hardware's strided load coalesces it, so the stage buys nothing but
-//     its own residency: in the 64×128 form tried here it pushed the workgroup to
-//     16 KiB and measured 0.68–1.31 TFLOP/s, and in the previous four-subgroup
-//     form it measured −25% (1.86 against 2.39 at 512→1024). The barrier and the
-//     stage loop were not the cost; the 4–8 KiB was.
-//   * Downcast four adjacent K columns per invocation instead of one: the four
-//     f32 loads are then one coalesced run and the compiler emits them as a
-//     vector. 2.2 → 3.4 TFLOP/s at the same tile — the second-largest term here.
-//   * NOT established: this is a local optimum among the forms measured. A
-//     64×128 tile (four subgroups, same 32-accumulator halves) measured
-//     3.24–3.90 and a 32×256 one (four subgroups over a single 32-row group)
-//     3.35–4.05 — both 5–9% ahead, both rejected because they need
-//     `n % 128 == 0` and `n % 256 == 0` respectively, and that does not pay for a
-//     second kernel or for re-opening the unmasked-store design the GEOMETRY
-//     section below rests on. The per-shape ordering is this machine's.
+// subgroup form this replaced. Two things about that shape are load-bearing:
+// 32 accumulators per subgroup is what buys the MMA-to-operand-load ratio, and
+// the 64×64 tile at a 32-deep K stage is what keeps the two ping-pong A buffers
+// at 8 KiB in total, small enough that several workgroups stay resident per GPU
+// core (32 KiB of workgroup storage per core would make that four).
 //
 // ── LAYOUT CONVENTION (read before editing) ─────────────────────────────────
 //
@@ -144,16 +76,13 @@
 // `8 KiB + 256 B` of workgroup storage (two 4 KiB A stage buffers + 256 B of
 // zero lanes the accumulators are bootstrapped from). The output tile is NOT
 // staged: the fragments are stored straight into the arena, which is what keeps
-// the shader at 8.25 KiB and lets four workgroups be resident per GPU core — a
-// 16 KiB f32 tile was the first form of this kernel and it ran 7× slower than
-// `matmul_coop16` at these shapes (measured).
+// the shader at 8.25 KiB and lets four workgroups be resident per GPU core.
 //
 // The bias/activation epilogue is the one case that touches an output element
 // twice: a fragment's lanes cannot be addressed individually, so the epilogue
 // re-reads the tile it just stored after a `storageBarrier()`, applies the
 // bias/activation in f32 and writes back. That is skipped entirely when the
-// multiply has neither (`act_id == 0xFFFF`, `has_bias == 0`), which is what every
-// projection measured above is.
+// multiply has neither (`act_id == 0xFFFF`, `has_bias == 0`).
 
 enable f16;
 enable wgpu_cooperative_matrix;
@@ -199,9 +128,8 @@ var<workgroup> zero_lanes: array<f32, 64>;
 
 // Stage one 64×32 A panel, f32 arena → f16, into ping-pong buffer `buf`. Each
 // invocation covers four adjacent K columns of one row, so the loads are a
-// coalesced run the compiler can vectorise; the scalar one-column-per-invocation
-// form of this loop measured 2.2 against 3.4 TFLOP/s for this one at the same
-// tile. No bounds test: the geometry is a whole number of tiles and of K stages
+// coalesced run the compiler can vectorise. No bounds test: the geometry is a
+// whole number of tiles and of K stages
 // (see GEOMETRY), so every index is in range.
 fn stage_a(buf: u32, k_off: u32, a_base: u32, row_base: u32, lid: u32) {
     let base = buf * (TILE_M * TILE_K);
@@ -434,7 +362,7 @@ fn matmul_coop_f16_f32acc(
     // an activation is applied by re-reading the tile this workgroup just stored —
     // ordered by `storageBarrier()`, which is what makes a storage-space write
     // visible to the other invocations of the same workgroup. Skipped whole when
-    // the multiply has neither, which is the case the rates above are measured on.
+    // the multiply has neither.
     if (params.has_bias == 0u && params.act_id == 0xFFFFu) {
         return;
     }

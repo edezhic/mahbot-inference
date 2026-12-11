@@ -2,14 +2,12 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Shared one-op host-fallback plumbing (nested-body ops and similar)
-//! mirroring [`super::ScanHostDesc`].
+//! Shared one-op host-fallback plumbing (nested-body ops and similar) mirroring
+//! [`super::ScanHostDesc`].
 
 use super::scan::{eval_single_op_f32, run_scan_packed_f32};
 use mahbot_rlx_ir::{Graph, NodeId, Op, Shape};
 
-/// Compiled nested-body op + outer-arena byte layout — the fields formerly
-/// duplicated as `Step::HostOp` / `Thunk::HostOp` across GPU backends.
 #[derive(Clone, Debug)]
 pub struct HostOpDesc {
     pub op: Op,
@@ -19,8 +17,7 @@ pub struct HostOpDesc {
     pub inputs: Vec<(usize, Shape)>,
 }
 
-/// Build a [`HostOpDesc`] from a graph node. `byte_off` returns the outer-arena
-/// byte offset of a [`NodeId`] (operands and output).
+/// Build a [`HostOpDesc`] from a graph node.
 pub fn host_op_desc_from_node(
     graph: &Graph,
     node: &mahbot_rlx_ir::Node,
@@ -72,7 +69,6 @@ pub unsafe fn execute_host_op_on_bytes(base: *mut u8, desc: &HostOpDesc) {
 }
 
 /// Evaluate `desc` against a host f32 arena (byte offsets → `/4` element indices).
-/// Used after a full-arena D2H.
 pub fn eval_host_op_on_f32_arena(host: &mut [f32], desc: &HostOpDesc) {
     debug_assert!(desc.out_byte_off.is_multiple_of(4));
     let staged: Vec<(Shape, Vec<f32>)> = desc
@@ -145,8 +141,7 @@ pub fn run_scan_node_f32(
     )
 }
 
-/// Value-map path: load inputs via `get` and evaluate a nested-body op
-/// with [`eval_single_op_f32`].
+/// Value-map path: load inputs via `get` and evaluate a nested-body op with [`eval_single_op_f32`].
 pub fn run_host_op_node_f32(
     graph: &Graph,
     node: &mahbot_rlx_ir::Node,
@@ -181,9 +176,6 @@ macro_rules! rlx_execute_host_op_on_bytes {
 }
 
 /// D2H → CPU host-op → H2D staging for discrete-GPU f32 arenas.
-///
-/// Byte offsets inside `$desc` are converted via `/4` in
-/// [`eval_host_op_on_f32_arena`].
 #[macro_export]
 macro_rules! rlx_host_op_stage_d2h {
     (
@@ -205,8 +197,8 @@ macro_rules! rlx_host_op_stage_d2h {
     };
 }
 
-/// Contiguous host span covering every region a [`HostOpDesc`] touches, with
-/// offsets rebased to the span start (wgpu readback mirror of [`super::ScanHostSpan`]).
+/// Contiguous host span covering every region a [`HostOpDesc`] touches, with offsets rebased to the
+/// span start (wgpu readback mirror of [`super::ScanHostSpan`]).
 #[derive(Clone)]
 pub struct HostOpSpan {
     pub lo: usize,

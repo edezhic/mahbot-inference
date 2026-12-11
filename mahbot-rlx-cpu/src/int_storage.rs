@@ -3,16 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! I32 / U32 on the CPU backend: stored as the integers they are.
-//!
-//! Some kernels read an integer tensor as i32 (casts, scans, the fixed-point
-//! FFT, custom ops); the element-wise, reduce and index kernels compute in
-//! f32. Feeding one from the other read the bits the wrong way: a cast
-//! after an integer multiply returned `1065353216` for `1`, and token ids
-//! fed as integers all selected row 0. [`legalize_int_storage`] keeps every
-//! I32 / U32 tensor in integer form and wraps each f32-computing op that
-//! touches one: its integer inputs are cast to f32, and an integer result is
-//! computed in f32 and cast back. I64 kernels are integer already, but the
-//! reduce kernels have none: a reduce over I64 goes through f64.
 
 use mahbot_rlx_ir::stateful::rebuild;
 use mahbot_rlx_ir::{DType, Graph, Op, Shape};
@@ -21,8 +11,7 @@ fn is_int(dt: DType) -> bool {
     matches!(dt, DType::I32 | DType::U32)
 }
 
-/// Ops whose kernels move or read I32 / U32 as integers: the rest compute
-/// in f32.
+/// Ops whose kernels move or read I32 / U32 as integers: the rest compute in f32.
 fn integer_safe(op: &Op) -> bool {
     matches!(
         op,

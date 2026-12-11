@@ -2,11 +2,6 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Lower `Op::{Clamp, Tile, Trilu}` to primitives that are native on every
-//! backend (`max`/`min`, `concat`, mul-by-constant-mask) — the decomposition is
-//! both the semantic oracle and the peak-perf path, so no dedicated kernels are
-//! needed. Runs in the legalize loop like `LowerPad`/`LowerSlice`.
-
 use crate::pass::Pass;
 use mahbot_rlx_ir::infer::GraphExt;
 use mahbot_rlx_ir::op::BinaryOp;
@@ -21,7 +16,6 @@ fn static_dims(g: &Graph, x: NodeId) -> Vec<usize> {
         .collect()
 }
 
-/// `clamp(x, min, max) = min(max(x, lo), hi)`.
 pub fn lower_clamp(g: &mut Graph, x: NodeId, min: f32, max: f32) -> NodeId {
     let dtype = g.shape(x).dtype();
     let shape = g.shape(x).clone();
@@ -31,7 +25,6 @@ pub fn lower_clamp(g: &mut Graph, x: NodeId, min: f32, max: f32) -> NodeId {
     g.add_node(Op::Binary(BinaryOp::Min), vec![m, hi], shape)
 }
 
-/// `tile(x, reps)` — per axis, concat `reps[axis]` copies of the current tensor.
 pub fn lower_tile(g: &mut Graph, mut cur: NodeId, reps: &[usize]) -> NodeId {
     for (axis, &r) in reps.iter().enumerate() {
         if r <= 1 {
@@ -43,8 +36,6 @@ pub fn lower_tile(g: &mut Graph, mut cur: NodeId, reps: &[usize]) -> NodeId {
     cur
 }
 
-/// `trilu(x, upper, diagonal)` = `x * mask`, mask over the last two axes:
-/// keep where `upper ? (col - row >= diagonal) : (col - row <= diagonal)`.
 pub fn lower_trilu(g: &mut Graph, x: NodeId, upper: bool, diagonal: i64) -> NodeId {
     let dims = static_dims(g, x);
     let rank = dims.len();
@@ -67,7 +58,6 @@ pub fn lower_trilu(g: &mut Graph, x: NodeId, upper: bool, diagonal: i64) -> Node
         vec![],
         Shape::new(&[rows, cols], dtype),
     );
-    // Reshape to [1,…,1,rows,cols] so the multiply broadcasts over batch dims.
     let mut bshape = vec![1i64; rank];
     bshape[rank - 2] = rows as i64;
     bshape[rank - 1] = cols as i64;
@@ -76,12 +66,9 @@ pub fn lower_trilu(g: &mut Graph, x: NodeId, upper: bool, diagonal: i64) -> Node
     g.add_node(Op::Binary(BinaryOp::Mul), vec![x, mask_b], shape)
 }
 
-/// Rewrite every `Op::{Clamp, Tile, Trilu}` node into primitives.
 pub struct LowerStructural;
 
 impl Pass for LowerStructural {
-    // Lifted from the scan `run` already performs: without these kinds
-    // the pass rebuilds the graph node-for-node and returns it unchanged.
     fn trigger_kinds(&self) -> &[OpKind] {
         &[OpKind::Clamp, OpKind::Tile, OpKind::Trilu]
     }

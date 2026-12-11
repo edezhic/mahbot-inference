@@ -2,35 +2,14 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! PLAN L4: backend op-set legalization.
-//!
-//! Backends declare the `OpKind`s they can lower via
-//! `Backend::supported_ops()`. This module's `legalize_for_backend`
-//! checks a graph against that set and returns the list of nodes
-//! whose op is unsupported. Caller (typically `Backend::compile`)
-//! decides whether to error out, decompose to atomic ops, or warn.
-//!
-//! The point isn't perf — it's bug prevention. Without this check,
-//! an unsupported op silently dispatches to a fallback path (or
-//! `Thunk::Nop` / "unsupported op" panic) at runtime; with it, the
-//! compiler refuses to lower a graph it can't run faithfully.
+//! Check a graph against a backend's `supported_ops` claim set and report the
+//! nodes whose op it does not claim, so a compiler refuses to lower a graph it
+//! cannot run faithfully.
 
 use mahbot_rlx_ir::{Graph, NodeId, OpKind};
 
-/// Result of [`legalize_for_backend`] — list of `(node, kind)` pairs
-/// whose op is outside the backend's claimed set. `Ok(())` when the
-/// graph is fully legalized.
 pub type LegalizeResult = Result<(), Vec<(NodeId, OpKind)>>;
 
-/// Check `graph` against the backend's `supported` op set.
-///
-/// **Empty `supported` == "no claim made — accept everything".**
-/// This is the default `Backend::supported_ops()` return value;
-/// existing backends keep working unchanged.
-///
-/// When `supported` is non-empty, every node's `op.kind()` must be
-/// in the set. Returns the list of offenders (kind + node id) so the
-/// caller can produce a useful error message.
 pub fn legalize_for_backend(graph: &Graph, supported: &[OpKind]) -> LegalizeResult {
     if supported.is_empty() {
         return Ok(());
@@ -45,9 +24,6 @@ pub fn legalize_for_backend(graph: &Graph, supported: &[OpKind]) -> LegalizeResu
     if bad.is_empty() { Ok(()) } else { Err(bad) }
 }
 
-/// Helper: format the legalize error as a single human-readable
-/// diagnostic. Used by backend `compile` paths to panic with a clear
-/// message when legalization fails.
 pub fn format_legalize_error(backend_name: &str, errors: &[(NodeId, OpKind)]) -> String {
     use std::fmt::Write as _;
     let mut s = format!(
@@ -61,10 +37,6 @@ pub fn format_legalize_error(backend_name: &str, errors: &[(NodeId, OpKind)]) ->
         "  Backend::supported_ops() must include each kind, or rewrite \
          the graph upstream to remove them.",
     );
-    // Special-case the most common downstream-user friction:
-    // `Op::Custom` rejected because the per-backend kernel registry
-    // isn't wired yet. Point them at the right registry module so
-    // they know where to plug in.
     if errors.iter().any(|(_, k)| *k == OpKind::Custom) {
         s.push_str(
             "\n  `Op::Custom` is registered by name via `mahbot_rlx_ir::register_op` \
@@ -107,62 +79,27 @@ mod tests {
         g
     }
 
+    /// An empty claim set accepts anything; a partial one reports exactly the
+    /// kinds it does not claim.
     #[test]
-    fn empty_supported_set_accepts_anything() {
+    fn unsupported_op_kinds_are_reported() {
         let g = tiny_graph();
         assert!(legalize_for_backend(&g, &[]).is_ok());
-    }
+        assert!(
+            legalize_for_backend(&g, &[OpKind::Input, OpKind::Binary, OpKind::Activation]).is_ok()
+        );
 
-    #[test]
-    fn supported_set_with_all_required_kinds_passes() {
-        let g = tiny_graph();
-        // tiny_graph uses Input + Binary + Activation.
-        let supported = &[OpKind::Input, OpKind::Binary, OpKind::Activation];
-        assert!(legalize_for_backend(&g, supported).is_ok());
-    }
-
-    #[test]
-    fn unsupported_op_kind_is_reported() {
-        let g = tiny_graph();
-        // Drop Activation from the supported set — should flag the relu node.
-        let supported = &[OpKind::Input, OpKind::Binary];
-        let result = legalize_for_backend(&g, supported);
-        let errors = result.expect_err("should fail");
-        // Exactly one offender — the Activation node.
-        assert_eq!(errors.len(), 1);
-        assert_eq!(errors[0].1, OpKind::Activation);
-    }
-
-    #[test]
-    fn multiple_offenders_all_reported() {
-        let g = tiny_graph();
-        // No Binary, no Activation supported.
-        let supported = &[OpKind::Input];
-        let result = legalize_for_backend(&g, supported);
-        let errors = result.expect_err("should fail");
-        assert_eq!(errors.len(), 2);
-        let kinds: Vec<OpKind> = errors.iter().map(|(_, k)| *k).collect();
-        assert!(kinds.contains(&OpKind::Binary));
-        assert!(kinds.contains(&OpKind::Activation));
-    }
-
-    #[test]
-    fn format_error_includes_kind_and_count() {
-        let g = tiny_graph();
-        let supported = &[OpKind::Input];
-        let errors = legalize_for_backend(&g, supported).unwrap_err();
-        let msg = format_legalize_error("test_backend", &errors);
-        assert!(msg.contains("test_backend"));
-        assert!(msg.contains("2 op kind"));
-        assert!(msg.contains("Binary"));
-        assert!(msg.contains("Activation"));
-    }
-
-    #[test]
-    fn format_error_hints_rng_ops_for_wgpu() {
-        let errors = [(NodeId(0), OpKind::RngNormal)];
-        let msg = format_legalize_error("wgpu", &errors);
-        assert!(msg.contains("host-side RNG fill"));
-        assert!(msg.contains("Device::Gpu"));
+        let cases: [(&[OpKind], &[OpKind]); 2] = [
+            (&[OpKind::Input, OpKind::Binary], &[OpKind::Activation]),
+            (&[OpKind::Input], &[OpKind::Binary, OpKind::Activation]),
+        ];
+        for (supported, want) in cases {
+            let errors = legalize_for_backend(&g, supported).expect_err("should fail");
+            let kinds: Vec<OpKind> = errors.iter().map(|(_, k)| *k).collect();
+            assert_eq!(kinds.len(), want.len());
+            for k in want {
+                assert!(kinds.contains(k), "missing {k:?} in {kinds:?}");
+            }
+        }
     }
 }

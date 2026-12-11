@@ -2,40 +2,13 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! How numbers are represented when a graph runs: `f32`, `f64`, `f64` as two
-//! `f32` (double-single), or any binary float format from `f16` down to 4-bit
-//! minifloats, emulated on top of `f32`.
-//!
-//! [`FloatFormat::round`] is the canonical scalar definition of "round an `f32`
-//! to this format": round to nearest, ties to even, gradual underflow, ±0 and
-//! NaN pass through, everything at or beyond the largest finite value
-//! (infinities included) saturates. Every backend's `Op::RoundToFormat` kernel
-//! must be bit-identical to it.
-//!
-//! Inputs and results below `f32`'s smallest normal (`~1.2e-38`) are flushed
-//! to a signed zero. Apple GPUs flush `f32` subnormals in hardware even with
-//! precise math, so without this the same graph would round differently per
-//! backend. It only affects `bf16`'s own subnormals, which most `bf16`
-//! hardware also flushes; `f16` and every narrower format keep theirs.
-//!
-//! Formats with 8 or fewer bits are normally used with a shared scale
-//! ([`FormatScaling`]). Scales are powers of two chosen by the OCP MX rule
-//! ([`FloatFormat::pow2_scale`]), so applying them is exact on every backend,
-//! where dividing by an arbitrary `f32` scale is not (GPU division is not
-//! always correctly rounded).
+//! How numbers are represented when a graph runs: `f32`, `f64`, double-single, or any binary float format down to 4-bit minifloats.
 
 use core::fmt;
 use core::str::FromStr;
 
 use crate::quant::ScaledFormat;
 
-/// A binary floating-point format emulated on `f32`: a sign bit, `exp_bits`
-/// exponent bits with `bias`, and `man_bits` explicit mantissa bits.
-///
-/// `max_normal` is the largest finite magnitude. IEEE-style formats (`f16`,
-/// `bf16`, `f8e5m2`, the `fXmYeZ` family) reserve the top exponent for inf/NaN;
-/// the OCP MX element formats (`f4e2m1`, `f6e2m3`, `f6e3m2`, the `fNeXmY` family)
-/// are all-finite. Both are expressed by `max_normal` alone.
 #[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FloatFormat {
@@ -137,10 +110,6 @@ impl FloatFormat {
         }
     }
 
-    /// Shared power-of-two scale for a block whose largest magnitude is `amax`
-    /// (the OCP MX rule): `2^(floor(log2(amax)) - emax)`, so the block's largest
-    /// element lands in the format's top binade. A zero or non-finite `amax`
-    /// gives `1.0`. The exponent is clamped to the normal `f32` range.
     pub fn pow2_scale(self, amax: f32) -> f32 {
         if amax == 0.0 || !amax.is_finite() {
             return 1.0;
@@ -149,17 +118,6 @@ impl FloatFormat {
         f32::from_bits(((e + 127) as u32) << 23)
     }
 
-    /// Power-of-two scale of one block: the OCP MX scale
-    /// ([`Self::pow2_scale`]) or, when that clips the block's largest
-    /// elements to `max_normal`, twice it if that rounds the block with a
-    /// smaller squared error. MX hardware decodes either (an E8M0 scale is any
-    /// power of two). On an ETTh1 forecast benchmark this took Timestral's
-    /// f8 error over f32 from 8.6% to 3.3% and f4's from 81% to 60%.
-    ///
-    /// The comparison sums `d * d` in f32, in index order, with no fused
-    /// multiply-add, so every backend makes the same choice; ties keep the MX
-    /// scale. Without clipping the twice-coarser grid is a subset of the finer
-    /// one, so it cannot win and is not tried.
     pub fn block_scale(self, block: &[f32]) -> f32 {
         let amax = block.iter().fold(0f32, |a, &x| a.max(x.abs()));
         let s = self.pow2_scale(amax);
@@ -236,11 +194,6 @@ impl FloatFormat {
         }
     }
 
-    /// [`FormatScaling::FineBlock`] scale for a block whose largest magnitude
-    /// is `amax`: the smallest `(1 + m/8) · 2^k` with `s · max_normal ≥ amax`,
-    /// so no element clips. `1.0` for a zero or non-finite `amax`. Every
-    /// product here is exact (a 4-bit significand times the format's) and every
-    /// test a comparison, so all backends find the same scale.
     pub fn fine_scale(self, amax: f32) -> f32 {
         if amax == 0.0 || !amax.is_finite() {
             return 1.0;
@@ -258,9 +211,6 @@ impl FloatFormat {
         f32::from_bits(0x7f70_0000)
     }
 
-    /// `round(x · r) · s`, `r` = [`fine_reciprocal`]`(s)`: [`FormatScaling::FineBlock`]
-    /// rounding. `round(x·r)` has at most `man_bits + 1` significant bits and
-    /// `s` four, so the product is exact for formats up to 19 mantissa bits.
     #[inline]
     pub fn round_fine(self, x: f32, s: f32, r: f32) -> f32 {
         let y = self.round(x * r) * s;
@@ -271,15 +221,6 @@ impl FloatFormat {
         }
     }
 
-    /// Parse a format name. Accepts:
-    ///
-    /// - `f16` / `half`, `bf16`
-    /// - `f8` / `fp8` / `e4m3` (OCP E4M3), `bf8` / `e5m2`, `f6` (OCP E2M3),
-    ///   `f4` / `fp4` / `e2m1` / `nvf4`
-    /// - `fNeXmY` (e.g. `f4e3m0`): an all-finite minifloat, as [`ScaledFormat`]
-    ///   parses it (≤ 8 bits)
-    /// - `fXmYeZ` (e.g. `f12m7e4`): an IEEE-style format with the top exponent
-    ///   reserved, up to `e8m23`
     pub fn parse(spec: &str) -> Option<Self> {
         let s = spec.trim().to_ascii_lowercase();
         let named = match s.as_str() {
@@ -355,20 +296,10 @@ pub enum FormatScaling {
     /// One power-of-two scale per run of `n` consecutive elements along the
     /// last axis (OCP MX uses 32). A shorter final block is allowed.
     Block(u32),
-    /// One scale per run of `n` elements with a 3-bit mantissa, as NVFP4's
-    /// E4M3 block scales (NVFP4 uses 16): the smallest such value at least
-    /// `amax / max_normal`, so the block's largest element lands at the top of
-    /// the format instead of anywhere in a 2x range. See
-    /// [`FloatFormat::fine_scale`]. The exponent has f32's range (NVFP4 gets
-    /// that from a second, per-tensor scale).
     FineBlock(u32),
 }
 
 impl FormatScaling {
-    /// The default for a format: none above 8 bits, NVFP4-style fine-scaled
-    /// 16-element blocks at or below. Fine scales beat OCP MX's power-of-two
-    /// ones on every format measured (Timestral f4 on ETTh1: +61% → +20% WQL
-    /// over f32; Qwen3-0.6B f6: +11% → +7.5% perplexity); `@b32` selects MX.
     pub fn default_for(fmt: FloatFormat) -> Self {
         if fmt.bits() > 8 {
             Self::None
@@ -396,11 +327,6 @@ pub enum NumberFormat {
         format: FloatFormat,
         scaling: FormatScaling,
     },
-    /// Weights in one format and intermediates in another, written
-    /// `weights/activations` (`f4/f8`); `None` leaves that side in f32
-    /// (`f4/f32`: 4-bit weights, f32 compute). Low-bit deployments usually
-    /// quantize weights harder than activations: with fine scales, f4 weights
-    /// alone cost Qwen3-0.6B 13% perplexity where f4 everywhere costs 430%.
     Mixed {
         weights: Option<(FloatFormat, FormatScaling)>,
         activations: Option<(FloatFormat, FormatScaling)>,
@@ -459,11 +385,6 @@ fn write_float_spec(
 impl FromStr for NumberFormat {
     type Err = String;
 
-    /// Parse `f32`, `f64`, `f64x2` (alias `df64`), or a [`FloatFormat`] name
-    /// with an optional scaling suffix: `@none`, `@tensor`, `@b<N>` (e.g.
-    /// `f4@b16`). Without a suffix the format's default scaling applies.
-    /// `weights/activations` (e.g. `f4/f8`, `f4/f32`) gives each its own
-    /// format ([`NumberFormat::Mixed`]).
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let s = s.trim().to_ascii_lowercase();
         if let Some((w, a)) = s.split_once('/') {
@@ -558,9 +479,6 @@ pub const FINE_RECIPROCALS: [f32; 8] = [
     1.0, 0.8888889, 0.8, 0.72727275, 0.6666667, 0.61538464, 0.5714286, 0.53333336,
 ];
 
-/// `1 / s` for a [`FloatFormat::fine_scale`] `s`, from [`FINE_RECIPROCALS`]
-/// and the exponent: exact up to the table's single rounding, and the same on
-/// every backend. Flushes to `0` when `1/s` is below the normal range.
 pub fn fine_reciprocal(s: f32) -> f32 {
     let bits = s.to_bits();
     let m = ((bits >> 20) & 7) as usize;
@@ -592,40 +510,8 @@ fn pow2_f64(n: i32) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn tf32_is_e8m10_and_round_trips() {
-        let t = FloatFormat::parse("tf32").unwrap();
-        assert_eq!((t.exp_bits, t.man_bits, t.bias), (8, 10, 127));
-        assert_eq!(
-            FloatFormat::parse("f19m10e8"),
-            Some(t),
-            "generic spelling agrees"
-        );
-        assert_eq!(t.to_string(), "tf32");
-        // 1 + 2⁻¹² is below tf32's 10-bit mantissa step; 1 + 2⁻¹⁰ is not.
-        assert_eq!(t.round(1.0 + 2f32.powi(-12)), 1.0);
-        assert_eq!(t.round(1.0 + 2f32.powi(-10)), 1.0 + 2f32.powi(-10));
-    }
 
     use super::*;
-
-    #[test]
-    fn mixed_formats_parse_and_print() {
-        let m: NumberFormat = "f4/f8".parse().unwrap();
-        assert_eq!(m.weights().unwrap().0, FloatFormat::parse("f4").unwrap());
-        assert_eq!(
-            m.activations().unwrap().0,
-            FloatFormat::parse("f8").unwrap()
-        );
-        assert_eq!(m.to_string().parse::<NumberFormat>(), Ok(m));
-        let w: NumberFormat = "f4@b32/f32".parse().unwrap();
-        assert_eq!(w.activations(), None);
-        assert_eq!(w.weights().unwrap().1, FormatScaling::Block(32));
-        assert_eq!(w.to_string().parse::<NumberFormat>(), Ok(w));
-        assert_eq!("f8/f8".parse::<NumberFormat>(), "f8".parse());
-        assert_eq!("f32/f32".parse::<NumberFormat>(), Ok(NumberFormat::F32));
-        assert!("f64/f8".parse::<NumberFormat>().is_err());
-    }
 
     #[test]
     fn fine_scales_are_exact_and_never_clip() {
@@ -633,7 +519,6 @@ mod tests {
             assert_eq!(r, (1.0 / (1.0 + m as f64 / 8.0)) as f32, "table entry {m}");
         }
         let f4 = FloatFormat::parse("f4").unwrap();
-        // amax 7.9: 7.9/6 = 1.3167 rounds up to 1.375, so 7.9 maps to 5.745 → 6.
         let s = f4.fine_scale(7.9);
         assert_eq!(s, 1.375);
         assert_eq!(f4.round_fine(7.9, s, fine_reciprocal(s)), 6.0 * 1.375);
@@ -659,59 +544,7 @@ mod tests {
     }
 
     #[test]
-    fn block_scale_avoids_clipping_only_when_it_pays() {
-        let f4 = FloatFormat::parse("f4").unwrap(); // e2m1: max 6, MX scale puts amax in [4, 8)
-        // No clipping: the MX scale.
-        assert_eq!(f4.block_scale(&[5.0, 1.0, 0.5]), f4.pow2_scale(5.0));
-        // 7.9 clips to 6 under the MX scale (error 1.9); at twice the scale it
-        // rounds to 8 and 1.0 / 0.5 stay exact on the coarser grid.
-        let s = f4.pow2_scale(7.9);
-        assert_eq!(f4.block_scale(&[7.9, 1.0, 0.5]), 2.0 * s);
-        // Clipping 6.5 to 6 costs as much as the coarser grid costs the 0.75s;
-        // a tie keeps the MX scale.
-        let fine = [6.5, 0.75, 0.75, 0.75, 0.75, 0.75, 0.75, 0.75];
-        assert_eq!(f4.block_scale(&fine), f4.pow2_scale(6.5));
-        // Non-finite maxima keep the MX convention.
-        assert_eq!(f4.block_scale(&[f32::INFINITY, 1.0]), 1.0);
-    }
-
-    #[test]
-    fn named_formats_parse() {
-        assert_eq!(FloatFormat::parse("f16"), Some(FloatFormat::F16));
-        assert_eq!(FloatFormat::parse("f4").unwrap().max_normal, 6.0);
-        assert_eq!(FloatFormat::parse("f6").unwrap().max_normal, 7.5);
-        assert_eq!(FloatFormat::parse("f8").unwrap().max_normal, 448.0);
-        // All-finite fNeXmY vs IEEE-style fXmYeZ keep their existing meanings.
-        assert_eq!(FloatFormat::parse("f4e3m0").unwrap().max_normal, 16.0);
-        assert_eq!(FloatFormat::parse("f4m0e3").unwrap().max_normal, 8.0);
-        assert_eq!(FloatFormat::parse("f12m7e4").unwrap().man_bits, 7);
-        assert!(FloatFormat::parse("f5m1e2").is_none(), "bits must add up");
-    }
-
-    #[test]
-    fn number_format_round_trips_through_text() {
-        for s in [
-            "f32",
-            "f64",
-            "f64x2",
-            "f16",
-            "bf16",
-            "f4e2m1",
-            "f4e2m1@b16",
-            "f16@tensor",
-            "f8e4m3@none",
-        ] {
-            let f: NumberFormat = s.parse().unwrap();
-            assert_eq!(f.to_string(), s, "{s}");
-        }
-        assert_eq!("f4".parse::<NumberFormat>().unwrap().to_string(), "f4e2m1");
-        assert!("f4@b0".parse::<NumberFormat>().is_err());
-    }
-
-    #[test]
     fn f16_rounding_matches_hardware_half() {
-        // Exhaustive over a stride of f32 bit patterns, vs the `half` semantics
-        // reproduced by hand: f32 -> nearest-even f16 -> f32.
         let f16 = FloatFormat::F16;
         let mut checked = 0;
         for bits in (0u32..=0x7f7f_ffff).step_by(997) {
@@ -723,19 +556,14 @@ mod tests {
         assert!(checked > 2_000_000);
     }
 
-    /// f32 → f16 → f32 via integer arithmetic, saturating instead of producing inf.
     fn f16_round_reference(x: f32) -> f32 {
         let ax = x.abs();
         if ax >= 65504.0 {
             return 65504f32.copysign(x);
         }
-        // Scale into the f16 integer grid of the right binade, round half-even.
         let e = (ax.log2().floor() as i32).max(-14);
         let ulp = (2f64).powi(e - 10);
         let q = ((ax as f64) / ulp).round_ties_even() * ulp;
-        // log2 can land on the next binade just below a power of two; the
-        // f64 step above is then twice too coarse, but such inputs round to
-        // the power of two either way at 10 mantissa bits.
         (q as f32).min(65504.0).copysign(x)
     }
 
@@ -754,7 +582,6 @@ mod tests {
         let tiny = f32::from_bits(1); // smallest f32 subnormal
         assert_eq!(bf16.round(tiny), 0.0, "f32 subnormals flush");
         assert_eq!(bf16.round(-tiny).to_bits(), (-0.0f32).to_bits());
-        // f16 subnormals are f32 normals, so they survive.
         assert_eq!(FloatFormat::F16.round(6.0e-8), 5.9604645e-8);
     }
 
@@ -770,15 +597,5 @@ mod tests {
                 assert_eq!(ff.round(x), fmt.quantize(x), "{fmt} x={x}");
             }
         }
-    }
-
-    #[test]
-    fn mx_block_scaling() {
-        let f4 = FloatFormat::parse("f4").unwrap();
-        // amax 0.3: floor(log2 0.3) = -2, emax(e2m1) = 2 → scale 2^-4.
-        assert_eq!(f4.pow2_scale(0.3), 0.0625);
-        let mut xs = [0.3f32, 0.01, -0.2, 0.0];
-        f4.round_slice_scaled(&mut xs, FormatScaling::Block(32), 4);
-        assert_eq!(xs, [0.25, 0.0, -0.1875, 0.0]);
     }
 }

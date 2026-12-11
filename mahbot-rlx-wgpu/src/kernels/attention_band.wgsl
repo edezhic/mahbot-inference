@@ -10,20 +10,14 @@
 // `window = seq_k` for the dense step and lowers it to the same kernel
 // (`params.mask_kind == 5`, `backend::attention_route::BAND_MASK_KIND`).
 //
-// What it replaces. Nothing served kind 5 before this entry point: the fused
-// `attention.wgsl` entry knows kinds 0..4 and computes a *dense* pass for kind 5,
-// which is silently wrong; the many-row route (`backend::attention_route`)
-// decomposes into dense multiplies for the same reason. `plan_attention` routes
-// `MaskKind::Window(_)` here instead and refuses, naming the shapes, any geometry
-// this entry cannot hold. A dense step is taken here only where its many-row
-// arrangement no longer fits its 512 MiB scratch cap *and* the cooperative dense
-// square form (`backend::attention_route`'s `dense_coop`) does not take it: the
-// stand's four global layers at 8 192 rows are that form's now, and this kernel is
-// what they keep where the adapter cannot build or verify it — their previous
-// arrangement was the fused one-thread-per-row walk (≈83 s for that cell, a
-// reading of this workspace's `mahbot-inference` stand). Below
-// the cap the f32 dense arrangement is affordable and its answer is the tighter
-// one, so a dense step keeps it.
+// `plan_attention` routes `MaskKind::Window(_)` here instead and refuses, naming
+// the shapes, any geometry this entry cannot hold. A dense step is taken here
+// only where its many-row arrangement no longer fits its 512 MiB scratch cap
+// *and* the cooperative dense square form (`backend::attention_route`'s
+// `dense_coop`) does not take it: the stand's four global layers at 8 192 rows
+// are that form's now, and this kernel is what they keep where the adapter
+// cannot build or verify it. Below the cap the f32 dense arrangement is
+// affordable and its answer is the tighter one, so a dense step keeps it.
 //
 // The algorithm is FlashAttention-2's block form, not the fused entry's
 // one-thread-per-query-row walk: a workgroup owns `BM` query rows of one
@@ -37,42 +31,6 @@
 // instead of one key. `BM·C` threads cover the row block: thread `c` of a row
 // owns `DPER` of the row's dims, which is `DPER` f32 of Q and the same of O in
 // registers — `BM·head_dim / THREADS`, the same figure (32) at every head width.
-//
-// Four things about that inner loop are measured rather than stylistic:
-//
-//   1. Every loop over a thread's slots or over the key block is *expanded* by
-//      the host (`kernels::expand_band_loops`) into statements whose index is a
-//      literal. This is the largest lever in the file and it is not about the
-//      arithmetic: a local array behind a loop index is thread-local memory in
-//      the module wgpu builds, because naga gives every loop a termination guard
-//      the backend cannot see through, so `q4[j]`, `o4[j]` and `score[kk]` each
-//      became a load and a store. With nothing else changed, the slot loops cost
-//      2 223 ms at the global cell as loops and 1 196 ms expanded; expanding the
-//      key loops as well reads 656 ms; the `part_s` reduce's dependent chain
-//      (below) another ~80 ms. Nothing here is Apple-specific — the same naga
-//      output feeds Vulkan and DX12 — but the ratios are this rig's, and a
-//      backend whose compiler already unrolls would gain less. The expansion is
-//      *not* made redundant by turning that termination guard off at the module
-//      (`kernels::kernel_module` does, for this crate's shaders): at this
-//      kernel's shape the guard on reads 1 333 ms, off 30.6 ms, a hand-written
-//      counted loop 30.2 ms, and the expanded form 11.6 ms — the guard costs
-//      most of the ground, and what is left is the local arrays going to
-//      registers once no loop index survives.
-//   2. The Q/O slices are `vec4<f32>` and the score's dot product is four
-//      independent accumulation chains. One scalar accumulator per row was the
-//      first form of this kernel — a chain of `DPER` dependent FMAs, one per
-//      dim, is ~30× off the machine's own multiply rate.
-//   3. The tile is `vec4<f16>` a slot (or `vec4<f32>`, below), and a row's chunk
-//      threads own *interleaved* slots (`j·C + c`): the lanes of a row then read
-//      consecutive slots, and a thread's four dims are four consecutive arena
-//      words, which is what the Q read and the O write coalesce across.
-//   4. The block's scores are exchanged through `part_s`/`s_sh` once, not summed
-//      redundantly by every chunk thread: one thread a key adds the `C` partials
-//      and applies the cap and the mask, and the row's chunk threads read the
-//      result back. The redundant form cost `C` reads a thread *per key*. The
-//      `C`-long sum itself is four accumulators, not one: one accumulator is a
-//      dependent chain of 8 or 16 shared-memory latencies per key, and splitting
-//      it read 637 → 557 ms at the global cell.
 //
 // The band is the point. For query block `[q0, q0+BM)` the walked key range is
 // `[max(0, q0 - w), min(seq, q0 + BM + w))`: a key block wholly outside it is
@@ -88,201 +46,11 @@
 // `vec4<f32>` tile by `kernels::bind_band_stage` on an adapter that does not
 // advertise `Features::SHADER_F16`, and behind `RLX_WGPU_ATTENTION_BAND_F32` on
 // one that does: one source, one substituted token, so the two can never drift.
-// The f32 tile is also the measured baseline the f16 form is held against.
-//
-// Measured on this machine (Apple M3 Pro, 14-core GPU, wgpu 30 over Metal), best
-// of seven rounds after three warm-ups, one `Session` call per round — so a
-// reading includes the run's submission and readback floor, measured separately
-// (43–68 ms for the biggest cell's 64 MiB and 10–14 ms for the sliding cell's
-// 32 MiB, with another process sharing the GPU while these were taken). "Before"
-// is the 256-thread, 32-dims form this file shipped with — the floor every adapter
-// can launch, and still what a sub-512 adapter runs — and "after" is the
-// 512-thread wide form
-// 32-dims form this file shipped with — the floor every adapter can launch, and
-// still what a sub-512 adapter runs — and "after" is the 512-thread wide form
-// this rig's Metal admits.
-// Both cells of the pair were re-taken twice, back to back, and the spreads below
-// are the two runs' (the sliding cell's single-run readings move with load):
-//
-// | geometry                            | before (f16) | after (f16) | after (f32) |
-// |-------------------------------------|--------------|-------------|-------------|
-// | 8 192 rows, 4 heads, d = 256, ±512  | 46.3–46.4 ms, 0.74 TFLOP/s | 41.8–41.9 ms, 0.84 TFLOP/s | 69.4 ms, 0.51 TFLOP/s |
-// | 8 192 rows, 4 heads, d = 512, none  | 564.9–566.2 ms, 0.97 TFLOP/s | 534.9–536.8 ms, 1.02 TFLOP/s | 1 062 ms, 0.52 TFLOP/s |
-// | 256 rows, 4 heads, d = 256, w = 512 | 1.37 ms | 1.38 ms | 1.71 ms |
-//
-// The two big cells are 1.10× and 1.05×. An absolute reading taken later, with
-// another process on the GPU, moves by more than that — compare the pair, not one
-// run against another. The f32 tile loses 12% at the global cell: the form's
-// per-key partials are `THREADS · BK · 4` B, so at 32 KiB the f32 tile's block
-// halves to 4 where the f16 one keeps 8, and the walk pays in barriers. It is the
-// fallback on an adapter without half precision and the baseline for the f16
-// column; the form is one per width so the dispatch grid cannot disagree with the
-// module, and the f16 win is the one that ships. The encoder's own per-layer
-// shares are arithmetic on the table, not readings: the pass lives in the sibling
-// `mahbot-inference` repo.
-//
-// The form table is the other half of the change, and it is what says the walk is
-// not bandwidth-bound. A larger `BM` halves or quarters the bytes a call re-reads
-// (`blocks · heads · keys walked · head_dim · 4 · 2`, `blocks = ceil(seq / BM)`),
-// and the wall clock follows only where the per-thread registers did not move:
-//
-// | threads | dims/thread | BM at d=512 | global | sliding | small |
-// |---------|-------------|-------------|--------|---------|-------|
-// | 256     | 32          | 16          | 565 ms | 46.3 ms | 1.37 ms |
-// | 512     | 32          | 32          | 535 ms | 41.8 ms | 1.38 ms |
-// | 256     | 64          | 32          | 757 ms | 58.4 ms | 1.49 ms |
-// | 512     | 64          | 64          | 763 ms | 67.9 ms | 2.31 ms |
-// | 256     | 128         | 64          | 1 498 ms | 118.4 ms | 3.03 ms |
-// | 512     | 128         | 128         | 1 560 ms | 133.9 ms | 3.89 ms |
-// | 1 024   | 32          | 64          | 1 385 ms | 106 ms | — |
-//
-// 256/64 and 512/32 read the same 34.4 GB at d = 512 and differ by 41%: the wide
-// chunk doubles a thread's Q and O to 128 f32, which halves how many workgroups a
-// core holds, and that costs more than the bytes save. 512/32 is the one row that
-// doubles `BM` with a thread's registers untouched. 1 024/32 quarters the bytes
-// and loses 2.4× — one workgroup a core, and the key block squeezed to 4.
-//
-// What those readings say, and what they do not:
-//
-//   * The band is still most of the win over the fused walk. The same step with
-//     no band and `MaskKind::None` at the sliding cell's shape read 7 897 ms
-//     before this route existed (the fused walk; the many-row arrangement's score
-//     matrix is 1 GiB there, past its cap), against 242 ms now — the same pass,
-//     served here with the band switched off. That is 32× wall-clock at equal
-//     output. Both figures are one run of the previous/current tree on this rig.
-//   * The kernel is not shared-memory bound. With the slot loops expanded but not
-//     the key loops, replacing every staged-tile read in both phases with a
-//     register read moved the global cell 947 → 635 ms, i.e. the tile's loads
-//     were ~33%; after the key loops and the reduce chain the same experiment
-//     moves 557 → 545 ms, ~2%. What remains is the instruction stream itself:
-//     ~2.2 issued instructions per FMA at head width 512 (one tile load, one
-//     `vec4` FMA and two half→float converts per 4 dims, plus the per-key
-//     exchange), against a device that this rig measures at 3.8 TFLOP/s of pure
-//     f32 FMA through the same stack — an out-of-tree probe (one compute shader,
-//     eight named `vec4` accumulators, no memory in the loop), not a harness in
-//     this tree and not re-takeable from it. At 1.02 TFLOP/s the kernel sits at
-//     ~27% of that peak and ~60% of the ~1.7 TFLOP/s its instruction mix allows.
-//   * Reuse per *thread* is the lever the instruction mix points at, and it has
-//     been taken to its limit and refused: a thread that owns two rows issues
-//     `1 load + 2 converts` once instead of twice. That was built (a `RPT`
-//     rows-per-thread axis, expanded by the host like the other two) and measured
-//     on the 256-thread tile, on both big cells:
-//
-//     | arrangement                                   | global | sliding | small |
-//     |-----------------------------------------------|--------|---------|-------|
-//     | shipped then: 256 threads, 32 dims, 1 row     | 561 ms | 48 ms   | 1.39 ms |
-//     | 2 rows a thread, 32 dims (BM 32 at 512)       | 773 ms | 62 ms   | 1.51 ms |
-//     | 2 rows a thread, 16 dims (BM 16 at 512)       | 704 ms | 47 ms   | 1.36 ms |
-//     | 2 rows, 32 dims, 128 threads (BM 16 at 512)   | 831 ms | 68 ms   | 1.71 ms |
-//     | 1 row, 16 dims (BM 8 at 512)                  | 717 ms | 60 ms   | 1.55 ms |
-//
-//     The instruction count fell exactly as the mix predicts: the first of those
-//     rows does twice the work a workgroup and runs at `2 · 561/773 = 1.45×` the
-//     shipped rate, against 2.25/1.63 = 1.38× predicted. The *wall clock* got
-//     worse, because a second row doubles a thread's Q + O to 128 f32 and that
-//     halves how many workgroups a core holds. That is the same cost the wide
-//     chunk pays in the form table above — and it is why the shipped form reaches
-//     `BM = 32` at 512 by *doubling the workgroup* (512 threads, 32 dims a thread,
-//     64 f32 of Q + O) rather than by doubling a thread's rows: the same `BM`, the
-//     same bytes, and 535 ms against 773.
-//   * Barriers are the other priced term. Forcing `BK = 4` at head width 512 on
-//     the 256-thread tile (8.4 KiB of workgroup storage instead of 16.9) read
-//     642 ms against 561 at `BK = 8`, and 16 keys a block would need 33.8 KiB,
-//     above this adapter's 32 768 B. So the tile sits at the largest block the
-//     storage allows, which is what `kernels::attention_band_key_block_within`
-//     encodes — 8 keys a block at every width on this rig's 32 KiB, and 4 on
-//     WebGPU's guaranteed 16 KiB.
-//   * `THREADS = 512` is a lever at this rig's geometries: taken back to back
-//     twice, 256 against 512 reads 564.9–566.2 against 534.9–536.8 ms at the
-//     global cell and 46.3–46.4 against 41.8–41.9 at the sliding one. The width
-//     is an add-on, not the base: `THREADS` comes from the adapter
-//     (`attention_band_threads`), which takes 512 where
-//     `maxComputeInvocationsPerWorkgroup` admits it — 1 024 on this rig's Metal
-//     — and the 256-thread floor otherwise. The dispatch grid takes the same
-//     figure from the same limit, so
-//     the two cannot disagree; below the floor, which no conforming WebGPU
-//     adapter is, the kernel panics naming the limit.
-//   * The absolute rate is above this backend's own tiled f32 matmul, which reads
-//     0.725 TFLOP/s at 8 192×512×8 192 on the same machine and harness
-//     (`Op::MatMul`, one call) — the attention kernel's two multiplies per head
-//     are the same arithmetic, so that is the honest reference point. Nothing in
-//     the tables establishes a bound for another adapter: every figure is one
-//     M3 Pro, so re-take them on the adapter in question.
-//   * The 256-row cell's 0.19 TFLOP/s is a small-cell artefact, not a rate: it
-//     visits 1 024 keys in all, and the ~11 ms run floor is most of its reading.
-//
-// Which part of that is portable, and which is this rig's:
-//
-//   * Portable by construction: the expansion (WGSL has no unroll, and naga's
-//     loop guard reaches every wgpu backend the same way), the tile choice read
-//     off the adapter's own `maxComputeWorkgroupStorageSize` (a 16 KiB adapter
-//     takes `BK = 4` and computes the same answer), the f16 tile with four-lane
-//     accumulation, the one body for both staging widths, and the dead-row guard
-//     below. The *sizes* of the wins are not portable: 1.05× and 1.10× are one
-//     M3 Pro's, and a backend whose driver already promotes local arrays to
-//     registers would gain less from the expansion. Whether another adapter gains
-//     from the 512-thread form is the same question on its own register file and
-//     core count: the form needs 64 f32 a thread whatever the workgroup.
-//   * This device's: the absolute rates (1.02 TFLOP/s at d = 512 against an
-//     out-of-tree 3.8 TFLOP/s FMA probe on the same chip), the 5–10% the wider
-//     workgroup buys, and the crossover at 1 024 threads.
-//   * Not established at all: any bound for another adapter, any figure for a
-//     head width the plan admits but this table does not cover (128 is pinned for
-//     parity only), and the in-graph per-layer shares, which are arithmetic on
-//     this table and not a reading of the model.
-//
-// The one lever this file does not take, and why it is not a rearrangement of it:
-// a thread's 4 dims cost `1 tile load + 2 half→float converts + 4 fma` — 1.75
-// instructions an MAC for the inner loop, ~2.2 with the per-key exchange counted
-// — so at 3.8 TFLOP/s of pure FMA this rig caps the walk at ~1.7 TFLOP/s, and the
-// 1.02 it reads is ~60% of that. A perfect schedule of this same instruction
-// stream lands at ~0.32 s a global layer at best, against the 0.30 the encoder's
-// pass needs, and only if every stall vanished. Below 1.75 is hardware matrix
-// multiply (`coop_mat8x8<f16>` operands with an f32 accumulator), and that is a
-// *device* path, not a portable one: `coop_probe::f16_f32acc_path_ok()` exists
-// precisely because the operand order is a property of the adapter's
-// cooperative-matrix implementation. It would be a second module behind a probe
-// with this one as the fallback, and it is not in this tree — the softmax sits
-// between the two products and would have to come back out of a fragment, and the
-// running O rescale per key block becomes a store and reload of the output tile.
-// Neither is measured here, and a wrong attention is worse than a slow one.
-//
-// What the two readings above say that route's ceiling is, at the global cell:
-// the products are 26.84 + 28.44 ms a head through the shipping cooperative
-// kernel — 2.56 and 2.42 TFLOP/s at `m = 8192, k = 512, n = 8192` and
-// `m = 8192, k = 8192, n = 512`, one dispatch, no readback, this rig
-// — so 221 ms for four heads, under half the 535
-// spent here. The fused form then has to move its own operands, and that is where
-// it closes or does not: with O resident (64 f32 a lane at 32 rows over 256
-// threads) Q is re-staged per key block, so 34.4 GB of K/V plus 8.6 GB of Q, and
-// at the ~110 GB/s that GEMM sustains beside its own multiplies that is 391 ms
-// before a single `exp`. The arrangement that would reach the 0.30 s an encoder
-// layer needs holds 64 rows instead — 128 f32 a lane of O, the residency the row-
-// split experiment above measured as a 1.4× loss. That trade, and not the
-// fragment plumbing, is what a cooperative attention has to settle first.
-//
-// Parity against the CPU reference (`tests/attention_band_parity.rs`, f16
-// staging, max-abs and cosine over the full output): 300 rows / w = 32 /
-// d = 64 reads 1.73e-4 and 0.999999493; 512 rows / w = 8 / d = 256 reads 2.89e-4
-// and 0.999999992; the sliding cell reads 5.01e-5 and 0.999999263; the global
-// cell reads 1.29e-5 and 0.999991535; a dense square step past the scratch cap
-// (1 536 rows, 64 heads, d = 64, no mask) reads 2.75e-5 and 0.999992555 — the
-// same arithmetic with the band switched off. The reference stages nothing in
-// f16, so the residue is the tile's rounding as well as summation order, and the
-// bar the parity test holds is 5e-3 — an order above every reading, so a
-// regression that dropped an in-band key or mis-mapped a GQA head fails it by far
-// more. The other cases read the same way: a GQA group of four *under* a band
-// 1.03e-4 and 0.999997566; a window narrower than one key block 3.89e-4 and
-// 0.999999963; head width 128, the four-chunk boundary of the reduce's
-// accumulator form, 1.14e-4 and 0.999999438. A row past the sequence computes
-// nothing (see the guards in the walk), which the 300-row case's ragged last
-// block exercises.
 //
 // Tile parameters, and why:
 //   * `THREADS = 512` and `DPER = 32`: a workgroup's rows are `THREADS / C`, so
 //     the thread count is the lever on `BM` that does not touch a thread's
-//     registers, and the form table above is what chose both. A thread's Q and O
-//     are 32 f32 each whatever the head width.
+//     registers. A thread's Q and O are 32 f32 each whatever the head width.
 //   * `C = head_dim / DPER` threads a row and `BM = THREADS / C` rows a
 //     workgroup — 256 rows at head width 64, 128 at 128, 64 at 256, 32 at 512.
 //     `C` is never 1: the reduce sums a row's chunks in pairs at `C = 2` and in
@@ -318,7 +86,6 @@
 // model's value).
 //
 // Layout: Q/K/V/out are read and written through the per-axis strides in
-// `AttentionParams`, so `[B, H, S, D]` and `[B, S, H, D]` both work with no
 // transpose in front. GQA maps the query head to its KV head the way the fused
 // entry does (`h / (heads / kv_heads)`).
 //
@@ -341,10 +108,8 @@
 // local array is *not* a register array in the module wgpu builds — naga emits
 // every loop with a termination guard that the backend cannot see through, so
 // `q4[j]`, `o4[j]`, `score[kk]` and the rest land in thread-local memory and
-// every use becomes a load and a store. Measured on the global cell above, with
-// nothing else changed: 2 223 ms as loops, 656 ms as unrolled statements. The
-// same mechanism is available to every backend behind wgpu, so this is not a
-// property of one GPU family.
+// every use becomes a load and a store. The same mechanism is available to
+// every backend behind wgpu, so this is not a property of one GPU family.
 const SLOTS: u32 = DPER / 4u;
 
 // The score a fully-masked key carries: `mask_score`'s own sentinel in
@@ -524,7 +289,7 @@ fn attention_band(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocati
             for (var kk: u32 = c; kk < BK; kk = kk + C) {
                 // Four accumulators over the row's chunks, two at the two-chunk
                 // width: one accumulator made the sum a dependent chain of `C`
-                // shared-memory latencies (637 → 557 ms at the global cell), and
+                // shared-memory latencies, and
                 // `C` is `2, 4, 8` or `16` — `C == 1` is not a form the kernel is
                 // built with (`attention_band_form`), and the pair would read the
                 // next row's partials there. Both arms are compile-time.

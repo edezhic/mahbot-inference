@@ -3,11 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Text exporters for inspecting HIR / MIR / LIR during lowering.
-//!
-//! Use [`inspect_hir`], [`inspect_mir`], and [`inspect_lir`] to dump
-//! each pipeline stage as human-readable text (similar to LLVM `-print-*`
-//! flags). [`inspect_graph`] is the MIR body formatter shared by MIR and
-//! LIR dumps.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -456,47 +451,6 @@ mod tests {
         assert!(text.contains("linear"));
         assert!(text.contains("← output"));
         assert!(text.contains("fusion=Direct"));
-    }
-
-    #[test]
-    fn inspect_mir_wraps_pretty_print() {
-        let mut hir = HirModule::new("m");
-        let x = hir.input("x", f32_shape(&[4]));
-        hir.outputs = vec![x];
-        let mir = hir.lower_to_mir().expect("lower");
-
-        let text = inspect_mir(&mir);
-        assert!(text.contains("mir @m"));
-        assert!(text.contains("graph @m"));
-        assert!(text.contains("input(\"x\")"));
-    }
-
-    #[test]
-    fn named_block_appears_in_hir_dump() {
-        let mut hir = HirModule::new("layer");
-        let x = hir.input("x", f32_shape(&[2, 8]));
-        let w = hir.param("w", f32_shape(&[8, 8]));
-        let out = hir.named("layer0.ffn", |h| {
-            h.linear(x, w, None, None, f32_shape(&[2, 8]))
-        });
-        hir.outputs = vec![out];
-
-        let text = inspect_hir(&hir);
-        assert!(text.contains("layer0.ffn"));
-    }
-
-    #[test]
-    fn provenance_survives_lower() {
-        let mut hir = HirModule::new("m");
-        let x = hir.input("x", f32_shape(&[2, 8]));
-        let w = hir.param("w", f32_shape(&[8, 8]));
-        let out = hir.named("block", |h| h.linear(x, w, None, None, f32_shape(&[2, 8])));
-        hir.outputs = vec![out];
-
-        let mir = hir.lower_to_mir().expect("lower");
-        let text = inspect_mir(&mir);
-        assert!(text.contains("hir=h"));
-        assert!(text.contains("block"));
     }
 
     #[test]

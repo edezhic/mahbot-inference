@@ -2,31 +2,25 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Host-side GGUF K-quant `Op::DequantMatMul` for f32-uniform GPU arenas.
-//!
-//! Packed U8 weights live inline in the arena (first `N` bytes of each param
-//! slot). When the GPU `dequant_gguf` path is unavailable this module does
-//! D2H → `mahbot_rlx_cpu::gguf_matmul` → H2D.
-//!
-//! Scheme ids match the GPU `dequant_gguf` kernels — see [`gguf_scheme_id`].
+//! Host-side GGUF K-quant `Op::DequantMatMul`: packed U8 weights live inline in the
+//! arena, and when the GPU `dequant_gguf` path is unavailable this does
+//! D2H → `mahbot_rlx_cpu::gguf_matmul` → H2D. Scheme ids match the GPU kernels.
 
 use crate::DeviceArena;
 use mahbot_rlx_ir::quant::QuantScheme;
 
-/// Maps [`QuantScheme`] to the shared GPU `dequant_gguf` kernel scheme id.
 pub fn gguf_scheme_id(scheme: QuantScheme) -> u32 {
     scheme
         .gpu_dequant_scheme_id()
         .unwrap_or_else(|| panic!("mahbot-rlx-gpu-host gguf: unsupported scheme {scheme:?}"))
 }
 
-/// Inverse of [`gguf_scheme_id`].
 pub fn scheme_from_id(scheme_id: u32) -> QuantScheme {
     QuantScheme::from_gpu_dequant_scheme_id(scheme_id)
         .unwrap_or_else(|| panic!("mahbot-rlx-gpu-host gguf: bad scheme_id {scheme_id}"))
 }
 
-/// Read packed bytes that may start mid-f32-word in the arena.
+/// Read packed bytes that may start mid-f32-word.
 fn dtoh_packed_bytes<A: DeviceArena>(a: &mut A, byte_off: usize, len: usize) -> Vec<u8> {
     let start_f32 = byte_off / 4;
     let end_f32 = (byte_off + len).div_ceil(4);
@@ -49,12 +43,11 @@ fn htod_packed_bytes<A: DeviceArena>(a: &mut A, byte_off: usize, data: &[u8]) {
     a.htod(start_f32 * 4, &words);
 }
 
-/// Upload raw U8 param bytes into the f32 arena slot at `byte_off`.
 pub fn upload_param_bytes<A: DeviceArena>(a: &mut A, byte_off: usize, data: &[u8]) {
     htod_packed_bytes(a, byte_off, data);
 }
 
-/// Fused GGUF dequant matmul on the host; syncs around D2H/H2D.
+/// Syncs around D2H/H2D.
 pub fn run_dequant_matmul_gguf<A: DeviceArena>(
     a: &mut A,
     m: usize,
@@ -84,7 +77,7 @@ pub fn run_dequant_matmul_gguf<A: DeviceArena>(
     a.htod(out_byte_off, bytemuck::cast_slice(&out_host));
 }
 
-/// Fused GGUF dequant grouped matmul on the host (MoE expert stacks).
+/// Grouped matmul, for MoE expert stacks.
 pub fn run_dequant_grouped_matmul_gguf<A: DeviceArena>(
     a: &mut A,
     m: usize,

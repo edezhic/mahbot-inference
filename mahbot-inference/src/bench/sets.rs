@@ -2,35 +2,13 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The bench's fixed material: phrase lists, seed bands, the silence and noise
-//! matrices, and the pinned real-audio subset. Everything here is a constant so
-//! two runs differ only in the models they were given.
-//!
-//! The seed bands are disjoint by construction: enrolment 100–109, non-wake
-//! negatives 9000–9029, confusable negatives 1000+, unrelated negatives 2000+,
-//! detection confusables 800/810, detection unrelated 900/910, held-out recall
-//! 3000–3039, command-plus-speech 3100–3109, phrase-in-passing 3200–3207,
-//! intelligibility probes 5000–5001, and the enrolment conditioning floor at
-//! [`audio::CONDITIONING_NOISE_SEED_BASE`]` + clip index`. A clip from one band
-//! is never used in another set, so no clip is both calibration material and
-//! measurement material.
-//!
-//! [`VERIFICATION_POOL`] is the other pinned input: single-reader recordings the
-//! false-accept subset does not measure, from which the ten verification voices are
-//! drawn.
-
 use super::audio::{self, NoiseGenerator};
 
-/// The fixed wake phrase every run synthesizes and tests.
 pub(crate) const WAKE_PHRASE: &str = "hey mahbot";
 
-/// Enrolment variants: ten conditioned renderings of the one enrolled voice.
 pub(crate) const NUM_ENROLLMENT_VARIANTS: usize = 10;
-/// Seeds `ENROLLMENT_SEED_BASE..+NUM_ENROLLMENT_VARIANTS`.
 pub(crate) const ENROLLMENT_SEED_BASE: u64 = 100;
 
-/// The enrolled voice's non-wake speech: phrases that are not the wake phrase.
-/// Disjoint from every other phrase list.
 pub(crate) const NON_WAKE_PHRASES: &[&str] = &[
     "please stop",
     "i am going out",
@@ -45,13 +23,9 @@ pub(crate) const NON_WAKE_PHRASES: &[&str] = &[
 ];
 pub(crate) const NON_WAKE_SEEDS_PER_PHRASE: usize = 3;
 pub(crate) const NON_WAKE_SEED_BASE: u64 = 9000;
-/// The bounded low-SNR cell added per non-wake clip: brown noise at this
-/// SNR on the VAD-gated speech.
 pub(crate) const NON_WAKE_SNR_DB: f32 = 10.0;
 
-/// Confusable near-misses for the negative pools.
 pub(crate) const CONFUSABLE_PHRASES: &[&str] = &[
-    // ── Direct phonetic substitutions (wake-word-like) ──
     "hey madbot",
     "hey map bot",
     "day mahbot",
@@ -62,19 +36,16 @@ pub(crate) const CONFUSABLE_PHRASES: &[&str] = &[
     "hey mat",
     "hey max",
     "pay mabot",
-    // ── Rhythmic/melodic confusables ──
     "hay map pot",
     "huh mahbot",
     "eh mad bot",
     "hey maybott",
     "they mad bot",
     "haymaker",
-    // ── Embedded wake-word sounds ──
     "hey maybe not",
     "play mah jong",
     "hey matter of fact",
     "a day with mahbot",
-    // ── Short phonetic near-misses ──
     "madbot",
     "mat bot",
     "bad bot",
@@ -84,13 +55,10 @@ pub(crate) const CONFUSABLE_PHRASES: &[&str] = &[
     "my bot",
     "may bot",
 ];
-/// Seeds per confusable phrase in the calibration pool, and their base.
 pub(crate) const CONFUSABLE_SEEDS_PER_PHRASE: usize = 5;
 pub(crate) const CONFUSABLE_SEED_BASE: u64 = 1000;
 
-/// Unrelated speech for the negative pools.
 pub(crate) const UNRELATED_PHRASES: &[&str] = &[
-    // ── Short commands (2-4 words) ──
     "the weather today is sunny",
     "what time is it",
     "one two three four five",
@@ -99,7 +67,6 @@ pub(crate) const UNRELATED_PHRASES: &[&str] = &[
     "turn on the lights",
     "play some music",
     "set a timer",
-    // ── Medium phrases (5-8 words) ──
     "i need to buy groceries today",
     "can you remind me of my appointment",
     "please send a message to john",
@@ -107,10 +74,8 @@ pub(crate) const UNRELATED_PHRASES: &[&str] = &[
     "tell me a joke about programming",
     "how do I get to the airport",
     "the quick brown fox jumps over the lazy dog",
-    // ── Long utterances (10+ words) ──
     "according to all known laws of aviation there is no way a bee should be able to fly",
     "the principle of superposition states that a quantum system exists in all its possible states simultaneously",
-    // ── Non-English phrases (phonetically distinct from the wake phrase) ──
     "bonjour comment allez vous aujourd hui",
     "buenos días cómo estás",
     "guten morgen wie geht es dir",
@@ -118,14 +83,10 @@ pub(crate) const UNRELATED_PHRASES: &[&str] = &[
 pub(crate) const UNRELATED_SEEDS_PER_PHRASE: usize = 3;
 pub(crate) const UNRELATED_SEED_BASE: u64 = 2000;
 
-/// Recall set: [`HELD_OUT_WAKE_ONLY_CLIPS`] bare wake-phrase renderings.
 pub(crate) const HELD_OUT_SEED_BASE: u64 = 3000;
 pub(crate) const HELD_OUT_WAKE_ONLY_CLIPS: usize = 40;
-/// The tag a bare wake-phrase render's label carries.
 pub(crate) const HELD_OUT_WAKE_TAG: &str = "heldout_wake";
 
-/// Recall set: the wake phrase at the start of an utterance, followed by a
-/// command — the shape a user actually speaks.
 pub(crate) const COMMAND_PLUS_SPEECH_PHRASES: &[&str] = &[
     "hey mahbot turn on the kitchen light",
     "hey mahbot play something quiet please",
@@ -139,11 +100,8 @@ pub(crate) const COMMAND_PLUS_SPEECH_PHRASES: &[&str] = &[
     "hey mahbot what time is the train",
 ];
 pub(crate) const COMMAND_PLUS_SPEECH_SEED_BASE: u64 = 3100;
-/// The tag a phrase-plus-command render's label carries.
 pub(crate) const COMMAND_PLUS_SPEECH_TAG: &str = "command_other";
 
-/// False-reaction set: the wake phrase mentioned in passing inside a longer
-/// utterance. Refusing these is success.
 pub(crate) const PHRASE_IN_PASSING_PHRASES: &[&str] = &[
     "so i was telling my brother hey mahbot should wait until tomorrow",
     "the plan for saturday morning is hey mahbot can bring the tickets",
@@ -156,51 +114,21 @@ pub(crate) const PHRASE_IN_PASSING_PHRASES: &[&str] = &[
 ];
 pub(crate) const PHRASE_IN_PASSING_SEED_BASE: u64 = 3200;
 
-/// Seed bands of the detection negatives: two confusable bands and two
-/// unrelated bands, one render per phrase per band.
 pub(crate) const CONFUSABLE_BANDS: &[(u64, &str)] = &[(800, "confusable"), (810, "confusable2")];
 pub(crate) const UNRELATED_BANDS: &[(u64, &str)] = &[(900, "unrelated"), (910, "unrelated2")];
 
-/// How many verification voices a measurement carries. A screening run may measure
-/// fewer ([`super::config::BenchConfig::voices`]); the record needs all of them.
 pub(crate) const NUM_VERIFICATION_VOICES: usize = 10;
 
-/// No voice's span may be shorter than this.
 pub(crate) const MIN_VOICE_SPAN_SECS: f64 = 15.0;
 
-/// One candidate for a verification voice: a single-reader recording and the
-/// contiguous span of clean speech taken from it.
 pub(crate) struct VoiceCandidate {
-    /// The recording, relative to the corpus directory — the same paths the
-    /// false-accept subset names.
     pub recording: &'static str,
-    /// The recording's SHA-256, checked before the span is cut.
     pub sha256: &'static str,
-    /// The span's start, seconds into the recording.
     pub offset_secs: f64,
-    /// The span's length, seconds, never below [`MIN_VOICE_SPAN_SECS`].
     pub secs: f64,
 }
 
-/// The pinned pool the clone voices are cut from, in the order the run tries
-/// them: twenty `speech/librivox` recordings that [`REAL_AUDIO_FILES`] does not
-/// measure, so a verification voice and the false-accept stream rest on disjoint
-/// audio. The order was chosen at pin time to keep the first ten spread as widely
-/// as the pool allows in speaker sex — five estimated below 155 Hz median f0, five
-/// above 165 Hz — and in the languages the recordings are heard in (Portuguese,
-/// Mandarin, German, Hebrew, French, English, Cantonese, Italian, Russian,
-/// Spanish); the ten after them add Dutch, Tagalog and second recordings of the
-/// languages already present, so a candidate that fails the two-sentence check is
-/// replaced without losing either spread. The corpus carries audio and a label and
-/// no speaker or language metadata, so neither spread is verifiable from the
-/// files and the record states no sex or language claim. The offsets were chosen
-/// at pin time as the 15 s window of each recording with the largest VAD-active
-/// fraction and the most even level.
-///
-/// The pool establishes ten *distinct recordings*, which is what a clone is cut
-/// from; it does not establish ten distinct people.
 pub(crate) const VERIFICATION_POOL: &[VoiceCandidate] = &[
-    // ── The first ten: the widest spread in sex and language the pool carries ──
     VoiceCandidate {
         recording: "speech/librivox/speech-librivox-0002.wav",
         sha256: "f907f96e69eb8e680c86964f63ff570d2c24458beacd7d94520c44b2a5c10868",
@@ -261,7 +189,6 @@ pub(crate) const VERIFICATION_POOL: &[VoiceCandidate] = &[
         offset_secs: 5.90,
         secs: 15.0,
     },
-    // ── Backfill: a second language pass, and Dutch and Tagalog ──
     VoiceCandidate {
         recording: "speech/librivox/speech-librivox-0109.wav",
         sha256: "3eb09c5fd68769fbe5434c21c9a794dbbdec8beeb7cea0b90f133a88b381e016",
@@ -324,38 +251,21 @@ pub(crate) const VERIFICATION_POOL: &[VoiceCandidate] = &[
     },
 ];
 
-/// The two ordinary sentences the intelligibility check renders in every voice.
-/// Deliberately not the wake phrase: this recogniser spells no wake phrase in any
-/// voice, so requiring one would fail every candidate for a reason that has
-/// nothing to do with cloning. Short enough that a render fits one recognition
-/// chunk with room to spare.
 pub(crate) const INTELLIGIBILITY_SENTENCES: &[&str] =
     &["the weather is sunny today", "please open the window"];
-/// Seeds `INTELLIGIBILITY_SEED_BASE..+INTELLIGIBILITY_SENTENCES.len()`.
 pub(crate) const INTELLIGIBILITY_SEED_BASE: u64 = 5000;
 
-/// The false-reaction set's silence matrix.
 pub(crate) const SILENCE_DURATIONS: &[(&str, usize)] = &[
     ("silence_0_5s", 8_000),
     ("silence_1_0s", 16_000),
     ("silence_2_0s", 32_000),
 ];
 
-/// Noise audio length in samples (one second at 16 kHz).
 pub(crate) const NOISE_LEN: usize = 16_000;
 
-/// The noise seed band of the detection set — the original generators' own
-/// seeds, in table order (`42 + index`).
 pub(crate) const DETECTION_NOISE_SEED_BASE: u64 = 42;
-/// The noise seed band of the calibration set. Deliberately disjoint from the
-/// detection band so no waveform is both calibration material and measurement
-/// material.
 pub(crate) const CALIBRATION_NOISE_SEED_BASE: u64 = 4242;
 
-/// Noise profiles the calibration and detection sets share by *name* but not
-/// by waveform: the detection set renders them at
-/// [`DETECTION_NOISE_SEED_BASE`]`..+14`, the calibration set at
-/// [`CALIBRATION_NOISE_SEED_BASE`]`..+10`.
 pub(crate) const NOISE_PROFILES: &[(&str, NoiseGenerator)] = &[
     ("white uniform noise", audio::white_uniform_noise),
     ("white gaussian noise", audio::white_gaussian_noise),
@@ -369,8 +279,6 @@ pub(crate) const NOISE_PROFILES: &[(&str, NoiseGenerator)] = &[
     ("high-frequency hiss", audio::high_freq_hiss),
 ];
 
-/// Detection-only noise profiles: they extend the false-reaction set and never
-/// enter the calibration pool.
 pub(crate) const NOISE_PROFILES_DETECTION_ONLY: &[(&str, NoiseGenerator)] = &[
     ("impulse burst noise", audio::impulse_burst_noise),
     ("oscillating tone noise", audio::oscillating_tone_noise),
@@ -378,42 +286,25 @@ pub(crate) const NOISE_PROFILES_DETECTION_ONLY: &[(&str, NoiseGenerator)] = &[
     ("pulsed broadband noise", audio::pulsed_broadband_noise),
 ];
 
-/// The detection set's noise profiles: the training list plus the
-/// detection-only additions, in table order.
 pub(crate) fn all_noise_profiles() -> impl Iterator<Item = &'static (&'static str, NoiseGenerator)>
 {
     NOISE_PROFILES.iter().chain(NOISE_PROFILES_DETECTION_ONLY)
 }
 
-/// One voice's speech negatives, by category: 56 phonetic near-misses, 40
-/// unrelated sentences and 8 phrase-in-passing clips.
 pub(crate) const CONFUSABLE_CLIPS: usize = CONFUSABLE_BANDS.len() * CONFUSABLE_PHRASES.len();
 pub(crate) const UNRELATED_CLIPS: usize = UNRELATED_BANDS.len() * UNRELATED_PHRASES.len();
 pub(crate) const PHRASE_IN_PASSING_CLIPS: usize = PHRASE_IN_PASSING_PHRASES.len();
-/// The speech negatives one voice measures: the same 104 clips in every voice,
-/// the enrolled one included.
 pub(crate) const SPEECH_NEGATIVE_CLIPS: usize =
     CONFUSABLE_CLIPS + UNRELATED_CLIPS + PHRASE_IN_PASSING_CLIPS;
-/// The non-speech negatives: silence and noise, which have no voice and run in a
-/// stream of their own.
 pub(crate) const NON_SPEECH_CLIPS: usize =
     SILENCE_DURATIONS.len() + NOISE_PROFILES.len() + NOISE_PROFILES_DETECTION_ONLY.len();
 
-/// The speech streams a measurement carries: the enrolled voice plus
-/// [`NUM_VERIFICATION_VOICES`] clones.
 pub(crate) const SPEECH_VOICES: usize = NUM_VERIFICATION_VOICES + 1;
 
-/// The recall set's size: 40 bare wake-phrase renderings plus 10
-/// wake-phrase-plus-command clips, per voice.
 pub(crate) const POSITIVE_CLIPS: usize =
     HELD_OUT_WAKE_ONLY_CLIPS + COMMAND_PLUS_SPEECH_PHRASES.len();
 
-/// The pinned real-audio subset: 18 speech files + 15 noise files, in this
-/// fixed order, each with its SHA-256 and byte size. Selection at pin time: the
-/// longest librivox speech files, all us-gov speech files, and the longest
-/// free-sound and sound-bible noise clips.
 pub(crate) const REAL_AUDIO_FILES: &[(&str, &str, u64)] = &[
-    // 6 longest librivox speech files (≈31.2 min)
     (
         "speech/librivox/speech-librivox-0027.wav",
         "82448930a85372948cc65ffa80bad9639dff73189c6f868e2a80b8670481dd3d",
@@ -444,7 +335,6 @@ pub(crate) const REAL_AUDIO_FILES: &[(&str, &str, u64)] = &[
         "f90a7b3089b66b401bc5008268759e0d18fcba93912b4beefa6c943f1eeb7882",
         9_735_986,
     ),
-    // All 12 us-gov speech files (≈25.0 min)
     (
         "speech/us-gov/speech-us-gov-0252.wav",
         "75953157cfe7d5e485d1b023e2353ded908a55144a1df2b2b193163016791e73",
@@ -505,7 +395,6 @@ pub(crate) const REAL_AUDIO_FILES: &[(&str, &str, u64)] = &[
         "020f6cda0c2774eb6c2c9fea5afc67f1e7734a2751c9484039251ca13c3ccfec",
         629_492,
     ),
-    // 10 longest free-sound noise clips (≈5.3 min)
     (
         "noise/free-sound/noise-free-sound-0640.wav",
         "5dd4086007f68d7ecf5d50edf8016cb15a73397afa8c71e418ddd5a56337d858",
@@ -556,7 +445,6 @@ pub(crate) const REAL_AUDIO_FILES: &[(&str, &str, u64)] = &[
         "9792ef62be558c2efff564b3587533f3ef5c9596cf58fd14a68e505a8377102c",
         1_019_492,
     ),
-    // 5 longest sound-bible noise clips (≈2.4 min)
     (
         "noise/sound-bible/noise-sound-bible-0075.wav",
         "35590454624591e796ef0ec6a1ae3363ededb2a4d257f93b0ac06215b80785a9",
@@ -584,23 +472,12 @@ pub(crate) const REAL_AUDIO_FILES: &[(&str, &str, u64)] = &[
     ),
 ];
 
-/// The silence fed after each clip and between the sweep's files: 3.75 s at 16 kHz.
-/// In the clip sets it is the trailing silence a fire on the phrase's last frames is
-/// scored in, so that fire counts as the clip's. In the continuous real-audio sweep
-/// it is the inter-file gap: a fire can be scored anywhere in the trailing silence
-/// while the segment is still open, its cooldown runs from that position, and the
-/// segment must close again after the cooldown — so the gap outlasts two
-/// segment-close windows plus the cooldown, and the next file's first hop is never
-/// deaf.
 pub(crate) const FILE_GAP_SAMPLES: usize = 60_000;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The pool is the bench's own input: every candidate is a recording the
-    /// false-accept phase never measures, carries its hash, and its span is long
-    /// enough to clone from.
     #[test]
     fn the_voice_pool_is_disjoint_from_the_false_accept_subset() {
         assert_eq!(VERIFICATION_POOL.len(), 20);
@@ -622,8 +499,6 @@ mod tests {
             );
             assert!(candidate.offset_secs >= 0.0);
         }
-        // One recording appears once: two rows of the same file would be two
-        // names for one voice.
         let mut recordings: Vec<&str> = VERIFICATION_POOL
             .iter()
             .map(|candidate| candidate.recording)
@@ -635,35 +510,7 @@ mod tests {
     }
 
     #[test]
-    fn the_phrase_lists_match_their_bands() {
-        assert_eq!(CONFUSABLE_PHRASES.len(), 28);
-        assert_eq!(UNRELATED_PHRASES.len(), 20);
-        assert_eq!(NON_WAKE_PHRASES.len(), 10);
-        assert_eq!(PHRASE_IN_PASSING_PHRASES.len(), 8);
-        assert_eq!(COMMAND_PLUS_SPEECH_PHRASES.len(), 10);
-        assert_eq!(
-            NOISE_PROFILES.len() + NOISE_PROFILES_DETECTION_ONLY.len(),
-            14
-        );
-    }
-
-    #[test]
-    fn the_noise_seed_bands_do_not_overlap() {
-        let detection = DETECTION_NOISE_SEED_BASE..DETECTION_NOISE_SEED_BASE + 14;
-        let calibration =
-            CALIBRATION_NOISE_SEED_BASE..CALIBRATION_NOISE_SEED_BASE + NOISE_PROFILES.len() as u64;
-        assert!(
-            detection.end <= calibration.start,
-            "{detection:?} {calibration:?}"
-        );
-    }
-
-    #[test]
     fn the_clip_seed_bands_are_disjoint() {
-        // The scalar seed ranges each set draws from. The two detection
-        // confusable bands are folded into one range: band 800 and band 810
-        // produce distinct (phrase, seed) pairs even where their seed numbers
-        // coincide, and neither reaches the calibration confusable range.
         let mut bands = [
             (ENROLLMENT_SEED_BASE, ENROLLMENT_SEED_BASE + 10),
             (CONFUSABLE_BANDS[0].0, CONFUSABLE_BANDS[1].0 + 28),

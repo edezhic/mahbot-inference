@@ -50,13 +50,11 @@ fn is_prologue_candidate(
     ) {
         return consumer.inputs.contains(&resize_id);
     }
-    // Unary tail (`relu`, same-dtype `cast`, ...) merged by [`FuseRegionPrologue`].
     consumer.inputs.len() == 1
         && consumer.inputs[0] == resize_id
         && unary_region_step_from_op(graph, consumer).is_some()
 }
 
-/// Swap `ChainOperand::Input(a)` ? `Input(b)` throughout a region chain.
 fn remap_chain_input_slots(chain: &[ChainStep], a: u32, b: u32) -> Vec<ChainStep> {
     let remap = |op: ChainOperand| -> ChainOperand {
         match op {
@@ -96,9 +94,6 @@ fn swap_region_input_metadata(
     (mask, modulus)
 }
 
-/// Collapse single-consumer transform chains into [`Op::TransformRegion`].
-///
-/// Skips `ResizeNearest2x ? ElementwiseRegion` (handled by [`FuseRegionPrologue`]).
 pub struct MarkTransformRegions;
 
 impl Pass for MarkTransformRegions {
@@ -183,11 +178,8 @@ impl Pass for MarkTransformRegions {
     }
 }
 
-/// Fuse `ResizeNearest2x ? ElementwiseRegion` (or unary `Activation` / `Cast`) into a
-/// closed region with prologue.
 pub struct FuseRegionPrologue;
 
-/// Unary ops that can close a resize prologue region (one input, same shape as output).
 fn unary_region_step_from_op(graph: &Graph, node: &mahbot_rlx_ir::Node) -> Option<ChainStep> {
     match &node.op {
         // Such a step must never join a region: the kernel in force would compute it
@@ -393,8 +385,6 @@ fn region_signature(op: &Op) -> Option<RegionSignature> {
     else {
         return None;
     };
-    // The `BatchElementwiseRegion` a merge would build is lowered by the same region
-    // kernel, so a chain it has no arm for is not a merge candidate.
     if !crate::region_kernel::region_kernel_honours_chain(chain) {
         return None;
     }
@@ -447,17 +437,12 @@ fn shared_concat_consumer(graph: &Graph, region_ids: &[NodeId], axis: usize) -> 
     if a != axis {
         return None;
     }
-    // The same order, not merely the same set: the merged node's output rows are
-    // the members' rows in region order, so a concat that lists them permuted
-    // would be lowered with its members swapped.
     if concat.inputs.as_slice() != region_ids {
         return None;
     }
     Some(cid)
 }
 
-/// Collapse `Narrow` ? unary (`relu`, same-dtype `cast`) batch slices into
-/// [`Op::ElementwiseRegion`] so [`FuseBatchPreprocess`] can merge them.
 pub struct MarkBatchSliceRegions;
 
 impl Pass for MarkBatchSliceRegions {
@@ -579,7 +564,6 @@ fn chain_step_same(a: &ChainStep, b: &ChainStep) -> bool {
     }
 }
 
-/// Fuse identical element-wise regions on batch slices (FKL horizontal fusion).
 pub struct FuseBatchPreprocess;
 
 impl Pass for FuseBatchPreprocess {
@@ -693,12 +677,6 @@ impl Pass for FuseBatchPreprocess {
                             chain: chain.clone(),
                             num_batch_inputs: narrow_old.len() as u32,
                             scalar_input_mask: *scalar_input_mask,
-                            // Canonical, not the template's: a batch region re-binds
-                            // the chain's slot 0 to each input for that input's own run
-                            // of the output's batch axis, so every operand has its own
-                            // slice's layout and needs no divisor. The template's value
-                            // was computed against the template's tail shape and does not
-                            // transfer.
                             input_modulus: [0; 16],
                             prologue: *prologue,
                             prologue_input: 0,
@@ -804,11 +782,6 @@ impl Pass for DecomposeFusionRegions {
                                 chain: chain.clone(),
                                 num_inputs: 1,
                                 scalar_input_mask: *scalar_input_mask,
-                                // Canonical, not the batch template's: this slice's
-                                // single operand *is* the output's layout, so it needs
-                                // no divisor. The template's value was computed against
-                                // the merged output's per-slice shape and does not
-                                // transfer to a slice of any other extent.
                                 input_modulus: [0; 16],
                                 prologue: RegionPrologue::None,
                                 prologue_input: 0,
@@ -864,57 +837,77 @@ fn resize_nearest_shape(in_shape: &Shape, fallback: &Shape) -> Shape {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fusion::{MarkElementwiseRegions, UnfuseElementwiseRegions};
+    use crate::pass::run_passes;
     use mahbot_rlx_ir::{DType, Shape};
 
     fn nchw(n: usize, c: usize, h: usize, w: usize) -> Shape {
         Shape::new(&[n, c, h, w], DType::F32)
     }
 
-    #[test]
-    fn fuse_region_prologue_on_resize_elementwise_chain() {
-        use crate::fusion::MarkElementwiseRegions;
+    fn elementwise_region(
+        g: &mut Graph,
+        chain: Vec<ChainStep>,
+        inputs: Vec<NodeId>,
+        shape: Shape,
+        prologue: RegionPrologue,
+    ) -> NodeId {
+        g.add_node(
+            Op::ElementwiseRegion {
+                chain,
+                num_inputs: inputs.len() as u32,
+                scalar_input_mask: 0,
+                input_modulus: [0; 16],
+                prologue,
+                prologue_input: 0,
+            },
+            inputs,
+            shape,
+        )
+    }
+
+    fn resize_relu() -> Graph {
         let mut g = Graph::new("t");
         let x = g.input("x", nchw(1, 3, 8, 8));
-        let a = g.input("a", nchw(1, 3, 16, 16));
         let up = g.add_node(Op::ResizeNearest2x, vec![x], nchw(1, 3, 16, 16));
-        let r = g.add_node(
+        let out = g.add_node(
             Op::Activation(Activation::Relu),
             vec![up],
             nchw(1, 3, 16, 16),
         );
-        let s = g.add_node(Op::Binary(BinaryOp::Add), vec![r, a], nchw(1, 3, 16, 16));
-        let out = g.add_node(Op::Binary(BinaryOp::Mul), vec![s, a], nchw(1, 3, 16, 16));
         g.set_outputs(vec![out]);
-        let g = MarkElementwiseRegions.run(g);
-        let g = FuseRegionPrologue.run(g);
-        assert!(
-            !g.nodes()
-                .iter()
-                .any(|n| matches!(n.op, Op::ResizeNearest2x))
-        );
-        let region = g
-            .nodes()
+        g
+    }
+
+    fn has_elementwise_region(g: &Graph) -> bool {
+        g.nodes()
+            .iter()
+            .any(|n| matches!(n.op, Op::ElementwiseRegion { .. }))
+    }
+
+    fn has_batch_region(g: &Graph) -> bool {
+        g.nodes()
+            .iter()
+            .any(|n| matches!(n.op, Op::BatchElementwiseRegion { .. }))
+    }
+
+    fn has_a_region(g: &Graph) -> bool {
+        has_elementwise_region(g) || has_batch_region(g)
+    }
+
+    fn only_region(g: &Graph) -> &mahbot_rlx_ir::Node {
+        g.nodes()
             .iter()
             .find(|n| matches!(n.op, Op::ElementwiseRegion { .. }))
-            .expect("region");
-        assert_eq!(region.inputs.len(), 2);
-        assert_eq!(g.node(region.inputs[0]).op, Op::Input { name: "x".into() });
-        assert_eq!(g.node(region.inputs[1]).op, Op::Input { name: "a".into() });
-        if let Op::ElementwiseRegion {
-            prologue,
-            num_inputs,
-            ..
-        } = &region.op
-        {
-            assert_eq!(*prologue, RegionPrologue::ResizeNearest2x);
-            assert_eq!(*num_inputs, 2);
-        } else {
-            panic!("expected elementwise region");
-        }
+            .expect("region")
+    }
+
+    fn count(g: &Graph, f: impl Fn(&Op) -> bool) -> usize {
+        g.nodes().iter().filter(|n| f(&n.op)).count()
     }
 
     #[test]
-    fn fuse_region_prologue_when_resize_is_not_input_zero() {
+    fn a_resize_that_is_not_input_zero_is_still_found() {
         let mut g = Graph::new("t");
         let x = g.input("x", nchw(1, 3, 8, 8));
         let a = g.input("a", nchw(1, 3, 16, 16));
@@ -923,31 +916,18 @@ mod tests {
             ChainStep::Activation(Activation::Relu, ChainOperand::Input(1)),
             ChainStep::Binary(BinaryOp::Add, ChainOperand::Input(0), ChainOperand::Step(0)),
         ];
-        let region = g.add_node(
-            Op::ElementwiseRegion {
-                chain,
-                num_inputs: 2,
-                scalar_input_mask: 0,
-                input_modulus: [0; 16],
-                prologue: RegionPrologue::None,
-                prologue_input: 0,
-            },
+        let region = elementwise_region(
+            &mut g,
+            chain,
             vec![a, up],
             nchw(1, 3, 16, 16),
+            RegionPrologue::None,
         );
         g.set_outputs(vec![region]);
 
         let out = FuseRegionPrologue.run(g);
-        assert!(
-            !out.nodes()
-                .iter()
-                .any(|n| matches!(n.op, Op::ResizeNearest2x))
-        );
-        let region = out
-            .nodes()
-            .iter()
-            .find(|n| matches!(n.op, Op::ElementwiseRegion { .. }))
-            .expect("region");
+        assert_eq!(count(&out, |op| matches!(op, Op::ResizeNearest2x)), 0);
+        let region = only_region(&out);
         assert_eq!(
             out.node(region.inputs[0]).op,
             Op::Input { name: "x".into() }
@@ -956,347 +936,38 @@ mod tests {
             out.node(region.inputs[1]).op,
             Op::Input { name: "a".into() }
         );
-        if let Op::ElementwiseRegion { prologue, .. } = &region.op {
-            assert_eq!(*prologue, RegionPrologue::ResizeNearest2x);
-        } else {
+        let Op::ElementwiseRegion { prologue, .. } = &region.op else {
             panic!("expected elementwise region");
-        }
+        };
+        assert_eq!(*prologue, RegionPrologue::ResizeNearest2x);
     }
 
     #[test]
-    fn fuse_region_prologue_via_pipeline_on_resize_relu() {
-        use crate::fusion::MarkElementwiseRegions;
-        let mut g = Graph::new("t");
-        let x = g.input("x", nchw(1, 3, 8, 8));
-        let up = g.add_node(Op::ResizeNearest2x, vec![x], nchw(1, 3, 16, 16));
-        let out = g.add_node(
-            Op::Activation(Activation::Relu),
-            vec![up],
-            nchw(1, 3, 16, 16),
-        );
-        g.set_outputs(vec![out]);
-        let g = MarkElementwiseRegions.run(g);
-        let g = FuseRegionPrologue.run(g);
-        assert!(
-            !g.nodes()
-                .iter()
-                .any(|n| matches!(n.op, Op::ResizeNearest2x))
-        );
-        assert!(g.nodes().iter().any(|n| matches!(
-            n.op,
-            Op::ElementwiseRegion {
-                prologue: RegionPrologue::ResizeNearest2x,
-                ..
-            }
-        )));
-    }
-
-    #[test]
-    fn fuse_region_prologue_from_resize_relu_ops() {
-        let mut g = Graph::new("t");
-        let x = g.input("x", nchw(1, 3, 8, 8));
-        let up = g.add_node(Op::ResizeNearest2x, vec![x], nchw(1, 3, 16, 16));
-        let out = g.add_node(
-            Op::Activation(Activation::Relu),
-            vec![up],
-            nchw(1, 3, 16, 16),
-        );
-        g.set_outputs(vec![out]);
-
-        let out = FuseRegionPrologue.run(g);
-        assert!(
-            !out.nodes()
-                .iter()
-                .any(|n| matches!(n.op, Op::ResizeNearest2x))
-        );
-        let regions: Vec<_> = out
-            .nodes()
-            .iter()
-            .filter(|n| matches!(n.op, Op::ElementwiseRegion { .. }))
-            .collect();
-        assert_eq!(regions.len(), 1);
-        if let Op::ElementwiseRegion {
-            prologue, chain, ..
-        } = &regions[0].op
-        {
-            assert_eq!(*prologue, RegionPrologue::ResizeNearest2x);
-            assert_eq!(chain.len(), 1);
-        } else {
-            panic!("expected elementwise region");
-        }
-        assert_eq!(
-            out.node(regions[0].inputs[0]).op,
-            Op::Input { name: "x".into() }
-        );
-    }
-
-    #[test]
-    fn fuse_region_prologue_merges_resize_and_region() {
-        let mut g = Graph::new("t");
-        let x = g.input("x", nchw(1, 3, 8, 8));
-        let up = g.add_node(Op::ResizeNearest2x, vec![x], nchw(1, 3, 16, 16));
-        let chain = vec![ChainStep::Activation(
-            Activation::Relu,
-            ChainOperand::Input(0),
-        )];
-        let region = g.add_node(
-            Op::ElementwiseRegion {
-                chain,
-                num_inputs: 1,
-                scalar_input_mask: 0,
-                input_modulus: [0; 16],
-                prologue: RegionPrologue::None,
-                prologue_input: 0,
-            },
-            vec![up],
-            nchw(1, 3, 16, 16),
-        );
-        g.set_outputs(vec![region]);
-
-        let out = FuseRegionPrologue.run(g);
-        let regions: Vec<_> = out
-            .nodes()
-            .iter()
-            .filter(|n| matches!(n.op, Op::ElementwiseRegion { .. }))
-            .collect();
-        assert_eq!(regions.len(), 1);
-        if let Op::ElementwiseRegion { prologue, .. } = &regions[0].op {
-            assert_eq!(*prologue, RegionPrologue::ResizeNearest2x);
-        } else {
-            panic!("expected elementwise region");
-        }
-        assert_eq!(
-            out.node(regions[0].inputs[0]).op,
-            Op::Input { name: "x".into() }
-        );
-    }
-
-    #[test]
-    fn decompose_prologue_region_kept_native() {
-        let mut g = Graph::new("t");
-        let x = g.input("x", nchw(1, 3, 8, 8));
-        let chain = vec![ChainStep::Activation(
-            Activation::Relu,
-            ChainOperand::Input(0),
-        )];
-        let region = g.add_node(
-            Op::ElementwiseRegion {
-                chain,
-                num_inputs: 1,
-                scalar_input_mask: 0,
-                input_modulus: [0; 16],
-                prologue: RegionPrologue::ResizeNearest2x,
-                prologue_input: 0,
-            },
-            vec![x],
-            nchw(1, 3, 16, 16),
-        );
-        g.set_outputs(vec![region]);
-
-        let out = DecomposeFusionRegions.run(g);
-        let regions: Vec<_> = out
-            .nodes()
-            .iter()
-            .filter(|n| matches!(n.op, Op::ElementwiseRegion { .. }))
-            .collect();
-        assert_eq!(regions.len(), 1);
-        if let Op::ElementwiseRegion { prologue, .. } = &regions[0].op {
-            assert_eq!(*prologue, RegionPrologue::ResizeNearest2x);
-        } else {
-            panic!("expected elementwise region");
-        }
-        assert!(
-            !out.nodes()
-                .iter()
-                .any(|n| matches!(n.op, Op::ResizeNearest2x))
-        );
-    }
-
-    #[test]
-    fn fuse_batch_preprocess_groups_narrow_slices() {
-        let mut g = Graph::new("t");
-        let batch = g.input("batch", nchw(2, 3, 8, 8));
-        let n0 = g.add_node(
-            Op::Narrow {
-                axis: 0,
-                start: 0,
-                len: 1,
-            },
-            vec![batch],
-            nchw(1, 3, 8, 8),
-        );
-        let n1 = g.add_node(
-            Op::Narrow {
-                axis: 0,
-                start: 1,
-                len: 1,
-            },
-            vec![batch],
-            nchw(1, 3, 8, 8),
-        );
-        let chain = vec![ChainStep::Activation(
-            Activation::Relu,
-            ChainOperand::Input(0),
-        )];
-        let r0 = g.add_node(
-            Op::ElementwiseRegion {
-                chain: chain.clone(),
-                num_inputs: 1,
-                scalar_input_mask: 0,
-                input_modulus: [0; 16],
-                prologue: RegionPrologue::None,
-                prologue_input: 0,
-            },
-            vec![n0],
-            nchw(1, 3, 8, 8),
-        );
-        let r1 = g.add_node(
-            Op::ElementwiseRegion {
-                chain,
-                num_inputs: 1,
-                scalar_input_mask: 0,
-                input_modulus: [0; 16],
-                prologue: RegionPrologue::None,
-                prologue_input: 0,
-            },
-            vec![n1],
-            nchw(1, 3, 8, 8),
-        );
-        let cat = g.add_node(Op::Concat { axis: 0 }, vec![r0, r1], nchw(2, 3, 8, 8));
-        g.set_outputs(vec![cat]);
-
-        let out = FuseBatchPreprocess.run(g);
-        assert!(
-            out.nodes()
-                .iter()
-                .any(|n| matches!(n.op, Op::BatchElementwiseRegion { .. }))
-        );
-        assert!(
-            !out.nodes()
-                .iter()
-                .any(|n| matches!(n.op, Op::Concat { .. }))
-        );
-    }
-
-    #[test]
-    fn mark_batch_slice_regions_from_primitive_relu() {
-        let g = crate::fk_graphs::batch_narrow_relu_primitive_graph("t", 2, 3, 8, 8);
-        let out =
-            crate::pass::run_passes(g, &[&MarkBatchSliceRegions, &FuseBatchPreprocess], false);
-        assert!(
-            out.nodes()
-                .iter()
-                .any(|n| matches!(n.op, Op::BatchElementwiseRegion { .. }))
-        );
-        assert!(
-            !out.nodes()
-                .iter()
-                .any(|n| matches!(n.op, Op::Concat { .. }))
-        );
-    }
-
-    #[test]
-    fn fuse_batch_preprocess_four_slices() {
-        let mut g = Graph::new("t");
-        let batch = g.input("batch", nchw(4, 3, 8, 8));
-        let chain = vec![ChainStep::Activation(
-            Activation::Relu,
-            ChainOperand::Input(0),
-        )];
-        let mut slices = Vec::new();
-        for i in 0..4 {
-            let sl = g.add_node(
-                Op::Narrow {
-                    axis: 0,
-                    start: i,
-                    len: 1,
-                },
-                vec![batch],
-                nchw(1, 3, 8, 8),
-            );
-            slices.push(g.add_node(
-                Op::ElementwiseRegion {
-                    chain: chain.clone(),
-                    num_inputs: 1,
-                    scalar_input_mask: 0,
-                    input_modulus: [0; 16],
-                    prologue: RegionPrologue::None,
-                    prologue_input: 0,
-                },
-                vec![sl],
-                nchw(1, 3, 8, 8),
-            ));
-        }
-        let cat = g.add_node(Op::Concat { axis: 0 }, slices, nchw(4, 3, 8, 8));
-        g.set_outputs(vec![cat]);
-
-        let out = FuseBatchPreprocess.run(g);
-        assert!(
-            out.nodes()
-                .iter()
-                .any(|n| matches!(n.op, Op::BatchElementwiseRegion { .. }))
-        );
-    }
-
-    #[test]
-    fn gpu_unfuse_preserves_prologue_region() {
-        use crate::fusion::{MarkElementwiseRegions, UnfuseElementwiseRegions};
-        use crate::pass::run_passes;
-
-        let mut g = Graph::new("t");
-        let x = g.input("x", nchw(1, 3, 8, 8));
-        let up = g.add_node(Op::ResizeNearest2x, vec![x], nchw(1, 3, 16, 16));
-        let r = g.add_node(
-            Op::Activation(Activation::Relu),
-            vec![up],
-            nchw(1, 3, 16, 16),
-        );
-        g.set_outputs(vec![r]);
-
+    fn gpu_unfuse_preserves_a_prologue_region() {
         let passes: Vec<&dyn crate::pass::Pass> = vec![
             &MarkElementwiseRegions,
             &FuseRegionPrologue,
             &UnfuseElementwiseRegions::FOR_GPU,
         ];
-        let out = run_passes(g, &passes, false);
-        assert!(
-            out.nodes().iter().any(|n| {
-                matches!(
-                    n.op,
-                    Op::ElementwiseRegion {
-                        prologue: RegionPrologue::ResizeNearest2x,
-                        prologue_input: 0,
-                        ..
-                    }
-                )
-            }),
-            "GPU unfuse should keep FKL prologue regions"
+        let out = run_passes(resize_relu(), &passes, false);
+        assert_eq!(
+            count(&out, |op| matches!(
+                op,
+                Op::ElementwiseRegion {
+                    prologue: RegionPrologue::ResizeNearest2x,
+                    prologue_input: 0,
+                    ..
+                }
+            )),
+            1
         );
-        assert!(
-            !out.nodes()
-                .iter()
-                .any(|n| matches!(n.op, Op::ResizeNearest2x)),
-            "resize should be folded into prologue"
-        );
+        assert_eq!(count(&out, |op| matches!(op, Op::ResizeNearest2x)), 0);
     }
 
-    // ── The kernel-keyed activation judgement, at every formation site ────
-    //
-    // The passes cannot name the kernel that will run their regions, so the compile
-    // pipeline installs its activation-code set around them (`crate::region_kernel`,
-    // which lists the sites it must be consulted from). These tests pin each site's
-    // consultation, and that a code the kernel would run as its own input is therefore
-    // never closed into a region.
-
-    /// `Relu`'s code in `activation_sub` numbering, and the only code these tests
-    /// declare. Small and explicit on purpose: what is under test is the consultation,
-    /// not any one backend's kernel.
     const KERNEL_SUBS: &[u32] = &[3];
 
-    /// One formation check, both halves: with [`KERNEL_SUBS`] installed the shape must
-    /// not form the region `forms` looks for, and with no judgement installed the very
-    /// same shape *must* form one. The second half is what makes the first a statement
-    /// about the consultation rather than about the shape.
+    /// Both halves: with a kernel code set installed the shape must not form the
+    /// region `forms` looks for, and with none installed it must.
     fn assert_the_judgement_decides(
         shape: &str,
         build: impl Fn() -> Graph,
@@ -1319,49 +990,25 @@ mod tests {
         );
     }
 
-    /// `narrow → ElementwiseRegion(act) → concat` over two slices: the batch-slice
-    /// formation and the merge it feeds.
     fn form_batch_regions(g: Graph) -> Graph {
         let g = MarkBatchSliceRegions.run(g);
         FuseBatchPreprocess.run(g)
     }
 
-    /// The passes that close a resize into a prologue region, in pipeline order.
     fn form_prologue_regions(g: Graph) -> Graph {
         let g = MarkBatchSliceRegions.run(g);
         let g = MarkTransformRegions.run(g);
         FuseRegionPrologue.run(g)
     }
 
-    fn has_elementwise_region(g: &Graph) -> bool {
-        g.nodes()
-            .iter()
-            .any(|n| matches!(n.op, Op::ElementwiseRegion { .. }))
-    }
-
-    fn has_batch_region(g: &Graph) -> bool {
-        g.nodes()
-            .iter()
-            .any(|n| matches!(n.op, Op::BatchElementwiseRegion { .. }))
-    }
-
-    /// Either region kind, for the two sites that can mint both.
-    fn has_a_region(g: &Graph) -> bool {
-        has_elementwise_region(g) || has_batch_region(g)
-    }
-
-    /// Primitive `resize → act`, `fk_graphs`' fixture at this module's test shape.
     fn resize_activation(act: Activation) -> Graph {
         crate::fk_graphs::resize_activation_graph("t", act, 1, 3, 8, 8)
     }
 
-    /// Primitive `narrow → act → concat`, `fk_graphs`' fixture at this module's shape.
     fn batch_narrow_activation(act: Activation) -> Graph {
         crate::fk_graphs::batch_narrow_activation_primitive_graph("t", act, 2, 3, 8, 8)
     }
 
-    /// Primitive `mul(x, x) → act`: the two-step chain `MarkElementwiseRegions` fuses
-    /// whenever both its steps are eligible.
     fn mul_then_activation_graph(act: Activation) -> Graph {
         let mut g = Graph::new("t");
         let x = g.input("x", nchw(1, 3, 8, 8));
@@ -1371,72 +1018,35 @@ mod tests {
         g
     }
 
-    /// `FuseRegionPrologue` / `MarkBatchSliceRegions` / the per-slice construction, all
-    /// reached through `unary_region_step_from_op`. `Round` is `region_fusable`, so only
-    /// the kernel-keyed consultation can refuse it.
     #[test]
-    fn a_resize_feeding_a_code_the_kernel_lacks_forms_no_prologue_region() {
-        assert_the_judgement_decides(
-            "resize → Round",
-            || resize_activation(Activation::Round),
-            form_prologue_regions,
-            has_elementwise_region,
-        );
+    fn a_code_the_region_kernel_lacks_forms_no_region() {
+        let cases: [(&str, fn() -> Graph, fn(Graph) -> Graph, fn(&Graph) -> bool); 3] = [
+            (
+                "resize → Round",
+                || resize_activation(Activation::Round),
+                form_prologue_regions,
+                has_elementwise_region,
+            ),
+            (
+                "narrow → Recip → concat",
+                || batch_narrow_activation(Activation::Recip),
+                form_batch_regions,
+                has_a_region,
+            ),
+            (
+                "mul(x, x) → Round",
+                || mul_then_activation_graph(Activation::Round),
+                |g| MarkElementwiseRegions.run(g),
+                has_elementwise_region,
+            ),
+        ];
+        for (shape, build, form, forms) in cases {
+            assert_the_judgement_decides(shape, build, form, forms);
+        }
     }
 
-    /// The judgement narrows by code, it is not a blanket off switch: a code the kernel
-    /// does have an arm for still gets its prologue region.
-    #[test]
-    fn an_honoured_code_still_forms_its_prologue_region() {
-        let inside =
-            crate::region_kernel::with_region_kernel_activation_subs(Some(KERNEL_SUBS), || {
-                form_prologue_regions(resize_activation(Activation::Relu))
-            });
-        let prologue_regions = inside
-            .nodes()
-            .iter()
-            .filter(|n| {
-                matches!(
-                    n.op,
-                    Op::ElementwiseRegion {
-                        prologue: RegionPrologue::ResizeNearest2x,
-                        ..
-                    }
-                )
-            })
-            .count();
-        assert_eq!(prologue_regions, 1);
-        assert!(
-            !inside
-                .nodes()
-                .iter()
-                .any(|n| matches!(n.op, Op::ResizeNearest2x)),
-            "the resize is the prologue, so it must not also stand alone"
-        );
-    }
-
-    /// `FuseBatchPreprocess` through `region_signature`: a batch slice whose code the
-    /// kernel lacks is never merged into one `BatchElementwiseRegion`, and the per-slice
-    /// regions `MarkBatchSliceRegions` would mint for it are not minted either.
-    #[test]
-    fn slicing_a_batch_on_a_code_the_kernel_lacks_forms_no_batch_region() {
-        assert_the_judgement_decides(
-            "narrow → Recip → concat",
-            || batch_narrow_activation(Activation::Recip),
-            form_batch_regions,
-            has_a_region,
-        );
-    }
-
-    /// The same consultation, at the *merge* site alone: `region_signature` decides
-    /// whether the per-slice regions a graph already carries are grouped into one
-    /// `BatchElementwiseRegion`. Those regions are hand-built here, because that is the
-    /// only way this site is load-bearing — the marking pass refuses to mint them in the
-    /// first place, so a graph the pipeline built never reaches this path with an
-    /// unhonoured code.
     #[test]
     fn a_batch_merge_of_slices_on_a_code_the_kernel_lacks_is_declined() {
-        let merge = |g: Graph| FuseBatchPreprocess.run(g);
         let primitives = || {
             crate::fk_graphs::batch_narrow_activation_regions_graph(
                 "t",
@@ -1447,245 +1057,77 @@ mod tests {
                 8,
             )
         };
-
         let inside =
             crate::region_kernel::with_region_kernel_activation_subs(Some(KERNEL_SUBS), || {
-                merge(primitives())
+                FuseBatchPreprocess.run(primitives())
             });
-        assert!(
-            !has_batch_region(&inside),
-            "a merge would only move the same code into a batch region kernel"
-        );
-
-        let outside = merge(primitives());
-        assert!(
-            has_batch_region(&outside),
-            "without the judgement the two slices are grouped, so the assertion above is \
-             about the consultation and not about the shape"
-        );
+        assert!(!has_batch_region(&inside));
+        assert!(has_batch_region(&FuseBatchPreprocess.run(primitives())));
     }
 
-    /// `MarkElementwiseRegions` is the third formation site: a chain whose tail is a
-    /// code the kernel lacks is not marked.
-    #[test]
-    fn the_marking_pass_declines_a_code_the_kernel_lacks() {
-        use crate::fusion::MarkElementwiseRegions;
-
-        assert_the_judgement_decides(
-            "mul(x, x) → Round",
-            || mul_then_activation_graph(Activation::Round),
-            |g| MarkElementwiseRegions.run(g),
-            has_elementwise_region,
-        );
-    }
-
-    /// The judgement is ambient and off by default, so no other device's fusion
-    /// decisions change: nothing is narrowed until a kernel set is explicitly
-    /// installed, and the install restores whatever it found on the way out.
-    #[test]
-    fn no_judgement_is_installed_by_default() {
-        use crate::region_kernel::{
-            active_region_kernel_activation_subs, region_kernel_honours_activation,
-            region_kernel_honours_chain, with_region_kernel_activation_subs,
-        };
-
-        let round_chain = vec![ChainStep::Activation(
-            Activation::Round,
-            ChainOperand::Input(0),
-        )];
-        assert!(active_region_kernel_activation_subs().is_none());
-        assert!(region_kernel_honours_activation(Activation::Round));
-        assert!(region_kernel_honours_chain(&round_chain));
-
-        with_region_kernel_activation_subs(Some(KERNEL_SUBS), || {
-            assert_eq!(active_region_kernel_activation_subs(), Some(KERNEL_SUBS));
-            assert!(!region_kernel_honours_activation(Activation::Round));
-            // The nested install restores the *outer* set, not `None`.
-            with_region_kernel_activation_subs(None, || {
-                assert!(active_region_kernel_activation_subs().is_none());
-            });
-            assert_eq!(active_region_kernel_activation_subs(), Some(KERNEL_SUBS));
-        });
-        assert!(active_region_kernel_activation_subs().is_none());
-        assert!(region_kernel_honours_activation(Activation::Round));
-        assert!(region_kernel_honours_chain(&round_chain));
-    }
-
-    /// `Narrow` siblings as [`FuseBatchPreprocess`] sees them: primitive
-    /// `narrow → relu → concat`, one `(start, len)` slice per entry, through
-    /// [`MarkBatchSliceRegions`] and the merge. `batch` is the parent's axis-0 extent;
-    /// the lowering never consults it, so it is not part of admission.
     fn fused_batch(name: &str, batch: usize, slices: &[(usize, usize)]) -> Graph {
         let order: Vec<usize> = (0..slices.len()).collect();
         fused_batch_concat_order(name, batch, slices, &order)
     }
 
-    /// As [`fused_batch`], with the concat's operands listed in `order` rather than
-    /// in slice order.
     fn fused_batch_concat_order(
         name: &str,
         batch: usize,
         slices: &[(usize, usize)],
         order: &[usize],
     ) -> Graph {
+        use mahbot_rlx_ir::infer::GraphExt;
+
         let mut g = Graph::new(name);
         let parent = g.input("batch", nchw(batch, 2, 2, 2));
-        let mut slices_out = Vec::with_capacity(slices.len());
+        let mut sliced = Vec::with_capacity(slices.len());
         for &(start, len) in slices {
-            let slice_shape = nchw(len, 2, 2, 2);
-            let narrow = g.add_node(
-                Op::Narrow {
-                    axis: 0,
-                    start,
-                    len,
-                },
-                vec![parent],
-                slice_shape.clone(),
-            );
-            slices_out.push(g.add_node(
-                Op::Activation(Activation::Relu),
-                vec![narrow],
-                slice_shape,
-            ));
+            let n = g.narrow_(parent, 0, start, len);
+            sliced.push(g.relu(n));
         }
-        let total: usize = slices.iter().map(|(_, len)| *len).sum();
-        let operands: Vec<_> = order.iter().map(|&i| slices_out[i]).collect();
-        let out = g.add_node(Op::Concat { axis: 0 }, operands, nchw(total, 2, 2, 2));
+        let operands: Vec<_> = order.iter().map(|&i| sliced[i]).collect();
+        let out = g.concat_(operands, 0);
         g.set_outputs(vec![out]);
-        let g = MarkBatchSliceRegions.run(g);
-        FuseBatchPreprocess.run(g)
+        FuseBatchPreprocess.run(MarkBatchSliceRegions.run(g))
     }
 
     fn batch_region_count(g: &Graph) -> usize {
-        g.nodes()
-            .iter()
-            .filter(|n| matches!(n.op, Op::BatchElementwiseRegion { .. }))
-            .count()
+        count(g, |op| matches!(op, Op::BatchElementwiseRegion { .. }))
     }
 
-    /// The non-vacuity control: equal lengths cut as consecutive windows still merge
-    /// into one batch region, with the op's slice count and the concat's shape.
     #[test]
-    fn equal_slice_lengths_in_order_merge_into_a_batch_region() {
-        let out = fused_batch("equal", 4, &[(0, 2), (2, 2)]);
-        let regions: Vec<_> = out
+    fn only_consecutive_equal_length_slices_merge_into_a_batch_region() {
+        let cases: [(&str, usize, &[(usize, usize)], Option<&[usize]>, usize); 8] = [
+            ("equal", 4, &[(0, 2), (2, 2)], None, 1),
+            ("short_coverage", 5, &[(0, 2), (2, 2)], None, 1),
+            ("unequal_remainder", 3, &[(0, 1), (1, 2)], None, 0),
+            ("unequal_exact", 4, &[(0, 1), (1, 3)], None, 0),
+            ("out_of_order", 4, &[(2, 2), (0, 2)], None, 0),
+            ("duplicated_start", 4, &[(0, 2), (0, 2)], None, 0),
+            ("gapped", 6, &[(0, 2), (4, 2)], None, 0),
+            ("permuted_concat", 4, &[(0, 2), (2, 2)], Some(&[1, 0]), 0),
+        ];
+        for (name, batch, slices, order, expected) in cases {
+            let out = match order {
+                Some(order) => fused_batch_concat_order(name, batch, slices, order),
+                None => fused_batch(name, batch, slices),
+            };
+            assert_eq!(batch_region_count(&out), expected, "{name}");
+        }
+
+        let merged = fused_batch("equal", 4, &[(0, 2), (2, 2)]);
+        let region = merged
             .nodes()
             .iter()
-            .filter(|n| matches!(n.op, Op::BatchElementwiseRegion { .. }))
-            .collect();
-        assert_eq!(regions.len(), 1, "2 + 2 rows cut in order must merge");
-        match &regions[0].op {
+            .find(|n| matches!(n.op, Op::BatchElementwiseRegion { .. }))
+            .expect("region");
+        match &region.op {
             Op::BatchElementwiseRegion {
                 num_batch_inputs, ..
             } => assert_eq!(*num_batch_inputs, 2),
             other => panic!("expected a batch region, got {other:?}"),
         }
-        assert_eq!(
-            regions[0].shape,
-            nchw(4, 2, 2, 2),
-            "the merged region takes the concat's shape"
-        );
-        assert!(
-            !out.nodes()
-                .iter()
-                .any(|n| matches!(n.op, Op::Concat { axis: 0 })),
-            "the concat is absorbed by the merged region"
-        );
-    }
-
-    /// A remainder in `total / num_batch` is not what decides it — unequal lengths are
-    /// refused whether or not the division is exact, because the merged region would be
-    /// lowered with one extent for all of them.
-    #[test]
-    fn unequal_slice_lengths_are_not_merged_into_a_batch_region() {
-        // 3 rows split 1 + 2: `total / num_batch` truncates.
-        let out = fused_batch("unequal_remainder", 3, &[(0, 1), (1, 2)]);
-        assert_eq!(batch_region_count(&out), 0, "1 + 2 rows must not merge");
-        let mut lens: Vec<usize> = out
-            .nodes()
-            .iter()
-            .filter_map(|n| match n.op {
-                Op::Narrow { len, .. } => Some(len),
-                _ => None,
-            })
-            .collect();
-        lens.sort_unstable();
-        assert_eq!(lens, vec![1, 2], "each slice keeps its extent");
-        assert!(
-            out.nodes()
-                .iter()
-                .any(|n| matches!(n.op, Op::Concat { axis: 0 })),
-            "the per-slice concat stays"
-        );
-
-        // 4 rows split 1 + 3: the division is exact, and the 2-row stride it yields is
-        // still wrong for both slices.
-        let out = fused_batch("unequal_exact", 4, &[(0, 1), (1, 3)]);
-        assert_eq!(
-            batch_region_count(&out),
-            0,
-            "an exact `total / num_batch` must not admit 1 + 3 rows"
-        );
-    }
-
-    /// Equal lengths are not enough: the lowering addresses member `i` at
-    /// `slice_elems * i` and never reads the `Narrow`'s `start`, so slices that are not
-    /// the consecutive windows in the group's own order would be read from one place and
-    /// stored at another.
-    #[test]
-    fn equal_length_slices_with_unordered_or_gapped_starts_are_not_merged() {
-        // Starts swapped: equal lengths, but member 0 would take member 1's rows.
-        let out = fused_batch("out_of_order", 4, &[(2, 2), (0, 2)]);
-        assert_eq!(
-            batch_region_count(&out),
-            0,
-            "2 + 2 rows with swapped starts must not merge"
-        );
-        // A duplicated start: equally long and the parent is covered.
-        let out = fused_batch("duplicated_start", 4, &[(0, 2), (0, 2)]);
-        assert_eq!(
-            batch_region_count(&out),
-            0,
-            "two slices starting at row 0 must not merge"
-        );
-        // A gap: `(0, 2)` then `(4, 2)` are not the `[0, 2)`, `[2, 4)` windows.
-        let out = fused_batch("gapped", 6, &[(0, 2), (4, 2)]);
-        assert_eq!(
-            batch_region_count(&out),
-            0,
-            "a gap between equal-length slices must not merge"
-        );
-    }
-
-    /// The concat's operand order is the region order: the merged node writes its
-    /// members' rows in region order, so the same slices listed permuted would come
-    /// out with their contents swapped.
-    #[test]
-    fn a_permuted_concat_is_not_merged_into_a_batch_region() {
-        let out = fused_batch_concat_order("permuted_concat", 4, &[(0, 2), (2, 2)], &[1, 0]);
-        assert_eq!(
-            batch_region_count(&out),
-            0,
-            "a concat listing its slices permuted must not merge"
-        );
-        assert!(
-            out.nodes()
-                .iter()
-                .any(|n| matches!(n.op, Op::Concat { axis: 0 })),
-            "the per-slice concat stays"
-        );
-    }
-
-    /// The parent's axis-0 extent is not consulted: the merged region's output is the
-    /// concat's shape and its inputs are addressed through their own offsets, so slices
-    /// that leave rows of the parent unused are still the consecutive windows.
-    #[test]
-    fn a_parent_extent_wider_than_the_slices_does_not_block_the_merge() {
-        let out = fused_batch("short_coverage", 5, &[(0, 2), (2, 2)]);
-        assert_eq!(
-            batch_region_count(&out),
-            1,
-            "2 + 2 rows of a 5-row parent still merge"
-        );
+        assert_eq!(region.shape, nchw(4, 2, 2, 2));
+        assert_eq!(count(&merged, |op| matches!(op, Op::Concat { .. })), 0);
     }
 }

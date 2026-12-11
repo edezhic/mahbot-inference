@@ -7,10 +7,8 @@
 use super::*;
 use mahbot_rlx_ir::*;
 
-/// The im2col+BLAS forward conv must match the reference scalar loop
-/// (up to float reassociation) across a range of shapes — strided,
-/// dilated, padded, grouped, and multi-batch. Guards the default
-/// `RLX_FAST_CONV` fast path (disable with `=0` for the scalar oracle).
+/// The im2col+BLAS forward conv must match the reference scalar loop (up to float reassociation) across
+/// a range of shapes — strided, dilated, padded, grouped, and multi-batch.
 #[test]
 fn conv2d_im2col_matches_naive() {
     // (n, c_in, h, w, c_out, kh, kw, sh, sw, ph, pw, dh, dw, groups)
@@ -96,8 +94,8 @@ fn conv2d_im2col_matches_naive() {
     }
 }
 
-/// Direct forward conv (stride-1, no-pad) must match the reference scalar
-/// conv exactly-ish across channel/batch/group shapes.
+/// Direct forward conv (stride-1, no-pad) must match the reference scalar conv exactly-ish across
+/// channel/batch/group shapes.
 #[test]
 fn conv2d_direct_matches_naive() {
     // (n, c_in, h, w, c_out, kh, kw, groups)
@@ -138,13 +136,13 @@ fn conv2d_direct_matches_naive() {
     }
 }
 
-/// Winograd F(2,3) forward conv must match the reference scalar conv (up to
-/// the transform's float reassociation) for 3×3 stride-1 valid convs,
-/// including odd output dims (boundary tiles) and multiple channels/batches.
+/// Winograd F(2,3) forward conv must match the reference scalar conv (up to the transform's float
+/// reassociation) for 3×3 stride-1 valid convs, including odd output dims (boundary tiles) and multiple
+/// channels/batches.
 #[test]
 fn conv2d_winograd_matches_naive() {
-    // (n, c_in, h, w, c_out)  — all 3×3 stride1 valid; covers even (26) and
-    // odd (11) output dims and the TinyConv channel shapes.
+    // (n, c_in, h, w, c_out) — all 3×3 stride1 valid; covers even (26) and odd (11) output dims and the
+    // TinyConv channel shapes.
     let cases = [
         (1, 1, 28, 28, 8),  // TinyConv layer 1: out 26×26 (even)
         (4, 8, 13, 13, 16), // TinyConv layer 2: out 11×11 (odd) — boundary tiles
@@ -199,11 +197,8 @@ fn conv2d_winograd_matches_naive() {
     }
 }
 
-/// Plan #45: when a Narrow's only consumer is a Rope, the thunk
-/// fusion pass collapses them — the Narrow becomes Nop, and the
-/// Rope reads from the parent buffer with its row stride. This
-/// test runs the unfused path (batch*seq > FusedAttnBlock
-/// threshold) and asserts the rewrite happened.
+/// Plan #45: when a Narrow's only consumer is a Rope, the thunk fusion pass collapses them — the Narrow
+/// becomes Nop, and the Rope reads from the parent buffer with its row stride.
 #[test]
 fn narrow_rope_fuses_in_unfused_path() {
     let f = DType::F32;
@@ -230,8 +225,8 @@ fn narrow_rope_fuses_in_unfused_path() {
             _ => {}
         }
     }
-    // After fusion the Narrow is gone; only the Rope remains, and
-    // it now walks with the parent QKV's row stride (3 * 64 = 192).
+    // After fusion the Narrow is gone; only the Rope remains, and it now walks with the parent QKV's row
+    // stride (3 * 64 = 192).
     assert_eq!(
         narrow_count, 0,
         "Narrow→Rope fusion should leave zero Narrow thunks; saw {narrow_count}"
@@ -243,8 +238,7 @@ fn narrow_rope_fuses_in_unfused_path() {
     );
 }
 
-/// Plan #15: SSM selective scan matches a naive Python-style
-/// Python-style sequential reference.
+/// Plan #15: SSM selective scan matches a naive Python-style Python-style sequential reference.
 #[test]
 fn ssm_selective_scan_matches_reference() {
     use mahbot_rlx_ir::Philox4x32;
@@ -339,8 +333,7 @@ fn ssm_selective_scan_matches_reference() {
     }
 }
 
-/// Plan #26: 1×1 conv lowers to per-batch sgemm and matches the
-/// scalar 7-loop reference.
+/// Plan #26: 1×1 conv lowers to per-batch sgemm and matches the scalar 7-loop reference.
 #[test]
 fn conv_1x1_fast_path_matches_scalar() {
     use mahbot_rlx_ir::Philox4x32;
@@ -356,8 +349,8 @@ fn conv_1x1_fast_path_matches_scalar() {
     let mut weight = vec![0f32; c_out * c_in];
     rng.fill_normal(&mut weight);
 
-    // Reference: scalar 1×1 conv = per-batch matmul
-    // out[ni, co, hi, wi] = sum_ci weight[co, ci] * x[ni, ci, hi, wi]
+    // Reference: scalar 1×1 conv = per-batch matmul out[ni, co, hi, wi] = sum_ci weight[co, ci] * x[ni,
+    // ci, hi, wi]
     let mut expected = vec![0f32; n * c_out * h * w];
     for ni in 0..n {
         for co in 0..c_out {
@@ -437,8 +430,8 @@ fn conv_1x1_fast_path_matches_scalar() {
     }
 }
 
-/// Plan #5: fused dequant matmul matches the dequant-then-matmul
-/// reference (i.e. `(scale * (q - z)) @ x` materialized).
+/// Plan #5: fused dequant matmul matches the dequant-then-matmul reference (i.e. `(scale * (q - z)) @
+/// x` materialized).
 #[test]
 fn dequant_matmul_int8_sym_matches_reference() {
     use mahbot_rlx_ir::Philox4x32;
@@ -549,7 +542,6 @@ fn dequant_matmul_int8_sym_matches_reference() {
 #[test]
 fn sample_temperature_zero_is_argmax() {
     // Very low temperature → distribution collapses on argmax.
-    // Same seed → same output bit-for-bit.
     let f = DType::F32;
     let mut g = Graph::new("samp");
     let logits = g.input("logits", Shape::new(&[1, 8], f));
@@ -641,9 +633,7 @@ fn cumsum_inclusive_matches_naive() {
     assert_eq!(out, vec![1.0, 3.0, 6.0, 10.0, 10.0, 30.0, 60.0, 100.0]);
 }
 
-/// Plan #46 deep: Narrow×3 → Attention fusion. The three QKV
-/// narrows that BERT/Nomic emit on the unfused (batch*seq > 64)
-/// path collapse into a single strided-Attention thunk.
+/// Plan #46 deep: Narrow×3 → Attention fusion.
 #[test]
 fn narrow_attention_fuses_in_unfused_path() {
     let f = DType::F32;
@@ -675,8 +665,8 @@ fn narrow_attention_fuses_in_unfused_path() {
             _ => {}
         }
     }
-    // After fusion the 3 narrows are gone; Attention now walks the
-    // QKV with parent row stride = 192 (3 × 64) on all three inputs.
+    // After fusion the 3 narrows are gone; Attention now walks the QKV with parent row stride = 192 (3 ×
+    // 64) on all three inputs.
     assert_eq!(
         narrow_count, 0,
         "Narrow×3→Attention fusion should eliminate all 3 narrows; saw {narrow_count}"
@@ -688,11 +678,8 @@ fn narrow_attention_fuses_in_unfused_path() {
     );
 }
 
-/// Regression: when the QKV→Narrow×3→RoPE×2→Attention→OutProj chain
-/// collapses into a single `FusedAttnBlock` (small batch·seq), the fused
-/// kernel must honor a **causal** mask. It previously applied only the
-/// per-key padding mask and dropped `mask_kind`, so a later token leaked
-/// into earlier positions (decoder attention attended to the future).
+/// Regression: when the QKV→Narrow×3→RoPE×2→Attention→OutProj chain collapses into a single
+/// `FusedAttnBlock` (small batch·seq), the fused kernel must honor a **causal** mask.
 #[test]
 fn fused_attn_block_respects_causal_mask() {
     let f = DType::F32;
@@ -815,11 +802,6 @@ fn run_graph(g: &Graph, inputs: &[(NodeId, &[f32])], out_id: NodeId, out_len: us
 }
 
 /// f32 → f64 → f32 round-trip must be a value-preserving numeric narrowing.
-/// Before the `CastF64ToF32` thunk existed, the f64 → f32 leg fell through to
-/// the generic byte-Copy, which read `len` f32-width lanes out of the 8-byte
-/// f64 buffer — returning e.g. `[0.0, 1.875, 0.0, 2.0, 0.0, 2.125]` for the
-/// input `[1,2,3,4,5,6]`. These integers are exactly representable in both
-/// f32 and f64, so the round-trip must reproduce the input exactly.
 #[test]
 fn cast_f64_to_f32_roundtrip_preserves_values() {
     let f = DType::F32;
@@ -838,8 +820,7 @@ fn cast_f64_to_f32_roundtrip_preserves_values() {
         "f32→f64→f32 round-trip corrupted values (missing CastF64ToF32)"
     );
 
-    // Genuinely narrowing values (not f32-exact in f64) must round to nearest,
-    // not bit-truncate.
+    // Genuinely narrowing values (not f32-exact in f64) must round to nearest, not bit-truncate.
     let y: Vec<f32> = vec![0.1, -2.5, std::f32::consts::PI, 1.0e7, -1.0e-7, 123.456];
     let mut g2 = Graph::new("cast_rt2");
     let yn = g2.input("y", Shape::new(&[y.len()], f));
@@ -853,9 +834,7 @@ fn cast_f64_to_f32_roundtrip_preserves_values() {
     }
 }
 
-/// Run a graph whose inputs are all f32 and return the raw output bytes. Used
-/// by the integer / bool / half cast tests where `run_graph`'s f32 reader would
-/// reinterpret the (non-f32) output buffer.
+/// Run a graph whose inputs are all f32 and return the raw output bytes.
 fn run_graph_raw_bytes(
     g: &Graph,
     inputs: &[(NodeId, &[f32])],
@@ -880,9 +859,7 @@ fn run_graph_raw_bytes(
     arena.raw_buf()[off..off + out_bytes].to_vec()
 }
 
-/// f64 → i32 must truncate toward zero (ONNX Cast semantics), not bit-copy the
-/// 8-byte f64 lanes. Before `CastF64ToI32`, the generic 4-byte Copy fallback
-/// read the low half of each f64 as garbage i32s.
+/// f64 → i32 must truncate toward zero (ONNX Cast semantics), not bit-copy the 8-byte f64 lanes.
 #[test]
 fn cast_f64_to_i32_truncates_toward_zero() {
     let f = DType::F32;
@@ -954,8 +931,7 @@ fn cast_f64_to_bool_nonzero() {
     );
 }
 
-/// i64 → i32 wrapping narrowing (8-byte → 4-byte). Generic Copy kept only the
-/// low 4 bytes of each i64 lane off a mis-strided buffer.
+/// i64 → i32 wrapping narrowing (8-byte → 4-byte).
 #[test]
 fn cast_i64_to_i32_narrows() {
     let f = DType::F32;
@@ -984,9 +960,9 @@ fn cast_i64_to_i32_narrows() {
     );
 }
 
-/// i64 → f64 and i32 → f64 must numerically convert (both would corrupt via the
-/// generic 4-byte Copy: i64→f64 is a same-width bit-reinterpret that also moves
-/// only half the bytes; i32→f64 under-reads the source).
+/// i64 → f64 and i32 → f64 must numerically convert (both would corrupt via the generic 4-byte Copy:
+/// i64→f64 is a same-width bit-reinterpret that also moves only half the bytes; i32→f64 under-reads the
+/// source).
 #[test]
 fn cast_int_to_f64_converts() {
     let f = DType::F32;
@@ -1033,9 +1009,8 @@ fn cast_int_to_f64_converts() {
     );
 }
 
-/// f32 → f16 → f32 round-trip preserves values exactly representable in f16,
-/// and a genuinely lossy value must round (proving real conversion, not a
-/// byte-copy no-op).
+/// f32 → f16 → f32 round-trip preserves values exactly representable in f16, and a genuinely lossy
+/// value must round (proving real conversion, not a byte-copy no-op).
 #[test]
 fn cast_f32_f16_roundtrip() {
     let f = DType::F32;
@@ -1071,8 +1046,7 @@ fn cast_f32_f16_roundtrip() {
 #[test]
 fn cast_f32_bf16_roundtrip() {
     let f = DType::F32;
-    // bf16 has an 8-bit mantissa; small integers and power-of-two fractions
-    // are exact.
+    // bf16 has an 8-bit mantissa; small integers and power-of-two fractions are exact.
     let x: Vec<f32> = vec![1.0, 2.0, -3.0, 4.0, 0.5, -0.25, 128.0];
     let mut g = Graph::new("cast_bf16_rt");
     let xn = g.input("x", Shape::new(&[x.len()], f));
@@ -1097,14 +1071,7 @@ fn cast_f32_bf16_roundtrip() {
     assert_eq!(got2[0], expected, "f32→bf16 must round-to-nearest-even");
 }
 
-// ---------------------------------------------------------------------------
-// Generic scalar cast (`Thunk::CastGeneric`): exotic dtype pairs that used to
-// fall through to the corrupting 4-byte `Copy`. Every assertion below returned
-// garbage before the generic kernel existed.
-// ---------------------------------------------------------------------------
-
-/// Build a graph output of arbitrary (non-f32) dtype from f32 inputs and read
-/// its raw i8 bytes.
+/// Build a graph output of arbitrary (non-f32) dtype from f32 inputs and read its raw i8 bytes.
 fn raw_i8(g: &Graph, inputs: &[(NodeId, &[f32])], out: NodeId, n: usize) -> Vec<i8> {
     let bytes = run_graph_raw_bytes(g, inputs, out, n);
     bytes.iter().map(|&b| b as i8).collect()
@@ -1379,8 +1346,7 @@ fn cast_bf16_to_f64() {
     assert_eq!(got, expected, "bf16→f64");
 }
 
-/// F16 ↔ BF16 (neither is F32; used to fall through to Copy). Direct
-/// conversion plus a round-trip through F32.
+/// F16 ↔ BF16 (neither is F32; used to fall through to Copy).
 #[test]
 fn cast_f16_bf16() {
     let f = DType::F32;
@@ -1502,9 +1468,6 @@ fn cast_c64_to_bool() {
 }
 
 // ── C128 (complex f64) native cast round-trips ──────────────────────
-// C128 stores interleaved [re, im] f64 pairs (16 bytes/elem), the
-// double-precision sibling of C64. Complex arithmetic stays C64-only;
-// only the CAST matrix supports C128.
 
 /// F32 → C128 sets real = value (widened f32→f64), imag = 0.
 #[test]
@@ -1558,8 +1521,8 @@ fn cast_c64_to_c128() {
 /// C128 → C64 narrows both components f64→f32 (imag preserved).
 #[test]
 fn cast_c128_to_c64() {
-    // Seed C64, widen to C128, narrow back to C64 — round-trip must
-    // preserve exactly (values chosen exact in both f32 and f64).
+    // Seed C64, widen to C128, narrow back to C64 — round-trip must preserve exactly (values chosen exact
+    // in both f32 and f64).
     let interleaved: Vec<f32> = vec![1.5, 9.0, -2.0, 3.0];
     let n = 2;
     let mut g = Graph::new("cast_c128_c64");
@@ -1578,8 +1541,8 @@ fn cast_c128_to_c64() {
 /// C128 → F32 takes the real part (imag discarded).
 #[test]
 fn cast_c128_to_f32() {
-    // Build a C128 via C64 (to carry a nonzero imaginary part), then
-    // cast to F32 and confirm only the real part survives.
+    // Build a C128 via C64 (to carry a nonzero imaginary part), then cast to F32 and confirm only the real
+    // part survives.
     let interleaved: Vec<f32> = vec![1.5, 9.0, -2.0, 3.0];
     let n = 2;
     let mut g = Graph::new("cast_c128_f32");
@@ -1609,9 +1572,7 @@ fn cast_c128_to_bool() {
     assert_eq!(got, vec![false, true, true], "c128→bool = re||im nonzero");
 }
 
-/// Initialize Op::Constant slots in the arena with their literal
-/// data. Mirrors the loop in mahbot_rlx_runtime::backend (which serves
-/// the same role for production runs).
+/// Initialize Op::Constant slots in the arena with their literal data.
 fn fill_constants_into_arena(graph: &Graph, arena: &mut crate::arena::Arena) {
     for node in graph.nodes() {
         if let Op::Constant { data } = &node.op
@@ -1634,9 +1595,7 @@ fn fill_constants_into_arena(graph: &Graph, arena: &mut crate::arena::Arena) {
     }
 }
 
-/// Compile + arena-prep helper for these tests. Returns the
-/// schedule and a populated arena. `seed_inputs` writes f32 input
-/// data into the arena slot for each (NodeId, &[f32]) pair.
+/// Compile + arena-prep helper for these tests.
 fn prepare(
     graph: &Graph,
     seed_inputs: &[(NodeId, &[f32])],
@@ -1697,9 +1656,6 @@ fn read_arena_f64(arena: &crate::arena::Arena, id: NodeId, len: usize) -> Vec<f6
 }
 
 /// Smallest possible Op::Scan basic test: geometric growth.
-/// init = [1, 1, 1] f64, body = (x → x + 0.1·x) = (x → 1.1·x),
-/// length = 10. Final carry must equal init·(1.1)^10 ≈ 2.5937…
-/// to f64 precision.
 #[test]
 fn scan_geometric_growth_f64() {
     let n = 3usize;
@@ -1739,12 +1695,9 @@ fn scan_geometric_growth_f64() {
     }
 }
 
-/// Per-step xs scan: cumulative-sum.
-///   carry_0 = init
-///   carry_{t+1} = carry_t + xs\[t\]
-///   final = sum_{t<length} xs\[t\] + init
-/// Body has 2 inputs (carry, x_t) in that NodeId order; one output
-/// (next carry). Validates the per-step-input plumbing end-to-end.
+/// Per-step xs scan: cumulative-sum. carry_0 = init carry_{t+1} = carry_t + xs\[t\] final =
+/// sum_{t<length} xs\[t\] + init Body has 2 inputs (carry, x_t) in that NodeId order; one output (next
+/// carry).
 #[test]
 fn scan_with_xs_cumulative_sum() {
     let n = 3usize;
@@ -1769,9 +1722,7 @@ fn scan_with_xs_cumulative_sum() {
     execute_thunks(&sched, arena.raw_buf_mut());
     let got = read_arena_f64(&arena, final_carry, n);
 
-    // Reference: column-wise sum of xs rows + init. With our row-major
-    // layout, column j of xs is xs_data[j], xs_data[n+j], xs_data[2n+j], ...
-    // (per-step row at offset t*n contributes element j to slot j).
+    // Reference: column-wise sum of xs rows + init.
     let mut want = init_data.clone();
     for t in 0..length as usize {
         for j in 0..n {
@@ -1788,10 +1739,8 @@ fn scan_with_xs_cumulative_sum() {
     }
 }
 
-/// Quantize/Dequantize round-trip — quantize an f32 tensor, then
-/// dequantize back, and confirm the result tracks the input
-/// within the per-element scale (the inevitable rounding error).
-/// Also pins the kernel's saturation behavior at the i8 limits.
+/// Quantize/Dequantize round-trip — quantize an f32 tensor, then dequantize back, and confirm the
+/// result tracks the input within the per-element scale (the inevitable rounding error).
 #[test]
 fn quantize_dequantize_round_trip() {
     use mahbot_rlx_ir::Philox4x32;
@@ -1799,8 +1748,7 @@ fn quantize_dequantize_round_trip() {
     let mut rng = Philox4x32::new(2027);
     let mut x = vec![0f32; len];
     rng.fill_normal(&mut x);
-    // Stretch a couple values past the +/- saturation cliff so
-    // the saturate_i8 path is exercised.
+    // Stretch a couple values past the +/- saturation cliff so the saturate_i8 path is exercised.
     x[0] = 999.0;
     x[1] = -999.0;
 
@@ -1832,15 +1780,13 @@ fn quantize_dequantize_round_trip() {
         (0..len).map(|i| *p.add(i)).collect()
     };
 
-    // Saturated values at i=0,1 should clamp to ±127's dequant
-    // range (= (±127 - zp) · scale).
+    // Saturated values at i=0,1 should clamp to ±127's dequant range (= (±127 - zp) · scale).
     let sat_pos = (127 - zp) as f32 * scale;
     let sat_neg = (-128 - zp) as f32 * scale;
     assert!((out[0] - sat_pos).abs() < 1e-6, "+sat: {}", out[0]);
     assert!((out[1] - sat_neg).abs() < 1e-6, "-sat: {}", out[1]);
 
-    // Everything else should round-trip within `scale` (one quant
-    // step = the worst-case rounding error).
+    // Everything else should round-trip within `scale` (one quant step = the worst-case rounding error).
     for i in 2..len {
         assert!(
             (out[i] - x[i]).abs() <= scale + 1e-5,
@@ -1851,24 +1797,18 @@ fn quantize_dequantize_round_trip() {
     }
 }
 
-/// Per-channel quantize / dequantize: independent scale and zp
-/// per slice along an axis. Verifies (a) each channel uses its
-/// own scale (not a shared one), (b) saturation still respects
-/// the i8 range, (c) channel data layout decomposition is
-/// correct (no cross-channel leakage).
+/// Per-channel quantize / dequantize: independent scale and zp per slice along an axis.
 #[test]
 fn quantize_per_channel_round_trip() {
     let c = 4usize;
     let inner = 5usize;
-    // Different magnitudes per channel — proves the per-channel
-    // scale is actually being read for each row.
+    // Different magnitudes per channel — proves the per-channel scale is actually being read for each row.
     let mags = [0.01f32, 0.5, 5.0, 50.0];
     let mut x = vec![0f32; c * inner];
     for ci in 0..c {
         for ii in 0..inner {
-            // Sweep through values that span [-max_abs, +max_abs]
-            // for each channel, plus one value past the cliff to
-            // trigger saturation.
+            // Sweep through values that span [-max_abs, +max_abs] for each channel, plus one value past the cliff
+            // to trigger saturation.
             x[ci * inner + ii] = match ii {
                 0 => -mags[ci],
                 1 => 0.0,
@@ -1907,8 +1847,8 @@ fn quantize_per_channel_round_trip() {
     };
 
     for ci in 0..c {
-        // Within-range entries (positions 0, 1, 2) must round-trip
-        // within one quant step of *that channel's* scale.
+        // Within-range entries (positions 0, 1, 2) must round-trip within one quant step of *that channel's*
+        // scale.
         for ii in 0..3 {
             let idx = ci * inner + ii;
             assert!(
@@ -1934,9 +1874,8 @@ fn quantize_per_channel_round_trip() {
     }
 }
 
-/// Negative case: a Narrow whose output has multiple consumers
-/// must NOT be fused (we can't elide its write — something else
-/// reads it).
+/// Negative case: a Narrow whose output has multiple consumers must NOT be fused (we can't elide its
+/// write — something else reads it).
 #[test]
 fn narrow_rope_skips_when_narrow_has_multiple_consumers() {
     let f = DType::F32;
@@ -1970,13 +1909,8 @@ fn narrow_rope_skips_when_narrow_has_multiple_consumers() {
 }
 
 // ── Op::CustomFn tests ──
-//
-// Validates: forward execution inlines fwd_body.
 
-/// Forward only: CustomFn wrapping `f(x) = x + c` (c=1 inside body)
-/// with no other bodies. Verifies the body is compiled,
-/// constants in the body fill correctly, and the output lands at
-/// the outer node's slot.
+/// Forward only: CustomFn wrapping `f(x) = x + c` (c=1 inside body) with no other bodies.
 #[test]
 fn custom_fn_forward_inlines_body() {
     let s = Shape::new(&[3], DType::F32);
@@ -2001,10 +1935,9 @@ fn custom_fn_forward_inlines_body() {
     assert_eq!(got, vec![11.0, 21.0, 31.0]);
 }
 
-/// IR-level basic test: `DType::C64` is wired through the dtype
-/// table — `size_bytes() == 8`, `is_complex()` reports true, and
-/// a `[2]`-shaped C64 buffer in the arena occupies the expected
-/// 16 bytes.
+/// IR-level basic test: `DType::C64` is wired through the dtype table — `size_bytes() == 8`,
+/// `is_complex()` reports true, and a `[2]`-shaped C64 buffer in the arena occupies the expected 16
+/// bytes.
 #[test]
 fn c64_dtype_storage_layout() {
     assert_eq!(
@@ -2021,10 +1954,6 @@ fn c64_dtype_storage_layout() {
 }
 
 // ── C64 element-wise binary kernel witnesses (2026-05-17) ──────
-//
-// Build a tiny graph: Input `a` + Input `b` (both C64 [2]),
-// output = a OP b. Run through CompileResult and compare against
-// the closed-form complex arithmetic on the four chosen pairs.
 
 fn run_c64_binary(op: BinaryOp, a: &[(f32, f32)], b: &[(f32, f32)]) -> Vec<(f32, f32)> {
     let n = a.len();
@@ -2108,9 +2037,7 @@ fn c64_binary_mul_matches_complex_arithmetic() {
 
 #[test]
 fn c64_binary_div_matches_complex_arithmetic() {
-    // (1 + 2i) / (3 + 4i) = ((1·3 + 2·4) + (2·3 − 1·4)i) / 25
-    //                     = (11 + 2i) / 25
-    //                     = 0.44 + 0.08i
+    // (1 + 2i) / (3 + 4i) = ((1·3 + 2·4) + (2·3 − 1·4)i) / 25 = (11 + 2i) / 25 = 0.44 + 0.08i
     let a = [(1.0_f32, 2.0_f32)];
     let b = [(3.0_f32, 4.0_f32)];
     let out = run_c64_binary(BinaryOp::Div, &a, &b);
@@ -2188,8 +2115,7 @@ fn c64_activation_neg_negates_both_components() {
 
 #[test]
 fn c64_activation_exp_matches_euler() {
-    // exp(0 + i·π) = -1 + 0i.
-    // exp(1 + 0i) = e ≈ 2.71828.
+    // exp(0 + i·π) = -1 + 0i. exp(1 + 0i) = e ≈ 2.71828.
     let inp = [(0.0_f32, std::f32::consts::PI), (1.0_f32, 0.0_f32)];
     let out = run_c64_activation(Activation::Exp, &inp);
     assert_close_c(out[0], (-1.0, 0.0), 1e-5, "exp(iπ)");
@@ -2198,9 +2124,7 @@ fn c64_activation_exp_matches_euler() {
 
 #[test]
 fn c64_activation_log_matches_principal_branch() {
-    // log(1 + 0i) = 0.
-    // log(0 + i) = log(1) + i·π/2 = 0 + i·π/2.
-    // log(-1 + 0i) = 0 + i·π.
+    // log(1 + 0i) = 0. log(0 + i) = log(1) + i·π/2 = 0 + i·π/2.
     let inp = [(1.0_f32, 0.0_f32), (0.0_f32, 1.0_f32), (-1.0_f32, 0.0_f32)];
     let out = run_c64_activation(Activation::Log, &inp);
     assert_close_c(out[0], (0.0, 0.0), 1e-5, "log(1)");
@@ -2210,8 +2134,7 @@ fn c64_activation_log_matches_principal_branch() {
 
 #[test]
 fn c64_activation_sqrt_squared_recovers_input() {
-    // For positive-real-part inputs, sqrt(z)² should equal z exactly
-    // to f32 noise.
+    // For positive-real-part inputs, sqrt(z)² should equal z exactly to f32 noise.
     let inp = [(4.0_f32, 0.0_f32), (3.0_f32, 4.0_f32)];
     let roots = run_c64_activation(Activation::Sqrt, &inp);
     // sqrt(4) = 2 + 0i; sqrt(3+4i) = 2 + i (since (2+i)² = 4+4i-1 = 3+4i).
@@ -2256,9 +2179,7 @@ fn run_complex_norm_sq(z: &[(f32, f32)]) -> Vec<f32> {
 
 #[test]
 fn complex_norm_sq_matches_textbook() {
-    // |3 + 4i|² = 9 + 16 = 25.
-    // |1 + 0i|² = 1.
-    // |0 + 0i|² = 0.
+    // |3 + 4i|² = 9 + 16 = 25. |1 + 0i|² = 1.
     let z = [(3.0_f32, 4.0_f32), (1.0_f32, 0.0_f32), (0.0_f32, 0.0_f32)];
     let out = run_complex_norm_sq(&z);
     assert!((out[0] - 25.0).abs() < 1e-5);
@@ -2266,10 +2187,7 @@ fn complex_norm_sq_matches_textbook() {
     assert!(out[2].abs() < 1e-6);
 }
 
-/// Multi-output Op::CustomFn via the concat-with-Narrow design
-/// (mahbot-rlx-ir::Graph::custom_fn_multi). Build a custom_fn whose
-/// fwd_body returns two outputs (x², 2x), then materialize each
-/// via the MultiOutputHandle and verify both numerically.
+/// Multi-output Op::CustomFn via the concat-with-Narrow design (mahbot-rlx-ir::Graph::custom_fn_multi).
 #[test]
 fn custom_fn_multi_extracts_each_subgraph_output() {
     use mahbot_rlx_ir::ops::special::MultiOutputHandle;
@@ -2350,10 +2268,8 @@ fn custom_fn_multi_extracts_each_subgraph_output() {
     }
 }
 
-/// Direct regression test for the 5-D mid-shape singleton broadcast
-/// (SAM rel_pos pattern: `[bh, h, w, 1, w] + [bh, h, w, h, w]`).
-/// The SAM port worked around this by `concat`-tiling the rhs; this
-/// test verifies the in-graph broadcast path is bit-correct.
+/// Direct regression test for the 5-D mid-shape singleton broadcast (SAM rel_pos pattern: `[bh, h, w,
+/// 1, w] + [bh, h, w, h, w]`).
 #[test]
 fn binary_full_5d_mid_singleton_broadcast() {
     let bh = 2usize;
@@ -2433,12 +2349,8 @@ fn binary_full_5d_mid_singleton_broadcast() {
     );
 }
 
-/// Regression for the latent CPU `Op::Compare` trailing size-1 broadcast bug:
-/// `eq([1,L,L], [1,L,1])` (the `where(x == reduce_max(x, keepdim)…)` masking
-/// pattern). The old flat path read `rhs[i]` for `i` in `0..L*L` but rhs only
-/// holds `L` elements → it ran off the operand into adjacent arena memory, so
-/// only the first query row matched and the rest came back all-false. The
-/// shape-aware broadcast path indexes `rhs` via row-major coords · strides.
+/// Regression for the latent CPU `Op::Compare` trailing size-1 broadcast bug: `eq([1,L,L], [1,L,1])`
+/// (the `where(x == reduce_max(x, keepdim)…)` masking pattern).
 #[test]
 fn compare_trailing_size1_broadcast() {
     let l = 3usize;
@@ -2534,9 +2446,8 @@ fn layer_norm2d_and_conv_transpose2d_kernels() {
     assert!((up[3] - 2.0).abs() < 1e-5);
 }
 
-/// The fast GEMM + col2im transposed-conv forward must match the naive scalar
-/// scatter kernel across strided / padded / dilated / grouped shapes (it's the
-/// hot vocoder upsampler on CPU).
+/// The fast GEMM + col2im transposed-conv forward must match the naive scalar scatter kernel across
+/// strided / padded / dilated / grouped shapes (it's the hot vocoder upsampler on CPU).
 #[test]
 fn conv_transpose2d_fast_matches_naive() {
     use crate::thunk::conv_transpose2d_forward_gemm;
@@ -2581,11 +2492,9 @@ fn conv_transpose2d_fast_matches_naive() {
     }
 }
 
-/// End-to-end native-low-precision GEMM oracle: build the full
-/// ScaledQuantScale → ScaledQuantize → ScaledMatMul pipeline through the
-/// thunk path and check the f32-accumulated result tracks a plain f32 TN
-/// matmul (cosine), for every format × scale-layout. This exercises shape
-/// inference, memory planning, the build arms, and both execute paths.
+/// End-to-end native-low-precision GEMM oracle: build the full ScaledQuantScale → ScaledQuantize →
+/// ScaledMatMul pipeline through the thunk path and check the f32-accumulated result tracks a plain f32
+/// TN matmul (cosine), for every format × scale-layout.
 #[test]
 fn scaled_matmul_oracle_matches_f32() {
     use mahbot_rlx_ir::ScaledFormat::*;
@@ -2728,8 +2637,8 @@ fn scaled_matmul_oracle_matches_f32() {
 }
 
 /// The ergonomic `Graph::scaled_matmul` builder — one call composes the whole
-/// ScaledQuantScale→ScaledQuantize→ScaledMatMul chain from a `ScaledFormat` +
-/// `ScaleLayout` — must produce a graph that runs and tracks the f32 matmul.
+/// ScaledQuantScale→ScaledQuantize→ScaledMatMul chain from a `ScaledFormat` + `ScaleLayout` — must
+/// produce a graph that runs and tracks the f32 matmul.
 #[test]
 fn scaled_matmul_builder_helper_tracks_f32() {
     use mahbot_rlx_ir::{ScaleLayout, ScaledFormat};
@@ -2797,9 +2706,7 @@ fn scaled_matmul_builder_helper_tracks_f32() {
     assert!(cos >= 0.9, "scaled_matmul builder cosine {cos} < 0.9");
 }
 
-/// `Op::Fma` computes the single-rounded `a*b + c` elementwise. Verify it
-/// matches `f32::mul_add` (the hardware FMA), and that the `LowerFma`
-/// fallback (`Mul` + `Add`) stays close on a benign case.
+/// `Op::Fma` computes the single-rounded `a*b + c` elementwise.
 #[test]
 fn fma_matches_mul_add() {
     let f = DType::F32;
@@ -2826,10 +2733,8 @@ fn fma_matches_mul_add() {
     }
 }
 
-/// End-to-end AMP-FP8: take a plain `MatMul` graph, run the
-/// `insert_scaled_matmul` compile pass, then execute the rewritten graph on
-/// CPU and confirm it tracks the f32 matmul. Proves the pass emits a
-/// runnable, numerically-sound graph (rhs transpose + dynamic quantize).
+/// End-to-end AMP-FP8: take a plain `MatMul` graph, run the `insert_scaled_matmul` compile pass, then
+/// execute the rewritten graph on CPU and confirm it tracks the f32 matmul.
 #[test]
 fn scaled_quant_pass_runs_end_to_end() {
     use mahbot_rlx_compile::scaled_quant_insert::{ScaledQuantConfig, insert_scaled_matmul};
@@ -2903,9 +2808,8 @@ fn scaled_quant_pass_runs_end_to_end() {
 
 // ── DiT modulation ops (AdaLayerNorm / GatedResidual) ───────────────────
 
-/// `Op::AdaLayerNorm` native CPU kernel must match the reference
-/// `norm(x)·(1+scale)+shift` for both LayerNorm and RMSNorm flavors, with
-/// the `[B,1,D]` modulation broadcast over the sequence axis.
+/// `Op::AdaLayerNorm` native CPU kernel must match the reference `norm(x)·(1+scale)+shift` for both
+/// LayerNorm and RMSNorm flavors, with the `[B,1,D]` modulation broadcast over the sequence axis.
 #[test]
 fn ada_layer_norm_matches_reference() {
     use mahbot_rlx_ir::infer::GraphExt;
@@ -2992,8 +2896,8 @@ fn ada_layer_norm_matches_reference() {
     }
 }
 
-/// `Op::GatedResidual` native CPU kernel must match `x + gate·y` with the
-/// `[B,1,D]` gate broadcast over the sequence axis.
+/// `Op::GatedResidual` native CPU kernel must match `x + gate·y` with the `[B,1,D]` gate broadcast over
+/// the sequence axis.
 #[test]
 fn gated_residual_matches_reference() {
     use mahbot_rlx_ir::infer::GraphExt;
@@ -3059,16 +2963,13 @@ fn gated_residual_matches_reference() {
     }
 }
 
-/// Compile + run a single-output graph on CPU, loading each named input, and
-/// return the output as a `Vec<f32>`. Used to compare a native fused op with
-/// its `unfuse` decomposition (the path every non-CPU backend takes).
+/// Compile + run a single-output graph on CPU, loading each named input, and return the output as a
+/// `Vec<f32>`.
 #[cfg(test)]
 fn run_graph_cpu(g: &Graph, inputs: &[(&str, &[f32])], out_len: usize) -> Vec<f32> {
     let plan = mahbot_rlx_compile::memory::plan_memory(g);
     let mut arena = crate::arena::Arena::from_plan(plan);
     let sched = compile_thunks(g, &arena);
-    // Materialize Op::Constant data into the arena (the runtime's loader does
-    // this in production; e.g. the decomposition's gamma=ones / beta=zeros).
     for n in g.nodes() {
         if let Op::Constant { data } = &n.op {
             let off = arena.byte_offset(n.id);
@@ -3102,17 +3003,13 @@ fn run_graph_cpu(g: &Graph, inputs: &[(&str, &[f32])], out_len: usize) -> Vec<f3
     }
 }
 
-/// The `unfuse` decomposition of `Op::AdaLayerNorm` (norm → mul(1+scale) →
-/// add(shift)) — the path every non-CPU backend runs — must match the native
-/// fused kernel bit-for-bit-close.
 #[test]
-fn ada_layer_norm_decompose_matches_native() {
+fn the_dit_modulation_ops_decompose_into_the_native_arithmetic() {
     use mahbot_rlx_ir::infer::GraphExt;
     use mahbot_rlx_ir::op::AdaNormKind;
     let f = DType::F32;
     let (bch, s, d) = (2usize, 5usize, 8usize);
     let eps = 1e-5f32;
-
     let mut seed: u32 = 0x0bad_c0de;
     let mut rand = || {
         seed ^= seed << 13;
@@ -3123,6 +3020,8 @@ fn ada_layer_norm_decompose_matches_native() {
     let x: Vec<f32> = (0..bch * s * d).map(|_| rand()).collect();
     let scale: Vec<f32> = (0..bch * d).map(|_| rand()).collect();
     let shift: Vec<f32> = (0..bch * d).map(|_| rand()).collect();
+    let y: Vec<f32> = (0..bch * s * d).map(|_| rand()).collect();
+    let gate: Vec<f32> = (0..bch * d).map(|_| rand()).collect();
 
     for &ln in &[true, false] {
         let norm = if ln {
@@ -3140,11 +3039,7 @@ fn ada_layer_norm_decompose_matches_native() {
             g
         };
         let inputs: &[(&str, &[f32])] = &[("x", &x), ("scale", &scale), ("shift", &shift)];
-
         let native = run_graph_cpu(&build(), inputs, bch * s * d);
-        // Mirror a non-CPU backend: unfuse to primitives, then legalize the
-        // broadcasts the decomposition introduces (the real backend pipeline
-        // runs both before lowering).
         let decomposed = mahbot_rlx_compile::legalize_broadcast::run(
             mahbot_rlx_fusion::unfuse::unfuse_dit_modulation(build()),
         );
@@ -3156,7 +3051,6 @@ fn ada_layer_norm_decompose_matches_native() {
             "unfuse left an AdaLayerNorm node"
         );
         let decomp = run_graph_cpu(&decomposed, inputs, bch * s * d);
-
         for (i, (nv, dv)) in native.iter().zip(&decomp).enumerate() {
             assert!(
                 (nv - dv).abs() < 1e-4,
@@ -3164,26 +3058,6 @@ fn ada_layer_norm_decompose_matches_native() {
             );
         }
     }
-}
-
-/// The `unfuse` decomposition of `Op::GatedResidual` (mul(gate,y) → add(x))
-/// must match the native fused kernel.
-#[test]
-fn gated_residual_decompose_matches_native() {
-    use mahbot_rlx_ir::infer::GraphExt;
-    let f = DType::F32;
-    let (bch, s, d) = (2usize, 4usize, 6usize);
-
-    let mut seed: u32 = 0xfeed_face;
-    let mut rand = || {
-        seed ^= seed << 13;
-        seed ^= seed >> 17;
-        seed ^= seed << 5;
-        (seed as f32 / u32::MAX as f32) - 0.5
-    };
-    let x: Vec<f32> = (0..bch * s * d).map(|_| rand()).collect();
-    let y: Vec<f32> = (0..bch * s * d).map(|_| rand()).collect();
-    let gate: Vec<f32> = (0..bch * d).map(|_| rand()).collect();
 
     let build = || {
         let mut g = Graph::new("gated");
@@ -3195,7 +3069,6 @@ fn gated_residual_decompose_matches_native() {
         g
     };
     let inputs: &[(&str, &[f32])] = &[("x", &x), ("y", &y), ("gate", &gate)];
-
     let native = run_graph_cpu(&build(), inputs, bch * s * d);
     let decomposed = mahbot_rlx_compile::legalize_broadcast::run(
         mahbot_rlx_fusion::unfuse::unfuse_dit_modulation(build()),
@@ -3208,7 +3081,6 @@ fn gated_residual_decompose_matches_native() {
         "unfuse left a GatedResidual node"
     );
     let decomp = run_graph_cpu(&decomposed, inputs, bch * s * d);
-
     for (i, (nv, dv)) in native.iter().zip(&decomp).enumerate() {
         assert!(
             (nv - dv).abs() < 1e-5,
@@ -3217,20 +3089,72 @@ fn gated_residual_decompose_matches_native() {
     }
 }
 
-/// The **batched** matmul must survive the same operand-inside-destination
-/// layout as the single one.
-///
-/// `sgemm_operand_inside_destination_is_not_clobbered` covers `SgemmT`; the fix
-/// it describes was applied to the non-batched paths only, and
-/// `Thunk::BatchedSgemm` was left comparing `ptr::eq`. Batched attention is
-/// where this bites hardest — one matmul per head, each reading a `probs` block
-/// out of its own output slot — and the damage is a band of query rows that
-/// moves from run to run with whatever order the kernel happened to reach them
-/// in. DeepSeek-V4.1's 64-head attention hit it on roughly one compile in five;
-/// `RLX_ARENA_NO_REUSE=1` masked it completely, which is what made it look like
-/// a planner bug rather than an execution one.
+fn sched(thunks: Vec<Thunk>) -> ThunkSchedule {
+    ThunkSchedule {
+        thunks,
+        moe_resident: None,
+        moe_resident_layers: None,
+        moe_topk_capture: None,
+        mask_threshold: 0.0,
+        mask_neg_inf: f32::NEG_INFINITY,
+        score_skip: 0.0,
+        compiled_fns: Vec::new(),
+        rng: Arc::new(std::sync::RwLock::new(mahbot_rlx_ir::RngOptions::default())),
+    }
+}
+
 #[test]
-fn batched_sgemm_operand_inside_destination_is_not_clobbered() {
+fn an_operand_inside_the_destination_is_not_clobbered() {
+    let (m, k, n) = (768usize, 8usize, 8usize);
+    let a: Vec<f32> = (0..m * k)
+        .map(|i| ((i % 17) as f32 - 8.0) * 0.125)
+        .collect();
+    let b: Vec<f32> = (0..k * n).map(|i| ((i % 13) as f32 - 6.0) * 0.25).collect();
+    let want = {
+        let mut c = vec![0f32; m * n];
+        for r in 0..m {
+            for col in 0..n {
+                let mut acc = 0f64;
+                for i in 0..k {
+                    acc += a[r * k + i] as f64 * b[col * k + i] as f64;
+                }
+                c[r * n + col] = acc as f32;
+            }
+        }
+        c
+    };
+    let (a_off, c_off) = (0usize, m * k * 4);
+    let b_off = c_off + 1024;
+    let arena_bytes = c_off + m * n * 4;
+    assert!(b_off + k * n * 4 <= arena_bytes, "B must sit inside C");
+    let mut arena = vec![0u8; arena_bytes];
+    unsafe {
+        let base = arena.as_mut_ptr();
+        std::ptr::copy_nonoverlapping(a.as_ptr(), base.add(a_off) as *mut f32, a.len());
+        std::ptr::copy_nonoverlapping(b.as_ptr(), base.add(b_off) as *mut f32, b.len());
+    }
+    let s = sched(vec![Thunk::SgemmT {
+        a: a_off,
+        b: b_off,
+        c: c_off,
+        m: m as u32,
+        k: k as u32,
+        n: n as u32,
+        ta: false,
+        tb: true,
+    }]);
+    execute_thunks(&s, &mut arena);
+    let got = unsafe { std::slice::from_raw_parts(arena.as_ptr().add(c_off) as *const f32, m * n) };
+    let worst = got
+        .iter()
+        .zip(&want)
+        .map(|(g, w)| (g - w).abs())
+        .fold(0f32, f32::max);
+    assert!(
+        worst < 1e-4,
+        "operand inside destination clobbered: max|Δ| = {worst:.3e}"
+    );
+
     let (batch, m, k, n) = (4usize, 96usize, 8usize, 8usize);
     let a: Vec<f32> = (0..batch * m * k)
         .map(|i| ((i % 17) as f32 - 8.0) * 0.125)
@@ -3238,7 +3162,6 @@ fn batched_sgemm_operand_inside_destination_is_not_clobbered() {
     let b: Vec<f32> = (0..batch * k * n)
         .map(|i| ((i % 13) as f32 - 6.0) * 0.25)
         .collect();
-
     let want = {
         let mut c = vec![0f32; batch * m * n];
         for bi in 0..batch {
@@ -3255,15 +3178,12 @@ fn batched_sgemm_operand_inside_destination_is_not_clobbered() {
         }
         c
     };
-
-    // Arena: [ A | C ], with the whole B stack parked strictly inside C.
-    let a_off = 0usize;
-    let c_off = batch * m * k * 4;
+    let (a_off, c_off) = (0usize, batch * m * k * 4);
     let b_off = c_off + 1024;
     let arena_bytes = c_off + batch * m * n * 4;
     assert!(
         b_off + batch * k * n * 4 <= arena_bytes,
-        "B must sit inside C for this to test anything"
+        "B must sit inside C"
     );
     let mut arena = vec![0u8; arena_bytes];
     unsafe {
@@ -3271,30 +3191,18 @@ fn batched_sgemm_operand_inside_destination_is_not_clobbered() {
         std::ptr::copy_nonoverlapping(a.as_ptr(), base.add(a_off) as *mut f32, a.len());
         std::ptr::copy_nonoverlapping(b.as_ptr(), base.add(b_off) as *mut f32, b.len());
     }
-
-    let sched = ThunkSchedule {
-        thunks: vec![Thunk::BatchedSgemm {
-            a: a_off,
-            b: b_off,
-            c: c_off,
-            batch: batch as u32,
-            m: m as u32,
-            k: k as u32,
-            n: n as u32,
-            a_bcast: false,
-            b_bcast: false,
-        }],
-        moe_resident: None,
-        moe_resident_layers: None,
-        moe_topk_capture: None,
-        mask_threshold: 0.0,
-        mask_neg_inf: f32::NEG_INFINITY,
-        score_skip: 0.0,
-        compiled_fns: Vec::new(),
-        rng: Arc::new(std::sync::RwLock::new(mahbot_rlx_ir::RngOptions::default())),
-    };
-    execute_thunks(&sched, &mut arena);
-
+    let s = sched(vec![Thunk::BatchedSgemm {
+        a: a_off,
+        b: b_off,
+        c: c_off,
+        batch: batch as u32,
+        m: m as u32,
+        k: k as u32,
+        n: n as u32,
+        a_bcast: false,
+        b_bcast: false,
+    }]);
+    execute_thunks(&s, &mut arena);
     let got = unsafe {
         std::slice::from_raw_parts(arena.as_ptr().add(c_off) as *const f32, batch * m * n)
     };
@@ -3306,28 +3214,11 @@ fn batched_sgemm_operand_inside_destination_is_not_clobbered() {
             (i % (m * n)) / n
         );
     }
-}
 
-/// A concat whose source overlaps its destination must still copy correctly.
-///
-/// Concat is the one copy-style kernel that had no aliasing guard, and it is
-/// more exposed than a matmul: the destination is *wider* than the source, so
-/// the write cursor advances by `row_stride` while the read cursor advances by
-/// `copy_per_row`. Writing row 0 therefore lands on bytes a later row still has
-/// to read, and the damage is a contiguous band of rows across every column.
-///
-/// Arena reuse makes the overlap ordinary — an operand that dies at the concat
-/// is free to be handed the concat's own output slot.
-#[test]
-fn concat_source_inside_destination_is_not_clobbered() {
-    // out[outer, 2*inner] = [ A | B ], with A parked inside out's own slot.
     let (outer, inner) = (64usize, 8usize);
     let a: Vec<f32> = (0..outer * inner).map(|i| i as f32 + 1.0).collect();
     let b: Vec<f32> = (0..outer * inner).map(|i| -(i as f32) - 1.0).collect();
-
-    let dst_off = 0usize;
-    let out_total = outer * 2 * inner;
-    // A sits one row into the output — well inside it
+    let (dst_off, out_total) = (0usize, outer * 2 * inner);
     let a_off = dst_off + 2 * inner * 4;
     let b_off = dst_off + out_total * 4;
     let arena_bytes = b_off + b.len() * 4;
@@ -3337,29 +3228,17 @@ fn concat_source_inside_destination_is_not_clobbered() {
         std::ptr::copy_nonoverlapping(a.as_ptr(), base.add(a_off) as *mut f32, a.len());
         std::ptr::copy_nonoverlapping(b.as_ptr(), base.add(b_off) as *mut f32, b.len());
     }
-
-    let sched = ThunkSchedule {
-        thunks: vec![Thunk::Concat {
-            dst: dst_off,
-            outer: outer as u32,
-            inner: inner as u32,
-            total_axis: 2,
-            inputs: vec![
-                (a_off, 1, (outer * inner) as u32),
-                (b_off, 1, (outer * inner) as u32),
-            ],
-        }],
-        moe_resident: None,
-        moe_resident_layers: None,
-        moe_topk_capture: None,
-        mask_threshold: 0.0,
-        mask_neg_inf: f32::NEG_INFINITY,
-        score_skip: 0.0,
-        compiled_fns: Vec::new(),
-        rng: Arc::new(std::sync::RwLock::new(mahbot_rlx_ir::RngOptions::default())),
-    };
-    execute_thunks(&sched, &mut arena);
-
+    let s = sched(vec![Thunk::Concat {
+        dst: dst_off,
+        outer: outer as u32,
+        inner: inner as u32,
+        total_axis: 2,
+        inputs: vec![
+            (a_off, 1, (outer * inner) as u32),
+            (b_off, 1, (outer * inner) as u32),
+        ],
+    }]);
+    execute_thunks(&s, &mut arena);
     let got =
         unsafe { std::slice::from_raw_parts(arena.as_ptr().add(dst_off) as *const f32, out_total) };
     for r in 0..outer {
@@ -3378,95 +3257,6 @@ fn concat_source_inside_destination_is_not_clobbered() {
     }
 }
 
-/// A matmul whose operand sits *inside* its own destination slot must still
-/// compute the right answer.
-///
-/// The Transpose→MatMul fusion rewrites `MatMul(x, Transpose(s))` into a single
-/// `SgemmT` reading `s` directly. The planner scored `s` as dead at the elided
-/// Transpose, so it is free to hand that slot to the matmul's output — leaving
-/// an operand strictly inside the destination. The aliasing guard used to test
-/// `ptr::eq`, which only catches an operand starting at the *same* address, so
-/// this layout went straight to cblas, which streams the operand while
-/// overwriting it. Accelerate packs its operands up front and survived;
-/// OpenBLAS did not, so WavTokenizer's decoder was silently wrong on x86_64
-/// only (`max|Δ|` 1.42 against the reference, vs 8.9e-5 once fixed).
-#[test]
-fn sgemm_operand_inside_destination_is_not_clobbered() {
-    // C[m,n] = A[m,k] @ B[n,k]ᵀ, with B parked in the middle of C's slot —
-    // the exact WavTokenizer attention shape (`probs @ V`).
-    let (m, k, n) = (768usize, 8usize, 8usize);
-    let a: Vec<f32> = (0..m * k)
-        .map(|i| ((i % 17) as f32 - 8.0) * 0.125)
-        .collect();
-    let b: Vec<f32> = (0..k * n).map(|i| ((i % 13) as f32 - 6.0) * 0.25).collect();
-
-    let want = {
-        // Reference: disjoint buffers, so no aliasing is possible.
-        let mut c = vec![0f32; m * n];
-        for r in 0..m {
-            for col in 0..n {
-                let mut acc = 0f64;
-                for i in 0..k {
-                    acc += a[r * k + i] as f64 * b[col * k + i] as f64;
-                }
-                c[r * n + col] = acc as f32;
-            }
-        }
-        c
-    };
-
-    // Arena: [ A | C ], with B written *into* C's slot past its start.
-    let a_off = 0usize;
-    let c_off = m * k * 4;
-    let b_off = c_off + 1024; // strictly interior to C — `ptr::eq` misses this
-    let arena_bytes = c_off + m * n * 4;
-    assert!(b_off + k * n * 4 <= arena_bytes, "B must sit inside C");
-    let mut arena = vec![0u8; arena_bytes];
-    unsafe {
-        let base = arena.as_mut_ptr();
-        std::ptr::copy_nonoverlapping(a.as_ptr(), base.add(a_off) as *mut f32, a.len());
-        std::ptr::copy_nonoverlapping(b.as_ptr(), base.add(b_off) as *mut f32, b.len());
-    }
-
-    let sched = ThunkSchedule {
-        thunks: vec![Thunk::SgemmT {
-            a: a_off,
-            b: b_off,
-            c: c_off,
-            m: m as u32,
-            k: k as u32,
-            n: n as u32,
-            ta: false,
-            tb: true,
-        }],
-        moe_resident: None,
-        moe_resident_layers: None,
-        moe_topk_capture: None,
-        mask_threshold: 0.0,
-        mask_neg_inf: f32::NEG_INFINITY,
-        score_skip: 0.0,
-        compiled_fns: Vec::new(),
-        rng: Arc::new(std::sync::RwLock::new(mahbot_rlx_ir::RngOptions::default())),
-    };
-    execute_thunks(&sched, &mut arena);
-
-    let got = unsafe {
-        std::slice::from_raw_parts(arena.as_ptr().add(c_off) as *const f32, m * n).to_vec()
-    };
-    let worst = got
-        .iter()
-        .zip(&want)
-        .map(|(g, w)| (g - w).abs())
-        .fold(0f32, f32::max);
-    assert!(
-        worst < 1e-4,
-        "operand inside destination clobbered: max|Δ| = {worst:.3e}"
-    );
-}
-
-/// The decode attention's lane-split Q·K dots must be bit-identical to the
-/// scalar `dot += q[d] * k[d]` loop they replace — including a short last
-/// group of keys and keys taken out of order.
 #[cfg(rlx_cpu_x86)]
 #[test]
 fn decode_attention_lane_dots_are_bit_identical() {

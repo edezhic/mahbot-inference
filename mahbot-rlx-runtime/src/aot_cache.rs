@@ -53,20 +53,6 @@ impl From<mahbot_rlx_ir::hir::LowerError> for AotCacheError {
     }
 }
 
-/// What a cache entry was compiled from: the device, the options that shape
-/// the compile, and the graph's structure (ops, attributes, shapes, edges and
-/// constant bytes).
-///
-/// Keys alone are not enough. They are chosen by callers, and a key that does
-/// not spell out everything that changes the compile serves a stale graph
-/// silently: KittenTTS's probe keys (`probe_cpu`, `probe_dev`) name neither
-/// device nor graph, so a CPU run loaded LIR compiled earlier from a
-/// different graph, and two CPU compiles of the same model disagreed
-/// (waveform correlation 0.73). Bound parameter VALUES are not included,
-/// only their names and lengths.
-///
-/// `DefaultHasher` is not stable across Rust releases; that only costs a
-/// recompile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct InputFingerprint(u64);
 
@@ -108,9 +94,6 @@ impl InputFingerprint {
     }
 }
 
-/// Constants by their bytes (their `Debug` form is a multi-megabyte list for
-/// a baked STFT basis); every other op by its `Debug` form, which carries all
-/// attributes.
 fn hash_op(h: &mut DefaultHasher, op: &mahbot_rlx_ir::Op) {
     match op {
         mahbot_rlx_ir::Op::Constant { data } => {
@@ -123,8 +106,6 @@ fn hash_op(h: &mut DefaultHasher, op: &mahbot_rlx_ir::Op) {
 
 fn hash_compile_context(h: &mut DefaultHasher, device: Device, o: &CompileOptions) {
     format!("{device:?}").hash(h);
-    // Every field except the parameter bindings, whose maps hold weights
-    // (large, and unordered); those contribute their sorted names and lengths.
     format!(
         "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{:?}|{:?}|{}|{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}",
         o.precision,
@@ -187,8 +168,6 @@ impl AotCache {
         self.put_lir_for_input(key, lir, None)
     }
 
-    /// [`Self::put_lir`], also recording the [`InputFingerprint`] it was
-    /// compiled from so a later lookup can tell the entry is stale.
     fn put_lir_for_input(
         &self,
         key: &str,
@@ -197,9 +176,6 @@ impl AotCache {
     ) -> io::Result<LirFingerprint> {
         fs::create_dir_all(&self.root)?;
         let fp = LirFingerprint::of(lir);
-        // Compact binary LIR — ~2.5× smaller than JSON and ~10× faster to load
-        // (baked constants are raw f32 bytes, not ASCII); this is the dominant
-        // per-process compile cost for constant-heavy graphs (STFT vocoders).
         let bytes = mahbot_rlx_ir::lir_to_bytes(lir)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
         fs::write(self.lir_path(key), bytes)?;
@@ -221,9 +197,6 @@ impl AotCache {
         digits.parse().ok().map(InputFingerprint)
     }
 
-    /// Whether `key` holds an entry compiled from exactly `input`. An entry
-    /// from a different graph, device or options — or one written before
-    /// inputs were recorded — is a miss: it is recompiled and overwritten.
     fn fresh(&self, key: &str, input: InputFingerprint) -> bool {
         if !self.contains(key) {
             return false;
@@ -247,10 +220,6 @@ impl AotCache {
     }
 
     /// MIR graph → fusion pipeline → cached LIR → backend executable.
-    ///
-    /// On a cache hit only the backend compile runs (fusion already
-    /// done). Keys must be unique per graph + options
-    /// fingerprint the caller encodes in `key`.
     pub fn compile_graph_cached(
         &self,
         key: &str,
@@ -288,7 +257,6 @@ impl AotCache {
             match self.get_lir(key) {
                 Ok(lir) => return Ok(self.compile_lir(device, lir, options)),
                 Err(e) => {
-                    // Stale / schema-mismatched AOT blob — drop and recompile.
                     eprintln!("[aot] cache miss (reload failed for {key}): {e}");
                     let _ = fs::remove_file(self.lir_path(key));
                     let _ = fs::remove_file(self.meta_path(key));
@@ -385,8 +353,6 @@ mod tests {
         hir
     }
 
-    /// A key reused for a different graph must not serve the old entry. Kitten
-    /// probe keys named neither graph nor device, and a stale entry made two
     /// CPU compiles of one model disagree.
     #[test]
     fn a_reused_key_recompiles_a_changed_graph() {
@@ -410,7 +376,6 @@ mod tests {
         c.set_param("w", &w);
         let y = c.run(&[("x", &[1.0, 1.0, 1.0, 1.0][..])]);
         assert_eq!(y[0], vec![18.0, 22.0, 26.0]);
-        // Same graph again: a hit, and the stored input is unchanged.
         let before = cache.stored_input("k");
         assert!(before.is_some());
         cache
@@ -420,8 +385,6 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
-    /// An entry written before inputs were recorded has no `input` field; it
-    /// is recompiled once rather than trusted.
     #[test]
     fn an_entry_without_a_recorded_input_is_recompiled() {
         let dir = std::env::temp_dir().join(format!("rlx_aot_legacy_{}", std::process::id()));

@@ -2,13 +2,8 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! `Op::While` as a loop at run time, not unrolled: `cond` and `body`
-//! compiled once, then `while cond(carried) { carried = body(carried) }`,
-//! up to `max_iterations` when it has one. The node's value is the first
-//! carried value after the loop.
-//!
-//! GPU backends reach it through their one-op host fallback
-//! ([`super::HostOpDesc`]), which compiles the node alone on the CPU.
+//! `Op::While` as a loop at run time, not unrolled: `cond` and `body` compiled once, then `while
+//! cond(carried) { carried = body(carried) }`, up to `max_iterations` when it has one.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -17,8 +12,8 @@ use mahbot_rlx_ir::{DType, Graph, NodeId, Op};
 
 use super::{ThunkSchedule, compile_thunks, execute_thunks};
 
-/// A compiled `cond` or `body`: its schedule, its pristine arena, and where
-/// its inputs (in `NodeId` order, the carried values) and outputs live.
+/// A compiled `cond` or `body`: its schedule, its pristine arena, and where its inputs (in `NodeId`
+/// order, the carried values) and outputs live.
 pub struct WhileSubPlan {
     pub schedule: ThunkSchedule,
     pub init: Vec<u8>,
@@ -44,8 +39,7 @@ impl std::fmt::Debug for WhilePlan {
 }
 
 fn compile_sub(g: &Graph, what: &str) -> WhileSubPlan {
-    // Compiled as any graph is (integer storage kept, claimed fused ops
-    // expanded), as a scan body is.
+    // Compiled as any graph is (integer storage kept, claimed fused ops expanded), as a scan body is.
     let g = crate::expand::prepare_graph_for_thunks(g.clone());
     if let Some(n) = g.nodes().iter().find(|n| matches!(n.op, Op::Param { .. })) {
         panic!(
@@ -100,8 +94,7 @@ fn compile_sub(g: &Graph, what: &str) -> WhileSubPlan {
     }
 }
 
-/// Compile `Op::While`'s halves, checking the body gives back what it is
-/// given.
+/// Compile `Op::While`'s halves, checking the body gives back what it is given.
 pub fn compile_while_plan(cond: &Graph, body: &Graph, max_iterations: Option<usize>) -> WhilePlan {
     let cond = compile_sub(cond, "cond");
     let body = compile_sub(body, "body");
@@ -150,8 +143,8 @@ fn holds(buf: &[u8], off: usize, dtype: DType) -> bool {
     }
 }
 
-/// Run the loop against the outer arena `base`: the carried values start at
-/// `inputs` (outer byte offsets), the first lands at `output`.
+/// Run the loop against the outer arena `base`: the carried values start at `inputs` (outer byte
+/// offsets), the first lands at `output`.
 ///
 /// # Safety
 /// `base` must span every offset given, each with its carried value's size.

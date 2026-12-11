@@ -2,18 +2,15 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! glibc 2.43's double-precision `tanh` (`s_tanh.c`; its x86-64 FMA build
-//! differs only in calling the FMA `expm1`, which [`crate::expm1`] is) and
-//! `cbrt` (`s_cbrt.c`, built without FMA). Line-for-line ports.
+//! glibc 2.43's `tanh`, `cbrt`, `cosh`, `sinh`, `log10`, `exp2` and `exp10`,
+//! line for line.
 
-/// glibc `tanh`.
 pub fn tanh(x: f64) -> f64 {
     let bits = x.to_bits();
     let jx = (bits >> 32) as u32 as i32;
     let lx = bits as u32;
     let ix = jx & 0x7fff_ffff;
     if ix >= 0x7ff0_0000 {
-        // ±inf → ±1, NaN → NaN
         return if jx >= 0 {
             1.0 / x + 1.0
         } else {
@@ -21,12 +18,10 @@ pub fn tanh(x: f64) -> f64 {
         };
     }
     let z = if ix < 0x4036_0000 {
-        // |x| < 22
         if (ix as u32 | lx) == 0 {
             return x;
         }
         if ix < 0x3c80_0000 {
-            // |x| < 2^-55
             return x * (1.0 + x);
         }
         if ix >= 0x3ff0_0000 {
@@ -42,7 +37,7 @@ pub fn tanh(x: f64) -> f64 {
     if jx >= 0 { z } else { -z }
 }
 
-/// `x = m·2^e`, `m` in `[0.5, 1)` (`e = 0` for 0, inf and NaN, as glibc's).
+/// `x = m·2^e`, `m` in `[0.5, 1)` (`e = 0` for 0, inf and NaN).
 fn frexp(x: f64) -> (f64, i32) {
     let bits = x.to_bits();
     let e = ((bits >> 52) & 0x7ff) as i32;
@@ -50,7 +45,6 @@ fn frexp(x: f64) -> (f64, i32) {
         return (x, 0);
     }
     if e == 0 {
-        // subnormal: scale into the normal range first
         let (m, e) = frexp(x * f64::from_bits(0x4350_0000_0000_0000)); // 2^54
         return (m, e - 54);
     }
@@ -60,13 +54,11 @@ fn frexp(x: f64) -> (f64, i32) {
     )
 }
 
-/// glibc `cbrt`.
 pub fn cbrt(x: f64) -> f64 {
     cbrt_impl::<false>(x)
 }
 
-/// `cbrt`; `FMA`: as gcc builds it for aarch64, the Horner steps fused (the
-/// other products, `2·xm` and `2·t2`, are exact either way).
+/// `cbrt`; `FMA`: aarch64 fuses the Horner steps (the others are exact).
 pub(crate) fn cbrt_impl<const FMA: bool>(x: f64) -> f64 {
     const CBRT2: f64 = 1.259_921_049_894_873_164_8;
     const SQR_CBRT2: f64 = 1.587_401_051_968_199_474_8;
@@ -103,7 +95,7 @@ pub(crate) fn cbrt_impl<const FMA: bool>(x: f64) -> f64 {
     (if x > 0.0 { ym } else { -ym }) * scale
 }
 
-/// glibc `cosh` (`e_cosh.c`; no FMA build, its `exp` / `expm1` the FMA ones).
+/// `cosh`; no FMA build on x86-64.
 pub fn cosh(x: f64) -> f64 {
     let ix = ((x.to_bits() >> 32) as u32) & 0x7fff_ffff;
     if ix < 0x4036_0000 {
@@ -132,8 +124,7 @@ pub fn cosh(x: f64) -> f64 {
     1.0e300 * 1.0e300
 }
 
-/// glibc `sinh` (`e_sinh.c`; the FMA build fuses only `2·t − …`, where the
-/// product is exact).
+/// `sinh`; aarch64 fuses only `2·t − …`, where the product is exact.
 pub fn sinh(x: f64) -> f64 {
     let bits = x.to_bits();
     let jx = (bits >> 32) as u32 as i32;
@@ -164,7 +155,7 @@ pub fn sinh(x: f64) -> f64 {
     x * 1.0e307
 }
 
-/// glibc `log10` (`e_log10.c`; no FMA build, its `log` the FMA one).
+/// `log10`; no FMA build on x86-64.
 pub fn log10(x: f64) -> f64 {
     const TWO54: f64 = f64::from_bits(0x4350_0000_0000_0000);
     const IVLN10: f64 = f64::from_bits(0x3fdb_cb7b_1526_e50e);
@@ -197,9 +188,8 @@ pub fn log10(x: f64) -> f64 {
     z + y * LOG10_2HI
 }
 
-/// The shared subnormal / overflow tail of `exp2` and `exp10`; `FMA`: as gcc
-/// fuses it (`scale·tmp` once in the `k > 0` arm; in the other it is shared
-/// with the `if` block, so it stays a plain product).
+/// The shared subnormal / overflow tail of `exp2` and `exp10`; `FMA`: `scale·tmp`
+/// is fused only in the `k > 0` arm.
 fn exp_scale_special<const FMA: bool>(tmp: f64, sbits: u64, ki: u64) -> f64 {
     if ki & 0x8000_0000 == 0 {
         let scale = f64::from_bits(sbits.wrapping_sub(1 << 52));
@@ -223,13 +213,12 @@ fn exp_scale_special<const FMA: bool>(tmp: f64, sbits: u64, ki: u64) -> f64 {
     f64::from_bits(0x0010_0000_0000_0000) * y
 }
 
-/// glibc `exp2` (`e_exp2.c`; no FMA build on x86-64).
+/// `exp2`; no FMA build on x86-64.
 pub fn exp2(x: f64) -> f64 {
     exp2_impl::<false>(x)
 }
 
-/// `exp2`; `FMA`: as gcc builds it for aarch64 (every product whose uses are
-/// all adds fused).
+/// `exp2`; `FMA`: aarch64 fuses every product whose uses are all adds.
 pub(crate) fn exp2_impl<const FMA: bool>(x: f64) -> f64 {
     use crate::tables::{EXP_DATA as D, EXP_TAB, EXP2_POLY, EXP2_SHIFT};
     const N: u64 = 128;
@@ -286,14 +275,13 @@ pub(crate) fn exp2_impl<const FMA: bool>(x: f64) -> f64 {
     scale + scale * tmp
 }
 
-/// glibc `exp10` (`e_exp10.c`; no FMA build on x86-64).
+/// `exp10`; no FMA build on x86-64.
 pub fn exp10(x: f64) -> f64 {
     exp10_impl::<false>(x)
 }
 
-/// `exp10`; `AARCH64`: as glibc builds it there — `k` by `round` / `lround`
-/// (`TOINT_INTRINSICS`: ties away from zero, not the shift's ties to even)
-/// and every product whose uses are all adds fused.
+/// `exp10`; `AARCH64`: `k` by `round` and every product whose uses are all adds
+/// fused.
 pub(crate) fn exp10_impl<const AARCH64: bool>(x: f64) -> f64 {
     use crate::tables::{EXP_DATA as D, EXP_SHIFT, EXP_TAB};
     const SMALL_TOP: u32 = 0x3c6;

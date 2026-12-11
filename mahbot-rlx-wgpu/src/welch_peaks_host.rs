@@ -3,8 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Host-side `Op::WelchPeaks` for wgpu arenas (partial-span D2H → CPU → H2D).
-//!
-//! Thin adapter over the shared [`mahbot_rlx_gpu_host`] implementation.
 
 use crate::buffer::Arena;
 use crate::host_stage::WgpuArena;

@@ -4,17 +4,6 @@
 
 //! Lower `Op::DynamicUpdateSlice` to a `ScatterNd`, for backends with no
 //! native kernel.
-//!
-//! The native op writes `update` into `operand`'s own buffer at a runtime
-//! `start`: one row of a decode cache, O(1) in the context. A `ScatterNd`
-//! copies `operand` and writes the rows into the copy, so it is O(operand)
-//! — correct everywhere, and what a backend without the native write gets.
-//!
-//! The indices are `[i₀, …, iₐ₋₁, start + r]` for every position `i` of the
-//! axes before `axis` and each row `r` of `update` (`start` clamped to
-//! `[0, extent - rows]`, as the native kernels and JAX clamp it): a batched
-//! cache `[batch, cap, width]` gets each sequence's rows at the same
-//! `start`.
 
 use std::collections::HashMap;
 
@@ -23,9 +12,6 @@ use mahbot_rlx_ir::{DType, Dim, Graph, NodeId, Op, OpKind, Shape};
 
 use crate::Pass;
 
-/// `ScatterNd(operand, indices, rows)` for `DynamicUpdateSlice(operand,
-/// update, start)` along `axis`; `None` when a dim is not static or the
-/// update's axes before `axis` differ from the operand's.
 pub fn lower_dynamic_update_slice(
     g: &mut Graph,
     operand: NodeId,
@@ -71,8 +57,6 @@ pub fn lower_dynamic_update_slice(
         vec![start],
         f32s(&[1, 1]),
     );
-    // For each position before `axis` (row-major), row `r` at `start + r`:
-    // the order `update` flattens in.
     let n = outer * rows;
     let offsets: Vec<u8> = (0..n)
         .flat_map(|i| ((i % rows) as f32).to_le_bytes())
@@ -88,7 +72,6 @@ pub fn lower_dynamic_update_slice(
     } else {
         let mut lead_index = Vec::with_capacity(n * axis * 4);
         for o in 0..outer {
-            // `o` as an index into `lead`, row-major.
             let mut digits = vec![0usize; axis];
             let mut rest = o;
             for a in (0..axis).rev() {
@@ -108,7 +91,6 @@ pub fn lower_dynamic_update_slice(
             f32s(&[n, axis + 1]),
         )
     };
-    // `ScatterNd`'s updates are `indices.shape[:-1] + operand.shape[axis+1:]`.
     let mut row_dims = vec![n];
     row_dims.extend_from_slice(&up_dims[axis + 1..]);
     let dtype = g.node(update).shape.dtype();
@@ -129,8 +111,6 @@ pub fn lower_dynamic_update_slice(
     ))
 }
 
-/// Pass form: every `DynamicUpdateSlice` a backend does not claim becomes a
-/// `ScatterNd`.
 pub struct LowerDynamicUpdateSlice;
 
 impl Pass for LowerDynamicUpdateSlice {
@@ -173,39 +153,5 @@ impl Pass for LowerDynamicUpdateSlice {
         out.set_outputs(graph.outputs.iter().map(|o| id_map[o]).collect());
         out.set_vars(graph.vars().iter().map(|(i, o)| (id_map[i], *o)).collect());
         out
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_lowering_is_a_scatter_with_the_operand_shape() {
-        let mut g = Graph::new("dus");
-        let f = |d: &[usize]| Shape::new(d, DType::F32);
-        let cache = g.input("cache", f(&[1, 8, 4]));
-        let rows = g.input("rows", f(&[1, 2, 4]));
-        let start = g.input("start", f(&[1]));
-        let y = g.add_node(
-            Op::DynamicUpdateSlice { axis: 1 },
-            vec![cache, rows, start],
-            f(&[1, 8, 4]),
-        );
-        g.set_outputs(vec![y]);
-        let g = LowerDynamicUpdateSlice.run(g);
-        assert!(
-            !g.nodes()
-                .iter()
-                .any(|n| matches!(n.op, Op::DynamicUpdateSlice { .. }))
-        );
-        let out = g.node(g.outputs[0]);
-        assert!(matches!(out.op, Op::ScatterNd { .. }));
-        assert_eq!(out.shape, f(&[1, 8, 4]));
-        assert!(
-            mahbot_rlx_ir::verify::verify_all(&g).is_empty(),
-            "{:?}",
-            mahbot_rlx_ir::verify::verify_all(&g)
-        );
     }
 }

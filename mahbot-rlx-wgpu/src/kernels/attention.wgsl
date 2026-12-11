@@ -16,9 +16,9 @@
 //   m     = m_new
 //
 // At end: out[d] = O[d] / l. This does ≈ seq_k · 2·head_dim FMAs per row
-// vs. the 3-pass form's ≈ seq_k · 4·head_dim — measured ~2.6× faster on
-// MiniLM6/bge-* shapes — and the running max/scale rebase is also more
-// numerically stable than the 3-pass "max then sum_exp then weighted sum".
+// vs. the 3-pass form's ≈ seq_k · 4·head_dim, and the running max/scale rebase
+// is also more numerically stable than the 3-pass "max then sum_exp then
+// weighted sum".
 //
 // Inputs all live in the arena as [B, H, S, D] f32 tensors.
 // Mask kinds:
@@ -377,9 +377,7 @@ fn decode_addrs(row: u32) -> DecodeAddrs {
 //
 // A step's key range is split across two workgroups at or above a floor
 // (`attention_route::ATTENTION_DECODE_SPLIT_MIN_KEYS`, 160 keys), one workgroup
-// below it. The floor is a number set from measurement, not a formula, and
-// `tests/attention_decode_step_cost.rs` prints the split depth each extent takes,
-// so the switch is visible there.
+// below it.
 //
 // The softmax is the serial kernel's — max, then `rlx_exp(score - max)`, then a
 // weighted sum — applied per tile with the running pair rebased at the tile

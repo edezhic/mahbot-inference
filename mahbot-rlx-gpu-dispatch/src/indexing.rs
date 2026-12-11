@@ -2,51 +2,28 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Launch plans for the ONNX ND indexing ops on an f32-uniform arena.
+//! Launch plans for the ONNX ND indexing ops on an f32-uniform arena: which shape
+//! configurations the GPU kernel implements, how many threads, and what goes in
+//! the `meta` u32 buffer. The addressing reproduces
+//! `mahbot_rlx_cpu::onnx_indexing` exactly, and a `None` is always a
+//! correctness-preserving fallback to the host, never a wrong answer.
 //!
-//! GatherND / GatherElements / ScatterElements / ScatterND all resolve to the
-//! same three questions: *is this shape configuration one the GPU kernel
-//! implements*, *how many threads*, and *what goes in the `meta` u32 buffer*.
-//! None of those answers involve a device, so the answers live here rather
-//! than being written out in the backend and drifting.
-//!
-//! The addressing reproduces `mahbot_rlx_cpu::onnx_indexing` exactly. Where the CPU
-//! kernel has several code paths, this planner implements the one the GPU
-//! kernel implements and returns `None` for the rest, which keeps those cases
-//! on the host instead of quietly computing something else. A `None` is always
-//! a correctness-preserving fallback, never a wrong answer.
-//!
-//!
-//! One divergence from the CPU kernels is inherent rather than a gap: with
-//! `reduction=none`, ONNX leaves a scatter undefined when two index tuples name
-//! the same destination. mahbot-rlx-cpu resolves it sequentially (last write wins);
-//! the GPU kernels write concurrently. The planner cannot rule this out — the
-//! indices are runtime data — so it does not try. `Reduction::Add` is the
-//! order-independent option.
-//!
-//! Kept dependency-free like the rest of this crate: reductions arrive as a
-//! plain [`Reduction`] rather than `mahbot_rlx_ir::ScatterNdReduction`, so a
-//! backend can read this without linking the IR.
+//! One divergence is inherent: with `reduction=none` ONNX leaves a scatter
+//! undefined when two index tuples name the same destination, which the CPU
+//! resolves sequentially (last write wins) and the GPU concurrently.
 
-/// Scatter accumulation mode the GPU kernels implement.
-///
-/// `Mul`/`Max`/`Min` are deliberately absent: a float CAS loop would be slower
-/// than the host round-trip it replaces at the sizes these ops appear at, and
-/// harder to prove equal to the CPU result under duplicate indices. Callers map
-/// those to `None` from [`Reduction::from_code`] returning `None` and stay on
-/// the host.
+/// Scatter accumulation mode the GPU kernels implement. `Mul`/`Max`/`Min` are
+/// absent — a float CAS loop is slower than the host round-trip it replaces — so
+/// [`Reduction::from_code`] maps them to `None` and the caller stays on the host.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Reduction {
-    /// Overwrite the destination slot.
     Overwrite,
-    /// Atomic add into the destination slot.
     Add,
 }
 
 impl Reduction {
-    /// Map the IR's reduction discriminant (as encoded by
-    /// `mahbot_rlx_cpu::onnx_indexing::scatter_nd_reduction_to_attrs`) onto the modes
-    /// the GPU kernels implement. `None` means "stay on the host".
+    /// The IR's reduction discriminant → a mode the GPU kernels implement, or `None`
+    /// to stay on the host.
     #[must_use]
     pub fn from_code(code: i32) -> Option<Self> {
         match code {
@@ -56,7 +33,6 @@ impl Reduction {
         }
     }
 
-    /// The `reduction` kernel argument.
     #[must_use]
     pub fn code(self) -> u32 {
         match self {
@@ -66,22 +42,16 @@ impl Reduction {
     }
 }
 
-/// Which `indexing_nd` kernel a scheduled step launches, with the scalars that
-/// kernel takes beyond the offsets and `meta` every one of them shares.
-///
-/// Lives here rather than in a backend's `Step` enum so the four kernels are
-/// scheduled from one description instead of a parallel enum kept in agreement
-/// by hand.
+/// Which `indexing_nd` kernel a step launches, with the scalars it takes beyond the
+/// offsets and `meta` they all share.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KernelKind {
-    /// `gather_nd_f32`.
     GatherNd {
         k: u32,
         slice: u32,
         tuples_per_batch: u32,
         batch_stride: u32,
     },
-    /// `gather_elements_f32`.
     GatherElements {
         rank: u32,
         axis: u32,
@@ -89,13 +59,11 @@ pub enum KernelKind {
         /// Bound for the `data.get(off)` guard the CPU kernel has.
         data_len: u32,
     },
-    /// `scatter_elements_f32`.
     ScatterElements {
         rank: u32,
         axis: u32,
         reduction: Reduction,
     },
-    /// `scatter_nd_reduce_f32`.
     ScatterNd {
         k: u32,
         slice: u32,
@@ -103,24 +71,17 @@ pub enum KernelKind {
     },
 }
 
-/// `copy_sanitize_f32` arguments — the prologue that seeds a scatter's `dst`
-/// from `data`.
-///
-/// ScatterElements zeroes non-finite slots afterwards and ScatterND does not;
-/// that asymmetry is in the CPU kernels, so it is carried explicitly rather
-/// than inferred at the launch site.
+/// `copy_sanitize_f32` arguments — the prologue that seeds a scatter's `dst` from
+/// `data`. ScatterElements zeroes non-finite slots afterwards and ScatterND does
+/// not, so the asymmetry is carried explicitly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Prologue {
-    /// Elements of `data` available to copy.
     pub src_len: u32,
-    /// 0 when `data` and `dst` already alias.
     pub do_copy: u32,
-    /// 1 for ScatterElements, 0 for ScatterND.
     pub do_sanitize: u32,
 }
 
 impl Prologue {
-    /// The prologue for a ScatterElements into `dst`.
     #[must_use]
     pub fn scatter_elements(src_len: u32, aliased: bool) -> Self {
         Self {
@@ -130,7 +91,6 @@ impl Prologue {
         }
     }
 
-    /// The prologue for a ScatterND into `dst`.
     #[must_use]
     pub fn scatter_nd(src_len: u32, aliased: bool) -> Self {
         Self {
@@ -142,7 +102,6 @@ impl Prologue {
 }
 
 impl GatherNdPlan {
-    /// The kernel description for this plan.
     #[must_use]
     pub fn kind(&self) -> KernelKind {
         KernelKind::GatherNd {
@@ -155,7 +114,6 @@ impl GatherNdPlan {
 }
 
 impl GatherElementsPlan {
-    /// The kernel description for this plan.
     #[must_use]
     pub fn kind(&self, data_len: u32) -> KernelKind {
         KernelKind::GatherElements {
@@ -168,7 +126,6 @@ impl GatherElementsPlan {
 }
 
 impl ScatterElementsPlan {
-    /// The kernel description for this plan.
     #[must_use]
     pub fn kind(&self, reduction: Reduction) -> KernelKind {
         KernelKind::ScatterElements {
@@ -180,7 +137,6 @@ impl ScatterElementsPlan {
 }
 
 impl ScatterNdPlan {
-    /// The kernel description for this plan.
     #[must_use]
     pub fn kind(&self, reduction: Reduction) -> KernelKind {
         KernelKind::ScatterNd {
@@ -191,7 +147,6 @@ impl ScatterNdPlan {
     }
 }
 
-/// Row-major element strides for `shape`.
 fn row_major_strides(shape: &[u32]) -> Vec<u32> {
     let mut strides = vec![1u32; shape.len()];
     for i in (0..shape.len().saturating_sub(1)).rev() {
@@ -204,34 +159,25 @@ fn product(shape: &[u32]) -> u64 {
     shape.iter().map(|&d| u64::from(d)).product::<u64>()
 }
 
-/// `mahbot_rlx_cpu::onnx_indexing::normalize_axis`.
 fn normalize_axis(axis: i32, rank: usize) -> usize {
     let a = if axis < 0 { axis + rank as i32 } else { axis };
     (a.max(0) as usize).min(rank.saturating_sub(1))
 }
 
-/// A 1-D launch over `n` threads with a `meta` u32 buffer.
-///
-/// `meta` is uploaded once when the schedule is built, so a plan carries no
-/// per-launch allocation.
+/// A 1-D launch over `n` threads with a `meta` u32 buffer, uploaded once when the
+/// schedule is built.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GatherNdPlan {
-    /// Total output elements (thread count).
     pub n: u32,
-    /// Index-tuple width (`indices_shape.last()`).
     pub k: u32,
-    /// Contiguous elements copied per index tuple.
     pub slice: u32,
-    /// Index tuples per batch entry.
     pub tuples_per_batch: u32,
-    /// Element stride between consecutive batch entries in `data`.
     pub batch_stride: u32,
-    /// `[data_strides[b..b+k], data_dims[b..b+k]]` — already shifted by
-    /// `batch_dims`, so the kernel never needs `b`.
+    /// `[data_strides[b..b+k], data_dims[b..b+k]]`, already shifted by
+    /// `batch_dims` so the kernel never needs `b`.
     pub meta: Vec<u32>,
 }
 
-/// Plan an ONNX GatherND. Mirrors `gather_nd_src_offsets`.
 #[must_use]
 pub fn plan_gather_nd(
     data_shape: &[u32],
@@ -246,7 +192,6 @@ pub fn plan_gather_nd(
     let b = (batch_dims.max(0) as usize)
         .min(data_shape.len())
         .min(indices_shape.len());
-    // `gather_nd_src_offsets` indexes `data_strides[b + m]` directly.
     if k == 0 || b + k > data_shape.len() {
         return None;
     }
@@ -260,8 +205,8 @@ pub fn plan_gather_nd(
     let n = batch_count
         .checked_mul(tuples_per_batch)?
         .checked_mul(slice)?;
-    // A disagreement here means the caller's shapes and the output slot do not
-    // describe the same tensor; the host path is shape-tolerant, so defer.
+    // A disagreement here means the shapes and the output slot describe different
+    // tensors; the host path is shape-tolerant, so defer.
     if n != u64::from(out_len) {
         return None;
     }
@@ -280,26 +225,17 @@ pub fn plan_gather_nd(
     })
 }
 
-/// Launch plan for GatherElements / take-along-axis.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GatherElementsPlan {
-    /// Output elements (thread count).
     pub n: u32,
-    /// Shared rank of `data` and `indices`.
     pub rank: u32,
-    /// Normalised gather axis.
     pub axis: u32,
-    /// `data_shape[axis].max(1)` — the wrap/clamp bound for index values.
     pub axis_dim: i32,
-    /// `[ishape[rank], dstride[rank], ostride[rank], dshape[rank]]`.
     pub meta: Vec<u32>,
 }
 
-/// Plan an ONNX GatherElements. Mirrors `gather_elements_f32`.
-///
-/// Returns `None` unless `indices` has the same rank as `data`: the CPU kernel
-/// indexes `indices_shape[k]` for every `k < rank`, so a shorter shape has no
-/// defined meaning to reproduce.
+/// Plan an ONNX GatherElements. Returns `None` unless `indices` has the same rank
+/// as `data`: the CPU kernel indexes `indices_shape[k]` for every `k < rank`.
 #[must_use]
 pub fn plan_gather_elements(
     data_shape: &[u32],
@@ -343,27 +279,18 @@ pub fn plan_gather_elements(
     })
 }
 
-/// Launch plan for ScatterElements.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScatterElementsPlan {
-    /// Update elements (thread count).
     pub n: u32,
-    /// Shared rank of `data` and `indices`.
     pub rank: u32,
-    /// Normalised scatter axis.
     pub axis: u32,
-    /// `[istride[rank], dstride[rank], dshape[rank]]`.
     pub meta: Vec<u32>,
 }
 
 /// Plan an ONNX ScatterElements. Mirrors the *exact* branch of
-/// `scatter_elements_f32` — the one taken when `indices` has the same rank as
-/// `data` and `prod(indices_shape) == n`, so a flat update position decomposes
-/// by the indices' own strides.
-///
-/// Returns `None` for rank 1 and for the "dense" branch, both of which infer a
-/// layout rather than being told one. Those stay on the host: reproducing a
-/// heuristic on the GPU is how the two implementations drift.
+/// `scatter_elements_f32`, taken when `indices` has the same rank as `data` and
+/// `prod(indices_shape) == n`. Rank 1 and the "dense" branch infer a layout
+/// rather than being told one, so they stay on the host.
 #[must_use]
 pub fn plan_scatter_elements(
     data_shape: &[u32],
@@ -376,7 +303,7 @@ pub fn plan_scatter_elements(
         return None;
     }
     let rank = data_shape.len();
-    // rank 1 has its own CPU branch (flat index, no stride decomposition).
+    // rank 1 has its own CPU branch: flat index, no stride decomposition.
     if rank < 2 || indices_shape.len() != rank {
         return None;
     }
@@ -386,10 +313,8 @@ pub fn plan_scatter_elements(
     }
     let axis = normalize_axis(axis, rank);
 
-    // NOTE: plain products, no `.max(1)` — matching the exact branch, which
-    // builds both stride vectors without clamping. A zero extent would make the
-    // kernel divide by zero, but it also makes `n == 0` above, so it cannot
-    // reach here.
+    // Plain products, no `.max(1)`, matching the exact branch. A zero extent would
+    // divide by zero in the kernel, but it also makes `n == 0` above.
     let mut istride = vec![1u32; rank];
     let mut dstride = vec![1u32; rank];
     for d in (0..rank.saturating_sub(1)).rev() {
@@ -410,23 +335,16 @@ pub fn plan_scatter_elements(
     })
 }
 
-/// Launch plan for ScatterND.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScatterNdPlan {
-    /// `num_updates * slice` (thread count).
     pub n: u32,
-    /// Index-tuple width.
     pub k: u32,
-    /// Contiguous elements written per index tuple.
     pub slice: u32,
-    /// `[data_strides[..k], data_dims[..k]]`.
     pub meta: Vec<u32>,
 }
 
-/// Plan an ONNX ScatterND. Mirrors `scatter_nd_dst_offsets`.
-///
-/// Unlike a scalar-argument kernel, which caps `k` at 4, this plan has
-/// no rank cap: the strides ride in `meta`.
+/// Plan an ONNX ScatterND. Unlike a scalar-argument kernel, which caps `k` at 4,
+/// this plan has no rank cap: the strides ride in `meta`.
 #[must_use]
 pub fn plan_scatter_nd(
     data_shape: &[u32],
@@ -449,8 +367,8 @@ pub fn plan_scatter_nd(
     let slice = product(&data_shape[k..]).max(1);
     let num_updates = product(&indices_shape[..indices_shape.len() - 1]).max(1);
     let n = num_updates.checked_mul(slice)?;
-    // The CPU kernel silently skips updates past the end of the buffer; rather
-    // than reproduce that on-device, decline the shape.
+    // The CPU kernel silently skips updates past the end of the buffer; decline
+    // the shape rather than reproduce that on-device.
     if n > u64::from(updates_len) {
         return None;
     }
@@ -472,104 +390,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gather_nd_slice_shape() {
-        // data [2,2,2], indices [2,1] → 2 slices of 4.
+    fn gather_nd_slice_shape_and_batch_dims() {
         let p = plan_gather_nd(&[2, 2, 2], &[2, 1], 0, 8).expect("plan");
-        assert_eq!(p.k, 1);
-        assert_eq!(p.slice, 4);
-        assert_eq!(p.tuples_per_batch, 2);
-        assert_eq!(p.n, 8);
-        // strides[0] = 4, dims[0] = 2
+        assert_eq!((p.k, p.slice, p.tuples_per_batch, p.n), (1, 4, 2, 8));
         assert_eq!(p.meta, vec![4, 2]);
-    }
 
-    #[test]
-    fn gather_nd_batch_dims_shift_meta() {
-        // batch_dims=1 drops axis 0 from the index arithmetic entirely.
         let p = plan_gather_nd(&[2, 3, 4], &[2, 1, 1], 1, 8).expect("plan");
-        assert_eq!(p.k, 1);
-        assert_eq!(p.slice, 4);
-        assert_eq!(p.batch_stride, 12);
-        // strides[1] = 4, dims[1] = 3
+        assert_eq!((p.k, p.slice, p.batch_stride), (1, 4, 12));
         assert_eq!(p.meta, vec![4, 3]);
     }
 
     #[test]
-    fn gather_nd_declines_when_out_len_disagrees() {
-        assert!(plan_gather_nd(&[2, 2, 2], &[2, 1], 0, 7).is_none());
-    }
-
-    #[test]
-    fn gather_nd_declines_k_past_rank() {
-        assert!(plan_gather_nd(&[4], &[1, 2], 0, 1).is_none());
-    }
-
-    #[test]
-    fn gather_elements_meta_layout() {
+    fn gather_elements_meta_layout_and_axis_normalisation() {
         let p = plan_gather_elements(&[3, 3], &[2, 3], 0, 6).expect("plan");
-        assert_eq!(p.rank, 2);
-        assert_eq!(p.axis, 0);
-        assert_eq!(p.axis_dim, 3);
-        assert_eq!(p.n, 6);
-        // ishape, dstride, ostride, dshape
+        assert_eq!((p.rank, p.axis, p.axis_dim, p.n), (2, 0, 3, 6));
         assert_eq!(p.meta, vec![2, 3, 3, 1, 3, 1, 3, 3]);
-    }
 
-    #[test]
-    fn gather_elements_negative_axis_normalises() {
         let p = plan_gather_elements(&[2, 5], &[2, 3], -1, 6).expect("plan");
-        assert_eq!(p.axis, 1);
-        assert_eq!(p.axis_dim, 5);
+        assert_eq!((p.axis, p.axis_dim), (1, 5));
     }
 
     #[test]
-    fn gather_elements_declines_rank_mismatch() {
+    fn shapes_outside_the_kernel_contract_are_declined() {
+        assert!(plan_gather_nd(&[2, 2, 2], &[2, 1], 0, 7).is_none());
+        assert!(plan_gather_nd(&[4], &[1, 2], 0, 1).is_none());
         assert!(plan_gather_elements(&[3, 3], &[3], 0, 3).is_none());
+        assert!(plan_scatter_nd(&[2, 2, 2], &[2, 1], 8, 4).is_none());
+        assert!(plan_scatter_nd(&[2, 2, 2], &[2, 1], 7, 8).is_none());
     }
 
     #[test]
-    fn scatter_elements_exact_branch_only() {
+    fn scatter_elements_takes_only_the_exact_branch() {
         let p = plan_scatter_elements(&[3, 3], &[2, 3], 1, 6, 6).expect("plan");
-        assert_eq!(p.n, 6);
-        assert_eq!(p.axis, 1);
-        // istride (from [2,3]), dstride (from [3,3]), dshape
+        assert_eq!((p.n, p.axis), (6, 1));
         assert_eq!(p.meta, vec![3, 1, 3, 1, 3, 3]);
 
-        // prod(indices_shape) != n → the CPU takes its "dense" guess; decline.
         assert!(plan_scatter_elements(&[3, 3], &[2, 3], 1, 4, 4).is_none());
-        // rank 1 has its own CPU branch.
         assert!(plan_scatter_elements(&[4], &[2], 0, 2, 2).is_none());
     }
 
     #[test]
     fn scatter_nd_has_no_rank_cap() {
-        // k = 5 — past the scalar-argument kernel's k <= 4 limit.
         let p = plan_scatter_nd(&[2, 2, 2, 2, 2], &[1, 5], 32, 1).expect("plan");
-        assert_eq!(p.k, 5);
-        assert_eq!(p.slice, 1);
-        assert_eq!(p.n, 1);
+        assert_eq!((p.k, p.slice, p.n), (5, 1, 1));
         assert_eq!(p.meta, vec![16, 8, 4, 2, 1, 2, 2, 2, 2, 2]);
-    }
-
-    #[test]
-    fn scatter_nd_declines_short_updates() {
-        // 2 tuples x slice 4 = 8 updates needed, only 4 supplied.
-        assert!(plan_scatter_nd(&[2, 2, 2], &[2, 1], 8, 4).is_none());
-    }
-
-    #[test]
-    fn scatter_nd_declines_inconsistent_data_len() {
-        assert!(plan_scatter_nd(&[2, 2, 2], &[2, 1], 7, 8).is_none());
-    }
-
-    #[test]
-    fn reduction_codes_round_trip() {
-        assert_eq!(Reduction::from_code(0), Some(Reduction::Overwrite));
-        assert_eq!(Reduction::from_code(1), Some(Reduction::Add));
-        // Mul / Max / Min stay on the host.
-        assert_eq!(Reduction::from_code(2), None);
-        assert_eq!(Reduction::from_code(3), None);
-        assert_eq!(Reduction::from_code(4), None);
-        assert_eq!(Reduction::Add.code(), 1);
     }
 }

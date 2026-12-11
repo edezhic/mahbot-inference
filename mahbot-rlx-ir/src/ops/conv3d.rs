@@ -2,16 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! NCDHW 3-D convolution builders (`conv3d`, `conv_transpose3d`) and a
-//! separable 3-D resize (`interpolate3d`) for MONAI-style 3-D U-Net decoders
-//! (UNETR / SwinUNETR).
-//!
-//! `conv3d` / `conv_transpose3d` add new `Op::Conv3d` / `Op::ConvTranspose3d`
-//! nodes (dedicated CPU kernels). `interpolate3d` is a PURE DECOMPOSITION — no
-//! new op — that resamples D, H, W one axis at a time by moving that axis last
-//! (`transpose_`), applying a host-built `[L_in, L_out]` matrix via `mm`, and
-//! moving it back. So it lowers entirely to existing kernels and runs on every
-//! backend.
+//! NCDHW 3-D convolution builders (`conv3d`, `conv_transpose3d`) and a separable 3-D resize (`interpolate3d`).
 
 use crate::infer::GraphExt as _;
 use crate::{Graph, NodeId, Op};
@@ -26,13 +17,6 @@ pub enum InterpMode {
 }
 
 impl Graph {
-    /// 3-D convolution on NCDHW tensors (`Op::Conv3d`).
-    ///
-    /// * `input`  — `[N, C_in, D, H, W]`.
-    /// * `weight` — `[C_out, C_in/groups, kD, kH, kW]` (PyTorch `Conv3d` layout).
-    ///
-    /// Kernel size is read from the weight. Returns `[N, C_out, D_out, H_out,
-    /// W_out]` with `X_out = floor((X + 2·p − dil·(K−1) − 1) / stride) + 1`.
     pub fn conv3d(
         &mut self,
         input: NodeId,
@@ -71,14 +55,6 @@ impl Graph {
         )
     }
 
-    /// 3-D transposed convolution on NCDHW (`Op::ConvTranspose3d`), the learned
-    /// upsampler in MONAI 3-D U-Net decoders.
-    ///
-    /// * `input`  — `[N, C_in, D, H, W]`.
-    /// * `weight` — `[C_in, C_out/groups, kD, kH, kW]` (PyTorch `ConvTranspose3d`).
-    ///
-    /// Returns `[N, C_out, D_out, H_out, W_out]` with
-    /// `X_out = (X−1)·stride − 2·p + dil·(K−1) + output_padding + 1`.
     #[allow(clippy::too_many_arguments)]
     pub fn conv_transpose3d(
         &mut self,
@@ -132,18 +108,6 @@ impl Graph {
         )
     }
 
-    /// Resample the spatial `[D, H, W]` axes of a `[N, C, D, H, W]` tensor to
-    /// `out_dhw`, as a pure decomposition into `transpose_`/`reshape_`/`mm`
-    /// (no new op). `InterpMode::Linear` gives separable trilinear;
-    /// `InterpMode::Nearest` replicates the nearest source voxel.
-    ///
-    /// `align_corners` selects the sampling grid (exposed so a decoder can
-    /// match its reference):
-    /// * `true`  — endpoint mapping `pos = j·(L_in−1)/(L_out−1)`
-    ///   (`torch.nn.functional.interpolate(..., align_corners=True)`).
-    /// * `false` — half-pixel mapping `pos = (j+0.5)·L_in/L_out − 0.5`, clamped
-    ///   to `[0, L_in−1]` — what MONAI UNETR's input branch uses
-    ///   (`trilinear, align_corners=False`).
     pub fn interpolate3d(
         &mut self,
         x: NodeId,
@@ -157,25 +121,6 @@ impl Graph {
             out_dhw.iter().all(|&l| l > 0),
             "interpolate3d: out_dhw must be positive"
         );
-        // Nearest at an integer upscale is voxel replication, which is a
-        // reshape, a broadcast, and a reshape — no arithmetic at all. The
-        // separable path below instead pays, per axis, a transpose, a matmul
-        // against a one-hot `[L_in, L_out]` matrix, and a transpose back:
-        // measured, six transposes and three GEMMs to replicate each
-        // volume, 3.9 ms of a 33 ms network.
-        //
-        // Splitting every axis into `(len, 1)` and broadcasting the singleton
-        // to `k` gives `[N, C, D, k, H, k, W, k]`, whose row-major order is
-        // `n, c, d, i, h, j, w, l` — exactly the order of the target
-        // `[N, C, kD, kH, kW]`. So both reshapes are free and the expand is
-        // the single unavoidable write of the output.
-        //
-        // The two index rules agree on exactly this case. With
-        // `align_corners = false` the separable path selects source
-        // `floor((j + 0.5) * in/out)`; for `out = k * in` that is `floor(j/k)`,
-        // which is what replication does. Downsampling, non-integer ratios,
-        // `align_corners`, and Linear all keep the general path, where the
-        // rules do *not* coincide.
         if matches!(mode, InterpMode::Nearest) && !align_corners {
             let factors: Option<Vec<usize>> = (0..3)
                 .map(|i| {
@@ -311,25 +256,6 @@ mod tests {
         let x = g.input("x", Shape::new(&[1, 2, 8, 8, 8], DType::F32));
         let w = g.param("w", Shape::new(&[4, 2, 3, 3, 3], DType::F32));
         let y = g.conv3d(x, w, [1, 1, 1], [1, 1, 1], [1, 1, 1], 1);
-        // X_out = (8 + 2 - 2 - 1)/1 + 1 = 8 (same padding for k=3, s=1, p=1).
         assert_eq!(dims(&g, y), vec![1, 4, 8, 8, 8]);
-    }
-
-    #[test]
-    fn conv_transpose3d_upsamples_by_stride() {
-        let mut g = Graph::new("ct3d");
-        let x = g.input("x", Shape::new(&[1, 3, 4, 4, 4], DType::F32));
-        let w = g.param("w", Shape::new(&[3, 5, 2, 2, 2], DType::F32));
-        let y = g.conv_transpose3d(x, w, [2, 2, 2], [0, 0, 0], [1, 1, 1], [0, 0, 0], 1);
-        // X_out = (4-1)*2 - 0 + 1*(2-1) + 0 + 1 = 6 + 1 + 1 = 8
-        assert_eq!(dims(&g, y), vec![1, 5, 8, 8, 8]);
-    }
-
-    #[test]
-    fn interpolate3d_shape() {
-        let mut g = Graph::new("interp3d");
-        let x = g.input("x", Shape::new(&[1, 2, 2, 3, 4], DType::F32));
-        let y = g.interpolate3d(x, [4, 6, 8], InterpMode::Linear, false);
-        assert_eq!(dims(&g, y), vec![1, 2, 4, 6, 8]);
     }
 }

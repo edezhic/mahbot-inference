@@ -2,35 +2,26 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! OCP microscaling FP4 formats `MXFP4` and `NVFP4` (sometimes named
-//! `MXFP4_NV` in llama.cpp's `ggml-quants.c`).
-//!
-//! Both formats encode weights as 4-bit E2M1 codes (LUT below) plus one
-//! shared block scale. The two differ in block size and scale dtype:
+//! OCP microscaling FP4 formats `MXFP4` and `NVFP4`: 4-bit E2M1 codes (LUT below)
+//! plus one shared block scale.
 //!
 //! | format | elems/blk | scale       | block bytes |
 //! |--------|-----------|-------------|-------------|
 //! | MXFP4  | 32        | E8M0 (1 B)  | 17          |
 //! | NVFP4  | 16        | E4M3 (1 B)  | 9           |
 //!
-//! The OCP E2M1 LUT, the E4M3 decoder, and the constant `NVFP4_GROUP_SIZE`
-//! already live in `mahbot-rlx-ir::nvfp4`, but the small constants are
-//! duplicated here so this module reads as a self-contained description of the
-//! on-disk layout. They match `mahbot-rlx-ir`'s implementation byte-for-byte.
+//! The constants are duplicated from `mahbot-rlx-ir::nvfp4` and match it.
 
 use anyhow::{Result, bail};
 
-/// Elements per MXFP4 block.
 pub const QK_MXFP4: usize = 32;
-/// Elements per NVFP4 block (the on-disk GGUF layout, **not** the
-/// MLX/Blackwell 16-along-K group used for matmul).
+/// The on-disk GGUF layout, **not** the MLX/Blackwell 16-along-K matmul group.
 pub const QK_NVFP4: usize = 16;
 
 const MXFP4_BLOCK_BYTES: usize = 1 + QK_MXFP4 / 2; // 1 + 16 = 17
 const NVFP4_BLOCK_BYTES: usize = 1 + QK_NVFP4 / 2; // 1 + 8 = 9
 
-/// OCP E2M1 FP4 decode LUT (sign in the high bit; magnitudes
-/// 0, 0.5, 1, 1.5, 2, 3, 4, 6).
+/// OCP E2M1 FP4 LUT: sign in the high bit, magnitudes 0, 0.5, 1, 1.5, 2, 3, 4, 6.
 const FP4_E2M1: [f32; 16] = [
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
 ];
@@ -40,15 +31,13 @@ fn fp4(nibble: u8) -> f32 {
     FP4_E2M1[(nibble & 0x0F) as usize]
 }
 
-/// Decode an E8M0 scale byte: purely 8-bit unsigned exponent, value =
-/// `2^(byte − 127)`. Byte `0xFF` is reserved as NaN; we return 0 for
-/// matmul stability.
+/// Decode an E8M0 scale byte: `2^(byte − 127)`. `0xFF` is reserved as NaN; we
+/// return 0 for matmul stability.
 #[inline]
 pub fn e8m0_scale_to_f32(byte: u8) -> f32 {
     if byte == 0xFF {
         return 0.0;
     }
-    // 2^(byte - 127). `byte` ∈ [0, 254].
     let exp = byte as i32 - 127;
     if exp >= 128 {
         f32::INFINITY
@@ -93,7 +82,6 @@ pub fn nvfp4_bytes(n: usize) -> Option<usize> {
     Some((n / QK_NVFP4) * NVFP4_BLOCK_BYTES)
 }
 
-/// Dequantize one MXFP4 block into `out`.
 pub fn dequant_mxfp4_block(block: &[u8], out: &mut [f32; QK_MXFP4]) {
     let s = e8m0_scale_to_f32(block[0]);
     let qs = &block[1..1 + QK_MXFP4 / 2];
@@ -103,7 +91,6 @@ pub fn dequant_mxfp4_block(block: &[u8], out: &mut [f32; QK_MXFP4]) {
     }
 }
 
-/// Dequantize one NVFP4 block into `out`.
 pub fn dequant_nvfp4_block(block: &[u8], out: &mut [f32; QK_NVFP4]) {
     let s = e4m3_scale_to_f32(block[0]);
     let qs = &block[1..1 + QK_NVFP4 / 2];
@@ -169,26 +156,29 @@ mod tests {
 
     #[test]
     fn e8m0_one_is_unity() {
-        // Byte 127 → exponent 0 → 2^0 = 1.
         assert_eq!(e8m0_scale_to_f32(127), 1.0);
         assert_eq!(e8m0_scale_to_f32(128), 2.0);
         assert_eq!(e8m0_scale_to_f32(126), 0.5);
     }
 
     #[test]
-    fn mxfp4_unity_scale_recovers_lut() {
-        let mut block = vec![127u8]; // E8M0 = 1.0
-        // First two nibbles 0x02 (=1.0) and 0x05 (=3.0) → byte = 0x52
-        let mut bytes = vec![0u8; QK_MXFP4 / 2];
-        for i in 0..QK_MXFP4 / 2 {
-            // alternate: low=2 (1.0), high=14 (-4.0)
-            bytes[i] = 0xE2;
-        }
-        block.extend_from_slice(&bytes);
+    fn unity_scale_recovers_the_lut() {
+        // E8M0 127 = 1.0; byte 0xE2 is low nibble 2 (1.0), high nibble 14 (-4.0).
+        let mut block = vec![127u8];
+        block.extend(std::iter::repeat_n(0xE2u8, QK_MXFP4 / 2));
         let out = dequant_mxfp4(&block, QK_MXFP4).unwrap();
         for i in 0..QK_MXFP4 / 2 {
             assert_eq!(out[2 * i], 1.0);
             assert_eq!(out[2 * i + 1], -4.0);
+        }
+
+        // E4M3 unity is 0x38; nibbles 2, 0 → 1.0, 0.0.
+        let mut block = vec![0x38u8];
+        block.extend(std::iter::repeat_n(0x02u8, QK_NVFP4 / 2));
+        let out = dequant_nvfp4(&block, QK_NVFP4).unwrap();
+        for i in 0..QK_NVFP4 / 2 {
+            assert_eq!(out[2 * i], 1.0);
+            assert_eq!(out[2 * i + 1], 0.0);
         }
     }
 
@@ -198,18 +188,6 @@ mod tests {
         let out = dequant_nvfp4(&block, QK_NVFP4).unwrap();
         for v in out {
             assert_eq!(v, 0.0);
-        }
-    }
-
-    #[test]
-    fn nvfp4_unity_scale() {
-        // E4M3 unity = 0x38.
-        let mut block = vec![0x38u8];
-        block.extend(std::iter::repeat_n(0x02u8, QK_NVFP4 / 2)); // nibbles 2, 0 → 1.0, 0.0
-        let out = dequant_nvfp4(&block, QK_NVFP4).unwrap();
-        for i in 0..QK_NVFP4 / 2 {
-            assert_eq!(out[2 * i], 1.0);
-            assert_eq!(out[2 * i + 1], 0.0);
         }
     }
 }

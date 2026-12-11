@@ -2,30 +2,12 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Rust source as the record digest and the synthesis cache key see it: comments
-//! and test-only items removed, whitespace outside literals normalized, literals
-//! byte-for-byte. One lexer, so the two cannot disagree about what a comment or a
-//! test is.
+//! Stripping comments and test items from Rust source, for the tests that scan it.
 
-/// The code of a Rust source: comments removed, `#[cfg(test)]` and
-/// `#[cfg(all(test, ...))]` items cut, and whitespace outside literals normalized.
-///
-/// A comment is replaced by a space, so adding, removing or rewording one cannot
-/// move the result, however many lines it takes. The scan is literal-aware: a
-/// comment marker inside a string, raw string or byte string is code, a character
-/// literal is not a lifetime, and a lifetime is not a character literal; a literal's
-/// own bytes are copied verbatim. A test-only item is removed whole, while the code
-/// around it is kept, so a test edit is invisible too. Whitespace outside literals is
-/// collapsed and blank lines dropped, so an indentation-only edit is invisible as
-/// well. A change to a token still moves the result.
 pub(crate) fn rust_code(source: &[u8]) -> Vec<u8> {
     normalize_code(&strip_test_items(&strip_comments(source)))
 }
 
-/// Whether `i` starts a literal — a string, a byte string, a raw string or a
-/// character literal — and the end past it, or `None` when it starts an ordinary
-/// token. A lifetime's quote is a one-byte "literal": the identifier after it is
-/// code.
 fn skip_literal(code: &[u8], i: usize) -> Option<usize> {
     match *code.get(i)? {
         b'"' => Some(skip_string(code, i)),
@@ -41,7 +23,6 @@ fn skip_literal(code: &[u8], i: usize) -> Option<usize> {
     }
 }
 
-/// [`rust_code`]'s first half: comments out, everything else byte-for-byte.
 fn strip_comments(source: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(source.len());
     let mut i = 0;
@@ -51,8 +32,6 @@ fn strip_comments(source: &[u8]) -> Vec<u8> {
             while i < source.len() && source[i] != b'\n' {
                 i += 1;
             }
-            // At EOF there is no newline to separate the comment from what precedes
-            // it; a space keeps the last token from fusing with anything after.
             if i == source.len() {
                 out.push(b' ');
             }
@@ -70,9 +49,6 @@ fn strip_comments(source: &[u8]) -> Vec<u8> {
                     i += 1;
                 }
             }
-            // A comment is whitespace to the lexer; one space keeps the tokens on
-            // either side of it apart. No newline is kept, so a comment's own line
-            // count cannot move the result.
             out.push(b' ');
         } else if let Some(end) = skip_literal(source, i) {
             out.extend_from_slice(&source[i..end]);
@@ -85,8 +61,6 @@ fn strip_comments(source: &[u8]) -> Vec<u8> {
     out
 }
 
-/// [`rust_code`]'s second half: each `#[cfg(test)]` item removed whole. The scan
-/// skips literals, so an attribute in a string is not one.
 fn strip_test_items(code: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(code.len());
     let mut i = 0;
@@ -95,8 +69,6 @@ fn strip_test_items(code: &[u8]) -> Vec<u8> {
             && let Some(attribute) = cfg_test_end(code, i)
         {
             let end = item_end(code, attribute);
-            // The removed item's newlines go with it; a space separates the code
-            // on either side, and the line normalizer drops the rest.
             out.push(b' ');
             i = end;
             continue;
@@ -112,8 +84,6 @@ fn strip_test_items(code: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Collapse whitespace outside literals: one space between tokens on a line, no
-/// leading or trailing space, and no blank lines. Literal bytes are copied whole.
 fn normalize_code(code: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(code.len());
     let mut i = 0;
@@ -152,9 +122,6 @@ fn normalize_code(code: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The end of the outer attribute `#[...]` starting at `i` (a `#`), or `None` when
-/// it is not one. Literals inside the attribute are skipped, so a `]` in one cannot
-/// close it.
 fn attribute_end(code: &[u8], i: usize) -> Option<usize> {
     if code.get(i) != Some(&b'#') || code.get(i + 1) != Some(&b'[') {
         return None;
@@ -184,10 +151,6 @@ fn attribute_end(code: &[u8], i: usize) -> Option<usize> {
     None
 }
 
-/// The end of a test-only `cfg` attribute at `i` — `cfg(test)` or
-/// `cfg(all(test, ...))` — or `None` for any other attribute. `all` requires every
-/// predicate, so `test` among them means the item compiles only in a test build;
-/// `any(test, ...)` does not, and is left in the digest.
 fn cfg_test_end(code: &[u8], i: usize) -> Option<usize> {
     let end = attribute_end(code, i)?;
     let body: Vec<u8> = code[i + 2..end - 1]
@@ -200,12 +163,6 @@ fn cfg_test_end(code: &[u8], i: usize) -> Option<usize> {
     test_only.then_some(end)
 }
 
-/// The end of the item a test-only attribute guards, starting at `from` just past
-/// the attribute: further attributes are skipped, then the item runs to its closing
-/// brace (taking a `;` that follows it) or its terminating `;`/`,` at the top level.
-/// A brace-terminated item's header may hold a top-level comma, which is skipped.
-/// Literals are skipped so their braces and semicolons do not count. An item whose
-/// end cannot be found ends at EOF.
 fn item_end(code: &[u8], mut i: usize) -> usize {
     loop {
         while i < code.len() && code[i].is_ascii_whitespace() {
@@ -219,9 +176,6 @@ fn item_end(code: &[u8], mut i: usize) -> usize {
         }
         break;
     }
-    // A brace-terminated item can hold a top-level comma before its body — a
-    // function's generic return type or where clause, a generic `impl`/`struct`/
-    // `enum`/`trait`/`union` header. The item still ends at its body, not there.
     let mut depth = 0usize;
     while i < code.len() {
         if let Some(end) = skip_literal(code, i) {
@@ -241,8 +195,6 @@ fn item_end(code: &[u8], mut i: usize) -> usize {
                 depth = depth.saturating_sub(1);
                 i += 1;
                 if depth == 0 {
-                    // A braced `use` (or a braced `const` initializer) ends at the
-                    // `;` that follows; take it so no separator is left.
                     let mut after = i;
                     while after < code.len() && code[after].is_ascii_whitespace() {
                         after += 1;
@@ -262,9 +214,6 @@ fn item_end(code: &[u8], mut i: usize) -> usize {
     code.len()
 }
 
-/// Whether the next `{` at the top level comes before the next `;` — so a comma at
-/// `i` is part of a brace-terminated item's header, not the item's end. A closing
-/// brace before either ends a field or a match arm: its comma is the item's end.
 fn brace_before_semicolon(code: &[u8], mut i: usize) -> bool {
     let mut depth = 0usize;
     while i < code.len() {
@@ -289,8 +238,6 @@ fn brace_before_semicolon(code: &[u8], mut i: usize) -> bool {
     false
 }
 
-/// The end of the string literal starting at `i` (the opening `"`): just past the
-/// closing quote, or EOF when it is unterminated.
 fn skip_string(code: &[u8], mut i: usize) -> usize {
     i += 1;
     while i < code.len() {
@@ -303,8 +250,6 @@ fn skip_string(code: &[u8], mut i: usize) -> usize {
     code.len()
 }
 
-/// The end of the character literal at `i` (the opening `'`), or `i + 1` when the
-/// quote opens a lifetime instead — the identifier after a lifetime is code.
 fn skip_char(code: &[u8], i: usize) -> usize {
     let mut j = i + 1;
     if j >= code.len() {
@@ -334,8 +279,6 @@ fn skip_char(code: &[u8], i: usize) -> usize {
     }
 }
 
-/// The end of a raw string at `i` — `r"..."`, `r#"..."#`, `br"..."` and their
-/// hash-run forms — or `None` when the byte is an ordinary identifier's `r`/`b`.
 fn skip_raw_string(code: &[u8], i: usize) -> Option<usize> {
     let mut j = match code[i] {
         b'r' => i + 1,
@@ -370,7 +313,6 @@ fn skip_raw_string(code: &[u8], i: usize) -> Option<usize> {
     }
 }
 
-/// The bytes one UTF-8 character starting with `first` occupies.
 fn utf8_len(first: u8) -> usize {
     match first {
         0xC0..=0xDF => 2,
@@ -384,9 +326,6 @@ fn utf8_len(first: u8) -> usize {
 mod tests {
     use super::*;
 
-    /// A comment edit cannot move the stripped code, whatever form the comment takes,
-    /// while a comment marker inside a literal is code and a lifetime is not a
-    /// character literal.
     #[test]
     fn a_comment_is_stripped_and_a_literal_is_not() {
         let source = br##"
@@ -436,9 +375,6 @@ fn a<'a>(x: &'a str) -> char {
         );
     }
 
-    /// A `#[cfg(test)]` item is removed whole and the code on either side of it is
-    /// kept; an attribute in a string is not an attribute. A `cfg(all(test, ...))`
-    /// item is test code whole.
     #[test]
     fn a_test_item_is_cut_and_the_code_around_it_is_kept() {
         let source = b"fn before() {}\n\
@@ -472,7 +408,6 @@ fn a<'a>(x: &'a str) -> char {
         );
         assert!(!text.contains("fn helper()"), "{text}");
 
-        // A generic return type's comma is inside the function's header, not its end.
         let generic = b"fn before() {}\n\
                         #[cfg(test)]\n\
                         fn helper(a: u8) -> Result<Vec<u8>, String> { Ok(vec![a]) }\n\
@@ -485,7 +420,6 @@ fn a<'a>(x: &'a str) -> char {
         assert!(!text.contains("fn helper"), "{text}");
         assert!(!text.contains("String>"), "{text}");
 
-        // A braced `use` takes its terminating `;` with it, leaving no stray token.
         let braced = b"fn before() {}\n\
                        #[cfg(test)]\n\
                        use std::{fmt, io};\n\
@@ -497,7 +431,6 @@ fn a<'a>(x: &'a str) -> char {
         );
         assert!(!text.contains("fmt") && !text.contains(';'), "{text}");
 
-        // A braced `const` initializer takes its terminating `;` too.
         let konst = b"fn before() {}\n\
                       #[cfg(test)]\n\
                       const X: S = S { a: 1 };\n\
@@ -509,7 +442,6 @@ fn a<'a>(x: &'a str) -> char {
         );
         assert!(!text.contains("const X") && !text.contains(';'), "{text}");
 
-        // A field or a match arm ends at its comma, not at the enclosing brace.
         let field = b"struct S {\n    #[cfg(test)]\n    a: u32,\n    b: u32,\n}\n";
         let text = String::from_utf8(rust_code(field)).expect("UTF-8");
         assert!(text.contains("b: u32"), "{text}");

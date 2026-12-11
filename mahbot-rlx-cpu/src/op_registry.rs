@@ -3,58 +3,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Per-backend (CPU) kernel registry for `Op::Custom`.
-//!
-//! Companion to [`mahbot_rlx_ir::op_registry`]. The IR-level [`mahbot_rlx_ir::OpExtension`]
-//! covers shape inference and decomposition; this registry covers
-//! *execution* on the CPU backend. Splitting them keeps `mahbot-rlx-ir`
-//! portable and lets a custom op honestly support a subset of
-//! backends — attempting to compile an `Op::Custom` for a backend
-//! whose kernel isn't registered is a hard error, not a silent no-op.
-//!
-//! ## API contract for downstream kernel authors
-//!
-//! - **One method, typed views in.** Each input arrives as a
-//!   [`CpuTensorRef`] variant matching that input's declared dtype.
-//!   The output is a [`CpuTensorMut`] matching the output dtype. No
-//!   byte reinterpretation in user code.
-//! - **Mixed-dtype inputs work directly.** A Sparse-LU op with
-//!   `(F64 values, I32 col_idx, I32 row_ptr, F64 b)` gets each input
-//!   as the right typed slice — no manual byte casts.
-//! - **Contiguous, dense buffers from the arena.** Strided / broadcast
-//!   inputs need to be materialized by the caller before reaching the
-//!   kernel; the IR's `Op::Expand` / `Op::Transpose` already cover
-//!   that.
-//! - **`attrs` is opaque** — same `Vec<u8>` as the IR variant. Decode
-//!   it however the kernel likes (typical: `bincode`, `bytemuck`, a
-//!   hand-rolled struct cast).
-//!
-//! ## Multiple logical outputs
-//!
-//! `Op::Custom` produces a single tensor by design — the IR's `Node`
-//! is one-shape-per-node. Ops that conceptually return multiple
-//! outputs (LU returning L+U, eigendecomp returning λ+V) write a
-//! *packed* output and the user follows the custom op with `Narrow`
-//! to extract each logical output. Use
-//! [`mahbot_rlx_ir::Graph::custom_op_packed`] when registry-driven shape
-//! inference isn't sufficient.
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock};
 
 use mahbot_rlx_ir::{DType, Shape};
 
-// Why an enum, not generics? `CpuKernel` takes inputs of *mixed*
-// dtypes (e.g. Sparse-LU has `(F64 values, I32 col_idx, I32 row_ptr,
-// F64 b)`). A generic `CpuKernel<T>` couldn't express that — every
-// input would have to share the same `T`. The enum-of-typed-views
-// is the right shape for this contract; generics over `T: Pod`
-// would only buy us the per-input case, which is what `as_*` /
-// `expect_*` accessors already provide.
-//
-// One variant per `mahbot_rlx_ir::DType`. The dispatcher in
-// `thunk/ops/custom.rs::dispatch_custom_op` enumerates all of them — adding a
-// dtype to `DType` requires adding a variant here and an arm
-// there. Single source of truth for "what's wired."
+// Why an enum, not generics? `CpuKernel` takes inputs of *mixed* dtypes (e.g. Sparse-LU has `(F64
+// values, I32 col_idx, I32 row_ptr, F64 b)`).
 
 macro_rules! dtype_variants {
     (
@@ -65,7 +21,6 @@ macro_rules! dtype_variants {
         )*
     ) => {
         /// Read-only typed view of one input tensor handed to a [`CpuKernel`].
-        /// The variant matches the input's declared dtype on the IR side.
         pub enum CpuTensorRef<'a> {
             $(
                 $variant { data: &'a [$rust_ty], shape: &'a Shape },
@@ -121,10 +76,9 @@ macro_rules! dtype_variants {
     };
 }
 
-// One row per DType. Bool is stored as `u8` on the wire (one byte
-// per element, 0 = false / non-zero = true) — exposing it as a bool
-// slice directly would be UB if any byte pattern other than 0/1
-// landed there, which the IR doesn't guarantee.
+// One row per DType. Bool is stored as `u8` on the wire (one byte per element, 0 = false / non-zero =
+// true) — exposing it as a bool slice directly would be UB if any byte pattern other than 0/1 landed
+// there, which the IR doesn't guarantee.
 dtype_variants! {
     F32  => f32,        as_f32,  as_f32_mut,  expect_f32,  expect_f32_mut,
     F64  => f64,        as_f64,  as_f64_mut,  expect_f64,  expect_f64_mut,
@@ -139,13 +93,7 @@ dtype_variants! {
     Bool => u8,         as_bool, as_bool_mut, expect_bool, expect_bool_mut,
 }
 
-/// Trait a CPU kernel implements for one custom op. Registered under
-/// the same `name` used in `Op::Custom` and `OpExtension::name`.
-///
-/// One method, typed views in. Match on the variants you support and
-/// return `Err(...)` for anything else — the executor surfaces that
-/// as a panic naming the op + dtype, so missing support fails loudly
-/// instead of silently zeroing the output.
+/// Trait a CPU kernel implements for one custom op.
 pub trait CpuKernel: Send + Sync {
     fn name(&self) -> &str;
 
@@ -168,9 +116,8 @@ impl CpuKernelRegistry {
         }
     }
 
-    /// Register a kernel. Re-registration replaces the previous entry
-    /// and prints a one-line warning to stderr — silent overwrite has
-    /// bitten us before, the warning is cheap.
+    /// Register a kernel. Re-registration replaces the previous entry and prints a one-line warning to
+    /// stderr — silent overwrite has bitten us before, the warning is cheap.
     pub fn register(&self, k: Arc<dyn CpuKernel>) {
         let name = k.name().to_string();
         let mut g = self.kernels.write().unwrap();
@@ -207,9 +154,7 @@ pub fn lookup_cpu_kernel(name: &str) -> Option<Arc<dyn CpuKernel>> {
     global_cpu_kernels().lookup(name)
 }
 
-/// Reinterpret `bytes` as a `&[T]`, checking alignment + size. SAFETY caller:
-/// every bit pattern of the raw scalar types we use here (integers/floats/half)
-/// is a valid value, so the transmute is sound once alignment + length hold.
+/// Reinterpret `bytes` as a `&[T]`, checking alignment + size.
 fn as_typed<'a, T>(bytes: &'a [u8], role: &str) -> Result<&'a [T], String> {
     let sz = std::mem::size_of::<T>();
     if !(bytes.as_ptr() as usize).is_multiple_of(std::mem::align_of::<T>())
@@ -343,12 +288,9 @@ fn cpu_mut_from_bytes<'a>(b: &'a mut [u8], sh: &'a Shape) -> Result<CpuTensorMut
     })
 }
 
-/// Run a registered custom-op [`CpuKernel`] against **host byte buffers**,
-/// reinterpreting each operand per its `Shape`'s dtype (so integer ops like
-/// `onnx.Mod` on I64, or Bool masks, are handled correctly — not forced to F32).
-/// This is the generic host-delegate a GPU backend uses for any `onnx.*` custom
-/// op it has no native kernel for, staging operands to host over unified/mapped
-/// memory.
+/// Run a registered custom-op [`CpuKernel`] against **host byte buffers**, reinterpreting each operand
+/// per its `Shape`'s dtype (so integer ops like `onnx.Mod` on I64, or Bool masks, are handled correctly
+/// — not forced to F32).
 pub fn run_custom_op_host(
     name: &str,
     inputs: &[(&[u8], &Shape)],

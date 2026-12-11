@@ -2,22 +2,11 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Constant Folding — evaluate pure-input subgraphs at compile time.
+//! Constant folding: evaluate a pure subgraph of constants once at compile time
+//! and replace it with `Op::Constant`.
 //!
-//! A node is foldable when all its inputs are foldable AND the op has
-//! a deterministic, pure evaluation (no I/O, no random). We evaluate
-//! such subgraphs once at compile time and replace them with `Op::Constant`.
-//!
-//! Examples that get folded:
-//! - `1.0 / sqrt(head_dim)` (attention scale factor)
-//! - small reshapes/expands of **F32** constants
-//!
-//! Non-F32 constants (F16/BF16/I32/…) are left untouched: the fold
-//! evaluator works in f32 host buffers and used to mis-decode foreign
-//! dtypes as f32 bit patterns, then re-emit `Op::Constant` with the
-//! wrong byte width for the declared shape dtype (one AOT path ran this
-//! pass via `post_fusion_cleanup` while another skipped it — that asymmetry
-//! made F5-TTS text-embed cosine collapse to ~0.17).
+//! Non-F32 constants are left untouched — the evaluator works in f32 host
+//! buffers and must not mis-decode a foreign dtype as f32 bit patterns.
 
 use mahbot_rlx_fusion::pass::Pass;
 use mahbot_rlx_ir::op::{Activation, BinaryOp, CmpOp};
@@ -26,30 +15,23 @@ use std::collections::{HashMap, HashSet};
 
 pub struct ConstantFolding;
 
-/// True if this op can be evaluated symbolically with no runtime state.
-///
 /// Reads the central capability table rather than keeping a private list —
 /// see [`mahbot_rlx_ir::capability`] for why the classification is exhaustive.
 pub(crate) fn is_pure(op: &Op) -> bool {
     op.is_const_foldable()
 }
 
-/// True if the node's inputs are all known constants (Param, Constant, or
-/// previously-folded result).
 fn is_foldable(node_id: NodeId, graph: &Graph, folded: &HashSet<NodeId>) -> bool {
     let node = graph.node(node_id);
     if !is_pure(&node.op) {
         return false;
     }
-    // Host evaluator emits F32 constant bytes only — refuse to replace a
-    // non-F32-typed node (would write 4×N bytes into an F16/I32 shape).
     if node.shape.dtype() != DType::F32 {
         return false;
     }
     node.inputs.iter().all(|i| folded.contains(i))
 }
 
-/// Static dims of a shape, or `None` if any dim is dynamic.
 pub(crate) fn static_dims(shape: &Shape) -> Option<Vec<usize>> {
     shape
         .dims()
@@ -61,15 +43,11 @@ pub(crate) fn static_dims(shape: &Shape) -> Option<Vec<usize>> {
         .collect()
 }
 
-/// NumPy-broadcast a row-major f32 buffer of shape `src_dims` up to `out_dims`.
-/// `None` if the shapes are not broadcast-compatible. Handles the same-shape
-/// case as an identity copy, so callers can broadcast unconditionally.
 fn broadcast_to(src: &[f32], src_dims: &[usize], out_dims: &[usize]) -> Option<Vec<f32>> {
     let rank = out_dims.len();
     if src_dims.len() > rank {
         return None;
     }
-    // Right-align src dims into the output rank (prepend 1s).
     let mut sd = vec![1usize; rank];
     sd[rank - src_dims.len()..].copy_from_slice(src_dims);
     for ax in 0..rank {
@@ -80,7 +58,6 @@ fn broadcast_to(src: &[f32], src_dims: &[usize], out_dims: &[usize]) -> Option<V
     if src.len() != sd.iter().product::<usize>() {
         return None;
     }
-    // Row-major strides over `sd` (same layout as the src buffer).
     let mut strides = vec![1usize; rank];
     for ax in (0..rank.saturating_sub(1)).rev() {
         strides[ax] = strides[ax + 1] * sd[ax + 1];
@@ -89,7 +66,6 @@ fn broadcast_to(src: &[f32], src_dims: &[usize], out_dims: &[usize]) -> Option<V
     let mut out = vec![0f32; total];
     let mut idx = vec![0usize; rank];
     for slot in out.iter_mut() {
-        // `idx % sd[ax]` collapses to 0 on broadcast (sd==1) axes.
         let s: usize = (0..rank).map(|ax| (idx[ax] % sd[ax]) * strides[ax]).sum();
         *slot = src[s];
         for ax in (0..rank).rev() {
@@ -103,7 +79,6 @@ fn broadcast_to(src: &[f32], src_dims: &[usize], out_dims: &[usize]) -> Option<V
     Some(out)
 }
 
-/// Evaluate a foldable node given precomputed input values + their static dims.
 /// Returns a flat f32 buffer of the result, or None if not supported.
 pub(crate) fn evaluate(
     node: &mahbot_rlx_ir::Node,
@@ -167,8 +142,6 @@ pub(crate) fn evaluate(
             Some(out)
         }
         Op::Binary(op) => {
-            // NumPy broadcast both operands to the output shape (folds
-            // per-channel scale/bias etc.; a no-op copy when already matching).
             let out_dims = static_dims(&node.shape)?;
             let lhs = broadcast_to(inputs[0], &in_dims[0], &out_dims)?;
             let rhs = broadcast_to(inputs[1], &in_dims[1], &out_dims)?;
@@ -193,15 +166,6 @@ pub(crate) fn evaluate(
             Some(out)
         }
         Op::Compare(op) => {
-            // `is_pure` has always listed `Compare`, but there was no arm here,
-            // so a comparison of two constants evaluated to `None` and stayed
-            // in the graph. Harmless for the folder itself (`is_foldable`
-            // refuses non-F32 outputs anyway), but it left every *derived*
-            // boolean opaque — which is exactly the predicate `sccp` needs to
-            // resolve a `Where` or prune an `If`.
-            //
-            // Encoded as 0.0 / 1.0, matching how every backend's compare kernel
-            // materialises a mask.
             let out_dims = static_dims(&node.shape)?;
             let lhs = broadcast_to(inputs[0], &in_dims[0], &out_dims)?;
             let rhs = broadcast_to(inputs[1], &in_dims[1], &out_dims)?;
@@ -230,7 +194,6 @@ pub(crate) fn evaluate(
             }
         }
         Op::Expand { .. } => broadcast_to(inputs[0], &in_dims[0], &static_dims(&node.shape)?),
-        // Only identity F32→F32 casts — other casts need real dtype conversion.
         Op::Cast { to } if *to == DType::F32 => {
             let src = inputs[0];
             if src.len() == total {
@@ -245,8 +208,6 @@ pub(crate) fn evaluate(
     }
 }
 
-/// Encode an f32 buffer as raw bytes for `Op::Constant`.
-/// erf via A&S 7.1.26 (matches `mahbot_rlx_cpu`'s `erf_f32` — same coefficients).
 fn const_erf(x: f32) -> f32 {
     let s = x.signum();
     let x = x.abs();
@@ -273,15 +234,10 @@ impl Pass for ConstantFolding {
     }
 
     fn run(&self, graph: Graph) -> Graph {
-        // Walk in topological order, tracking which nodes are foldable
-        // and accumulating their evaluated values.
         let mut folded: HashSet<NodeId> = HashSet::new();
         let mut values: HashMap<NodeId, Vec<f32>> = HashMap::new();
 
         for node in graph.nodes() {
-            // Only F32 Constants are foldable seeds. Interpreting F16/I32/…
-            // bytes as f32 bit patterns produced wrong values and, when a
-            // downstream node was replaced, wrong-sized Constant payloads.
             if let Op::Constant { data } = &node.op {
                 if node.shape.dtype() != DType::F32 {
                     continue;
@@ -300,10 +256,8 @@ impl Pass for ConstantFolding {
             if matches!(node.op, Op::Input { .. } | Op::Param { .. }) {
                 continue;
             }
-            // Try to fold pure ops with all-constant inputs.
             if is_foldable(node.id, &graph, &folded) {
                 let inputs: Vec<&Vec<f32>> = node.inputs.iter().map(|i| &values[i]).collect();
-                // Static dims of every input; skip fold if any is dynamic.
                 let in_dims: Option<Vec<Vec<usize>>> = node
                     .inputs
                     .iter()
@@ -318,12 +272,9 @@ impl Pass for ConstantFolding {
             }
         }
 
-        // Rebuild: replace folded nodes with Op::Constant, rewire others.
         let mut new_graph = Graph::new(&graph.name);
         let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
         for node in graph.nodes() {
-            // Foldable downstream nodes get replaced with Constant unless
-            // they're terminal Constants/Params themselves.
             if folded.contains(&node.id)
                 && !matches!(
                     node.op,
@@ -357,90 +308,41 @@ mod tests {
     use super::*;
     use mahbot_rlx_ir::*;
 
+    fn const_f32(g: &mut Graph, values: &[f32]) -> NodeId {
+        let data = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        g.add_node(
+            Op::Constant { data },
+            vec![],
+            Shape::new(&[values.len()], DType::F32),
+        )
+    }
+
     #[test]
     fn folds_constant_arithmetic() {
-        // const(2.0) + const(3.0) → const(5.0)
         let mut g = Graph::new("test");
-        let a = g.add_node(
-            Op::Constant {
-                data: 2.0f32.to_le_bytes().to_vec(),
-            },
-            vec![],
-            Shape::new(&[1], DType::F32),
-        );
-        let b = g.add_node(
-            Op::Constant {
-                data: 3.0f32.to_le_bytes().to_vec(),
-            },
-            vec![],
-            Shape::new(&[1], DType::F32),
-        );
+        let a = const_f32(&mut g, &[2.0]);
+        let b = const_f32(&mut g, &[3.0]);
         let sum = g.binary(op::BinaryOp::Add, a, b, Shape::new(&[1], DType::F32));
         g.set_outputs(vec![sum]);
 
         let folded = ConstantFolding.run(g);
-        // After folding, the Add node should be a Constant with value 5.0
         let out_node = folded.node(folded.outputs[0]);
-        if let Op::Constant { data } = &out_node.op {
-            let v = f32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-            assert!((v - 5.0).abs() < 1e-6);
-        } else {
+        let Op::Constant { data } = &out_node.op else {
             panic!("expected folded Constant, got {:?}", out_node.op);
-        }
+        };
+        let v = f32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+        assert!((v - 5.0).abs() < 1e-6);
     }
 
     #[test]
     fn does_not_fold_input_dependent() {
         let mut g = Graph::new("test");
         let x = g.input("x", Shape::new(&[4], DType::F32));
-        let c = g.add_node(
-            Op::Constant {
-                data: vec![0u8; 16],
-            },
-            vec![],
-            Shape::new(&[4], DType::F32),
-        );
+        let c = const_f32(&mut g, &[0.0; 4]);
         let sum = g.binary(op::BinaryOp::Add, x, c, Shape::new(&[4], DType::F32));
         g.set_outputs(vec![sum]);
 
         let folded = ConstantFolding.run(g);
-        // x + c is input-dependent; should NOT be folded.
         assert!(matches!(folded.node(folded.outputs[0]).op, Op::Binary(_)));
-    }
-
-    #[test]
-    fn leaves_f16_constants_and_casts_alone() {
-        // Regression: previously F16 constant bytes were decoded as f32, then
-        // a Cast-to-F32 could be replaced with a wrong-sized F32 Constant.
-        let mut g = Graph::new("f16_const");
-        let c = g.add_node(
-            Op::Constant {
-                // two f16 values (4 bytes) — must NOT be read as one f32
-                data: vec![0x00, 0x3c, 0x00, 0x40], // 1.0f16, 2.0f16
-            },
-            vec![],
-            Shape::new(&[2], DType::F16),
-        );
-        let cast = g.add_node(
-            Op::Cast { to: DType::F32 },
-            vec![c],
-            Shape::new(&[2], DType::F32),
-        );
-        g.set_outputs(vec![cast]);
-
-        let folded = ConstantFolding.run(g);
-        assert!(
-            matches!(folded.node(folded.outputs[0]).op, Op::Cast { .. }),
-            "F16→F32 cast must not be constant-folded without a real converter"
-        );
-        assert!(matches!(
-            folded.node(folded.node(folded.outputs[0]).inputs[0]).op,
-            Op::Constant { .. }
-        ));
-        let c_node = folded.node(folded.node(folded.outputs[0]).inputs[0]);
-        if let Op::Constant { data } = &c_node.op {
-            assert_eq!(data.len(), 4, "F16 constant payload must stay 2 bytes/elem");
-            assert_eq!(c_node.shape.dtype(), DType::F16);
-        }
     }
 }

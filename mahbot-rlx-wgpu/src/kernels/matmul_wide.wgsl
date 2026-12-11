@@ -11,12 +11,9 @@
 // a 4×8 (32-float) accumulator block instead of 4×4 (16-float). Per
 // K-step inner loop: 4 a-loads + 8 b-loads → 32 FMAs (2.67 FMA / register
 // load, vs the small variant's 2.0). Each thread holds 32 acc + 12 load
-// registers ≈ 44 f32 — within Apple M-series per-thread budget. The
-// 8×8 / 64-acc variant (TILE_M=64, TILE_N=64, RM=8, RN=8) was tested
-// and spilled hard, measuring 2-3× slower than this variant.
+// registers ≈ 44 f32 — within Apple M-series per-thread budget.
 //
-// Use criterion: when M ≥ 32 AND N ≥ 64, dispatch this kernel for
-// ~7-13 % speedup on BERT FFN/QKV matmuls at batch ≥ 64. For smaller
+// Use criterion: when M ≥ 32 AND N ≥ 64, dispatch this kernel. For smaller
 // shapes the partial-tile waste in N (1 wg covers 64 cols) outweighs
 // the AI win, so fall back to the 4×4-block kernel.
 
@@ -56,8 +53,7 @@ var<workgroup> tile_b: array<array<f32, 64>, 16>;  // [TILE_K][TILE_N]
 
 // Exact GELU — A&S 7.1.26 erf, the same as `matmul.wgsl` / `matmul_coop_f32.wgsl`
 // and mahbot-rlx-cpu's `scalar_gelu`. Opcode 9 (`Activation::Gelu`) is the EXACT form;
-// only opcode 11 (`GeluApprox`) is the tanh form. This kernel used to map both
-// to tanh, so a fused matmul+bias+GELU here drifted ~3e-4 from CPU at |x|≈2–3.
+// only opcode 11 (`GeluApprox`) is the tanh form.
 fn gelu_erf(x: f32) -> f32 {
     let arg = x * 0.70710678118654752;
     let s = select(-1.0, 1.0, arg >= 0.0);

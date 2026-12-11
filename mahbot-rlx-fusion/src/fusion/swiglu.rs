@@ -12,50 +12,19 @@ use mahbot_rlx_ir::op::*;
 use mahbot_rlx_ir::*;
 use std::collections::HashMap;
 
-// ── Helper: graph rewriter ──────────────────────────────────────────────
-
 use crate::graph_rewrite::Rewriter;
-
-// ── Pass 1: MatMul + Bias + Activation → FusedMatMulBiasAct ─────────────
 
 use super::*;
 use mahbot_rlx_ir::OpKind;
 
-/// Detects the post-`FuseSharedInputMatMul` SwiGLU pattern and replaces it
-/// with a single `Op::FusedSwiGLU` node consuming the concatenated matmul.
-///
-/// Pattern (after `FuseSharedInputMatMul` has fused fc11+fc12 into one mm):
-///   %cat   = matmul(%x, concat(%fc11_w, %fc12_w))   ; shape [..., 2N]
-///   %up    = narrow(%cat, axis=-1, 0, N)            ; shape [..., N]
-///   %gate  = narrow(%cat, axis=-1, N, N)            ; shape [..., N]
-///   %silu  = silu(%gate)
-///   %out   = mul(%up, %silu)
-///
-/// Becomes:
-///   %out   = fused_swiglu(%cat)
-///
-/// Saves three kernel launches (two narrows + silu + mul → one kernel) and
-/// keeps up/gate resident in registers.
-///
-/// Single-use guard: only fuses when each intermediate (narrow, narrow, silu)
-/// has exactly one consumer. The mul may have any number of consumers.
+/// Replaces `mul(narrow(cat,0,N), silu(narrow(cat,N,N)))` with one `Op::FusedSwiGLU`
+/// over the concatenated matmul; only when each intermediate has exactly one consumer.
 pub struct FuseSwiGLU;
 
 impl FuseSwiGLU {
-    /// The pass body, parameterised over where its use-counts come from.
-    ///
-    /// `shared` carries the pipeline-wide relation when one is cached, so a
-    /// run of ~20 fusion passes builds it once rather than once per pass.
-    /// `None` falls back to a deferred per-pass build, which is what a direct
-    /// `pass.run(graph)` call gets.
     fn fuse_with(&self, graph: Graph, shared: Option<&UseCounts>) -> PassResult {
         let uses = LazyUseCounts::from_shared(shared, &graph);
 
-        // Scan for Mul nodes whose two inputs match the SwiGLU pattern.
-        // Collect rewrites first, then rebuild.
-        // up_narrow_id / silu_id / gate_narrow_id are kept for pattern-shape
-        // self-documentation even though only the rewrite path reads
-        // mul_id / cat_id / out_n.
         #[allow(dead_code)]
         struct Match {
             mul_id: NodeId,
@@ -71,8 +40,6 @@ impl FuseSwiGLU {
         let mut consumed: HashMap<NodeId, ()> = HashMap::new();
 
         for node in graph.nodes() {
-            // Looking for: mul(narrow(cat, 0, n), silu(narrow(cat, n, n)))
-            //   — or symmetrically with up/gate swapped.
             if !matches!(node.op, Op::Binary(BinaryOp::Mul)) {
                 continue;
             }
@@ -81,7 +48,6 @@ impl FuseSwiGLU {
             let lhs = graph.node(lhs_id);
             let rhs = graph.node(rhs_id);
 
-            // Decide which side is silu(gate) — the silu branch.
             let (up_narrow, silu_id, silu_node) =
                 if matches!(rhs.op, Op::Activation(Activation::Silu)) {
                     (lhs, rhs_id, rhs)
@@ -116,19 +82,11 @@ impl FuseSwiGLU {
                 continue;
             }
             let n = up_len;
-            // Canonical: up @ 0, gate @ N. Swapped (gate-first builders): gate @ 0, up @ N.
             let gate_first = up_start == n && g_start == 0;
             if !(gate_first || (up_start == 0 && g_start == n)) {
                 continue;
             }
 
-            // Single-use checks: narrows feed only into silu+mul, silu feeds
-            // only into mul. The cat itself can have arbitrary other users.
-            //
-            // `has_single_use` also rejects a node that escapes as a graph
-            // output — these three are absorbed into the fused node, so an
-            // exported one would lose its value and leave `Rewriter::finish`
-            // with nothing to map.
             if !uses.has_single_use(up_narrow.id) {
                 continue;
             }
@@ -157,7 +115,6 @@ impl FuseSwiGLU {
             return PassResult::unchanged(graph);
         }
 
-        // Rebuild graph, replacing matched mul nodes with FusedSwiGLU.
         let mut rw = Rewriter::new(&graph.name);
         let match_by_mul: HashMap<NodeId, &Match> = matches.iter().map(|m| (m.mul_id, m)).collect();
 
@@ -167,7 +124,6 @@ impl FuseSwiGLU {
             }
 
             if let Some(m) = match_by_mul.get(&node.id) {
-                // Output shape = mul's output shape (= [..., N]).
                 let out_shape = node.shape.clone();
                 debug_assert_eq!(
                     out_shape.dim(out_shape.rank() - 1).unwrap_static(),
@@ -194,7 +150,6 @@ impl FuseSwiGLU {
 }
 
 impl Pass for FuseSwiGLU {
-    // Required by construction: both halves of the gate come from `Op::Narrow` slices of one Concat.
     fn trigger_kinds(&self) -> &[OpKind] {
         &[OpKind::Narrow]
     }
@@ -225,5 +180,3 @@ impl Pass for FuseSwiGLU {
         self.fuse_with(graph, Some(shared))
     }
 }
-
-// ── Pass 5: Fuse Attention Block (QKV → SDPA → OutProj) ────────────────

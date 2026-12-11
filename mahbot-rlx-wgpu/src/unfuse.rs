@@ -3,36 +3,20 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! IR-level "unfusion" pass for the wgpu backend.
-//!
-//! The shared decompose driver lives in `mahbot-rlx-unfuse`; this module only
-//! supplies wgpu's [`DecomposePolicy`] and re-exports `collapse_reshapes`.
-//!
-//! The wgpu backend lowers `FusedMatMulBiasAct` (matmul folds bias +
-//! activation into its WGSL epilogue) and `FusedResidualLN`
-//! (`fused_residual_ln.wgsl` does Add[+bias] + LayerNorm in one pass)
-//! natively — so the decompose pass folds biased projections into
-//! FusedMatMulBiasAct and residual+norm pairs into FusedResidualLN. Its
-//! Attention kernel reads Q/K/V (and the mask) via per-axis strides, so it
-//! accepts rank-3 `[B, S, H·D]` inputs directly and skips the
-//! reshape/transpose to `[B, H, S, D]`.
 
 use std::collections::{HashMap, HashSet};
 
 use mahbot_rlx_ir::{Graph, NodeId, Op, Shape};
 use mahbot_rlx_unfuse::DecomposePolicy;
 
-/// wgpu's decompose policy: fold biased matmuls into `FusedMatMulBiasAct`,
-/// fold residual+norm pairs into `FusedResidualLN`, and pass rank-3 Q/K/V/
-/// mask straight to the stride-driven Attention kernel.
+/// wgpu's decompose policy: fold biased matmuls into `FusedMatMulBiasAct`, fold residual+norm pairs
+/// into `FusedResidualLN`, and pass rank-3 Q/K/V/ mask straight to the stride-driven Attention
+/// kernel.
 pub(crate) struct WgpuPolicy {
-    /// Whether `Op::FusedSwiGLU` is served by the native `fused_swiglu.wgsl`
-    /// kernel rather than decomposed. Read once in [`unfuse`], above the walk
-    /// that asks the policy per node.
     swiglu_native: bool,
 }
 
 impl DecomposePolicy for WgpuPolicy {
-    /// `Op::While` runs as a host loop (`Step::HostOp`).
     fn while_native(&self) -> bool {
         true
     }
@@ -49,23 +33,14 @@ impl DecomposePolicy for WgpuPolicy {
         true
     }
 
-    /// `binary_main.wgsl` reads each operand through `(i / rep) % len`, so a
-    /// scalar or per-channel operand does not need materialising. Without this
-    /// every broadcast became a full-size `Expand`: on a 192^3 SynthStrip, 52
-    /// of them, 5.57 GiB of a 7.05 GiB arena, which pushed the arena past the
+    /// `binary_main.wgsl` reads each operand through `(i / rep) % len`, so a scalar or per-channel
+    /// operand does not need materialising. Without this every broadcast became a full-size `Expand`:
+    /// on a 192^3 SynthStrip, 52 of them, 5.57 GiB of a 7.05 GiB arena, which pushed the arena past the
     /// 4 GiB binding limit into striping — and striped arenas are refused.
     fn binary_broadcast_native(&self) -> bool {
         true
     }
 
-    // `Op::FusedSwiGLU` is kept fused — wgpu has a native kernel
-    // (`fused_swiglu.wgsl`) instead of the Narrow+Silu+Mul decompose — unless
-    // `RLX_WGPU_NO_FUSED_SWIGLU` stands the fusion down for a measurement arm.
-    // That switch is the single decision point for this question; the arm's
-    // primitives come from `mahbot_rlx_unfuse::expand_swiglu`, the shared decomposer that
-    // asks this policy. That decomposer drops the fused op's `cast_to`, and every
-    // producer in the tree sets it to `None`, so a cast-bearing `FusedSwiGLU` is
-    // not modelled by the stand-down.
     fn swiglu_native(&self) -> bool {
         self.swiglu_native
     }
@@ -75,10 +50,6 @@ pub fn unfuse(graph: Graph) -> Graph {
     unfuse_with(graph, true)
 }
 
-/// [`unfuse`], with the activation folds or without. Without, a rank-5
-/// `FusedConvBiasAct` carrying an activation is expanded as well: `compile`
-/// retries this way when a folded node would be replayed on the host (see
-/// [`is_folded`]).
 pub fn unfuse_with(graph: Graph, folds: bool) -> Graph {
     let policy = WgpuPolicy {
         swiglu_native: !mahbot_rlx_ir::env::flag("RLX_WGPU_NO_FUSED_SWIGLU"),
@@ -94,28 +65,12 @@ pub fn unfuse_with(graph: Graph, folds: bool) -> Graph {
     mahbot_rlx_unfuse::unfuse(g, &policy)
 }
 
-/// Peel the broadcast copy `LegalizeBroadcast` materialises in front of an
-/// `Op::Binary` operand that the elementwise kernel reads itself.
-///
-/// That pass runs before fusion (the runtime backend calls it ahead of the
-/// pipeline, so no backend pass ever sees the mismatch), and the shapes it
-/// leaves alone — equal shape, scalar, clean trailing slice — are *strictly*
-/// fewer than the ones `mahbot_rlx_unfuse::simple_broadcast` can describe. So the
-/// canonical per-channel operand (`[1,C,1]` against `[1,C,T]`) gets a full-size
-/// copy even though `WgpuPolicy::binary_broadcast_native` exists to leave
-/// exactly that operand in place, and the copy is a real step: the planner gives
-/// it a slot and every run writes and reads it in full.
-///
-/// Peeling here — after all fusion, before memory planning — puts the operand
-/// back to the form the kernel wants (`binary_main.wgsl` reads `(i/rep)%len`, and
-/// the host route reads the same form in `mahbot-rlx-cpu`'s
-/// `eval_elementwise_fast`) and drops the `expand` step and the slot. What the
-/// peel refuses to touch is
-/// [`binary_broadcast_expand_elisions`]'s business; a pattern no single contiguous
-/// run describes keeps its copy, because the lowering reads an operand it cannot
-/// describe *densely* — its `bcast` closure falls back to `(1, 0)` and
-/// `binary_main.wgsl` indexes flat then — so peeling one would read the source's
-/// own bytes where the output shape's are wanted.
+/// Peel the broadcast copy `LegalizeBroadcast` materialises in front of an `Op::Binary` operand
+/// that the elementwise kernel reads itself. What the peel refuses to touch is
+/// [`binary_broadcast_expand_elisions`]'s business; a pattern no single contiguous run describes
+/// keeps its copy, because the lowering reads an operand it cannot describe *densely* — its `bcast`
+/// closure falls back to `(1, 0)` and `binary_main.wgsl` indexes flat then — so peeling one would
+/// read the source's own bytes where the output shape's are wanted.
 pub fn elide_binary_broadcast_expands(graph: Graph) -> Graph {
     let peeled: HashMap<NodeId, NodeId> = binary_broadcast_expand_elisions(&graph)
         .into_iter()
@@ -128,8 +83,6 @@ pub fn elide_binary_broadcast_expands(graph: Graph) -> Graph {
     for node in graph.nodes() {
         let inputs: Vec<NodeId> = node.inputs.iter().map(|i| id_map[i]).collect();
         let new_id = match peeled.get(&node.id) {
-            // The source precedes its expand in node order, so its remap is
-            // known: hand it on and every reader reads the source directly.
             Some(&src) => id_map[&src],
             None => out.add_node(node.op.clone(), inputs, node.shape.clone()),
         };
@@ -139,31 +92,11 @@ pub fn elide_binary_broadcast_expands(graph: Graph) -> Graph {
     out
 }
 
-/// The `(expand, source)` pairs [`elide_binary_broadcast_expands`] drops, in node
-/// order — the one definition of the peel's selection, so evidence gathered about
-/// the peel cannot drift from it.
-///
-/// Selected when the expand is not itself a graph output and every one of its
-/// readers is an `Op::Binary` that reads the operand itself: a different element
-/// count from the source, a dtype whose f32 lanes *are* the elements, a shape
-/// `simple_broadcast` describes, and a source whose storage the device step may
-/// read as lanes. An expand with no readers at all goes too.
-///
-/// `Op::Compare`/`Op::Where`/`Op::Fma` are not in it: only `Compare` even requires
-/// equal shapes, and all three index their operands flat, so the copy is their
-/// only way to see a broadcast operand. A complex consumer, and any dtype staging
-/// more lanes than elements (F64/I64, a complex lane pair), keep theirs for the
-/// same reason — the host replay reads those flat too. So does a parameter
-/// operand whose storage is not one f32 lane per element.
 pub fn binary_broadcast_expand_elisions(graph: &Graph) -> Vec<(NodeId, NodeId)> {
     let outputs: HashSet<NodeId> = graph.outputs.iter().copied().collect();
-    // Per input: "every reader of it reads the broadcast itself", folded over the
-    // edges, so nothing is collected per consumer.
     let mut readable_by_all: HashMap<NodeId, bool> = HashMap::new();
     for node in graph.nodes() {
         for &input in &node.inputs {
-            // A reader of an expand reads the expand's *source* once it is peeled,
-            // so that is the shape the kernel has to describe.
             let src = match &graph.node(input).op {
                 Op::Expand { .. } if graph.node(input).inputs.len() == 1 => {
                     graph.node(input).inputs[0]
@@ -172,25 +105,16 @@ pub fn binary_broadcast_expand_elisions(graph: &Graph) -> Vec<(NodeId, NodeId)> 
             };
             let src_shape = &graph.node(src).shape;
             let ok = matches!(&node.op, Op::Binary(_))
-                // `(i/rep)%len` indexes f32 lanes, so it describes the operand
-                // only when a lane is an element.
                 && node.shape.dtype().size_bytes() <= 4
-                // An equal element count is already read flat.
                 && node.shape.num_elements() != src_shape.num_elements()
-                // Both shapes have to be static before `simple_broadcast` is asked:
-                // it demands them, and a dynamic dim would otherwise reach it by
-                // making the count test above `None != Some(..)`. The host twin
-                // (`mahbot-rlx-cpu`'s `operand_index`) guards the same way.
+                // Both shapes have to be static before `simple_broadcast` is asked: it demands them, and a dynamic
+                // dim would otherwise reach it by making the count test above `None != Some(..)`.
                 && node.shape.is_static()
                 && src_shape.is_static()
                 && mahbot_rlx_unfuse::simple_broadcast(&node.shape, src_shape).is_some()
-                // A parameter's storage is only read as lanes when its dtype says so:
-                // the typed upload stores `U8`/`I8`/`BF16` raw, so peeling would hand
-                // the step the model's packed bytes. Keeping the copy keeps whatever
-                // refusal that operand already hit at the expand's own arm. An
-                // activation is not judged here — the planner widens those at the
-                // boundary, a rule stated and applied by `lower.rs`'s
-                // `param_operands_are_lane_readable`.
+                // A parameter's storage is only read as lanes when its dtype says so: the typed upload stores
+                // `U8`/`I8`/`BF16` raw, so peeling would hand the step the model's packed bytes. Keeping the copy
+                // keeps whatever refusal that operand already hit at the expand's own arm.
                 && (!crate::buffer::is_parameter_storage(graph, src)
                     || crate::buffer::unstageable_by_dtype(src_shape.dtype()).is_none());
             readable_by_all
@@ -205,7 +129,6 @@ pub fn binary_broadcast_expand_elisions(graph: &Graph) -> Vec<(NodeId, NodeId)> 
         .filter(|n| {
             matches!(&n.op, Op::Expand { .. })
                 && n.inputs.len() == 1
-                // An expand that is itself an output keeps its storage.
                 && !outputs.contains(&n.id)
                 && readable_by_all.get(&n.id).copied().unwrap_or(true)
         })
@@ -213,10 +136,6 @@ pub fn binary_broadcast_expand_elisions(graph: &Graph) -> Vec<(NodeId, NodeId)> 
         .collect()
 }
 
-/// Whether [`pack_half_activations`] runs (`RLX_WGPU_HALF_ACTIVATIONS=1`):
-/// off under the switches that pick conv kernels without a packed store
-/// (`RLX_WGPU_CONV3D_NO_C8`, `_W2`, `_NO_W2`, `_SCALAR`) or a norm without the
-/// split (`RLX_WGPU_GROUP_NORM_ONE_WG` is fine — both read and write halves).
 pub fn half_activations() -> bool {
     mahbot_rlx_ir::env::flag("RLX_WGPU_HALF_ACTIVATIONS")
         && ![
@@ -229,20 +148,10 @@ pub fn half_activations() -> bool {
         .any(|k| mahbot_rlx_ir::env::flag(k))
 }
 
-/// Store a conv or norm activation as f16, two to an arena word, when every
-/// reader is a kernel that loads halves: a conv3d (`conv3d_ctile*`,
-/// `conv3d_argmax`) reading it as its input, a group norm, or a `Reshape`
-/// that is itself packed. The node's dtype becomes `F16`, which the hybrid
-/// planner sizes at two bytes; the math stays f32 (each load widens, each
-/// store rounds). Half the activation memory and traffic: a MeshNet's
-/// largest tensors fit a smaller storage binding.
-///
-/// Packed producers: an ungrouped conv with more than four output channels
-/// (`conv3d_ctile_w4c8`, which stores pairs — so an even `w_out`), not a
-/// [`CONV3D_ARGMAX`]; a group norm over an even `h·w` (a group starts on a
-/// word). A norm's input and output are packed together or not at all: an
-/// in-place norm (input and output one slot) must read what it writes.
-/// Never a graph output, and nothing past an `Input` or `Param`.
+/// Store a conv or norm activation as f16, two to an arena word, when every reader is a kernel that
+/// loads halves: a conv3d (`conv3d_ctile*`, `conv3d_argmax`) reading it as its input, a group norm,
+/// or a `Reshape` that is itself packed. A norm's input and output are packed together or not at
+/// all: an in-place norm (input and output one slot) must read what it writes.
 pub fn pack_half_activations(g: Graph) -> Graph {
     use std::collections::HashSet;
     let mut readers: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
@@ -278,7 +187,6 @@ pub fn pack_half_activations(g: Graph) -> Graph {
         .filter(|n| conv_producer(n) || norm(n) || reshape(n))
         .map(|n| n.id)
         .collect();
-    // drop what breaks a rule until nothing does
     loop {
         let before = packed.len();
         let snapshot: Vec<NodeId> = packed.iter().copied().collect();
@@ -304,7 +212,6 @@ pub fn pack_half_activations(g: Graph) -> Graph {
                 packed.remove(&id);
             }
         }
-        // a norm reading a packed tensor but not packed itself: unpack its input
         for n in g.nodes() {
             if group_norm_act(&n.op).is_some() && !packed.contains(&n.id) {
                 packed.remove(&n.inputs[0]);
@@ -314,8 +221,6 @@ pub fn pack_half_activations(g: Graph) -> Graph {
             break;
         }
     }
-    // a packed reshape needs a packed producer under it (checked above via
-    // input_ok); a lone reshape chain over nothing packed is gone by now
     if packed.is_empty() {
         return g;
     }
@@ -335,30 +240,21 @@ pub fn pack_half_activations(g: Graph) -> Graph {
 }
 
 thread_local! {
-    /// Set while compiling a graph [`pack_half_activations`] packed: its
-    /// `F16` activations are two halves to an arena word (the hybrid planner's
-    /// two bytes), not the f32-widened `F16` of other graphs.
     static HALF_PACKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Mark (or clear) the graph being compiled as half-packed.
 pub fn set_half_packed(on: bool) {
     HALF_PACKED.with(|h| h.set(on));
 }
 
-/// Whether the graph being compiled is half-packed.
 pub fn half_packed() -> bool {
     HALF_PACKED.with(|h| h.get())
 }
 
-/// A tensor [`pack_half_activations`] packed: two halves to an arena word.
 pub fn is_half(node: &mahbot_rlx_ir::Node) -> bool {
     half_packed() && node.shape.dtype() == mahbot_rlx_ir::DType::F16
 }
 
-/// Run [`pack_half_activations`] when it is on and the graph is all f32 —
-/// no `F16`/`BF16` tensor whose (widened) storage the packed reading would
-/// misread — and record whether it packed anything ([`half_packed`]).
 pub fn maybe_pack_half(g: Graph) -> Graph {
     set_half_packed(false);
     if mahbot_rlx_ir::env::flag("RLX_WGPU_STRIPE_VERBOSE") {
@@ -387,11 +283,6 @@ pub fn maybe_pack_half(g: Graph) -> Graph {
     g
 }
 
-/// A node only this backend's GPU kernels run: a rank-5 `FusedConvBiasAct`
-/// with an activation, a [`CONV3D_LEAKY`] or a [`GROUP_NORM_ACT`]. The host
-/// replay (`Step::HostOp`, `mahbot-rlx-cpu`'s single-op evaluator) knows none of them
-/// — it ran the first as a 2-D conv and the others not at all, and the labels
-/// of a striped arena (a 1 GiB storage binding) came back wrong.
 pub fn is_folded(node: &mahbot_rlx_ir::Node) -> bool {
     match &node.op {
         Op::FusedConvBiasAct {
@@ -409,16 +300,11 @@ pub fn is_folded(node: &mahbot_rlx_ir::Node) -> bool {
     }
 }
 
-/// `Op::Custom` name of a rank-5 `FusedConvBiasAct` (same inputs, same
-/// output) whose store applies LeakyReLU, `max(v, α·v)`; see
-/// `fold_conv_activation`. Attrs: stride, padding, dilation (3 each),
+/// `Op::Custom` name of a rank-5 `FusedConvBiasAct` (same inputs, same output) whose store applies
+/// LeakyReLU, `max(v, α·v)`; see `fold_conv_activation`. Attrs: stride, padding, dilation (3 each),
 /// groups, α bits.
 pub const CONV3D_LEAKY: &str = "rlx_wgpu.conv3d_leaky";
 
-/// `(stride, padding, dilation, groups, act, α)` of a convolution the conv3d
-/// shaders run: `Op::Conv3d`, a rank-5 `FusedConvBiasAct` (its activation as
-/// `opcode_relu_first + 1`, `0` for none) or a [`CONV3D_LEAKY`]
-/// (`act == LEAKY_ACT`).
 #[allow(clippy::type_complexity)]
 pub fn conv3d_geometry(op: &Op) -> Option<([usize; 3], [usize; 3], [usize; 3], usize, u32, f32)> {
     let a3 = |v: &[usize]| [v[0], v[1], v[2]];
@@ -491,42 +377,24 @@ pub fn conv3d_geometry(op: &Op) -> Option<([usize; 3], [usize; 3], [usize; 3], u
     }
 }
 
-/// `Conv3dParams::act` for LeakyReLU, slope in `Conv3dParams::alpha`.
 pub const LEAKY_ACT: u32 = 0xFFFF;
 
-/// `Conv3dParams::act` of a [`CONV3D_ARGMAX`]: the store writes the index of
-/// the largest output channel, not the channels.
 pub const ARGMAX_ACT: u32 = 0xFFFE;
 
-/// `Op::Custom` name of a 1×1×1 conv3d (a rank-5 `FusedConvBiasAct`'s or a
-/// `Conv3d`'s inputs) and the `ArgMax` over its channels that was its only
-/// reader; the output is the argmax's. Attrs as [`CONV3D_LEAKY`]'s, without α.
-/// See `fold_conv_argmax`.
 pub const CONV3D_ARGMAX: &str = "rlx_wgpu.conv3d_argmax";
 
-/// `Conv3dParams::act` of a [`CONV3D_TOPK`]; `alpha` carries `k`.
 pub const TOPK_ACT: u32 = 0xFFFC;
 
-/// `Op::Custom` name of a 1×1×1, stride-1, unpadded, ungrouped conv whose
-/// store keeps, per voxel, only its `k` largest output channels — a
-/// classifier read by a vote over several networks, whose full scores
-/// (FastSurfer's 79 classes, a slice batch at a time) are the largest
-/// tensor and the largest read-back. Inputs as a biased conv (`x`, `w`, `b`);
-/// attrs: stride, padding, dilation (3 each), groups, `k` as f32 bits.
-/// Output `[n, 2k + 1, d, h, w]`: the `k` largest values, best first (the
-/// earlier channel first among equals), the `k + 1`-th (a bound on all the
-/// rest), then the `k` channels, f32-encoded. Built by the caller (no fold
-/// makes it); `k` at most 8.
+/// `Op::Custom` name of a 1×1×1, stride-1, unpadded, ungrouped conv whose store keeps, per voxel,
+/// only its `k` largest output channels — a classifier read by a vote over several networks, whose
+/// full scores (FastSurfer's 79 classes, a slice batch at a time) are the largest tensor and the
+/// largest read-back. Inputs as a biased conv (`x`, `w`, `b`); attrs: stride, padding, dilation (3
+/// each), groups, `k` as f32 bits.
 pub const CONV3D_TOPK: &str = "rlx_wgpu.conv3d_topk";
 
-/// `Op::Custom` name of a 2-D 3×3 conv (`conv3d_k3_c8`'s shape) with the
-/// element-wise `max` on its output folded in: flag bit 1, its output the
-/// elementwise `max` with a fourth input of its shape, taken in the store
-/// (`Conv3dParams::res_max`; `fold_conv_max`).
-///
-/// The folded tensor is never written or read. Inputs `x`, `w`, `b` and the
-/// `max`'s other operand; attrs: stride, padding, dilation (3 each), groups,
-/// the store's `act` and `α` (as [`conv3d_geometry`] gives them), the flags.
+/// `Op::Custom` name of a 2-D 3×3 conv (`conv3d_k3_c8`'s shape) with the element-wise `max` on its
+/// output folded in: flag bit 1, its output the elementwise `max` with a fourth input of its shape,
+/// taken in the store (`Conv3dParams::res_max`; The folded tensor is never written or read.
 pub const CONV3D_K3: &str = "rlx_wgpu.conv3d_k3";
 
 fn conv3d_k3_word(op: &Op, k: usize) -> Option<u32> {
@@ -538,12 +406,10 @@ fn conv3d_k3_word(op: &Op, k: usize) -> Option<u32> {
     }
 }
 
-/// Whether a [`CONV3D_K3`] takes the `max` with its fourth input.
 pub fn conv3d_max_residual(op: &Op) -> bool {
     conv3d_k3_word(op, 12).is_some_and(|f| f & 2 != 0)
 }
 
-/// Off under the switches that take `conv3d_k3_c8` away (the folds need it).
 fn k3_folds_off(own: &str) -> bool {
     [
         own,
@@ -557,9 +423,9 @@ fn k3_folds_off(own: &str) -> bool {
     .any(|k| mahbot_rlx_ir::env::flag(k))
 }
 
-/// A biased rank-5 conv `conv3d_k3_c8` runs: kernel `[1, 3, 3]`, stride 1,
-/// padding `[0, 1, 1]`, no dilation, ungrouped, past four output channels —
-/// a `FusedConvBiasAct`, a [`CONV3D_LEAKY`] or a [`CONV3D_K3`].
+/// A biased rank-5 conv `conv3d_k3_c8` runs: kernel `[1, 3, 3]`, stride 1, padding `[0, 1, 1]`, no
+/// dilation, ungrouped, past four output channels — a `FusedConvBiasAct`, a [`CONV3D_LEAKY`] or a
+/// [`CONV3D_K3`].
 fn k3_conv(g: &Graph, n: &mahbot_rlx_ir::Node) -> bool {
     let kind = matches!(
         n.op,
@@ -589,8 +455,6 @@ fn k3_conv(g: &Graph, n: &mahbot_rlx_ir::Node) -> bool {
         && n.shape.dim(1).unwrap_static() > 4
 }
 
-/// `node` as a [`CONV3D_K3`] with these inputs and flags (added to what it
-/// has, when it is one already)
 fn as_k3(node: &mahbot_rlx_ir::Node, add_flags: u32, n_in: usize) -> Op {
     let (s, p, d, groups, act, alpha) = conv3d_geometry(&node.op).unwrap();
     let flags = conv3d_k3_word(&node.op, 12).unwrap_or(0) | add_flags;
@@ -608,13 +472,6 @@ fn as_k3(node: &mahbot_rlx_ir::Node, add_flags: u32, n_in: usize) -> Op {
     }
 }
 
-/// Fold an element-wise `max(conv, r)` — the conv's only reader, `r` of the
-/// conv's shape — into a conv `conv3d_k3_c8` runs with no activation of its
-/// own: a [`CONV3D_K3`] taking `r` as a fourth input and the `max` in its
-/// store (FastSurfer's competitive dense blocks: 36 a batch). The same
-/// values: the store's `max` is the binary kernel's. The fused node takes the
-/// `max`'s place in the order (`r` may come after the conv).
-/// `RLX_WGPU_NO_FOLD_CONV_MAX=1` keeps them.
 fn fold_conv_max(g: Graph) -> Graph {
     use mahbot_rlx_ir::op::BinaryOp;
     if k3_folds_off("RLX_WGPU_NO_FOLD_CONV_MAX") {
@@ -626,7 +483,6 @@ fn fold_conv_max(g: Graph) -> Graph {
             readers.entry(i).or_default().push(n.id);
         }
     }
-    // max node -> (conv, the other operand)
     let mut folds: HashMap<NodeId, (NodeId, NodeId)> = HashMap::new();
     let mut convs: std::collections::HashSet<NodeId> = Default::default();
     for n in g.nodes() {
@@ -665,7 +521,6 @@ fn fold_conv_max(g: Graph) -> Graph {
     let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
     for node in g.nodes() {
         if convs.contains(&node.id) {
-            // emitted at its max
             continue;
         }
         let (op, ins) = match folds.get(&node.id) {
@@ -691,7 +546,6 @@ fn fold_conv_max(g: Graph) -> Graph {
     out
 }
 
-/// A scalar `Op::Constant`'s value.
 fn scalar_constant(g: &Graph, id: NodeId) -> Option<f32> {
     match &g.node(id).op {
         Op::Constant { data } if data.len() == 4 => {
@@ -701,21 +555,6 @@ fn scalar_constant(g: &Graph, id: NodeId) -> Option<f32> {
     }
 }
 
-/// Fold the activation reading a rank-5 `FusedConvBiasAct` (no activation,
-/// no residual, not a graph output) into it:
-///
-/// * an [`Op::Activation`], the conv's only reader, becomes the conv's own
-///   activation;
-/// * LeakyReLU spelled `max(y, α·y)` (SynthStrip's: a `Mul` by a scalar
-///   constant, the conv's only readers being that and the `Max`) becomes a
-///   [`CONV3D_LEAKY`].
-///
-/// The conv3d shaders apply it in their store (`Conv3dParams::act`) with the
-/// same arithmetic as the kernels it replaces — the generated
-/// `rlx_activation_apply` of the unary kernel, or a `*` and a `max` — so the
-/// result is bit-identical, and a full-size read and write per layer (two for
-/// LeakyReLU) is gone: 17% of a 256^3 brainchop MeshNet's GPU time, a third
-/// of MindGrab's.
 fn fold_conv_activation(g: Graph) -> Graph {
     if mahbot_rlx_ir::env::flag("RLX_WGPU_NO_FOLD_CONV_ACT") {
         return g;
@@ -744,8 +583,6 @@ fn fold_conv_activation(g: Graph) -> Graph {
         Act(mahbot_rlx_ir::op::Activation),
         Leaky(f32),
     }
-    // conv id -> (its activation, the node now produced by the conv), and
-    // the nodes folded away -> the conv standing in for them
     let mut folds: HashMap<NodeId, Fold> = HashMap::new();
     let mut gone: HashMap<NodeId, NodeId> = HashMap::new();
     for n in g.nodes() {
@@ -803,7 +640,6 @@ fn fold_conv_activation(g: Graph) -> Graph {
     let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
     for node in g.nodes() {
         if let Some(conv) = gone.get(&node.id) {
-            // the conv now produces this node's value
             id_map.insert(node.id, id_map[conv]);
             continue;
         }
@@ -840,14 +676,11 @@ fn fold_conv_activation(g: Graph) -> Graph {
     out
 }
 
-/// Fold an `ArgMax` over the channels of a 1×1×1 conv3d (stride 1, no
-/// padding, ungrouped, no activation; a rank-5 `FusedConvBiasAct` or a
-/// `Conv3d`) that is the conv's only reader into a [`CONV3D_ARGMAX`]: one
-/// pass computes each voxel's logits and keeps the index of the largest. A
-/// segmentation net's class logits are never stored — for a 104-class
-/// brainchop model, a tensor of 104 channels over the volume, most of its
-/// arena, written and read back once. `RLX_WGPU_NO_FOLD_CONV_ARGMAX` turns it
-/// off.
+/// Fold an `ArgMax` over the channels of a 1×1×1 conv3d (stride 1, no padding, ungrouped, no
+/// activation; a rank-5 `FusedConvBiasAct` or a `Conv3d`) that is the conv's only reader into a
+/// [`CONV3D_ARGMAX`]: one pass computes each voxel's logits and keeps the index of the largest. A
+/// segmentation net's class logits are never stored — for a 104-class brainchop model, a tensor of
+/// 104 channels over the volume, most of its arena, written and read back once.
 fn fold_conv_argmax(g: Graph) -> Graph {
     if mahbot_rlx_ir::env::flag("RLX_WGPU_NO_FOLD_CONV_ARGMAX") {
         return g;
@@ -935,12 +768,8 @@ fn fold_conv_argmax(g: Graph) -> Graph {
     out
 }
 
-/// `Op::Custom` name of an `Op::GroupNorm` (same inputs, same output) that
-/// applies an activation in its write-back; see `fold_norm_activation`.
 pub const GROUP_NORM_ACT: &str = "rlx_wgpu.group_norm_act";
 
-/// `(num_groups, eps, activation)` of a group norm: an `Op::GroupNorm`, or a
-/// [`GROUP_NORM_ACT`] node (attrs: `num_groups`, `eps` bits, opcode).
 pub fn group_norm_act(op: &Op) -> Option<(usize, f32, Option<mahbot_rlx_ir::op::Activation>)> {
     match op {
         Op::GroupNorm { num_groups, eps } => Some((*num_groups, *eps, None)),
@@ -956,12 +785,6 @@ pub fn group_norm_act(op: &Op) -> Option<(usize, f32, Option<mahbot_rlx_ir::op::
     }
 }
 
-/// Fold an [`Op::Activation`] into the `Op::GroupNorm` it reads — directly
-/// or through one `Reshape` (an instance norm over a volume runs on it
-/// flattened) — when the norm and the reshape have no other reader and are
-/// not graph outputs. The norm becomes a [`GROUP_NORM_ACT`] whose write-back
-/// applies the activation, so a full-size read and write is gone per norm;
-/// MindGrab has one after each of its 17 norms.
 fn fold_norm_activation(g: Graph) -> Graph {
     if mahbot_rlx_ir::env::flag("RLX_WGPU_NO_FOLD_NORM_ACT") {
         return g;
@@ -973,7 +796,6 @@ fn fold_norm_activation(g: Graph) -> Graph {
         }
     }
     let sole = |id: NodeId| readers.get(&id) == Some(&1) && !g.outputs.contains(&id);
-    // norm id -> (activation, the node standing in for the activation)
     let mut folds: HashMap<NodeId, (mahbot_rlx_ir::op::Activation, NodeId)> = HashMap::new();
     for n in g.nodes() {
         let Op::Activation(a) = n.op else { continue };
@@ -1014,7 +836,6 @@ fn fold_norm_activation(g: Graph) -> Graph {
     let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
     for node in g.nodes() {
         if let Some(&x) = skip.get(&node.id) {
-            // the norm (or its reshape) now produces the activation's value
             id_map.insert(node.id, id_map[&x]);
             continue;
         }
@@ -1037,31 +858,8 @@ fn fold_norm_activation(g: Graph) -> Graph {
     out
 }
 
-/// Rewrite a 3-D [`Op::FusedConvBiasAct`] into an [`Op::Conv3d`] that keeps the
-/// bias as a third input.
-///
-/// The conv3d shaders add the bias in their store, so this costs nothing at
-/// run time and saves two full-size tensors per convolution: the `Expand` of
-/// the bias to the output shape, and the `Add` that consumed it. On SynthStrip
-/// that is 27 of each — most of the reason a 192^3 activation arena did not
-/// fit under the 4 GiB binding limit.
-///
-/// The extra input is invisible to everything except this backend's lowering:
-/// the memory planner reads it as one more liveness edge, which is exactly
-/// what it is.
-/// Rewrite a rank-5 `FusedConvBiasAct` (no activation, no residual) into a
-/// **3-input** `Op::Conv3d` so `conv3d.wgsl` can add the bias in its store.
-///
-/// This is a **backend-private** representation. `Op::Conv3d` is
-/// `Arity::Exact(2)` in the IR contract ("bias via Add"), so the graph this
-/// produces would not pass `mahbot_rlx_ir::verify` — which is fine, because it is
-/// created after verification and never leaves this crate.
-///
-/// The arity is deliberately *not* widened to `Range { min: 2, max: 3 }` in
-/// `Op::arity`: CPU's `compile_conv3d` does not read a third operand, so a
-/// bias-carrying `Conv3d` reaching any backend other than this one would have
-/// its bias silently dropped. Keeping the global contract at 2 means only the
-/// backend that implements the fused form can construct it.
+/// Rewrite a 3-D [`Op::FusedConvBiasAct`] into an [`Op::Conv3d`] that keeps the bias as a third
+/// input.
 fn fold_conv_bias_into_conv3d(g: Graph) -> Graph {
     let is_target = |n: &mahbot_rlx_ir::Node| {
         matches!(
@@ -1109,24 +907,7 @@ fn fold_conv_bias_into_conv3d(g: Graph) -> Graph {
     out
 }
 
-/// Expand any [`Op::FusedConvBiasAct`] that is not the 2-D case wgpu lowers, and
-/// any fused op a measurement stand-down asks to see as primitives.
-///
-/// `SUPPORTED_OPS` lists the op unconditionally and `compile::lower` asserts
-/// `only 2D NCHW convs are fused`, so a 3-D graph aborts at compile time
-/// rather than running. Sending other ranks back to
-/// primitives lets them run on `conv3d.wgsl`.
-///
-/// `Op::FusedSwiGLU`'s stand-down is not here: it is
-/// [`WgpuPolicy::swiglu_native`], the seam the shared decompose pass already
-/// reads for that question. `Op::FusedResidualRmsNorm` has no hook there, so its
-/// arm is decided here.
 fn expand_unsupported_fusions(g: Graph, folds: bool) -> Graph {
-    // Rank-5 with no activation and no residual is lowered natively — the
-    // conv3d shaders apply the bias in their store. Expanding it instead costs
-    // a full-size `Expand` of the bias and a full-size `Add` per convolution:
-    // 27 of each on SynthStrip, which is most of why a 192^3 arena did not fit.
-    // Read once, above the walk: the predicate is asked twice per node.
     let residual_rms_stand_down = mahbot_rlx_ir::env::flag("RLX_WGPU_NO_FUSED_RESIDUAL_RMS");
     let unsupported = |n: &mahbot_rlx_ir::Node| -> bool {
         match &n.op {
@@ -1135,14 +916,11 @@ fn expand_unsupported_fusions(g: Graph, folds: bool) -> Graph {
                 has_residual: false,
                 ..
             } => n.shape.rank() != 5 || n.inputs.len() != 3,
-            // ... and so is rank 5 carrying `fold_conv_activation`'s activation.
             Op::FusedConvBiasAct {
                 has_residual: false,
                 ..
             } if n.shape.rank() == 5 => !folds || n.inputs.len() != 3,
             Op::FusedConvBiasAct { .. } => n.shape.rank() != 4,
-            // The stand-down's primitives compute the fused step's own values, so
-            // an arm on them is the fusion's price.
             Op::FusedResidualRmsNorm { .. } => residual_rms_stand_down,
             _ => false,
         }
@@ -1165,7 +943,6 @@ fn expand_unsupported_fusions(g: Graph, folds: bool) -> Graph {
     out
 }
 
-/// Run one node through the shared decomposer and splice the result back in.
 fn inline_unfused(out: &mut Graph, op: &Op, inputs: &[NodeId], shape: &Shape) -> NodeId {
     let mut mini = Graph::new("wgpu_unfuse_fcba");
     let mut mini_ins = Vec::with_capacity(inputs.len());
@@ -1203,25 +980,6 @@ pub fn collapse_reshapes(graph: Graph) -> Graph {
     mahbot_rlx_unfuse::collapse_reshapes(graph)
 }
 
-/// Expand the regions the wgsl region kernel cannot run, back to primitives — the
-/// expansion `mahbot_rlx_ir::region_encode::WGSL_REGION_KERNEL_ACTIVATION_SUBS` exists for.
-///
-/// The fusion passes no longer form such a region, but a hand-built one, one decoded from
-/// a package, and one replayed from cached low-level IR all reach this backend already
-/// formed. This is where they are put back on primitives — the same expansion the
-/// processor backend invokes, and only for the regions that need it.
-///
-/// Selectivity has one exception: `DecomposeFusionRegions`, the only machinery that
-/// lowers a `BatchElementwiseRegion`, is all-or-nothing. When one batch region carries a
-/// code the kernel lacks it also lowers every other well-formed batch region on the graph
-/// (honoured codes included), every `TransformRegion` (a resize chain, no activation) —
-/// both accepted dispatch changes on that graph — while a prologue `ElementwiseRegion` is
-/// copied through. The selective elementwise expansion below then takes the per-slice
-/// regions it mints.
-///
-/// Called from the backend's single compile entry
-/// (`backend::compile::lower::compile_static_inner`), which every entry point funnels
-/// through.
 pub fn expand_unimplemented_regions(graph: Graph) -> Graph {
     expand_unimplemented_regions_with(
         mahbot_rlx_ir::region_encode::WGSL_REGION_KERNEL_ACTIVATION_SUBS,
@@ -1229,13 +987,9 @@ pub fn expand_unimplemented_regions(graph: Graph) -> Graph {
     )
 }
 
-/// [`expand_unimplemented_regions`] against an explicit code set — the form the tests
-/// drive, since the kernel in the tree honours every code and a narrowed set is the only
-/// way left to reach the expansion path this hook exists for.
 fn expand_unimplemented_regions_with(subs: &'static [u32], graph: Graph) -> Graph {
     use mahbot_rlx_fusion::Pass as _;
 
-    // The elementwise-region chain of `op`, when it has one.
     fn chain_of(op: &mahbot_rlx_ir::Op) -> Option<&[mahbot_rlx_ir::op::ChainStep]> {
         match op {
             mahbot_rlx_ir::Op::ElementwiseRegion { chain, .. }
@@ -1243,9 +997,8 @@ fn expand_unimplemented_regions_with(subs: &'static [u32], graph: Graph) -> Grap
             _ => None,
         }
     }
-    // A graph carrying no region the kernel cannot run has nothing to expand, and must
-    // come back untouched rather than rebuilt — this is an unconditional step of every
-    // compile on this backend.
+    // A graph carrying no region the kernel cannot run has nothing to expand, and must come back
+    // untouched rather than rebuilt — this is an unconditional step of every compile on this backend.
     let unimplemented = |op: &mahbot_rlx_ir::Op| {
         chain_of(op).is_some_and(|chain| {
             !mahbot_rlx_ir::region_encode::activation_subs_cover_chain(subs, chain)
@@ -1261,7 +1014,6 @@ fn expand_unimplemented_regions_with(subs: &'static [u32], graph: Graph) -> Grap
     } else {
         graph
     };
-    // The prologue field is inert here: `expand_unimplemented` is the whole policy.
     mahbot_rlx_fusion::UnfuseElementwiseRegions {
         unfuse_prologue: false,
         expand_unimplemented: Some(subs),
@@ -1269,17 +1021,11 @@ fn expand_unimplemented_regions_with(subs: &'static [u32], graph: Graph) -> Grap
     .run(graph)
 }
 
-/// Read a broadcast `Binary` operand from the tensor an `Expand` was fed,
-/// instead of from the full-size copy the `Expand` materialises — the name
-/// `crate::buffer`'s operand-fit walk and the lowering call this pass by.
-///
-/// [`elide_binary_broadcast_expands`] applied to a fixpoint: one application
-/// peels the `Expand` in front of a `Binary`, which can leave the next one in a
-/// chain readable (`expand(expand(g))`, the form a reduced gradient takes),
-/// and the last application leaves an `Expand` nobody reads — the
-/// selection drops it, so the intermediates go with the chain. The selection
-/// and its refusals are [`binary_broadcast_expand_elisions`]'s, and each
-/// application strictly reduces the `Expand` count, so this terminates.
+/// Read a broadcast `Binary` operand from the tensor an `Expand` was fed, instead of from the
+/// full-size copy the `Expand` materialises — the name `crate::buffer`'s operand-fit walk and the
+/// lowering call this pass by. The selection and its refusals are
+/// [`binary_broadcast_expand_elisions`]'s, and each application strictly reduces the `Expand`
+/// count, so this terminates.
 pub fn fold_expand_into_binary(mut graph: Graph) -> Graph {
     while !binary_broadcast_expand_elisions(&graph).is_empty() {
         graph = elide_binary_broadcast_expands(graph);
@@ -1287,327 +1033,10 @@ pub fn fold_expand_into_binary(mut graph: Graph) -> Graph {
     graph
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use mahbot_rlx_ir::op::{Activation, BinaryOp, ChainOperand, ChainStep, RegionPrologue};
-    use mahbot_rlx_ir::{DType, OpKind};
-
-    fn nchw(n: usize, c: usize, h: usize, w: usize) -> Shape {
-        Shape::new(&[n, c, h, w], DType::F32)
-    }
-
-    /// A one-step chain over the region's only input.
-    fn chain_of(a: Activation) -> Vec<ChainStep> {
-        vec![ChainStep::Activation(a, ChainOperand::Input(0))]
-    }
-
-    fn region(chain: Vec<ChainStep>, prologue: RegionPrologue) -> Op {
-        Op::ElementwiseRegion {
-            chain,
-            num_inputs: 1,
-            scalar_input_mask: 0,
-            input_modulus: [0; 16],
-            prologue,
-            prologue_input: 0,
-        }
-    }
-
-    fn region_input_graph(a: Activation, prologue: RegionPrologue) -> Graph {
-        let mut g = Graph::new("t");
-        let x = g.input("x", nchw(1, 3, 8, 8));
-        // The resize prologue's region is the doubled tensor it produces.
-        let out_shape = match prologue {
-            RegionPrologue::None => nchw(1, 3, 8, 8),
-            RegionPrologue::ResizeNearest2x => nchw(1, 3, 16, 16),
-        };
-        let out = g.add_node(region(chain_of(a), prologue), vec![x], out_shape);
-        g.set_outputs(vec![out]);
-        g
-    }
-
-    fn count(g: &Graph, pred: impl Fn(&Op) -> bool) -> usize {
-        g.nodes().iter().filter(|n| pred(&n.op)).count()
-    }
-
-    /// A code set that omits `a`, standing in for a kernel without an arm for it. The
-    /// kernel in the tree honours every activation, so the expansion path is reachable
-    /// only through an explicitly narrowed set.
-    fn kernel_lacking(a: Activation) -> &'static [u32] {
-        let sub = mahbot_rlx_ir::region_encode::activation_sub(a);
-        let subs: Vec<u32> = mahbot_rlx_ir::region_encode::WGSL_REGION_KERNEL_ACTIVATION_SUBS
-            .iter()
-            .copied()
-            .filter(|s| *s != sub)
-            .collect();
-        Box::leak(subs.into_boxed_slice())
-    }
-
-    fn has_region(g: &Graph) -> bool {
-        g.nodes().iter().any(|n| {
-            matches!(
-                n.op,
-                Op::ElementwiseRegion { .. }
-                    | Op::BatchElementwiseRegion { .. }
-                    | Op::TransformRegion { .. }
-            )
-        })
-    }
-
-    /// A region the kernel cannot run has no prologue to preserve, so it goes back to
-    /// primitives — here a single `Activation`.
-    #[test]
-    fn a_plain_region_on_a_code_the_kernel_lacks_is_expanded() {
-        let out = expand_unimplemented_regions_with(
-            kernel_lacking(Activation::Recip),
-            region_input_graph(Activation::Recip, RegionPrologue::None),
-        );
-
-        assert!(!has_region(&out));
-        assert_eq!(
-            count(&out, |op| matches!(op, Op::Activation(Activation::Recip))),
-            1
-        );
-    }
-
-    /// The same, with a resize prologue: the resize the prologue stood for is
-    /// materialised back as its own op rather than dropped with the region.
-    #[test]
-    fn a_prologue_region_on_a_code_the_kernel_lacks_is_expanded_and_keeps_its_resize() {
-        let out = expand_unimplemented_regions_with(
-            kernel_lacking(Activation::Round),
-            region_input_graph(Activation::Round, RegionPrologue::ResizeNearest2x),
-        );
-
-        assert!(!has_region(&out));
-        assert_eq!(count(&out, |op| matches!(op, Op::ResizeNearest2x)), 1);
-        assert_eq!(
-            count(&out, |op| matches!(op, Op::Activation(Activation::Round))),
-            1
-        );
-    }
-
-    /// The selectivity the default contour depends on: a prologue region whose code the
-    /// kernel *does* have an arm for is left on the kernel, prologue and all.
-    #[test]
-    fn a_prologue_region_on_a_code_the_kernel_honours_is_left_alone() {
-        let out = expand_unimplemented_regions(region_input_graph(
-            Activation::Relu,
-            RegionPrologue::ResizeNearest2x,
-        ));
-
-        assert_eq!(
-            count(&out, |op| matches!(
-                op,
-                Op::ElementwiseRegion {
-                    prologue: RegionPrologue::ResizeNearest2x,
-                    ..
-                }
-            )),
-            1
-        );
-        assert_eq!(count(&out, |op| matches!(op, Op::Activation(_))), 0);
-        assert_eq!(count(&out, |op| matches!(op, Op::ResizeNearest2x)), 0);
-    }
-
-    /// A batch region carrying such a code is decomposed back to one region per slice
-    /// and then per-slice expanded, so the `Concat` survives and each slice gets its
-    /// own `Activation`.
-    #[test]
-    fn a_batch_region_on_a_code_the_kernel_lacks_is_decomposed() {
-        let mut g = Graph::new("t");
-        let batch = g.input("batch", nchw(2, 3, 8, 8));
-        let mut slices = Vec::new();
-        for i in 0..2 {
-            slices.push(g.add_node(
-                Op::Narrow {
-                    axis: 0,
-                    start: i,
-                    len: 1,
-                },
-                vec![batch],
-                nchw(1, 3, 8, 8),
-            ));
-        }
-        let batch_region = g.add_node(
-            Op::BatchElementwiseRegion {
-                chain: chain_of(Activation::Recip),
-                num_batch_inputs: 2,
-                scalar_input_mask: 0,
-                input_modulus: [0; 16],
-                prologue: RegionPrologue::None,
-                prologue_input: 0,
-            },
-            slices,
-            nchw(2, 3, 8, 8),
-        );
-        g.set_outputs(vec![batch_region]);
-
-        let out = expand_unimplemented_regions_with(kernel_lacking(Activation::Recip), g);
-
-        assert!(!has_region(&out));
-        assert_eq!(count(&out, |op| matches!(op, Op::Concat { axis: 0 })), 1);
-        assert_eq!(
-            count(&out, |op| matches!(op, Op::Activation(Activation::Recip))),
-            2
-        );
-    }
-
-    /// The prologue's operand is a field, not an assumption: `prologue_input` names the
-    /// region input `elementwise_region.wgsl`'s `region_resolve_row` sends to the prologue
-    /// row, so the expansion has to resize *that* input. Expanding on the first input
-    /// instead would put the step on a different tensor and compute a plausible wrong
-    /// value — the failure this hook exists to remove.
-    #[test]
-    fn a_prologue_region_resizes_the_input_its_prologue_input_names() {
-        let mut g = Graph::new("t");
-        let a = g.input("a", nchw(1, 3, 8, 8));
-        let b = g.input("b", nchw(1, 3, 8, 8));
-        let out = g.add_node(
-            Op::ElementwiseRegion {
-                chain: vec![ChainStep::Activation(
-                    Activation::Round,
-                    ChainOperand::Input(1),
-                )],
-                num_inputs: 2,
-                scalar_input_mask: 0,
-                input_modulus: [0; 16],
-                prologue: RegionPrologue::ResizeNearest2x,
-                prologue_input: 1,
-            },
-            vec![a, b],
-            nchw(1, 3, 16, 16),
-        );
-        g.set_outputs(vec![out]);
-
-        let out = expand_unimplemented_regions_with(kernel_lacking(Activation::Round), g);
-
-        let resize = out
-            .nodes()
-            .iter()
-            .find(|n| matches!(n.op, Op::ResizeNearest2x))
-            .expect("the prologue's resize is materialised");
-        let b_id = out
-            .nodes()
-            .iter()
-            .find(|n| matches!(&n.op, Op::Input { name } if name == "b"))
-            .expect("the region's second input survives");
-        assert_eq!(
-            resize.inputs,
-            vec![b_id.id],
-            "the resize reads the input `prologue_input` names, not input 0"
-        );
-        let act = out
-            .nodes()
-            .iter()
-            .find(|n| matches!(n.op, Op::Activation(Activation::Round)))
-            .expect("the activation is materialised");
-        assert_eq!(act.inputs, vec![resize.id]);
-        assert_eq!(count(&out, |op| matches!(op, Op::Activation(_))), 1);
-    }
-
-    /// A resize-prologue region whose `prologue_input` names no input of its own is a node
-    /// no producer here builds and `mahbot_rlx_ir::verify` does not constrain. There is no operand
-    /// the resize can be reproduced from, so the expansion refuses rather than choosing one:
-    /// picking an operand is the plausible-wrong-value route this hook exists to remove.
-    #[test]
-    #[should_panic(expected = "prologue_input 3 names no input")]
-    fn a_prologue_operand_that_names_no_input_is_refused() {
-        let mut g = Graph::new("t");
-        let x = g.input("x", nchw(1, 3, 8, 8));
-        let out = g.add_node(
-            Op::ElementwiseRegion {
-                chain: chain_of(Activation::Recip),
-                num_inputs: 1,
-                scalar_input_mask: 0,
-                input_modulus: [0; 16],
-                prologue: RegionPrologue::ResizeNearest2x,
-                prologue_input: 3,
-            },
-            vec![x],
-            nchw(1, 3, 16, 16),
-        );
-        g.set_outputs(vec![out]);
-
-        let _ = expand_unimplemented_regions_with(kernel_lacking(Activation::Recip), g);
-    }
-
-    /// A graph with no region op at all is a no-op: same composition, same op kinds.
-    #[test]
-    fn a_graph_with_no_region_is_returned_unchanged() {
-        let mut g = Graph::new("t");
-        let x = g.input("x", nchw(1, 3, 8, 8));
-        let add = g.add_node(Op::Binary(BinaryOp::Add), vec![x, x], nchw(1, 3, 8, 8));
-        let out = g.add_node(
-            Op::Activation(Activation::Relu),
-            vec![add],
-            nchw(1, 3, 8, 8),
-        );
-        g.set_outputs(vec![out]);
-        let before: Vec<OpKind> = g.nodes().iter().map(|n| n.op.kind()).collect();
-
-        let out = expand_unimplemented_regions(g);
-
-        let after: Vec<OpKind> = out.nodes().iter().map(|n| n.op.kind()).collect();
-        assert_eq!(after, before);
-        assert_eq!(out.nodes().len(), before.len());
-    }
-
-    fn expand(g: &mut Graph, x: NodeId, dims: &[usize]) -> NodeId {
-        g.add_node(
-            Op::Expand {
-                target_shape: dims.iter().map(|&d| d as i64).collect(),
-            },
-            vec![x],
-            Shape::new(dims, DType::F32),
-        )
-    }
-
-    fn expands(g: &Graph) -> usize {
-        g.nodes()
-            .iter()
-            .filter(|n| matches!(n.op, Op::Expand { .. }))
-            .count()
-    }
-
-    /// The batch-norm affine and a reduced gradient's `expand(expand(g))`
-    /// lose every `Expand`; a broadcast no `(rep, len)` describes keeps its own.
-    #[test]
-    fn simple_broadcast_expands_are_folded_and_dropped() {
-        let f = DType::F32;
-        let full = [4, 8, 3, 5];
-        let mut g = Graph::new("fold");
-        let x = g.input("x", Shape::new(&full, f));
-        let gamma = g.input("gamma", Shape::new(&[1, 8, 1, 1], f));
-        let r = g.input("r", Shape::new(&[4, 8, 1, 1], f));
-        let m = g.input("m", Shape::new(&[4, 1, 3, 5], f));
-        let ge = expand(&mut g, gamma, &full);
-        let y = g.binary(BinaryOp::Mul, x, ge, Shape::new(&full, f));
-        let r1 = expand(&mut g, r, &[4, 8, 1, 1]);
-        let r2 = expand(&mut g, r1, &full);
-        let y = g.binary(BinaryOp::Add, r2, y, Shape::new(&full, f));
-        let me = expand(&mut g, m, &full);
-        let y = g.binary(BinaryOp::Sub, y, me, Shape::new(&full, f));
-        g.set_outputs(vec![y]);
-        assert_eq!(expands(&g), 4);
-        let folded = fold_expand_into_binary(g);
-        assert_eq!(
-            expands(&folded),
-            1,
-            "only the [4,1,3,5] broadcast stays expanded:\n{folded}"
-        );
-    }
-}
-
-/// `Op::Custom` name of a batched matmul whose operands are read through
-/// strided views of their base tensors (see [`fold_strided_bmm`]).
+/// `Op::Custom` name of a batched matmul whose operands are read through strided views of their
+/// base tensors (see [`fold_strided_bmm`]).
 pub const STRIDED_BMM: &str = "rlx_wgpu.strided_bmm";
 
-/// Attributes of a [`STRIDED_BMM`] node: `C[z] = A[z]·B[z]` over
-/// `batch × m × k × n`. Element (z, r, c) of each tensor lives at
-/// `base + off + (z / b2)·s0 + (z % b2)·s1 + r·sr + c·sc` (f32 elements);
-/// `a` / `b` / `c` hold `[off, s0, s1, sr, sc]`, C relative to the node's own
-/// slot (whose shape may be a folded output layout, not `[batch, m, n]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StridedBmm {
     pub batch: u32,
@@ -1649,10 +1078,9 @@ impl StridedBmm {
     }
 }
 
-/// `[z, m, n]` output of a folded matmul consumed ONLY by
-/// `Reshape [z/b2, b2, m, n] → Transpose(perm) → Reshape(any)` (single-use, and
-/// none but the last a graph output): the C strides that write it straight into that final
-/// layout, and the final Reshape's id. Merged heads `[B,H,S,Dh] → [B,S,H·Dh]`.
+/// `[z, m, n]` output of a folded matmul consumed ONLY by `Reshape [z/b2, b2, m, n] →
+/// Transpose(perm) → Reshape(any)` (single-use, and none but the last a graph output): the C
+/// strides that write it straight into that final layout, and the final Reshape's id.
 fn output_fold(
     graph: &Graph,
     consumers: &HashMap<NodeId, Vec<NodeId>>,
@@ -1683,12 +1111,11 @@ fn output_fold(
         return None;
     };
     let r2 = only(t)?;
-    // r2 may itself be a graph output: the folded matmul takes its place.
     if !matches!(graph.node(r2).op, Op::Reshape { .. }) {
         return None;
     }
-    // Transposed tensor is contiguous: Y4[j] = X4[perm[j]], so X axis a has
-    // the stride of the Y axis j with perm[j] == a.
+    // Transposed tensor is contiguous: Y4[j] = X4[perm[j]], so X axis a has the stride of the Y axis j
+    // with perm[j] == a.
     let y4: Vec<usize> = perm.iter().map(|&p| d4[p]).collect();
     let mut sy = [1usize; 4];
     for j in (0..3).rev() {
@@ -1702,8 +1129,8 @@ fn output_fold(
     Some((r2, [0, f(sx[0])?, f(sx[1])?, f(sx[2])?, f(sx[3])?]))
 }
 
-/// A tensor seen as a strided window of `base`: element `idx` is at
-/// `off + Σ idx[i]·strides[i]` within `base` (f32 elements).
+/// A tensor seen as a strided window of `base`: element `idx` is at `off + Σ idx[i]·strides[i]`
+/// within `base` (f32 elements).
 #[derive(Debug, Clone)]
 struct View {
     base: NodeId,
@@ -1732,8 +1159,6 @@ fn contiguous(base: NodeId, dims: Vec<usize>) -> View {
     }
 }
 
-/// Walk back through copy-only ops (`Narrow`, `Transpose`, a `Reshape` that
-/// only SPLITS axes) to the tensor they copy from. Anything else is the base.
 fn resolve_view(graph: &Graph, id: NodeId) -> Option<View> {
     let node = graph.node(id);
     let dims = static_dims(&node.shape)?;
@@ -1758,8 +1183,6 @@ fn resolve_view(graph: &Graph, id: NodeId) -> Option<View> {
             }
         }
         Op::Reshape { .. } => {
-            // Split-only: each parent axis becomes a run of new axes whose
-            // product is that axis (size-1 axes are free).
             let v = parent(graph)?;
             let mut strides = Vec::with_capacity(dims.len());
             let mut j = 0usize;
@@ -1801,11 +1224,10 @@ fn resolve_view(graph: &Graph, id: NodeId) -> Option<View> {
     })
 }
 
-/// One matmul operand `[z, r, c]` as `(base, [off, s0, s1, sr, sc])` for a
-/// batch split `z = z1·b2 + z2`. `None` when the strides don't fit u32.
+/// One matmul operand `[z, r, c]` as `(base, [off, s0, s1, sr, sc])` for a batch split `z = z1·b2 +
+/// z2`. `None` when the strides don't fit u32.
 fn operand(graph: &Graph, id: NodeId, z: usize, b2: usize) -> Option<(NodeId, [u32; 5])> {
     let node = graph.node(id);
-    // `[z1, z2, r, c]` merged into `[z, r, c]` by a Reshape: see through it.
     let v4 = match &node.op {
         Op::Reshape { .. } => resolve_view(graph, node.inputs[0]).filter(|v| v.dims.len() == 4),
         _ => None,
@@ -1838,8 +1260,6 @@ fn operand(graph: &Graph, id: NodeId, z: usize, b2: usize) -> Option<(NodeId, [u
     Some((base, [f(off)?, f(s0)?, f(s1)?, f(sr)?, f(sc)?]))
 }
 
-/// The `b2` (inner batch) a `[z, ·, ·]` operand exposes through a merging
-/// Reshape of a rank-4 view, if any.
 fn inner_batch(graph: &Graph, id: NodeId) -> Option<usize> {
     let node = graph.node(id);
     match &node.op {
@@ -1850,18 +1270,13 @@ fn inner_batch(graph: &Graph, id: NodeId) -> Option<usize> {
     }
 }
 
-/// Rewrite a batched f32 `MatMul` whose operands are copies of a strided
-/// window of another tensor — multi-head attention's `narrow → reshape →
-/// transpose → reshape` heads — into a [`STRIDED_BMM`] custom node that reads
-/// the base tensors directly. The base tensors become the node's inputs, so
-/// the memory planner keeps them alive until the matmul (reading through the
-/// elided copies' parent would otherwise race the planner's slot reuse). The
-/// copies left without a consumer are dropped.
-///
-/// Only when it removes at least one copy, and only for rank-3 `[z,m,k]·[z,k,n]`.
+/// Rewrite a batched f32 `MatMul` whose operands are copies of a strided window of another tensor —
+/// multi-head attention's `narrow → reshape → transpose → reshape` heads — into a [`STRIDED_BMM`]
+/// custom node that reads the base tensors directly. The base tensors become the node's inputs, so
+/// the memory planner keeps them alive until the matmul (reading through the elided copies' parent
+/// would otherwise race the planner's slot reuse).
 pub fn fold_strided_bmm(graph: Graph) -> Graph {
     let mut folded: HashMap<NodeId, (Vec<NodeId>, Op)> = HashMap::new();
-    // folded matmul -> the final Reshape whose layout it now writes directly.
     let mut out_fold: HashMap<NodeId, NodeId> = HashMap::new();
     let mut consumers: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
     for n in graph.nodes() {
@@ -1970,9 +1385,6 @@ pub fn fold_strided_bmm(graph: Graph) -> Graph {
             }
         }
     }
-    // An output-folded matmul writes its final layout itself: the
-    // Reshape → Transpose → Reshape after it go, and the last one's consumers
-    // read the matmul.
     for (&mm, &r2) in &out_fold {
         let r1 = consumers[&mm][0];
         let t = consumers[&r1][0];
@@ -2001,4 +1413,290 @@ pub fn fold_strided_bmm(graph: Graph) -> Graph {
     }
     out.set_outputs(graph.outputs.iter().map(|o| map[o]).collect());
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mahbot_rlx_ir::op::{Activation, BinaryOp, ChainOperand, ChainStep, RegionPrologue};
+    use mahbot_rlx_ir::{DType, OpKind};
+
+    fn nchw(n: usize, c: usize, h: usize, w: usize) -> Shape {
+        Shape::new(&[n, c, h, w], DType::F32)
+    }
+
+    fn chain_of(a: Activation) -> Vec<ChainStep> {
+        vec![ChainStep::Activation(a, ChainOperand::Input(0))]
+    }
+
+    fn region(chain: Vec<ChainStep>, prologue: RegionPrologue) -> Op {
+        Op::ElementwiseRegion {
+            chain,
+            num_inputs: 1,
+            scalar_input_mask: 0,
+            input_modulus: [0; 16],
+            prologue,
+            prologue_input: 0,
+        }
+    }
+
+    fn region_input_graph(a: Activation, prologue: RegionPrologue) -> Graph {
+        let mut g = Graph::new("t");
+        let x = g.input("x", nchw(1, 3, 8, 8));
+        let out_shape = match prologue {
+            RegionPrologue::None => nchw(1, 3, 8, 8),
+            RegionPrologue::ResizeNearest2x => nchw(1, 3, 16, 16),
+        };
+        let out = g.add_node(region(chain_of(a), prologue), vec![x], out_shape);
+        g.set_outputs(vec![out]);
+        g
+    }
+
+    fn count(g: &Graph, pred: impl Fn(&Op) -> bool) -> usize {
+        g.nodes().iter().filter(|n| pred(&n.op)).count()
+    }
+
+    fn kernel_lacking(a: Activation) -> &'static [u32] {
+        let sub = mahbot_rlx_ir::region_encode::activation_sub(a);
+        let subs: Vec<u32> = mahbot_rlx_ir::region_encode::WGSL_REGION_KERNEL_ACTIVATION_SUBS
+            .iter()
+            .copied()
+            .filter(|s| *s != sub)
+            .collect();
+        Box::leak(subs.into_boxed_slice())
+    }
+
+    fn has_region(g: &Graph) -> bool {
+        g.nodes().iter().any(|n| {
+            matches!(
+                n.op,
+                Op::ElementwiseRegion { .. }
+                    | Op::BatchElementwiseRegion { .. }
+                    | Op::TransformRegion { .. }
+            )
+        })
+    }
+
+    #[test]
+    fn a_plain_region_on_a_code_the_kernel_lacks_is_expanded() {
+        let out = expand_unimplemented_regions_with(
+            kernel_lacking(Activation::Recip),
+            region_input_graph(Activation::Recip, RegionPrologue::None),
+        );
+
+        assert!(!has_region(&out));
+        assert_eq!(
+            count(&out, |op| matches!(op, Op::Activation(Activation::Recip))),
+            1
+        );
+    }
+
+    #[test]
+    fn a_prologue_region_on_a_code_the_kernel_lacks_is_expanded_and_keeps_its_resize() {
+        let out = expand_unimplemented_regions_with(
+            kernel_lacking(Activation::Round),
+            region_input_graph(Activation::Round, RegionPrologue::ResizeNearest2x),
+        );
+
+        assert!(!has_region(&out));
+        assert_eq!(count(&out, |op| matches!(op, Op::ResizeNearest2x)), 1);
+        assert_eq!(
+            count(&out, |op| matches!(op, Op::Activation(Activation::Round))),
+            1
+        );
+    }
+
+    #[test]
+    fn a_prologue_region_on_a_code_the_kernel_honours_is_left_alone() {
+        let out = expand_unimplemented_regions(region_input_graph(
+            Activation::Relu,
+            RegionPrologue::ResizeNearest2x,
+        ));
+
+        assert_eq!(
+            count(&out, |op| matches!(
+                op,
+                Op::ElementwiseRegion {
+                    prologue: RegionPrologue::ResizeNearest2x,
+                    ..
+                }
+            )),
+            1
+        );
+        assert_eq!(count(&out, |op| matches!(op, Op::Activation(_))), 0);
+        assert_eq!(count(&out, |op| matches!(op, Op::ResizeNearest2x)), 0);
+    }
+
+    #[test]
+    fn a_batch_region_on_a_code_the_kernel_lacks_is_decomposed() {
+        let mut g = Graph::new("t");
+        let batch = g.input("batch", nchw(2, 3, 8, 8));
+        let mut slices = Vec::new();
+        for i in 0..2 {
+            slices.push(g.add_node(
+                Op::Narrow {
+                    axis: 0,
+                    start: i,
+                    len: 1,
+                },
+                vec![batch],
+                nchw(1, 3, 8, 8),
+            ));
+        }
+        let batch_region = g.add_node(
+            Op::BatchElementwiseRegion {
+                chain: chain_of(Activation::Recip),
+                num_batch_inputs: 2,
+                scalar_input_mask: 0,
+                input_modulus: [0; 16],
+                prologue: RegionPrologue::None,
+                prologue_input: 0,
+            },
+            slices,
+            nchw(2, 3, 8, 8),
+        );
+        g.set_outputs(vec![batch_region]);
+
+        let out = expand_unimplemented_regions_with(kernel_lacking(Activation::Recip), g);
+
+        assert!(!has_region(&out));
+        assert_eq!(count(&out, |op| matches!(op, Op::Concat { axis: 0 })), 1);
+        assert_eq!(
+            count(&out, |op| matches!(op, Op::Activation(Activation::Recip))),
+            2
+        );
+    }
+
+    #[test]
+    fn a_prologue_region_resizes_the_input_its_prologue_input_names() {
+        let mut g = Graph::new("t");
+        let a = g.input("a", nchw(1, 3, 8, 8));
+        let b = g.input("b", nchw(1, 3, 8, 8));
+        let out = g.add_node(
+            Op::ElementwiseRegion {
+                chain: vec![ChainStep::Activation(
+                    Activation::Round,
+                    ChainOperand::Input(1),
+                )],
+                num_inputs: 2,
+                scalar_input_mask: 0,
+                input_modulus: [0; 16],
+                prologue: RegionPrologue::ResizeNearest2x,
+                prologue_input: 1,
+            },
+            vec![a, b],
+            nchw(1, 3, 16, 16),
+        );
+        g.set_outputs(vec![out]);
+
+        let out = expand_unimplemented_regions_with(kernel_lacking(Activation::Round), g);
+
+        let resize = out
+            .nodes()
+            .iter()
+            .find(|n| matches!(n.op, Op::ResizeNearest2x))
+            .expect("the prologue's resize is materialised");
+        let b_id = out
+            .nodes()
+            .iter()
+            .find(|n| matches!(&n.op, Op::Input { name } if name == "b"))
+            .expect("the region's second input survives");
+        assert_eq!(
+            resize.inputs,
+            vec![b_id.id],
+            "the resize reads the input `prologue_input` names, not input 0"
+        );
+        let act = out
+            .nodes()
+            .iter()
+            .find(|n| matches!(n.op, Op::Activation(Activation::Round)))
+            .expect("the activation is materialised");
+        assert_eq!(act.inputs, vec![resize.id]);
+        assert_eq!(count(&out, |op| matches!(op, Op::Activation(_))), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "prologue_input 3 names no input")]
+    fn a_prologue_operand_that_names_no_input_is_refused() {
+        let mut g = Graph::new("t");
+        let x = g.input("x", nchw(1, 3, 8, 8));
+        let out = g.add_node(
+            Op::ElementwiseRegion {
+                chain: chain_of(Activation::Recip),
+                num_inputs: 1,
+                scalar_input_mask: 0,
+                input_modulus: [0; 16],
+                prologue: RegionPrologue::ResizeNearest2x,
+                prologue_input: 3,
+            },
+            vec![x],
+            nchw(1, 3, 16, 16),
+        );
+        g.set_outputs(vec![out]);
+
+        let _ = expand_unimplemented_regions_with(kernel_lacking(Activation::Recip), g);
+    }
+
+    #[test]
+    fn a_graph_with_no_region_is_returned_unchanged() {
+        let mut g = Graph::new("t");
+        let x = g.input("x", nchw(1, 3, 8, 8));
+        let add = g.add_node(Op::Binary(BinaryOp::Add), vec![x, x], nchw(1, 3, 8, 8));
+        let out = g.add_node(
+            Op::Activation(Activation::Relu),
+            vec![add],
+            nchw(1, 3, 8, 8),
+        );
+        g.set_outputs(vec![out]);
+        let before: Vec<OpKind> = g.nodes().iter().map(|n| n.op.kind()).collect();
+
+        let out = expand_unimplemented_regions(g);
+
+        let after: Vec<OpKind> = out.nodes().iter().map(|n| n.op.kind()).collect();
+        assert_eq!(after, before);
+        assert_eq!(out.nodes().len(), before.len());
+    }
+
+    fn expand(g: &mut Graph, x: NodeId, dims: &[usize]) -> NodeId {
+        g.add_node(
+            Op::Expand {
+                target_shape: dims.iter().map(|&d| d as i64).collect(),
+            },
+            vec![x],
+            Shape::new(dims, DType::F32),
+        )
+    }
+
+    fn expands(g: &Graph) -> usize {
+        g.nodes()
+            .iter()
+            .filter(|n| matches!(n.op, Op::Expand { .. }))
+            .count()
+    }
+
+    #[test]
+    fn simple_broadcast_expands_are_folded_and_dropped() {
+        let f = DType::F32;
+        let full = [4, 8, 3, 5];
+        let mut g = Graph::new("fold");
+        let x = g.input("x", Shape::new(&full, f));
+        let gamma = g.input("gamma", Shape::new(&[1, 8, 1, 1], f));
+        let r = g.input("r", Shape::new(&[4, 8, 1, 1], f));
+        let m = g.input("m", Shape::new(&[4, 1, 3, 5], f));
+        let ge = expand(&mut g, gamma, &full);
+        let y = g.binary(BinaryOp::Mul, x, ge, Shape::new(&full, f));
+        let r1 = expand(&mut g, r, &[4, 8, 1, 1]);
+        let r2 = expand(&mut g, r1, &full);
+        let y = g.binary(BinaryOp::Add, r2, y, Shape::new(&full, f));
+        let me = expand(&mut g, m, &full);
+        let y = g.binary(BinaryOp::Sub, y, me, Shape::new(&full, f));
+        g.set_outputs(vec![y]);
+        assert_eq!(expands(&g), 4);
+        let folded = fold_expand_into_binary(g);
+        assert_eq!(
+            expands(&folded),
+            1,
+            "only the [4,1,3,5] broadcast stays expanded:\n{folded}"
+        );
+    }
 }

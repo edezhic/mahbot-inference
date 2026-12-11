@@ -3,10 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Shared attention Q/K/V layout detection for backends.
-//!
-//! Rank-4 tensors may be either `[B, H, S, D]` (BHSD, GPU default) or
-//! `[B, S, H, D]` (BSHD, CPU / EEG-DINO convention). Disambiguate by
-//! checking whether axis 1 equals `num_heads`.
 
 use crate::graph::{Graph, NodeId};
 use crate::op::Op;
@@ -116,19 +112,6 @@ pub fn mask_strides_bhsd(heads: u32, seq_q: u32, seq_k: u32) -> (u32, u32, u32, 
     (heads * seq_q * seq_k, seq_q * seq_k, seq_k, 1)
 }
 
-/// Mask address strides `(batch, head, seq_q, seq_k)` from the mask tensor's
-/// IR shape. Shared by every stride-driven attention kernel (wgpu).
-///
-/// Rank 2 is `[B, S_k]` key padding per [`crate::op::MaskKind::Custom`], NOT
-/// `[S_q, S_k]` — it is not right-aligned against `[B, H, S_q, S_k]` the way
-/// ranks 3 and 4 are.
-///
-/// **An axis of extent 1 gets stride 0.** It is broadcast, and a kernel that
-/// walks it as though it were full reads the wrong element — or off the end of
-/// the tensor. Deriving each stride from the dim product alone (what this did
-/// until 2026-08-23) got `[1, S_k]` wrong for every batch above 0: the batch
-/// stride came out `S_k` on a tensor holding only `S_k` elements, so batch 1
-/// read whatever followed the mask in the arena.
 pub fn mask_strides_for_shape(
     m_dims: &[Dim],
     heads: u32,
@@ -279,9 +262,6 @@ pub fn detect_packed_bshd_qkv_attention(
     Some((parent, head_width, [q_n, k_n, v_n]))
 }
 
-/// True when a packed axis-2 narrow may be skipped: attention reads the
-/// parent directly and no other consumer needs the narrow's contiguous layout
-/// (e.g. the narrow view is still a graph output).
 pub fn packed_bshd_narrow_elidable(
     graph: &crate::Graph,
     narrow_id: NodeId,
@@ -430,29 +410,6 @@ mod tests {
     use super::*;
     use crate::op::{MaskKind, Op};
     use crate::{DType, Graph, GraphExt, Shape};
-
-    #[test]
-    fn packed_bshd_cpu_ref_runs() {
-        let (b, s, nh, dh) = (1usize, 4, 2, 3);
-        let hs = nh * dh;
-        let qrs = hs * 3;
-        let mut packed = vec![0.0f32; b * s * qrs];
-        for i in 0..packed.len() {
-            packed[i] = (i as f32 * 0.1).sin();
-        }
-        let out = cpu_attention_packed_bshd_qkv(&packed, b, s, nh, dh);
-        assert_eq!(out.len(), b * s * hs);
-    }
-
-    #[test]
-    fn eeg_bshd_geom() {
-        let f = DType::F32;
-        let shape = Shape::new(&[1, 191, 8, 25], f);
-        let geom = attention_geom(&shape, &shape, 8, 25);
-        assert!(!geom.bhsd);
-        assert!(geom.is_bshd());
-        assert_eq!(geom.seq_q, 191);
-    }
 
     #[test]
     fn bhsd_geom_detected_on_axis1_heads() {

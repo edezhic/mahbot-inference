@@ -2,26 +2,13 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Re-derive output shapes from inputs — used by the verifier to catch
-//! builder / pass bugs that assign the wrong `Node::shape`.
+//! Re-derive output shapes from inputs — the verifier uses it to catch a wrong `Node::shape`.
 
 use crate::op::*;
 use crate::shape;
 use crate::shape::Dim;
 use crate::{DType, Graph, Node, Shape};
 
-/// Records a shape rule that **ran and said no**, so it can be told apart from
-/// a rule that does not exist.
-///
-/// `Option<Shape>` cannot express that difference, and collapsing the two is
-/// what made `expand-from-non-unit-dim` invisible: `expand_shape` returned
-/// `Err("cannot broadcast 128 with 256")`, the `.ok()` below turned it into
-/// `None`, and [`crate::verify::verify_shapes`] reads `None` as "no rule for
-/// this op — skip the node". A precise diagnosis was computed and discarded at
-/// every one of these call sites.
-///
-/// Only the first rejection per node is kept: later ones are derived from the
-/// same bad operands and would just be noise.
 trait SinkErr {
     fn sink(self, out: &mut Option<String>) -> Option<Shape>;
 }
@@ -38,21 +25,10 @@ impl SinkErr for Result<Shape, String> {
     }
 }
 
-/// Infer the output shape of `node` from its op and input shapes.
-///
-/// Returns `None` when inference is not implemented for the op (the
-/// verifier skips those nodes rather than failing open), **and also** when a
-/// rule rejected the operands. Use [`infer_output_shape_reporting`] to tell
-/// those apart — the verifier does.
 pub fn infer_output_shape(graph: &Graph, node: &Node) -> Option<Shape> {
     infer_output_shape_reporting(graph, node).0
 }
 
-/// [`infer_output_shape`] plus the reason it gave up, when it had one.
-///
-/// `(Some(shape), _)` — inferred. `(None, Some(why))` — a rule ran and
-/// rejected these operands; that is a verifier finding, not a coverage gap.
-/// `(None, None)` — no rule for this op.
 pub fn infer_output_shape_reporting(graph: &Graph, node: &Node) -> (Option<Shape>, Option<String>) {
     let mut rejected = None;
     let shape = infer_output_shape_inner(graph, node, &mut rejected);
@@ -69,10 +45,6 @@ fn infer_output_shape_inner(
         Op::Input { .. } | Op::Param { .. } | Op::Constant { .. } => None,
 
         Op::MatMul => shape::matmul_shape(in_shape(0), in_shape(1)).sink(rejected),
-        // MoE grouped GEMM: input [M,K], expert bank [E,K,N] → [M,N]. When the
-        // operands disagree the rejection now reaches the verifier, which
-        // reports it device-free — the backends still reject it themselves,
-        // with the same message, but no longer have to be the first to notice.
         Op::GroupedMatMul => shape::grouped_matmul_shape(in_shape(0), in_shape(1)).sink(rejected),
         Op::LogMel => crate::audio::log_mel_output_shape(in_shape(0), in_shape(1)).sink(rejected),
         Op::WelchPeaks { k, n_segments } => {
@@ -125,10 +97,6 @@ fn infer_output_shape_inner(
             let inputs: Vec<&Shape> = node.inputs.iter().map(|&id| graph.shape(id)).collect();
             shape::concat_shape(&inputs, *axis).sink(rejected)
         }
-        // In-place append: output is the [0..pos+1] prefix of `cache` (input 0)
-        // along `axis`; it aliases cache's buffer. `None` on a malformed operand
-        // pair so the declared-vs-inferred check stays quiet and `verify_op`
-        // reports the actual rule that was broken instead.
         Op::DynamicUpdateSlice { axis } => {
             shape::dynamic_update_slice_shape(in_shape(0), in_shape(1), *axis).sink(rejected)
         }
@@ -253,21 +221,6 @@ fn infer_output_shape_inner(
             }
             Some(shape::unary_shape(x))
         }
-        // A *packed* weight is a 1-D byte blob whose shape says nothing about
-        // `[k, n]` — the block layout does, and that lives in the scheme. So
-        // there is genuinely no rule here, and this returns `None` **without**
-        // recording a rejection: `matmul_shape` would answer "requires rank >=
-        // 2, got 2 and 1", which is a true statement about the wrong operand.
-        //
-        // Before rejections were reported this distinction did not matter,
-        // because both outcomes were discarded. It matters now: reporting it
-        // would fail every quantized corpus case for having done the correct
-        // thing.
-        //
-        // A weight that *is* declared rank-2 goes through a real rule — but
-        // which one depends on the scheme. GGUF's is `[n, k]` (its native
-        // `[out_dim, in_dim]` order), so the plain `[k, n]` matmul rule reads
-        // those axes backwards and rejects a correct graph.
         Op::DequantMatMul { scheme } if scheme.is_gguf() => {
             if in_shape(1).rank() < 2 {
                 return None;
@@ -382,10 +335,6 @@ fn infer_output_shape_inner(
         Op::ElementwiseRegion {
             prologue, chain, ..
         } => {
-            // A fused elementwise chain broadcasts across ALL of its inputs, not
-            // just input 0 — e.g. `(g[1,C,1] + g2[1,C,1]) + x[1,C,T]) * mask[1,1,T]`
-            // is `[1,C,T]`. Folding only input 0 mis-infers `[1,C,1]` and trips the
-            // verifier on strict backends (the wgpu compile path).
             let mut in_s = in_shape(0).clone();
             for i in 1..node.inputs.len() {
                 if let Ok(b) = shape::binary_shape(&in_s, in_shape(i)) {
@@ -403,9 +352,7 @@ fn infer_output_shape_inner(
                     in_s.dtype(),
                 );
             }
-            // Output dtype = dtype of the chain's final step, NOT input 0's:
-            // input 0 may be a bool `Where` condition (`where(cond, a, b) + …`),
-            // so inheriting its dtype mis-types the region as bool.
+            // Output dtype = dtype of the chain's final step, NOT input 0's.
             if let Some(dt) = chain_output_dtype(chain, &|i| in_shape(i).dtype()) {
                 in_s = in_s.with_dtype(dt);
             }
@@ -461,10 +408,6 @@ fn infer_output_shape_inner(
             }
             Some(in_s)
         }
-        // NCDHW 3-D convs: kernel size comes from the 5-D weight
-        // (`[C_out, C_in/g, kD, kH, kW]` for conv, `[C_in, C_out/g, ...]` for
-        // transpose), so we can re-derive the output shape here (unlike the
-        // 2-D convs, whose kernel size lives on the op).
         Op::Conv3d {
             stride,
             padding,
@@ -524,9 +467,7 @@ fn infer_output_shape_inner(
     }
 }
 
-/// Output dtype of a fused elementwise `chain`, by walking each step:
-/// `Compare → Bool`, `Cast → its dtype`, everything else → the dtype of its
-/// (value) operand. `input_dtype(i)` resolves a chain input's dtype.
+/// Output dtype of a fused elementwise `chain` — the final step's dtype.
 fn chain_output_dtype(
     chain: &[ChainStep],
     input_dtype: &dyn Fn(usize) -> crate::DType,

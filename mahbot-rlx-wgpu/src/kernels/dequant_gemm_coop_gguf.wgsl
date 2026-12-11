@@ -16,124 +16,15 @@
 // point: one uniform field picks the row group that runs it (see "THE SHORT LAST
 // TILE").
 //
-// ── WHY THIS EXISTS ─────────────────────────────────────────────────────────
-//
-// `dequant_gemm_gguf.wgsl` accumulates in f32 scalars, one per output row, and is
-// limited by that arithmetic: at the row counts the product's prompt prefill
-// actually runs (31-111 rows, 95 typical) it measures 0.99-1.51 TFLOP/s on the
-// stand's M3 Pro across the three schemes. It is not a memory limit — the same
-// measurement shows the weight bytes accounting for at most a third of the call.
-// This entry point moves the accumulation onto the matrix units, whose
-// f16-operand/f32-accumulator form measures 3.07-3.66 TFLOP/s at m 8192 on the same
-// adapter (`matmul_coop_f16_f32acc.wgsl`'s header carries that table), and keeps the
-// weight in its packed form: the decode happens per staged tile, in workgroup memory,
-// so no f16 copy of the weight is ever materialised in device memory.
-//
-// ── WHAT IT MEASURES ────────────────────────────────────────────────────────
-//
-// Apple M3 Pro, release, the **pair** — both tiles on the same cells in adjacent
-// rounds of one process, the `median_TFLOPs` of five rounds of three calls, one
-// take (a re-take moves a rate by a few percent and a ratio by up to a tenth) —
-// TFLOP/s at the product's own prefill row counts, this entry point against
-// `dequant_gemm_gguf.wgsl`'s row-grouped tile:
-//
-//   q4k qkv      m 95 k 2048 n  4096    2.30   against 1.43   (1.60x)
-//   q4k o        m 95 k 2048 n  2048    1.88   against 1.32   (1.43x)
-//   q4k gate/up  m 95 k 2048 n 12288    2.68   against 1.51   (1.78x)
-//   q6k down     m 95 k 6144 n  2048    1.75   against 0.99   (1.76x)
-//   q8_0 enc     m 96 k 1024 n  4096    1.88   against 1.12   (1.67x)
-//   q4k gate/up  m 31/47/63/79/95/111   2.19 / 2.28 / 2.59 / 2.48 / 2.68 / 2.58
-//                                        against 1.42 / 1.46 / 1.49 / 1.50 / 1.51 / 1.52
-//                                        (1.54x / 1.56x / 1.74x / 1.65x / 1.78x / 1.70x)
-//
-// The sawtooth in that last row is what the short last tile (below) flattened: without
-// it, 47 and 79 rows round up to two and three whole 32-row tiles of a 64- and 96-row
-// dispatch (27 % and 18 % of it spent on rows past `m`) and 111 to four of a 128 (13 %),
-// while 31, 63 and 95 are one, two and three whole tiles (3 %, 2 % and 1 %). With it the
-// dispatch is 1.5, 2.5 and 3.5 row groups at 47, 79 and 111 and 1, 2 and 3 whole ones
-// at 31, 63 and 95 — the table's rates rise from 1.99/2.29/2.44 to 2.28/2.48/2.58. The
-// m 95 sweep cell is a second independent build of the same shape — the harness's
-// repeatability witness, 2.68 against the table's 2.68. The rung the pad term was set
-// on is now 47 at 1.56x, the second-lowest of the six, and `COOP_GEMM_MAX_PAD_DIVISOR`
-// in `gguf_gpu.rs` is retained at that measured value rather than re-derived: the term
-// decides which calls take the tile, and the tail only reduces the padding it
-// compensates for.
-//
-// The encoder's own rate is the file's other reading, and it is the one that moved
-// the floor: `q8_0 enc-down` at m 96 k 4096 n 1024 is eight column tiles by three
-// row tiles — 24 workgroups, `COOP_MIN_WORKGROUPS` itself — so it ran the
-// row-grouped tile while the floor was 48 and the pair read 1.00x, a repeatability
-// witness rather than a comparison. At the floor of 24 it takes the cooperative
-// tile and the pair reads 1.19x.
-//
 // ── THE SHORT LAST TILE ─────────────────────────────────────────────────────
 //
-// The tail's own pair — the tail against the whole 32-row last tile it replaces,
-// on the same cell in adjacent rounds of one process with the side that runs first
-// alternating round by round, the `median_TFLOPs` of five rounds of three calls,
-// one take — at the row counts whose remainder is fifteen (the product's
-// 32/64/96-audio-row rungs), sixteen, and one (a 400-frame
-// single-piece clip, the largest overlap the rule produces), and at cells the tile
-// serves narrowly:
-//
-//   q4k gate/up m 111 k 2048 n 12288    2.57 against 2.43   (1.06x)
-//   q4k gate/up m  79 k 2048 n 12288    2.50 against 2.29   (1.09x)
-//   q4k gate/up m  47 k 2048 n 12288    2.26 against 1.98   (1.14x)
-//   q4k gate/up m  48 k 2048 n 12288    2.27 against 2.02   (1.12x)
-//   q4k gate/up m  80 k 2048 n 12288    2.49 against 2.31   (1.08x)
-//   q4k gate/up m  65 k 2048 n 12288    2.10 against 1.92   (1.09x)
-//   q4k gate/up m  31/63/95 k 2048 n 12288   2.19 / 2.58 / 2.68 (no tail: the same grid
-//                                        on both sides, this file's floor)
-//   q4k o        m 111 k 2048 n  1024   1.39 against 1.29   (1.07x)
-//   q4k qkv      m  79 k 2048 n  2048   1.62 against 1.61   (1.01x)
-//   q4k o        m  47 k 2048 n  2048   1.26 against 1.14   (1.10x)
-//   q8_0 enc     m  48 k 1024 n  4096   1.41 against 1.35   (1.04x)
-//   q8_0 enc-down m 80 k 4096 n  1024   1.16 against 1.12   (1.03x)
-//   q6k down     m 111 k 6144 n  2048   1.77 against 1.74   (1.02x)
-//
-// Those are one take's figures, and the table is that take's record: the widest cells
-// 1.06x to 1.14x, the narrow ones 1.01x to 1.10x, and the three rungs the tail does not
-// serve dispatching the same grid on both sides, so their ratio is this file's
-// repeatability floor rather than a reading of the tail. A cell whose figure lands inside
-// that range is the floor, not a result; the pair is what separates the two, and the
-// narrow cells sit closest to it because their share of the tail is one row group of
-// three over 8 to 32 column tiles.
-//
-// What a cell reads is what a row group costs, and the tail is not half of one: it is
-// `decode + half the MMAs`, which measures 0.78 of a whole one on the m 111 cell (18.383
-// ms for four whole row groups against 17.383 for three and a tail, so 3.60 ms against
-// 4.60), the decode's share being the 14 % the section below prices. The sixteen rows it
-// drops are therefore worth 0.22 of a row group — 6 % of the dispatch at 111 rows, 11 %
-// at 47 — and that, not the 12.5 % and 25 % the row counts alone promise, is the 1.06x
-// and 1.14x the table reads.
-//
 // The tail is a **second form of the same entry point**, chosen by `params.tail_row` —
-// a uniform field naming the row group that runs it — not a second dispatch. A second
-// dispatch of the same rows measured several times the arithmetic it saved at 8 and 16
-// column tiles (0.57x and 0.73x on the cells above): those grids are one or two waves,
-// so a separate launch pays a whole wave for the tail where co-residency pays only its
-// own workgroups' share. The uniform field is what the encoder already had (`_p0`,
-// padding before this), so nothing is added to the record or to the bind group.
+// a uniform field naming the row group that runs it — not a second dispatch. The
+// uniform field is what the encoder already had (`_p0`, padding before this), so
+// nothing is added to the record or to the bind group.
 //
 // The rows the short form computes are the same operands in the same k order over the
-// same f16 stage, so its output does not move — and does not: the parity suite's
-// in-process repeats read `repeat_max_abs = 0` on the tail cells, the pair above
-// compares the two forms' outputs bit for bit on every cell, and the stand's six
-// digests still match their witnesses.
-//
-// The end-to-end figure the tile buys is the recognition stand row (`STAND.md`'s
-// `recognition.typical`): about 0.4 s faster warm with the tile than with
-// `RLX_WGPU_GEMM_COOP_DISABLE=1` (3.04 s warm, median of three alternating takes
-// each). The prompt prefill is about a quarter of that call, which is why the tile's
-// 1.77x on the cell reaches the row as ~12 %. The tail's own move at the row is
-// smaller than that row's take-to-take spread: the prompt prefill is 24 % of the long
-// row and the tail removes about a tenth of it at the rungs it serves, which is ~2 %.
-//
-// The row outcome of the header cache is smaller: its +5-6 % on the cell reaches
-// recognition long as about 1.2 % by median (0.3 % paired) against a round spread of
-// about 5 %. The prompt prefill is 24 % of the long row and the in-shader decode is
-// 14 % of the cell, so even removing the whole decode caps at ~3.4 % at the row. The
-// cell win is real; the row move is inside the noise.
+// same f16 stage, so its output does not move.
 //
 // ── THE TILE ────────────────────────────────────────────────────────────────
 //
@@ -142,11 +33,8 @@
 // sub-tiles, 16 f32 accumulators per subgroup, one decoded column per thread. The
 // load-to-MMA ratio is 8/TM + 8/TN_s = 0.5 per MMA.
 //
-// Four subgroups rather than two, measured: the same 32×128 tile over two subgroups
-// (32 accumulators each, ratio 0.375) is 1.22x slower on the gate/up cell — the
-// wider accumulator file does not pay for the warps it costs. What the warps buy is
-// latency hiding at the 6 KiB of workgroup storage below, and it is the term this
-// form is most sensitive to.
+// Four subgroups rather than two: what the warps buy is latency hiding at the 6 KiB
+// of workgroup storage below, and it is the term this form is most sensitive to.
 //
 // The row tile is 32 and not 64 because the shapes are 22-111 rows: a 64-row tile
 // rounds a 95-row prompt up to 128 rows of arithmetic, which is 35 % of the work
@@ -172,43 +60,9 @@
 // 2 KiB of A stage (two ping-pong 32×16 f16 panels; the short last form stages the
 // first half of each), 4 KiB of B stage (16 k by 128 columns of decoded f16) and 256 B
 // of zero lanes the accumulators are seeded from: 6 400 B. That is under the 8 KiB at
-// which `dequant_gemm_gguf.wgsl` measures its occupancy cliff (a tile merely
-// *declared* 10 rows deep, identical arithmetic, read 2.2x its 8 KiB time), so two
-// workgroups stay resident per core. Both stages are single-buffered deliberately:
-// a second B panel takes the shader to 10.25 KiB for the one barrier per stage it
-// would buy, and measured *slower* (17.8 against 16.3 ms on the gate/up cell) —
-// the residency is worth more than the barrier. Padding the two strides to break
-// the bank period lost for the same reason: on the two-subgroup form this one
-// replaced it read 21.5 against 20.0 ms.
-//
-// ── THE DECODE'S SHARE, AND WHAT A CHEAPER UNPACK BUYS ───────────────────────
-//
-// A variant of THIS kernel whose decode stores a constant — same tile, barriers and
-// stores, no packed reads and no unpack — is the decode's ceiling: at m 95 k 2048
-// n 12288 it read **3.11 TFLOP/s against the shipped 2.68**, so the decode is about
-// 14 % of the cell and the only lever left at this shape — the tile and its two
-// barriers per stage are already inside that 3.11. The distance beyond it to the
-// dense form's 3.07-3.66 (a different kernel over a half-precision mirror at m 8192)
-// is m and operand, not this tile. The Q6_K `down` cell is dearest (2.53 against
-// 1.74, 31 %); the encoder's Q8_0 cells sit at 14-23 %. The variant is not in the
-// tree; reproduce it by replacing each `decode_b_*` body's `b_put` argument with
-// `vec4(1.0)`, which leaves the tile, the barriers and the stores untouched.
-//
-// The cheap part is the per-block header, which the row-grouped entry hoists per block
-// and this form recomputed per stage before the cache below. Caching it (`hdr_*`,
-// keyed on the block's byte offset) is worth **+5-6 % on every Q4_K cell and +3-5 %
-// on Q6_K/Q8_0**, bit-exact, and it is what this form ships; the table above is a
-// post-cache take. The rest does not yield to a cheaper spelling: a `vec4` Q6_K unpack
-// measured 0, issuing the stage's loads a stage ahead measured 0, and caching the
-// per-sub-block `(scale, min)` pair — eight more f32 registers — read 2.55 against
-// 2.68. The header cache above is not a counterexample: it spends registers to remove
-// *global loads*, a per-block cost amortised over the block's stages (sixteen for the
-// 256-element blocks, two for Q8_0's 32). Spending registers to remove per-stage
-// arithmetic is what loses here — the residue is the decode's register footprint, not
-// its instruction count. Reaching the ceiling needs the decode's operands out of
-// registers, and no lever tried gets them there: the one obvious place to spend, more
-// workgroup memory (a second B panel, above), is measured slower because the extra
-// 4 KiB crosses the 8 KiB residency cliff.
+// which `dequant_gemm_gguf.wgsl` measures its occupancy cliff, so two workgroups
+// stay resident per core. Both stages are single-buffered deliberately: a second B
+// panel takes the shader to 10.25 KiB for the one barrier per stage it would buy.
 //
 // ── LAYOUT CONVENTION (read before editing) ─────────────────────────────────
 //
@@ -401,10 +255,9 @@ const Q8_0_BIAS: f32 = 128.0;
 // ── staging ─────────────────────────────────────────────────────────────────
 
 /// Stage one A panel, f32 arena → f16, into ping-pong buffer `buf`. Each invocation
-/// covers four adjacent K columns of one row, so the load is one `vec4` — the form
-/// `matmul_coop_f16_f32acc.wgsl` measures at 2.2 → 3.4 TFLOP/s against one column per
-/// invocation — and a whole tile's 128 invocations are exactly `TM * A_STRIDE / 4` such
-/// groups. The short last form stages half a panel: `TM_TAIL` rows, half the invocations
+/// covers four adjacent K columns of one row, so the load is one `vec4`, and a whole
+/// tile's 128 invocations are exactly `TM * A_STRIDE / 4` such groups. The short last
+/// form stages half a panel: `TM_TAIL` rows, half the invocations
 /// and half the X it reads, the same body over `rows`. The column is always whole (the
 /// encoder admits only whole K stages); the row is clamped to `m - 1` because a call
 /// below 32 rows runs one tile over an X window of exactly `m` rows, and only the
@@ -760,10 +613,7 @@ fn dequant_gemm_coop_tail(lid: u32, wid: vec3<u32>, decode: u32) {
 /// The two forms one dispatch runs. `params.tail_row` is the index of the row group
 /// that is the short last tile (`0xFFFFFFFF` when the call has none), so the branch is
 /// uniform across the workgroup — which is what lets each form keep its own barriers —
-/// and the two forms' workgroups are co-resident in one dispatch. That co-residency is
-/// the point: a second dispatch of the short rows instead would pay a whole extra wave
-/// at the column counts where the tile has few workgroups, which measured several
-/// times the arithmetic it saves.
+/// and the two forms' workgroups are co-resident in one dispatch.
 fn dequant_gemm_coop(lid: u32, wid: vec3<u32>, decode: u32) {
     if (params.tail_row == wid.y) {
         dequant_gemm_coop_tail(lid, wid, decode);

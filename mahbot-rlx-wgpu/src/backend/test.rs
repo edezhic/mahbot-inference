@@ -2,8 +2,6 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! `test` — extracted from the `backend` module for navigability (see `mod.rs`).
-
 #![allow(unused_imports)]
 
 use crate::buffer::{
@@ -77,19 +75,11 @@ impl WgpuExecutable {
         })
     }
 
-    /// Global arena offset in f32 elements (not bind-window-local).
     #[doc(hidden)]
     pub fn test_arena_offset_elems(&self, id: NodeId) -> u32 {
         (self.arena.offset(id) / 4) as u32
     }
 
-    /// Test hook: a node's own slot as the compiler's plan placed it —
-    /// `(byte offset, byte size)`, `None` where the node has no slot. The offset is
-    /// raw, so a weight parked in the weight buffer is visible to `is_weight_off`
-    /// ([`Self::test_arena_offset_elems`] divides it for element-addressed callers).
-    /// A lowering fold's placement premises read this rather than re-running the
-    /// compiler's pass sequence in the test, so the premise cannot describe a plan
-    /// other than the one the decision was taken on.
     #[doc(hidden)]
     pub fn test_slot_bytes(&self, id: NodeId) -> Option<(usize, usize)> {
         self.arena
@@ -97,15 +87,11 @@ impl WgpuExecutable {
             .then(|| (self.arena.offset(id), self.arena.len_of(id)))
     }
 
-    /// Test hook: step names in compile order (for native-path checks).
     #[doc(hidden)]
     pub fn test_step_names(&self) -> Vec<&'static str> {
         self.schedule.iter().map(step_name).collect()
     }
 
-    /// Test hook: the `skip_masked` word of every attention step, in compile order
-    /// — the lowering's own output, so a gate can hold the mask-skip switch to
-    /// having reached the kernel rather than to two identical compiles.
     #[doc(hidden)]
     pub fn test_attention_skip_masked(&self) -> Vec<u32> {
         self.schedule
@@ -117,38 +103,24 @@ impl WgpuExecutable {
             .collect()
     }
 
-    /// Test hook: the bytes the arena was built at — the activation plan, whatever
-    /// parameters the plan left in it, and the tail scratch a route's panel reservation
-    /// books past it, at the binding alignment. [`Self::test_scratch_bytes`] is the tail
-    /// alone, so this is the only accessor that says the whole arena; the shared weight pool
-    /// and the f16 arena mirror sit outside it.
+    /// Test hook: the bytes the arena was built at — the activation plan, whatever parameters the plan
+    /// left in it, and the tail scratch a route's panel reservation books past it, at the binding
+    /// alignment.
     #[doc(hidden)]
     pub fn test_arena_bytes(&self) -> u64 {
         self.arena.size as u64
     }
 
-    /// Test hook: the tail scratch zone's bytes — what a route's panel reservation
-    /// books past the activation plan. [`Self::test_arena_bytes`] adds it to the plan,
-    /// so this is the only accessor that says which half moved; the arena report's
-    /// `plan … + scratch …` line is the same figure on stderr.
     #[doc(hidden)]
     pub fn test_scratch_bytes(&self) -> u64 {
         self.arena.scratch_bytes as u64
     }
 
-    /// Test hook: convs whose shape is the cooperative implicit-GEMM route's class
-    /// but which kept the im2col/tiled/direct routing, for one of the terms the
-    /// shape does not settle (see the field of the same name). Zero on a graph whose
-    /// class-shaped convs all took the route.
     #[doc(hidden)]
     pub fn test_conv1d_implicit_declines(&self) -> usize {
         self.conv1d_implicit_declines
     }
 
-    /// Test hook: bytes of im2col panel the cooperative implicit-GEMM route
-    /// removed from this schedule — `k_total · out_len · 4` for every conv it
-    /// took, which is the scratch the im2col route would have written and read
-    /// back. Zero when the route took nothing of this graph.
     #[doc(hidden)]
     pub fn test_conv_panel_bytes(&self) -> u64 {
         self.schedule
@@ -164,24 +136,14 @@ impl WgpuExecutable {
             .sum()
     }
 
-    /// Test hook: every step in the schedule is marked safe for the
-    /// active-extent (bucketed/padded decode) path. A step that is not
-    /// silently vetoes that optimisation for the whole graph.
     #[doc(hidden)]
     pub fn test_all_steps_safe_for_active_extent(&self) -> bool {
         self.all_safe_for_active()
     }
 
-    /// Test hook: the windowed bind path an absolute-offset arm uses, against this
-    /// executable's own arena. It panics exactly as the real path does, so a test can
-    /// pin the net under `lower::should_host_at_ceiling` for a geometry the routing
-    /// rule exists to keep such arms away from. That test pins a shrunken ceiling —
-    /// a process-global switch — so it runs in its own file/process, not next to the
-    /// process-global device here.
-    ///
-    /// The `kernel` argument only supplies a bind-group layout to refuse against; the
-    /// callers pass `cumsum_kernel` for that reason and the graph they built computes
-    /// something else entirely.
+    /// Test hook: the windowed bind path an absolute-offset arm uses, against this executable's own
+    /// arena. The `kernel` argument only supplies a bind-group layout to refuse against; the callers
+    /// pass `cumsum_kernel` for that reason and the graph they built computes something else entirely.
     #[doc(hidden)]
     pub fn test_windowed_bind_for_nodes(
         &self,
@@ -198,9 +160,8 @@ impl WgpuExecutable {
         bind_op_window(device, kernel, &self.arena, ids, &params)
     }
 
-    /// Test hook: the `(base, size)` window `bind_op_window` would bind for `ids`,
-    /// so a test can pin the base it starts at rather than infer it from the
-    /// refusal message.
+    /// Test hook: the `(base, size)` window `bind_op_window` would bind for `ids`, so a test can pin
+    /// the base it starts at rather than infer it from the refusal message.
     #[doc(hidden)]
     pub fn test_window_for_nodes(&self, device: &wgpu::Device, ids: &[NodeId]) -> (u64, u64) {
         arena_window_for_nodes(device, &self.arena, ids)

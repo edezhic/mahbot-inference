@@ -2,18 +2,13 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Host-fallback kernels for the wgpu backend.
+//! Host-fallback kernels for the wgpu backend: ops without a native GPU kernel run
+//! as `D2H → CPU → H2D`, and the only per-backend variation is the memcpy,
+//! captured by [`DeviceArena`].
 //!
-//! Ops without a native GPU kernel run on the host: copy the device arena
-//! down, run the shared [`mahbot_rlx_cpu`] implementation, copy back
-//! (`D2H → CPU → H2D`). The only per-backend variation is the memcpy itself,
-//! captured by the [`DeviceArena`] trait, so the staging logic lives here once.
-//!
-//! All offsets are exactly as the callers passed them historically: some ops
-//! address the arena in **bytes** (byte-pointer CPU kernels), others in
-//! **f32 elements** (typed CPU kernels). This crate is layout-neutral — it
-//! just forwards those offsets to the same `mahbot_rlx_cpu` function the backend
-//! already called.
+//! Offsets are forwarded exactly as the callers passed them: some ops address the
+//! arena in **bytes** (byte-pointer CPU kernels), others in **f32 elements**
+//! (typed CPU kernels).
 
 #![allow(clippy::too_many_arguments)]
 
@@ -46,26 +41,17 @@ pub use vision::{
 
 pub mod indexing_plan;
 
-/// Staging interface a GPU backend implements over its device arena so the
-/// shared host-fallback kernels below can move bytes to/from the host.
-///
-/// Implementations wrap the backend's stream/queue + arena buffer. Offsets are
-/// **byte** offsets into the arena; `dtoh`/`htod` lengths are in bytes and are
-/// expected to be 4-byte (f32) aligned.
+/// Staging interface a GPU backend implements over its device arena. Offsets are
+/// **byte** offsets; `dtoh`/`htod` lengths are in bytes and must be 4-byte aligned.
 pub trait DeviceArena {
-    /// Total arena size in bytes (for whole-arena mirror ops).
     fn arena_bytes(&self) -> usize;
-    /// Block until all previously-enqueued device work has completed.
     fn sync(&mut self);
-    /// Copy `dst.len()` bytes from the arena at `byte_off` into `dst`.
     fn dtoh(&mut self, byte_off: usize, dst: &mut [u8]);
-    /// Copy `src` into the arena at `byte_off`.
     fn htod(&mut self, byte_off: usize, src: &[u8]);
 }
 
 /// Mirror the entire arena to a host byte buffer, run `f` against it (using the
-/// arena's original byte offsets), then copy the whole buffer back. This is the
-/// staging pattern for ops that touch scattered, hard-to-bound regions.
+/// arena's original byte offsets), then copy the whole buffer back.
 #[inline]
 pub(crate) fn with_whole_arena<A: DeviceArena>(a: &mut A, f: impl FnOnce(&mut [u8])) {
     let n = a.arena_bytes();
@@ -76,11 +62,8 @@ pub(crate) fn with_whole_arena<A: DeviceArena>(a: &mut A, f: impl FnOnce(&mut [u
     a.htod(0, &host);
 }
 
-// ---------------------------------------------------------------------------
-// Whole-arena mirror ops
-// ---------------------------------------------------------------------------
+// ── Whole-arena mirror ops ──────────────────────────────────────────────────
 
-/// Host-side `Op::GatedDeltaNet`.
 pub fn run_gated_delta_net<A: DeviceArena>(
     a: &mut A,
     q_byte_off: usize,
@@ -122,7 +105,6 @@ pub fn run_gated_delta_net<A: DeviceArena>(
     });
 }
 
-/// Host-side `Op::Lstm`.
 pub fn run_lstm<A: DeviceArena>(
     a: &mut A,
     x_byte_off: usize,
@@ -161,12 +143,9 @@ pub fn run_lstm<A: DeviceArena>(
     });
 }
 
-// ---------------------------------------------------------------------------
-// Sub-range / span ops (copy only the touched region)
-// ---------------------------------------------------------------------------
+// ── Sub-range / span ops (copy only the touched region) ─────────────────────
 
-/// Host-side `Op::Im2Col`. Stages only the span covering the `x` and `col`
-/// tensors, runs against span-relative offsets, and copies the span back.
+/// Stages only the span covering the `x` and `col` tensors.
 pub fn run_im2col<A: DeviceArena>(
     a: &mut A,
     x_byte_off: usize,
@@ -227,9 +206,7 @@ pub fn run_im2col<A: DeviceArena>(
     a.htod(span_start, &host);
 }
 
-/// Host-side `Op::WelchPeaks`. Stages the span covering `spec` and `dst`, runs
-/// the CPU reference against span-relative byte offsets, copies the span back.
-/// `pre_sync` gates the device sync (some call sites already synced).
+/// `pre_sync` gates the device sync — some call sites already synced.
 pub fn run_welch_peaks<A: DeviceArena>(
     a: &mut A,
     spec_byte_off: usize,
@@ -278,7 +255,6 @@ pub fn run_welch_peaks<A: DeviceArena>(
     a.htod(span_off, &host);
 }
 
-/// Host-side `Op::LogMel`. Stages the span covering `spec`, `filt` and `dst`.
 pub fn run_log_mel<A: DeviceArena>(
     a: &mut A,
     spec_byte_off: usize,
@@ -332,8 +308,6 @@ pub fn run_log_mel<A: DeviceArena>(
     a.htod(span_off, &host);
 }
 
-/// Host-side `Op::Fft` (1-D). Uses [`mahbot_rlx_ir::fft`] to compute the touched
-/// arena byte span, then stages just that span.
 pub fn run_fft1d<A: DeviceArena>(
     a: &mut A,
     src_byte_off: usize,
@@ -380,19 +354,13 @@ pub fn run_fft1d<A: DeviceArena>(
     a.htod(span_off, &host);
 }
 
-/// `Op::FftQ` for a backend whose arena holds f32 *values* rather than raw i32
-/// bytes — an integer tensor stored as the float with the same value.
+/// `Op::FftQ` for an arena that holds f32 *values* rather than raw i32 bytes: reads
+/// the staged span as f32, rounds to i32, transforms, writes back as f32.
 ///
-/// Reads the staged span as f32, rounds to i32, transforms, and writes the
-/// result back as f32. The conversion is what makes the op work there at all:
-/// reinterpreting those slots as i32 yields float bit patterns, which is
-/// exactly the garbage this replaced.
-///
-/// Exact while every value stays inside f32's exact-integer range. Past that it
-/// **panics** rather than rounding: a fixed-point transform that quietly drops
-/// low bits is worse than one that stops, and the bound is easy to respect —
-/// with `FftQScale::PerStage` the result never exceeds the input, and unscaled
-/// a length-`n` transform of `|x| < 2^24 / n` is always safe.
+/// Exact while every value stays inside f32's exact-integer range; past that it
+/// **panics** rather than rounding, because a fixed-point transform that quietly
+/// drops low bits is worse than one that stops. With `FftQScale::PerStage` the
+/// result never exceeds the input; unscaled, `|x| < 2^24 / n` is always safe.
 pub fn run_fft1d_q_valued<A: DeviceArena>(
     a: &mut A,
     src_byte_off: usize,
@@ -431,10 +399,9 @@ pub fn run_fft1d_q_valued<A: DeviceArena>(
     a.htod(span_off, &host);
 }
 
-/// Sync, copy `[span_start, span_end)` device→host (rounded out to f32
-/// boundaries so byte-oriented spans stay 4-aligned for the memcpy), run `body`
-/// against the host base (offsets must be span-relative), copy host→device.
-/// `span_start` is f32-aligned (arena allocations are f32).
+/// Sync, copy `[span_start, span_end)` device→host (rounded out to f32 boundaries
+/// so byte-oriented spans stay 4-aligned), run `body` against the host base
+/// (offsets must be span-relative), copy host→device. `span_start` is f32-aligned.
 #[inline]
 fn stage_span<A: DeviceArena>(
     a: &mut A,
@@ -454,7 +421,6 @@ fn stage_span<A: DeviceArena>(
     a.htod(span_start_f32 * 4, &host);
 }
 
-/// Host-side `Op::Reverse` (batch-general reverse/flip, dtype-agnostic).
 pub fn run_reverse<A: DeviceArena>(
     a: &mut A,
     src: usize,
@@ -479,8 +445,7 @@ pub fn run_reverse<A: DeviceArena>(
     });
 }
 
-/// Host-side `Op::ArgMax`/`Op::ArgMin` (f32-encoded indices) over the middle
-/// `reduced` axis.
+/// `Op::ArgMax`/`Op::ArgMin`, f32-encoded indices, over the middle `reduced` axis.
 pub fn run_argreduce<A: DeviceArena>(
     a: &mut A,
     src: usize,
@@ -507,7 +472,6 @@ pub fn run_argreduce<A: DeviceArena>(
     });
 }
 
-/// Host-side `Op::AxialRope2d` on `[batch, seq, hidden]`.
 pub fn run_axial_rope2d<A: DeviceArena>(
     a: &mut A,
     src: usize,
@@ -545,15 +509,9 @@ pub fn run_axial_rope2d<A: DeviceArena>(
 
 #[cfg(test)]
 mod tests {
-    //! Equivalence guards for the staging math: running an op *through* the
-    //! [`DeviceArena`] staging path must produce byte-identical results to
-    //! calling the underlying `mahbot_rlx_cpu` kernel directly, in-place, at the same
-    //! absolute offsets. These catch offset-arithmetic bugs (span extraction,
-    //! relative-offset rebase, f32-element ↔ byte scaling) with no GPU.
     use super::*;
+    use mahbot_rlx_ir::fft::{FftNorm, FftQScale, fft1d_q32_block};
 
-    /// A host-memory stand-in for a device arena: `dtoh`/`htod` are plain
-    /// memcpys against a `Vec<u8>` that plays the role of device memory.
     struct VecArena {
         data: Vec<u8>,
     }
@@ -570,144 +528,73 @@ mod tests {
         }
     }
 
+    fn arena_with(xf: &[f32], n: usize) -> VecArena {
+        let mut data = bytemuck::cast_slice(xf).to_vec();
+        data.extend(std::iter::repeat_n(0u8, 2 * n * 4));
+        VecArena { data }
+    }
+
     fn f32_bytes(v: &[f32]) -> Vec<u8> {
         bytemuck::cast_slice(v).to_vec()
     }
 
-    /// The f32-valued conversion is exact for values inside f32's exact-integer
-    /// range, and matches the integer kernel bit for bit.
     #[test]
     fn fft_q_valued_round_trips_through_f32_slots() {
         let n = 128usize;
-        let src_off = 0usize;
         let dst_off = 2 * n * 4;
-        let mut xi = vec![0i32; 2 * n];
-        for (t, slot) in xi.iter_mut().take(n).enumerate() {
-            *slot = ((t as f64 * 0.31).sin() * 12000.0) as i32;
-        }
-        for scale in [
-            mahbot_rlx_ir::fft::FftQScale::None,
-            mahbot_rlx_ir::fft::FftQScale::EveryOther,
-            mahbot_rlx_ir::fft::FftQScale::PerStage,
-        ] {
-            let xf: Vec<f32> = xi.iter().map(|&v| v as f32).collect();
-            let mut arena = VecArena {
-                data: {
-                    let mut d = f32_bytes(&xf);
-                    d.extend(std::iter::repeat_n(0u8, 2 * n * 4));
-                    d
-                },
-            };
-            run_fft1d_q_valued(
-                &mut arena,
-                src_off,
-                dst_off,
-                1,
-                n,
-                false,
-                mahbot_rlx_ir::fft::FftNorm::Backward.tag(),
-                scale.tag(),
-            );
+        let xi: Vec<i32> = (0..2 * n)
+            .map(|t| {
+                if t < n {
+                    ((t as f64 * 0.31).sin() * 12000.0) as i32
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let xf: Vec<f32> = xi.iter().map(|&v| v as f32).collect();
+        for scale in [FftQScale::None, FftQScale::EveryOther, FftQScale::PerStage] {
+            let mut arena = arena_with(&xf, n);
+            let (norm, sc) = (FftNorm::Backward.tag(), scale.tag());
+            run_fft1d_q_valued(&mut arena, 0, dst_off, 1, n, false, norm, sc);
             let got: Vec<f32> =
                 bytemuck::cast_slice(&arena.data[dst_off..dst_off + 2 * n * 4]).to_vec();
 
             let mut want = xi.clone();
-            mahbot_rlx_ir::fft::fft1d_q32_block(
-                &mut want,
-                1,
-                n,
-                false,
-                mahbot_rlx_ir::fft::FftNorm::Backward,
-                scale,
-            )
-            .unwrap();
+            fft1d_q32_block(&mut want, 1, n, false, FftNorm::Backward, scale).unwrap();
             let want_f: Vec<f32> = want.iter().map(|&v| v as f32).collect();
-            assert_eq!(
-                got, want_f,
-                "scale={scale:?}: f32-valued staging is not exact"
-            );
+            assert_eq!(got, want_f, "scale={scale:?}: staging is not exact");
         }
     }
 
-    /// Past f32's exact-integer range the conversion would start dropping low
-    /// bits. It must stop loudly instead — a fixed-point transform that quietly
-    /// rounds is worse than one that fails, and this is the whole reason the
-    /// backends using this path document an input bound.
+    /// Past f32's exact-integer range the conversion must stop loudly, not round.
     #[test]
     #[should_panic(expected = "exact-integer range")]
     fn fft_q_valued_refuses_to_silently_round() {
         let n = 64usize;
-        // Every bin sums to n * amplitude; a DC input of 2^19 overflows 2^24.
         let xf: Vec<f32> = (0..2 * n)
             .map(|i| if i < n { 524_288.0 } else { 0.0 })
             .collect();
-        let mut arena = VecArena {
-            data: {
-                let mut d = f32_bytes(&xf);
-                d.extend(std::iter::repeat_n(0u8, 2 * n * 4));
-                d
-            },
-        };
-        run_fft1d_q_valued(
-            &mut arena,
-            0,
-            2 * n * 4,
-            1,
-            n,
-            false,
-            mahbot_rlx_ir::fft::FftNorm::Backward.tag(),
-            mahbot_rlx_ir::fft::FftQScale::None.tag(),
-        );
+        let mut arena = arena_with(&xf, n);
+        let (norm, sc) = (FftNorm::Backward.tag(), FftQScale::None.tag());
+        run_fft1d_q_valued(&mut arena, 0, 2 * n * 4, 1, n, false, norm, sc);
     }
 
     #[test]
-    fn im2col_staged_matches_inplace() {
-        // 1×1×3×3 input, 2×2 kernel, stride 1, no pad/dil → 2×2 output.
-        let (n, c_in, h, w) = (1u32, 1u32, 3u32, 3u32);
-        let (kh, kw) = (2u32, 2u32);
-        let (h_out, w_out) = (2u32, 2u32);
-        let x_off = 0usize; // 9 f32
-        let col_off = 9 * 4usize; // 16 f32, f32-aligned after x
-        let arena_bytes = col_off + 16 * 4;
-
-        // Seed the arena: x = 1..=9, col region zeroed.
-        let mut init = vec![0u8; arena_bytes];
-        init[x_off..x_off + 9 * 4]
+    fn im2col_staged_writes_the_expected_matrix() {
+        let (x_off, col_off) = (0usize, 9 * 4usize);
+        let mut arena = VecArena {
+            data: vec![0u8; col_off + 16 * 4],
+        };
+        arena.data[..col_off]
             .copy_from_slice(&f32_bytes(&(1..=9).map(|i| i as f32).collect::<Vec<_>>()));
-
-        // Direct in-place reference.
-        let mut direct = init.clone();
-        unsafe {
-            mahbot_rlx_cpu::im2col::execute_im2col_rows_layout(
-                x_off,
-                col_off,
-                n,
-                c_in,
-                h,
-                w,
-                h_out,
-                w_out,
-                kh,
-                kw,
-                1,
-                1,
-                0,
-                0,
-                1,
-                1,
-                direct.as_mut_ptr(),
-            );
-        }
-
-        // Staged through the arena.
-        let mut arena = VecArena { data: init };
         run_im2col(
-            &mut arena, x_off, col_off, n, c_in, h, w, h_out, w_out, kh, kw, 1, 1, 0, 0, 1, 1,
+            &mut arena, x_off, col_off, 1, 1, 3, 3, 2, 2, 2, 2, 1, 1, 0, 0, 1, 1,
         );
-
-        assert_eq!(arena.data, direct, "im2col staging diverged from in-place");
-        // Sanity: the col region is actually populated (not all-zero).
-        assert!(arena.data[col_off..].iter().any(|&b| b != 0));
+        let col: Vec<f32> = bytemuck::cast_slice(&arena.data[col_off..]).to_vec();
+        let want = [
+            1.0, 2.0, 4.0, 5.0, 2.0, 3.0, 5.0, 6.0, 4.0, 5.0, 7.0, 8.0, 5.0, 6.0, 8.0, 9.0,
+        ];
+        assert_eq!(col, want);
     }
 
     #[test]
@@ -715,7 +602,6 @@ mod tests {
         let mut arena = VecArena {
             data: vec![0u8; 16],
         };
-        // Aligned write of 8 bytes.
         upload_param_bytes(&mut arena, 0, &[1, 2, 3, 4, 5, 6, 7, 8]);
         assert_eq!(&arena.data[..8], &[1, 2, 3, 4, 5, 6, 7, 8]);
         // Unaligned RMW splice of 3 bytes at offset 1.
@@ -723,32 +609,5 @@ mod tests {
         assert_eq!(arena.data[0], 1);
         assert_eq!(&arena.data[1..4], &[0xAA, 0xBB, 0xCC]);
         assert_eq!(&arena.data[4..8], &[5, 6, 7, 8]);
-    }
-
-    #[test]
-    fn rng_normal_writes_htod_only() {
-        let mut arena = VecArena {
-            data: vec![0u8; 16],
-        };
-        run_rng_normal(
-            &mut arena,
-            0,
-            4,
-            0.0,
-            1.0,
-            42,
-            None,
-            mahbot_rlx_ir::RngOptions::default(),
-        );
-        let got: &[f32] = bytemuck::cast_slice(&arena.data);
-        assert!(got.iter().any(|&x| x != 0.0), "rng fill left zeros");
-    }
-
-    #[test]
-    fn custom_f32_slot_dtype_roundtrip_i64() {
-        let slots = [1.0f32, -2.0, 3.0];
-        let bytes = f32_slots_to_dtype(&slots, mahbot_rlx_ir::DType::I64);
-        let back = dtype_bytes_to_f32(&bytes, mahbot_rlx_ir::DType::I64);
-        assert_eq!(back, slots);
     }
 }

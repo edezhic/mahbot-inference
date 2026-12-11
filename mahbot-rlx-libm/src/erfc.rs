@@ -2,10 +2,8 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! glibc 2.43's `erfc`: CORE-MATH's correctly rounded binary64 `erfc` (Sibidanov,
-//! Zimmermann, Hubrecht, Jeannerod; MIT; `sysdeps/ieee754/dbl-64/s_erfc.c`,
-//! `s_erf_common.c`), statement for statement. x86-64 builds it for the baseline
-//! ISA (no FMA multiarch variant), so only the explicit `fma` calls fuse.
+//! glibc 2.43's `erfc` and `erf`: CORE-MATH's, statement for statement. x86-64
+//! builds them for the baseline ISA, so only the explicit `fma` calls fuse.
 
 #[path = "erfc_data.rs"]
 mod data;
@@ -39,14 +37,12 @@ fn a_mul(a: f64, b: f64) -> (f64, f64) {
     (hi, fma(a, b, -hi))
 }
 
-/// `a·(bh + bl)`.
 #[inline]
 fn s_mul(a: f64, bh: f64, bl: f64) -> (f64, f64) {
     let (hi, lo) = a_mul(a, bh);
     (hi, fma(a, bl, lo))
 }
 
-/// `(ah + al)·(bh + bl) − al·bl`.
 #[inline]
 fn d_mul(ah: f64, al: f64, bh: f64, bl: f64) -> (f64, f64) {
     let (hi, mut lo) = a_mul(ah, bh);
@@ -61,7 +57,7 @@ fn fast_sum(a: f64, bh: f64, bl: f64) -> (f64, f64) {
     (hi, lo + bl)
 }
 
-/// glibc `__ldexp` / `scalbn` (one rounding, also into the subnormals).
+/// `scalbn`: one rounding, also into the subnormals.
 fn ldexp(x: f64, mut n: i32) -> f64 {
     let mut y = x;
     let p = |e: i32| f64::from_bits(((0x3ff + e) as u64) << 52);
@@ -90,7 +86,7 @@ fn ldexp(x: f64, mut n: i32) -> f64 {
     y * p(n)
 }
 
-/// `__cr_erf_fast(z)` → `(h, l, err)` for `0 ≤ z ≤ 0x1.7afb48dc96626p+2`.
+/// `0 ≤ z ≤ 0x1.7afb48dc96626p+2`: `(h, l, err)`.
 fn cr_erf_fast(z: f64) -> (f64, f64, f64) {
     if z < 0.0625 {
         let (z2h, z2l) = a_mul(z, z);
@@ -140,8 +136,7 @@ fn cr_erf_fast(z: f64) -> (f64, f64, f64) {
     (h, l, f64::from_bits(0x3ba1_1000_0000_0000)) // 0x1.11p-69
 }
 
-/// `__cr_erf_accurate_tiny(z, exceptions)` for `|z| < 1/8`: `erf` checks its
-/// tiny-argument exceptions first, `erfc` does not.
+/// `|z| < 1/8`: `erf` checks its tiny-argument exceptions first, `erfc` does not.
 fn cr_erf_accurate_tiny(z: f64, exceptions: bool) -> (f64, f64) {
     if exceptions {
         let (mut i, mut j) = (0usize, EXCEPTIONS_TINY.len());
@@ -194,8 +189,7 @@ fn cr_erf_accurate_tiny(z: f64, exceptions: bool) -> (f64, f64) {
     (h, fma(l, z, tl))
 }
 
-/// `cr_erf_accurate(z)` for `0 ≤ z ≤ 0x1.7afb48dc96626p+2`; `erf`'s
-/// (`exceptions`) checks its exception list first, `erfc`'s does not.
+/// `0 ≤ z ≤ 0x1.7afb48dc96626p+2`; `erf` checks its exceptions first.
 fn cr_erf_accurate(z: f64, exceptions: bool) -> (f64, f64) {
     if exceptions {
         for e in &EXCEPTIONS_ERF {
@@ -233,7 +227,7 @@ fn cr_erf_accurate(z: f64, exceptions: bool) -> (f64, f64) {
     (h, l)
 }
 
-/// `q_1(zh, zl)`: `exp(zh + zl)` for tiny arguments.
+/// `exp(zh + zl)` for tiny arguments.
 fn q_1(zh: f64, zl: f64) -> (f64, f64) {
     let z = zh + zl;
     let mut q = fma(Q_1[4], zh, Q_1[3]);
@@ -243,7 +237,6 @@ fn q_1(zh: f64, zl: f64) -> (f64, f64) {
     fast_sum(Q_1[0], hi, lo)
 }
 
-/// `exp_1(xh, xl)`.
 fn exp_1(xh: f64, xl: f64) -> (f64, f64) {
     const INVLOG2: f64 = f64::from_bits(0x40b7_1547_652b_82fe); // 0x1.71547652b82fep+12
     const LOG2H: f64 = f64::from_bits(0x3f26_2e42_fefa_39ef); // 0x1.62e42fefa39efp-13
@@ -263,7 +256,7 @@ fn exp_1(xh: f64, xl: f64) -> (f64, f64) {
     (hi * df, lo * df)
 }
 
-/// `exp_accurate(xh, xl)` → `(h, l, e)` with `exp ≈ 2^e (h + l)`.
+/// `exp ≈ 2^e (h + l)`.
 fn exp_accurate(xh: f64, xl: f64) -> (f64, f64, i32) {
     const INVLOG2ACC: f64 = f64::from_bits(0x3ff7_1547_652b_82fe); // 0x1.71547652b82fep+0
     const LOG2HACC: f64 = f64::from_bits(0x3fe6_2e42_fefa_39ef); // 0x1.62e42fefa39efp-1
@@ -302,7 +295,6 @@ fn exp_accurate(xh: f64, xl: f64) -> (f64, f64, i32) {
     (h, l, k)
 }
 
-/// `erfc_asympt_fast(x)` → `(h, l, err)`.
 fn erfc_asympt_fast(x: f64) -> (f64, f64, f64) {
     if x >= f64::from_bits(0x4039_db1b_b14e_15ca) {
         return (0.0, 0.0, 1.0);
@@ -353,7 +345,6 @@ fn erfc_asympt_fast(x: f64) -> (f64, f64, f64) {
     (h, l, err)
 }
 
-/// `cr_erfc_fast(x)` → `(h, l, err)`.
 fn cr_erfc_fast(x: f64) -> (f64, f64, f64) {
     const THRESHOLD1: f64 = f64::from_bits(0x4007_1378_6d9c_7c09); // 0x1.713786d9c7c09p+1
     if x < 0.0 {
@@ -374,7 +365,7 @@ fn cr_erfc_fast(x: f64) -> (f64, f64, f64) {
     erfc_asympt_fast(x)
 }
 
-/// `erfc_asympt_accurate(x)` for `1.70 < x < 27.3`.
+/// `erfc_asympt_accurate(x)`, `1.70 < x < 27.3`.
 fn erfc_asympt_accurate(x: f64) -> f64 {
     for e in EXCEPTIONS_ERFC.iter() {
         if x == e[0] {
@@ -473,8 +464,7 @@ fn cr_erfc_accurate(x: f64) -> f64 {
     erfc_asympt_accurate(x)
 }
 
-/// glibc 2.43's `erf`: CORE-MATH's correctly rounded binary64 `erf`
-/// (`s_erf.c`), statement for statement.
+/// `erf`: CORE-MATH's, statement for statement.
 pub fn erf(x: f64) -> f64 {
     // 2/sqrt(pi) as a double-double
     const CH: f64 = f64::from_bits(0x3ff20dd750429b6d);
@@ -493,7 +483,6 @@ pub fn erf(x: f64) -> f64 {
         return os - f64::from_bits(0x3c90_0000_0000_0000) * os; // 0x1p-54
     }
     if z < f64::from_bits(0x3c20_0000_0000_0000) {
-        // |x| < 2^-61
         if x == 0.0 {
             return x;
         }
@@ -517,7 +506,7 @@ pub fn erf(x: f64) -> f64 {
     if x >= 0.0 { h + l } else { (-h) + (-l) }
 }
 
-/// glibc `erfc(x)` (≥ 2.42: correctly rounded).
+/// Correctly rounded since glibc 2.42.
 pub fn erfc(x: f64) -> f64 {
     let t = x.to_bits();
     let at = t & 0x7fff_ffff_ffff_ffff;
@@ -557,8 +546,7 @@ pub fn erfc(x: f64) -> f64 {
     cr_erfc_accurate(x)
 }
 
-/// The hard-to-round inputs CORE-MATH tabulates (for tests of the slow path),
-/// plus their neighbours.
+/// The hard-to-round inputs CORE-MATH tabulates, plus their neighbours.
 #[doc(hidden)]
 pub fn hard_cases() -> Vec<f64> {
     let mut v = vec![];

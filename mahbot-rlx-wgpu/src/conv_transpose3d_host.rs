@@ -3,13 +3,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Host-side `Op::ConvTranspose3d` for wgpu arenas.
-//!
-//! Thin adapter over [`mahbot_rlx_gpu_host::run_conv_transpose3d_ncdhw`].
 
 use crate::buffer::Arena;
 use crate::host_stage::WgpuArena;
 
-/// Stage arena slices and run NCDHW transposed conv3d on the host.
 #[allow(clippy::too_many_arguments)]
 pub fn run_conv_transpose3d(
     arena: &Arena,

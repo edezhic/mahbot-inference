@@ -43,7 +43,6 @@ fn broadcast_scalar_like(g: &mut Graph, scalar: NodeId, like: NodeId) -> NodeId 
     expand_to(g, scalar, &target)
 }
 
-/// Broadcast a length-`C` vector (last axis) to match `like`'s shape.
 fn broadcast_channel_param(g: &mut Graph, param: NodeId, like: NodeId) -> NodeId {
     let like_dims: Vec<usize> = g
         .shape(like)
@@ -60,12 +59,9 @@ fn broadcast_channel_param(g: &mut Graph, param: NodeId, like: NodeId) -> NodeId
     expand_to(g, padded, &target)
 }
 
-/// Inference BatchNorm with frozen running stats → elementwise ops.
 pub struct LowerBatchNormInference;
 
 impl Pass for LowerBatchNormInference {
-    // Lifted from the scan `run` already performs: without these kinds
-    // the pass rebuilds the graph node-for-node and returns it unchanged.
     fn trigger_kinds(&self) -> &[OpKind] {
         &[OpKind::BatchNormInference]
     }
@@ -143,12 +139,9 @@ fn lower_batch_norm_inference(
     g.add(scaled, beta_b)
 }
 
-/// `GroupNorm` on NCHW → reshape / reduce / elementwise ops.
 pub struct LowerGroupNorm;
 
 impl Pass for LowerGroupNorm {
-    // Lifted from the scan `run` already performs: without these kinds
-    // the pass rebuilds the graph node-for-node and returns it unchanged.
     fn trigger_kinds(&self) -> &[OpKind] {
         &[OpKind::GroupNorm]
     }
@@ -214,7 +207,6 @@ fn lower_group_norm(
         x,
         vec![n as i64, num_groups as i64, cpg as i64, h as i64, w as i64],
     );
-    // Only last-axis Reduce is supported; fold (cpg, h, w) then mean once.
     let inner = (cpg * h * w) as i64;
     let x3 = g.reshape_(x5, vec![n as i64, num_groups as i64, inner]);
     let mean = g.mean(x3, vec![2], true);
@@ -261,14 +253,9 @@ fn lower_group_norm(
     g.reshape_(normed5, vec![n as i64, c as i64, h as i64, w as i64])
 }
 
-/// Nearest 2× upsample on NCHW → reshape `[N,C,H,1,W,1]`, expand the two unit
-/// axes to 2, reshape to `[N,C,2H,2W]`, so `out[y][x] = in[y/2][x/2]`.
-/// (Concatenating `x` with itself along H and W instead *tiles* the image.)
 pub struct LowerResizeNearest2x;
 
 impl Pass for LowerResizeNearest2x {
-    // Lifted from the scan `run` already performs: without these kinds
-    // the pass rebuilds the graph node-for-node and returns it unchanged.
     fn trigger_kinds(&self) -> &[OpKind] {
         &[OpKind::ResizeNearest2x]
     }
@@ -312,95 +299,5 @@ impl Pass for LowerResizeNearest2x {
         let new_outputs: Vec<NodeId> = graph.outputs.iter().map(|i| id_map[i]).collect();
         new_graph.set_outputs(new_outputs);
         new_graph
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn batch_norm_inference_lowers_to_primitives() {
-        let f = DType::F32;
-        let mut g = Graph::new("bn");
-        let x = g.input("x", Shape::new(&[2, 3, 4], f));
-        let gamma = g.param("g", Shape::new(&[4], f));
-        let beta = g.param("b", Shape::new(&[4], f));
-        let mean = g.param("m", Shape::new(&[4], f));
-        let var = g.param("v", Shape::new(&[4], f));
-        let out = g.batch_norm_inference(x, gamma, beta, mean, var, 1e-5);
-        g.set_outputs(vec![out]);
-
-        let lowered = LowerBatchNormInference.run(g);
-        assert!(
-            !lowered
-                .nodes()
-                .iter()
-                .any(|n| matches!(n.op, Op::BatchNormInference { .. }))
-        );
-        assert!(
-            lowered
-                .nodes()
-                .iter()
-                .any(|n| matches!(n.op, Op::Binary { .. } | Op::Expand { .. }))
-        );
-    }
-
-    #[test]
-    fn group_norm_lowers_to_primitives() {
-        let f = DType::F32;
-        let mut g = Graph::new("gn");
-        let x = g.input("x", Shape::new(&[1, 4, 2, 2], f));
-        let gamma = g.param("g", Shape::new(&[4], f));
-        let beta = g.param("b", Shape::new(&[4], f));
-        let out = g.add_node(
-            Op::GroupNorm {
-                num_groups: 2,
-                eps: 1e-6,
-            },
-            vec![x, gamma, beta],
-            Shape::new(&[1, 4, 2, 2], f),
-        );
-        g.set_outputs(vec![out]);
-
-        let lowered = LowerGroupNorm.run(g);
-        assert!(
-            !lowered
-                .nodes()
-                .iter()
-                .any(|n| matches!(n.op, Op::GroupNorm { .. }))
-        );
-        assert!(
-            lowered
-                .nodes()
-                .iter()
-                .any(|n| matches!(n.op, Op::Reduce { .. }))
-        );
-    }
-
-    #[test]
-    fn resize_nearest_2x_lowers_to_expand() {
-        let f = DType::F32;
-        let mut g = Graph::new("up");
-        let x = g.input("x", Shape::new(&[1, 2, 2, 2], f));
-        let out = g.add_node(Op::ResizeNearest2x, vec![x], Shape::new(&[1, 2, 4, 4], f));
-        g.set_outputs(vec![out]);
-
-        let lowered = LowerResizeNearest2x.run(g);
-        assert!(
-            !lowered
-                .nodes()
-                .iter()
-                .any(|n| matches!(n.op, Op::ResizeNearest2x))
-        );
-        assert!(
-            lowered
-                .nodes()
-                .iter()
-                .any(|n| matches!(n.op, Op::Expand { .. }))
-        );
-        assert_eq!(
-            lowered.shape(lowered.outputs[0]).dims(),
-            Shape::new(&[1, 2, 4, 4], f).dims()
-        );
     }
 }

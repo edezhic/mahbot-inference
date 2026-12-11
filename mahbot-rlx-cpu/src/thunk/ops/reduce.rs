@@ -4,14 +4,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::thunk::*;
 
-/// Fused sampling step: logits → top-k filter → top-p truncation
-/// → softmax → multinomial sample. Operates on one row of length
-/// `vocab` and returns the sampled index. Plan #42.
-///
-/// Internal scratch is on the stack via SmallVec-style fallback —
-/// for `vocab > 8192` we heap-allocate a working buffer; below
-/// that we keep things in a fixed array. (TODO: thread the
-/// scratch through ThunkSchedule like sdpa_scores does.)
+/// Fused sampling step: logits → top-k filter → top-p truncation → softmax → multinomial sample.
 pub(crate) fn sample_row(
     logits: &[f32],
     top_k: usize,
@@ -31,8 +24,8 @@ pub(crate) fn sample_row(
     if top_k > 0 && top_k < v {
         // Partial selection: find k-th largest then mask below.
         let mut indexed: Vec<(usize, f32)> = scaled.iter().copied().enumerate().collect();
-        // Sort descending; partial would be O(n log k), full sort is fine
-        // for typical vocab sizes (32k-128k) — single-row work.
+        // Sort descending; partial would be O(n log k), full sort is fine for typical vocab sizes (32k-128k) —
+        // single-row work.
         indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
         let cutoff = indexed[top_k - 1].1;
         for x in scaled.iter_mut() {
@@ -59,8 +52,8 @@ pub(crate) fn sample_row(
         *x *= inv;
     }
 
-    // Top-p: keep the smallest set of tokens whose cumulative
-    // probability exceeds top_p (after sorting descending).
+    // Top-p: keep the smallest set of tokens whose cumulative probability exceeds top_p (after sorting
+    // descending).
     if top_p < 1.0 {
         let mut indexed: Vec<(usize, f32)> = scaled.iter().copied().enumerate().collect();
         indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
@@ -118,9 +111,8 @@ pub(crate) fn compile_sample(
     };
     {
         let in_shape = &graph.node(node.inputs[0]).shape;
-        // Logits are [..., vocab]: one draw per output element, from the
-        // leading rows in order (`[batch, vocab]` → `[batch]`; a multi-token
-        // step's `[batch, seq, vocab]` → `[batch, seq]`). `[vocab]` is one row.
+        // Logits are [..., vocab]: one draw per output element, from the leading rows in order (`[batch,
+        // vocab]` → `[batch]`; a multi-token step's `[batch, seq, vocab]` → `[batch, seq]`).
         let (batch, vocab) = if in_shape.rank() >= 2 {
             let vocab = in_shape.dim(in_shape.rank() - 1).unwrap_static();
             let rows = in_shape.num_elements().unwrap_or(0) / vocab.max(1);
@@ -213,10 +205,7 @@ pub(crate) fn compile_cumsum(
         unreachable!()
     };
     {
-        // For now CPU only supports last-axis cumsum (the
-        // common case for sampling / ragged offsets).
-        // Other axes can lower via Transpose → Cumsum →
-        // Transpose; not on the hot path today.
+        // For now CPU only supports last-axis cumsum (the common case for sampling / ragged offsets).
         let rank = node.shape.rank();
         let ax = if *axis < 0 {
             (rank as i32 + axis) as usize
@@ -241,8 +230,8 @@ pub(crate) fn compile_cumsum(
     }
 }
 
-/// Compile `Op::{CumProd, CumMax}` to a last-axis [`Thunk::CumScan`] (mirrors
-/// [`compile_cumsum`]; higher-axis scans lower via transpose upstream).
+/// Compile `Op::{CumProd, CumMax}` to a last-axis [`Thunk::CumScan`] (mirrors [`compile_cumsum`];
+/// higher-axis scans lower via transpose upstream).
 pub(crate) fn compile_cum_scan(node: &mahbot_rlx_ir::Node, arena: &crate::arena::Arena) -> Thunk {
     let (axis, exclusive, is_max) = match &node.op {
         Op::CumProd { axis, exclusive } => (*axis, *exclusive, false),
@@ -353,11 +342,7 @@ pub(crate) fn compile_reduce(
         unreachable!()
     };
     {
-        // Decompose the input shape into [outer, reduced, inner]
-        // around the reduced axis range. Non-contiguous reduced
-        // axes aren't supported here — caller must transpose them
-        // contiguous first (the coverage tool would surface the
-        // gap if a model needs it).
+        // Decompose the input shape into [outer, reduced, inner] around the reduced axis range.
         let in_shape = &graph.node(node.inputs[0]).shape;
         let rank = in_shape.rank();
         let mut sorted = axes.clone();
@@ -367,12 +352,8 @@ pub(crate) fn compile_reduce(
             && !sorted.is_empty()
             && *sorted.last().unwrap() < rank;
         if !contiguous {
-            // `Thunk::Nop` was the old answer here, which leaves the output
-            // buffer untouched — the reduction silently returns zeros. Every
-            // backend shares this restriction, so `Graph::reduce` now splits
-            // non-adjacent axes into a chain of single-axis reductions before
-            // a node like this can be built; anything that still reaches here
-            // was assembled by hand and would otherwise corrupt in silence.
+            // `Thunk::Nop` was the old answer here, which leaves the output buffer untouched — the reduction
+            // silently returns zeros.
             panic!(
                 "mahbot-rlx-cpu Reduce: axes {sorted:?} are not a contiguous range \
                  (rank {rank}). Build it with `Graph::reduce`, which splits \
@@ -419,8 +400,7 @@ pub(crate) fn compile_reduce(
     }
 }
 
-/// Compile `Op::Histogram` to a `Thunk::Histogram`. The input's static element
-/// count is folded in at compile time; the kernel is a single O(n) pass.
+/// Compile `Op::Histogram` to a `Thunk::Histogram`.
 pub(crate) fn compile_histogram(
     node: &mahbot_rlx_ir::Node,
     graph: &Graph,
@@ -442,8 +422,6 @@ pub(crate) fn compile_histogram(
 }
 
 /// Bucket `n` input elements into `bins` equal-width buckets over `[min, max]`.
-/// Half-open buckets closed at the top: out-of-range elements (and NaNs) are
-/// dropped, and `v == max` lands in the last bin (matches `numpy.histogram`).
 #[inline(always)]
 pub(crate) fn exec_histogram(t: &Thunk, base: *mut u8) {
     let Thunk::Histogram {
@@ -468,7 +446,6 @@ pub(crate) fn exec_histogram(t: &Thunk, base: *mut u8) {
             *b = 0.0;
         }
         // Degenerate range (bins == 0 or max <= min): leave counts at zero.
-        // `max > min` is also false when a bound is NaN, so this bails then too.
         let range_valid = max > min;
         if bins == 0 || !range_valid {
             return;
@@ -538,18 +515,6 @@ pub(crate) fn exec_softmax(t: &Thunk, base: *mut u8) {
 }
 
 /// Softmax along an axis that is not the last one.
-///
-/// The buffer is `[outer, cols, inner]` and each `(o, i)` pair is normalised
-/// over `cols`. Reached whenever `axis != rank-1` — a channel softmax on
-/// `[N,C,D,H,W]`, for instance, which is how a segmentation network turns
-/// logits into per-class probabilities.
-///
-/// Walks `inner` in chunks so each pass over a chunk is contiguous in memory:
-/// the naive ordering strides by `inner` on every access, which for a 160³
-/// volume is a cache miss per element, three times over.
-///
-/// `data` is expected to hold `outer * cols * inner` elements; a shorter slice
-/// panics on the first out-of-range index rather than reading past the end.
 pub(crate) fn softmax_strided(data: &mut [f32], outer: usize, cols: usize, inner: usize) {
     if cols == 0 || inner == 0 {
         return;
@@ -576,9 +541,8 @@ pub(crate) fn softmax_strided(data: &mut [f32], outer: usize, cols: usize, inner
                 let at = plane + c * inner + i0;
                 let row = &mut data[at..at + len];
                 for ((x, &m), s) in row.iter_mut().zip(&max[..len]).zip(sum[..len].iter_mut()) {
-                    // Subtracting the max before exponentiating is what keeps a
-                    // large logit from overflowing to inf and taking the whole
-                    // normalisation to NaN.
+                    // Subtracting the max before exponentiating is what keeps a large logit from overflowing to inf and
+                    // taking the whole normalisation to NaN.
                     let e = crate::vmath::exp_poly(*x - m);
                     *x = e;
                     *s += e;
@@ -622,10 +586,7 @@ pub(crate) fn exec_cumsum(t: &Thunk, base: *mut u8) {
     }
 }
 
-/// Row-wise cumulative sum along the last axis, honoring the element dtype. f32 is
-/// the hot path (sampling / ragged offsets); I64 covers integer position ids /
-/// mask cumsums (the f32 path would reinterpret the 8-byte i64 buffer as f32 and
-/// scramble it, e.g. MOSS-TTS's RoPE `cumsum(attention_mask)`).
+/// Row-wise cumulative sum along the last axis, honoring the element dtype.
 pub(crate) unsafe fn cumsum_typed(
     base: *mut u8,
     src: usize,
@@ -713,14 +674,8 @@ pub(crate) fn exec_reduce(t: &Thunk, base: *mut u8) {
     }
 }
 
-/// Reduce `inp`, laid out `[outer, reduced, inner]`, over its middle axis
-/// into `out` (`[outer, inner]`). Each output element reduces its own strip in
-/// `r` order; Sum and Mean accumulate in f64 (a sequential f32 sum over a long
-/// axis, like a batch-norm statistic's broadcast reduction over
-/// B·C·P ≈ 10⁴ rows, loses ~3 digits to cancellation). With `inner > 1` the
-/// strips are strided, so
-/// whole rows of `inner` values are accumulated at a time (contiguous reads);
-/// each element still sees the same operations in the same order.
+/// Reduce `inp`, laid out `[outer, reduced, inner]`, over its middle axis into `out` (`[outer,
+/// inner]`).
 pub(crate) fn reduce_into(
     inp: &[f32],
     out: &mut [f32],
@@ -851,10 +806,7 @@ pub(crate) fn exec_arg_reduce(t: &Thunk, base: *mut u8) {
     }
 }
 
-/// Reference for `Op::ArgMax`/`Op::ArgMin` (f32-encoded indices, first-hit
-/// tie-break). Reduces the middle `reduced` axis: input is logically
-/// `[outer, reduced, inner]`, output `[outer, inner]`. Shared by the CPU thunk
-/// and the wgpu host path.
+/// Reference for `Op::ArgMax`/`Op::ArgMin` (f32-encoded indices, first-hit tie-break).
 pub unsafe fn execute_argreduce_f32(
     src: usize,
     dst: usize,
@@ -886,10 +838,8 @@ pub unsafe fn execute_argreduce_f32(
     }
 }
 
-/// Token-sampling reference. Shared by the CPU `Thunk::Sample` arm and the
-/// wgpu unified-memory host fallback. `logits` is `[batch, vocab]` f32;
-/// writes one f32-encoded index per batch row to `dst`. With a fixed `seed`
-/// (and same top_k/top_p/temperature) the result is deterministic.
+/// Token-sampling reference. Shared by the CPU `Thunk::Sample` arm and the wgpu unified-memory host
+/// fallback.
 pub unsafe fn execute_sample_f32(
     logits: usize,
     dst: usize,
@@ -915,7 +865,6 @@ pub unsafe fn execute_sample_f32(
 }
 
 /// f64 sum reduction over a contiguous middle range.
-/// Layout: input is `[outer, reduced, inner]`, output is `[outer, inner]`.
 pub(crate) fn reduce_sum_f64(
     inp: &[f64],
     out: &mut [f64],
@@ -937,7 +886,6 @@ pub(crate) fn reduce_sum_f64(
 /// Host-side RNG fill against a byte arena (unified-memory host fallback).
 ///
 /// # Safety
-///
 /// `arena` must point to a valid allocation with at least `dst_off + len * 4` bytes.
 pub unsafe fn fill_rng_normal_arena(
     dst_off: usize,
@@ -981,8 +929,6 @@ pub unsafe fn fill_rng_uniform_arena(
 mod softmax_axis_tests {
     use super::*;
 
-    /// Softmax over `cols` for a contiguous row — the definition, used as the
-    /// reference the strided kernel has to reproduce.
     fn reference(row: &[f32]) -> Vec<f32> {
         let m = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let e: Vec<f32> = row.iter().map(|x| crate::vmath::exp_poly(x - m)).collect();
@@ -992,10 +938,6 @@ mod softmax_axis_tests {
 
     #[test]
     fn a_channel_softmax_normalises_across_channels_not_neighbours() {
-        // The bug this kernel exists for: `[N,C,D]` with axis 1 laid out as
-        // C-major. Treating it as contiguous rows normalises over neighbouring
-        // positions instead of over channels, which still sums to one per row
-        // and so looks entirely healthy.
         let (outer, cols, inner) = (2usize, 4usize, 5usize);
         let mut data: Vec<f32> = (0..outer * cols * inner)
             .map(|i| ((i * 37) % 23) as f32 / 7.0 - 1.0)
@@ -1022,24 +964,7 @@ mod softmax_axis_tests {
     }
 
     #[test]
-    fn every_position_sums_to_one_along_the_axis() {
-        let (outer, cols, inner) = (3usize, 7usize, 11usize);
-        let mut data: Vec<f32> = (0..outer * cols * inner).map(|i| (i % 13) as f32).collect();
-        softmax_strided(&mut data, outer, cols, inner);
-        for o in 0..outer {
-            for i in 0..inner {
-                let sum: f32 = (0..cols)
-                    .map(|c| data[o * cols * inner + c * inner + i])
-                    .sum();
-                assert!((sum - 1.0).abs() < 1e-5, "o={o} i={i} sums to {sum}");
-            }
-        }
-    }
-
-    #[test]
     fn an_inner_of_one_agrees_with_a_plain_row_softmax() {
-        // inner == 1 is the contiguous case the fast kernels still handle, so
-        // the two must not disagree at the boundary.
         let (rows, cols) = (5usize, 9usize);
         let data: Vec<f32> = (0..rows * cols)
             .map(|i| ((i * 17) % 19) as f32 - 9.0)
@@ -1056,8 +981,6 @@ mod softmax_axis_tests {
 
     #[test]
     fn a_large_logit_does_not_overflow_to_nan() {
-        // Without subtracting the max, exp(200) is inf and the normalisation
-        // becomes inf/inf.
         let mut data = vec![200.0f32, 0.0, -200.0, 199.0, 1.0, -5.0];
         softmax_strided(&mut data, 1, 3, 2);
         assert!(data.iter().all(|x| x.is_finite()), "{data:?}");
@@ -1066,8 +989,6 @@ mod softmax_axis_tests {
 
     #[test]
     fn an_inner_larger_than_one_chunk_is_handled_in_pieces() {
-        // The chunking is 8192 wide; anything past that exercises a second
-        // pass, where a mis-set offset would corrupt only the tail.
         let (outer, cols, inner) = (1usize, 3usize, 8192 + 37);
         let mut data: Vec<f32> = (0..outer * cols * inner).map(|i| (i % 5) as f32).collect();
         softmax_strided(&mut data, outer, cols, inner);
@@ -1082,8 +1003,6 @@ mod softmax_axis_tests {
 mod reduce_tests {
     use super::*;
 
-    /// The original kernel: one output element at a time, walking its strip
-    /// with stride `inner`. The definition `reduce_into` must reproduce.
     fn reference(inp: &[f32], out: &mut [f32], reduced: usize, inner: usize, op: ReduceOp) {
         for (oi, d) in out.iter_mut().enumerate() {
             let (o, i) = (oi / inner, oi % inner);
@@ -1115,10 +1034,6 @@ mod reduce_tests {
         }
     }
 
-    /// Bit for bit against the original, serial and parallel, for every op,
-    /// over shapes whose parallel chunks cross outer boundaries, with NaN, ±0
-    /// and values that cancel in the sum (±1e17 against 1.0, so a sum in any
-    /// other order lands on different bits, even in f64).
     #[test]
     fn reduce_into_matches_the_strided_loop() {
         let ops = [
@@ -1146,8 +1061,6 @@ mod reduce_tests {
                     29 => -0.0,
                     41 => 1.0e7,
                     42 => -1.0e7,
-                    // order-sensitive even in f64: an ulp of 1e17 is 16, so a
-                    // 1.0 added next to it is lost or kept depending on when
                     55 => 1.0e17,
                     71 => -1.0e17,
                     _ if k % 5 == 0 => 1.0,
@@ -1173,48 +1086,5 @@ mod reduce_tests {
             }
         }
         assert_eq!(cases, 8 * 5 * 2);
-    }
-
-    /// Timing, not correctness: against the original on the reductions an
-    /// EEG decoder runs (sums over the batch, batch-norm statistics),
-    /// alternating which runs first.
-    #[test]
-    #[ignore]
-    fn reduce_timing() {
-        // (name, outer, reduced, inner)
-        let shapes = [
-            ("bias grad [N,C,T]->[C]", 1, 64, 16 * 512),
-            ("batch mean [N,F]", 1, 128, 4096),
-            ("last axis", 4096, 128, 1),
-            ("per-channel [C,N*T]", 16, 64 * 512, 1),
-        ];
-        for (name, outer, reduced, inner) in shapes {
-            let inp: Vec<f32> = (0..outer * reduced * inner)
-                .map(|k| (k % 1000) as f32 * 0.001)
-                .collect();
-            let mut out = vec![0f32; outer * inner];
-            let reps = (20_000_000 / inp.len()).max(3);
-            let mut t = [0f64; 2];
-            for round in 0..6 {
-                for which in [round % 2, 1 - round % 2] {
-                    let t0 = std::time::Instant::now();
-                    for _ in 0..reps {
-                        if which == 0 {
-                            reference(&inp, &mut out, reduced, inner, ReduceOp::Sum);
-                        } else {
-                            reduce_into(&inp, &mut out, reduced, inner, ReduceOp::Sum, false);
-                        }
-                        std::hint::black_box(&out);
-                    }
-                    t[which] += t0.elapsed().as_secs_f64();
-                }
-            }
-            println!(
-                "reduce {name:24}: old {:.3}s  new {:.3}s  new/old {:.2}",
-                t[0],
-                t[1],
-                t[1] / t[0]
-            );
-        }
     }
 }

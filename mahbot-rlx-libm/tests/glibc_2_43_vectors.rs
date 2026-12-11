@@ -2,30 +2,23 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The glibc 2.43 ports against glibc itself, on every platform: each file in
-//! [`VECTOR_FILES`] holds FNV-1a hashes of one glibc build's output bits over
-//! input sets generated from integer operations, so this test regenerates them
-//! identically. Zero tolerance.
-//!
-//! The two builds differ for five functions ([`AARCH64_DIFFERS`]); there the
-//! aarch64 vectors check `mahbot_rlx_libm::aarch64`, everywhere else the root ports.
+//! The ports against glibc 2.43 itself on every platform: FNV-1a hashes of each
+//! build's output bits over input sets regenerated from integer operations. Zero
+//! tolerance.
 
-/// The vector files, by the glibc build they record.
+/// The vector files, by build.
 const VECTOR_FILES: &[(&str, &str)] = &[
-    // x86-64 with FMA (the `*_fma` ifunc variants): Ubuntu 26.04, the msi rig
     (
         "glibc_x86_64_2_43.txt",
         include_str!("vectors/glibc_x86_64_2_43.txt"),
     ),
-    // aarch64: the same Ubuntu 26.04 glibc package, in an arm64 container
     (
         "glibc_aarch64_2_43.txt",
         include_str!("vectors/glibc_aarch64_2_43.txt"),
     ),
 ];
 
-/// Where glibc's aarch64 build rounds differently from its x86-64 one: the
-/// ports of the aarch64 build are `mahbot_rlx_libm::aarch64::*`.
+/// Where the aarch64 build rounds differently.
 const AARCH64_DIFFERS: &[&str] = &["expf", "exp2", "exp10", "cbrt", "hypot"];
 
 const M: u64 = u64::MAX;
@@ -47,7 +40,7 @@ fn fnv(h: &mut u64, bytes: &[u8]) {
     }
 }
 
-/// `(width, mantissa bits)` of the type a function takes.
+/// `(width, mantissa bits)`.
 fn shape(f32: bool) -> (u32, u32) {
     if f32 { (32, 23) } else { (64, 52) }
 }
@@ -72,13 +65,12 @@ type F2 = fn(f64, f64) -> f64;
 type F3 = fn(f64, f64, f64) -> f64;
 type Fsc = fn(f64) -> (f64, f64);
 
-/// A ported function, by arity, with whether it takes `f32`.
 #[derive(Clone, Copy)]
 enum Fun {
     U(bool, F1),
     B(bool, F2),
     T(bool, F3),
-    /// `sincos` / `sincosf`: both outputs hashed, sin first.
+    /// Both outputs hashed, sin first.
     Sc(bool, Fsc),
 }
 
@@ -189,7 +181,7 @@ fn port(name: &str, aarch64: bool) -> Option<Fun> {
     })
 }
 
-/// A value's bits for hashing; any NaN as the canonical quiet NaN.
+/// Any NaN as the canonical quiet NaN.
 fn out_bits(v: f64, f32: bool, h: &mut u64) {
     if f32 {
         let v = v as f32;

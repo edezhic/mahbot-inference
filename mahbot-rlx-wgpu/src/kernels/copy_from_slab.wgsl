@@ -12,8 +12,7 @@
 //
 // Both windows start at a 256 B-aligned base (wgpu's storage binding offset
 // requirement), so the intra-window offsets ride in the uniform exactly as the
-// dequant kernels' do. The move is a byte-for-byte lane copy, so it is
-// bit-identical to the blit it replaces.
+// dequant kernels' do. The move is a byte-for-byte lane copy.
 //
 // `copy_from_slab_vec4.wgsl` is the 16 B-per-thread sibling; `vec4` in the
 // encoder is what picks one or the other.

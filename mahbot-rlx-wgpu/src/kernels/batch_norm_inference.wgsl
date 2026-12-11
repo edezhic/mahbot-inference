@@ -37,9 +37,7 @@ struct Params {
 @group(0) @binding(1) var<uniform>             params: Params;
 
 // `rlx_div_rn` / `rlx_sqrt_rn` (correctly rounded, from `rlxsl::exact`) are
-// prepended by build.rs. A Newton step on `sqrt` used to stand in for the
-// latter: it repaired Metal's approximate root but moved NVIDIA's exact one by
-// 1 ULP.
+// prepended by build.rs.
 fn inv_std(c: u32) -> f32 {
     return rlx_div_rn(1.0, rlx_sqrt_rn(arena[params.var_off + c] + params.eps));
 }

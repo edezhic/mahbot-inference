@@ -7,10 +7,6 @@
 // mirrors `mahbot-rlx-ir/src/lowp_codec.rs`, the CPU oracle every backend is checked
 // against.
 //
-// Before this, `ScaledMatMul` / `ScaledQuantize` / `ScaledQuantScale` all took
-// the generic CPU host route on wgpu — a readback, a CPU pass and an upload per
-// op.
-//
 // **Why an f32 encoder is allowed here.** `lowp_codec::encode` searches for the
 // nearest code with an `f64` error term and an even-LSB tie-break, and WGSL has
 // no f64 at all. Rather than assume f32 is close enough,

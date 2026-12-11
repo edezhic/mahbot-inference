@@ -3,27 +3,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Runtime configuration — compile-time platform defaults + runtime hardware detection.
-//!
-//! Compile-time: target arch/OS sets optimal defaults (cache line, SIMD strategy).
-//! Runtime: sysctl/cpuid refines values (P-core count, L1/L2 sizes).
-//! Env vars: `RLX_*` overrides for manual tuning — or set the same keys in
-//! code via [`mahbot_rlx_ir::env::set`] / [`RuntimeConfig::install`].
-//!
-//! ```bash
-//! RLX_WORKERS=8           # worker width; unset/0 = the tuned default
-//! RLX_PAR_THRESHOLD=20000 # min elements for parallel dispatch
-//! RLX_SDPA_THRESHOLD=32   # seq len: NEON dots (≤) vs BLAS sgemm (>)
-//! RLX_ARENA_ALIGN=128     # arena buffer alignment in bytes
-//! RLX_VERBOSE=0           # 0=quiet, 1=fusion passes, 2=full graph dump
-//! ```
 
 use std::sync::OnceLock;
 
 // ── Compile-time platform defaults ──────────────────────────────────────
 
 /// Cache line size — known at compile time per platform.
-/// Apple Silicon (Macs, iPhones/iPads, Apple TV/Watch, Vision Pro) uses
-/// 128-byte L1 lines.
 #[cfg(all(rlx_cpu_neon, target_vendor = "apple"))]
 const PLATFORM_CACHE_LINE: usize = 128; // Apple Silicon: 128-byte L1 lines
 
@@ -34,9 +19,6 @@ const PLATFORM_CACHE_LINE: usize = 64; // ARM servers (Graviton, Ampere): typica
 const PLATFORM_CACHE_LINE: usize = 64; // x86_64: 64-byte cache lines
 
 /// Default parallel threshold — tuned per platform.
-/// Apple Silicon AMX handles BLAS internally; our par_for is for element-wise ops.
-/// Lower threshold = more parallelism for LayerNorm/GELU on small tensors.
-/// All Apple devices are Apple Silicon, so they share the macOS tuning.
 #[cfg(all(rlx_cpu_neon, target_vendor = "apple"))]
 const PLATFORM_PAR_THRESHOLD: usize = 16_384; // Apple Silicon: AMX does BLAS, parallelize rest earlier
 
@@ -58,8 +40,7 @@ impl HwInfo {
     fn detect() -> Self {
         let total = machine_threads();
 
-        // `info` is mutated only under per-OS cfg blocks below; on targets
-        // without one it stays as-detected.
+        // `info` is mutated only under per-OS cfg blocks below; on targets without one it stays as-detected.
         #[allow(unused_mut)]
         let mut info = HwInfo {
             total_cpus: total,
@@ -101,23 +82,6 @@ impl HwInfo {
     }
 
     /// Worker width RLX asks the process-wide pool for.
-    ///
-    /// Apple Silicon: the whole performance cluster. The P-cores are the only
-    /// cores that help here, so the pool should neither leave them idle nor
-    /// spill onto the E-cores — measured on the reference host (5 P-cores /
-    /// 11 logical CPUs), half the cluster (the previous rule) reached only a
-    /// third to a half of the achievable throughput on pool-bound work, while
-    /// going past the cluster was worse once the machine was shared. When the
-    /// OS reports no P-core count we cannot tell P from E, so stay at half the
-    /// logical CPUs.
-    /// Elsewhere: ~¾ of logical CPUs — DiT/CNN CPU paths want more outer Rayon
-    /// width once BLAS is pinned to 1 thread. Unchanged.
-    ///
-    /// Re-asked on the reference host once the packed multi-row multiply moved off
-    /// the fused kernel onto the tiled BLAS route (`gguf_tiled`), which is the
-    /// work that made the pool busy: `RLX_WORKERS` 5 / 8 / 11 gave 3.59 / 4.17 /
-    /// 3.72 s medians on the 10 s recognition row, nothing outside the noise, so
-    /// the rule stands.
     fn optimal_workers(&self) -> usize {
         let base = if self.perf_cores > 0 {
             self.perf_cores
@@ -142,11 +106,8 @@ impl HwInfo {
     #[allow(dead_code)]
     fn fuse_attn_threshold(&self) -> usize {
         if self.l1d_cache > 0 {
-            // L1 budget: ~60% for intermediates (rest for weights being streamed)
-            // Each fused layer needs: qkv(m×3h) + attn(m×h) + res(m×h) + normed(m×h) + ffn(m×int)
-            // ≈ m × 7h floats for BERT. Must fit in 60% of L1.
-            // Solve for m: m = 0.6 * L1 / (7 * 768 * 4) ≈ L1/36000
-            // For L1=64KB: m ≈ 1.8 → batch*seq ≤ ~2 → threshold ~64 is about right
+            // L1 budget: ~60% for intermediates (rest for weights being streamed) Each fused layer needs:
+            // qkv(m×3h) + attn(m×h) + res(m×h) + normed(m×h) + ffn(m×int) ≈ m × 7h floats for BERT.
             64
         } else {
             64
@@ -154,12 +115,8 @@ impl HwInfo {
     }
 }
 
-/// A worker width the caller asked for through `RLX_WORKERS` — the same key
-/// [`RuntimeConfig::install`] and [`mahbot_rlx_ir::env::set`] write.
-///
-/// `0` means "auto" and is not a request. A positive value is honoured, capped
-/// at the threads the machine makes available (see [`machine_threads`]) —
-/// [`crate::pool::ensure_pool`] reports the cap instead of applying it silently.
+/// A worker width the caller asked for through `RLX_WORKERS` — the same key [`RuntimeConfig::install`]
+/// and [`mahbot_rlx_ir::env::set`] write.
 pub(crate) fn explicit_workers() -> Option<usize> {
     match mahbot_rlx_ir::env::var("RLX_WORKERS").and_then(|v| v.parse::<usize>().ok()) {
         Some(n) if n > 0 => Some(n),
@@ -167,16 +124,15 @@ pub(crate) fn explicit_workers() -> Option<usize> {
     }
 }
 
-/// `Some(raw)` when `RLX_WORKERS` is set to something that is neither a positive
-/// integer nor `0` (the documented "auto") — i.e. a value that is not a width.
-/// [`crate::pool::ensure_pool`] reports it and falls back to the tuned default.
+/// `Some(raw)` when `RLX_WORKERS` is set to something that is neither a positive integer nor `0` (the
+/// documented "auto") — i.e. a value that is not a width.
 pub(crate) fn unusable_workers_request() -> Option<String> {
     let raw = mahbot_rlx_ir::env::var("RLX_WORKERS")?;
     raw.parse::<usize>().err().map(|_| raw)
 }
 
-/// Where the width RLX asks the pool for came from — the label the refusal
-/// report names, so it identifies the request as well as the number.
+/// Where the width RLX asks the pool for came from — the label the refusal report names, so it
+/// identifies the request as well as the number.
 pub(crate) fn requested_workers_source() -> &'static str {
     if explicit_workers().is_some() {
         "requested via RLX_WORKERS"
@@ -185,22 +141,15 @@ pub(crate) fn requested_workers_source() -> &'static str {
     }
 }
 
-/// Threads the OS makes available; the ceiling RLX asks the pool for, and the
-/// logical-CPU total [`HwInfo`] reasons about.
+/// Threads the OS makes available; the ceiling RLX asks the pool for, and the logical-CPU total
+/// [`HwInfo`] reasons about.
 pub(crate) fn machine_threads() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
 }
 
-/// The width RLX asks the shared pool for. The one rule — the explicit
-/// `RLX_WORKERS` request, else the hardware-tuned [`HwInfo::optimal_workers`]
-/// default — is [`pool_width_for`], which
-/// [`RuntimeConfig::from_env`] uses with the hardware it already detected.
-///
-/// [`crate::pool::ensure_pool`] reads it at pool-creation time (not here), so a
-/// request that lands before the pool exists always takes effect, and the
-/// machine-threads cap is applied and reported there rather than here.
+/// The width RLX asks the shared pool for.
 pub(crate) fn requested_workers() -> usize {
     pool_width_for(&HwInfo::detect())
 }
@@ -240,10 +189,7 @@ fn sysctl_usize(name: &str) -> Option<usize> {
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
     // ── Thread pool ─────────────────────────────────────────
-    /// Worker width this config asks for: `RLX_WORKERS` when set, else the
-    /// hardware-tuned default. The width *in effect* can differ — the pool is
-    /// process-wide and sized once — so read [`crate::pool::num_threads`]
-    /// (`mahbot_rlx_runtime::cpu_pool_width()`) when it matters.
+    /// Worker width this config asks for: `RLX_WORKERS` when set, else the hardware-tuned default.
     pub pool_workers: usize,
 
     // ── Parallelization ─────────────────────────────────────
@@ -295,10 +241,9 @@ impl RuntimeConfig {
 
     /// Auto-detect then override from `RLX_*` environment variables.
     pub fn from_env() -> Self {
-        // One hardware detection for both the defaults and the width rule; the
-        // machine-threads cap and every other width that cannot be applied is
-        // reported by `pool::ensure_pool` when the pool is created — never
-        // dropped in silence.
+        // One hardware detection for both the defaults and the width rule; the machine-threads cap and every
+        // other width that cannot be applied is reported by `pool::ensure_pool` when the pool is created —
+        // never dropped in silence.
         let hw = HwInfo::detect();
         let mut cfg = Self::from_hw(&hw);
         cfg.pool_workers = pool_width_for(&hw);
@@ -332,8 +277,8 @@ impl RuntimeConfig {
                 hw.l2_cache / 1024,
                 hw.cache_line()
             );
-            // The width in effect — not the requested one: a request can be
-            // refused when the process-wide pool already exists.
+            // The width in effect — not the requested one: a request can be refused when the process-wide pool
+            // already exists.
             eprintln!(
                 "[rlx] config: workers={}, par_thr={}, sdpa_thr={}, align={}",
                 crate::pool::num_threads(),
@@ -346,26 +291,19 @@ impl RuntimeConfig {
         cfg
     }
 
-    /// Push this config into the global [`mahbot_rlx_ir::env`] override map so all
-    /// RLX backends see the same knobs without setting process env vars.
-    ///
-    /// An `RLX_WORKERS` request this config's width overrides is reported, as is
-    /// a width that cannot be applied because the pool is already sized.
+    /// Push this config into the global [`mahbot_rlx_ir::env`] override map so all RLX backends see the
+    /// same knobs without setting process env vars.
     pub fn install(&self) {
-        // `RLX_WORKERS` is read when the pool is created, so capture the request
-        // this config supersedes before overwriting it. While the pool has not
-        // been created yet, this config's width is the one it will be created
-        // at, i.e. installing it takes effect — the reports below say nothing in
-        // that case (and must not resolve the pool to find that out).
+        // `RLX_WORKERS` is read when the pool is created, so capture the request this config supersedes before
+        // overwriting it.
         let request = explicit_workers();
         mahbot_rlx_ir::env::set("RLX_WORKERS", self.pool_workers.to_string());
         mahbot_rlx_ir::env::set("RLX_PAR_THRESHOLD", self.par_threshold.to_string());
         mahbot_rlx_ir::env::set("RLX_SDPA_THRESHOLD", self.sdpa_seq_threshold.to_string());
         mahbot_rlx_ir::env::set("RLX_ARENA_ALIGN", self.arena_alignment.to_string());
         mahbot_rlx_ir::env::set("RLX_VERBOSE", self.verbose.to_string());
-        // If the pool is already sized neither the installed width nor the
-        // request it replaced can take effect, so say so rather than leaving the
-        // caller to believe either one did.
+        // If the pool is already sized neither the installed width nor the request it replaced can take
+        // effect, so say so rather than leaving the caller to believe either one did.
         if let Some(request) = request
             && request != self.pool_workers
         {
@@ -383,18 +321,14 @@ impl RuntimeConfig {
 
 // ── Portable arithmetic ─────────────────────────────────────────────────
 
-/// 0: not decided yet; 1: off; 2: on. Decided once — by [`set_portable`], or
-/// by the first [`portable`] from `RLX_CPU_PORTABLE` — and fixed from then on:
-/// the cost model and every compiled graph keep the kernels picked under the
-/// mode they saw, so a later change would mix the two arithmetics in one run.
+/// 0: not decided yet; 1: off; 2: on. Decided once — by [`set_portable`], or by the first [`portable`]
+/// from `RLX_CPU_PORTABLE` — and fixed from then on: the cost model and every compiled graph keep the
+/// kernels picked under the mode they saw, so a later change would mix the two arithmetics in one run.
 static PORTABLE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-/// Whether the CPU backend computes with the portable arithmetic — the
-/// AVX2-mirror / portable arms instead of NEON and AVX, the in-order FMA GEMM
-/// instead of the vendor BLAS, glibc's libm (mahbot-rlx-libm) instead of the host's —
-/// so a run rounds the same on macOS, Linux and x86-64.
-/// [`set_portable`], else `RLX_CPU_PORTABLE`. Slower; for runs that must agree
-/// bit for bit across hosts.
+/// Whether the CPU backend computes with the portable arithmetic — the AVX2-mirror / portable arms
+/// instead of NEON and AVX, the in-order FMA GEMM instead of the vendor BLAS, glibc's libm
+/// (mahbot-rlx-libm) instead of the host's — so a run rounds the same on macOS, Linux and x86-64.
 #[inline]
 pub fn portable() -> bool {
     use std::sync::atomic::Ordering::Relaxed;
@@ -436,10 +370,7 @@ impl std::fmt::Display for PortableFixed {
 
 impl std::error::Error for PortableFixed {}
 
-/// Choose the portable arithmetic for the process. Call it before the first
-/// compile: the mode is fixed by the first [`set_portable`] or [`portable`],
-/// and asking for the other one afterwards is an error (`Ok` when it asks for
-/// the mode already in force).
+/// Choose the portable arithmetic for the process.
 pub fn set_portable(on: bool) -> Result<(), PortableFixed> {
     use std::sync::atomic::Ordering::Relaxed;
     let want = if on { 2 } else { 1 };
@@ -459,17 +390,10 @@ mod tests {
         let cfg = RuntimeConfig::auto_detect();
         assert!(cfg.pool_workers >= 1);
         assert!(cfg.pool_workers <= 32);
-        // Platform-appropriate cache line
         assert!(cfg.arena_alignment >= 64);
         assert!(cfg.verbose == 0);
     }
 
-    /// The Apple rule: the whole performance cluster, not half of it (half left
-    /// throughput on the table on pool-bound work) and never past it (the
-    /// machine is shared, and the E-cores do not help). The shared 1..=32 bound
-    /// still applies above the cluster, as on the non-Apple branch — no host
-    /// reports more P-cores than that today, and `auto_detect_sane_defaults`
-    /// pins the same ceiling.
     #[test]
     #[cfg(target_vendor = "apple")]
     fn apple_default_is_the_whole_performance_cluster() {
@@ -494,24 +418,17 @@ mod tests {
         assert_eq!(explicit_workers(), None);
         assert_eq!(unusable_workers_request().as_deref(), Some("-5"));
 
-        // Leave the documented "auto" behind, not a stale request for the rest
-        // of this test binary.
         mahbot_rlx_ir::env::set("RLX_WORKERS", "0");
         assert_eq!(explicit_workers(), None);
     }
 
     #[test]
-    fn global_is_consistent() {
+    fn the_global_config_is_the_same_one_every_time() {
         let a = RuntimeConfig::global();
         let b = RuntimeConfig::global();
         assert_eq!(a.pool_workers, b.pool_workers);
-    }
-
-    #[test]
-    fn hw_detection() {
         let hw = HwInfo::detect();
         assert!(hw.total_cpus >= 1);
-        // On any Apple platform sysctl should report the cache line size
         #[cfg(target_vendor = "apple")]
         assert!(
             hw.cache_line > 0,

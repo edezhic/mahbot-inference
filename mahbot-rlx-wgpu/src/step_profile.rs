@@ -3,25 +3,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! **Per-step GPU time for wgpu**.
-//!
-//! Enable with `RLX_WGPU_STEP_PROFILE=1`. Every schedule step then runs in its
-//! own compute pass (`RLX_WGPU_ONE_OP_PER_PASS` semantics) and the pass records
-//! GPU timestamps at its start and end (`TIMESTAMP_QUERY`, which `device.rs`
-//! requests from any adapter that advertises it). Times are device ticks scaled
-//! by the queue's timestamp period, so they exclude host encode, submit and
-//! readback — the part a kernel change can move. Sums per step kind across runs
-//! and prints a table every `RLX_WGPU_STEP_PROFILE_EVERY` runs (default 32).
-//!
-//! What it is not: production timing. One op per pass inserts a barrier per
-//! op, so the total is an upper bound on the batched schedule; use it to rank
-//! steps, not to quote throughput. Host-staged steps get no timestamps (they
-//! are not GPU passes) — the table says how many passes it timed.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-/// Query pairs per run; passes beyond this are run untimed.
-/// wgpu caps a QuerySet at 4096 queries (two per pass).
 const MAX_PASSES: u32 = 2048;
 
 struct Gpu {
@@ -33,9 +18,7 @@ struct Gpu {
 
 #[derive(Default)]
 struct RunState {
-    /// Label per started pass (index = pass number this run).
     labels: Vec<&'static str>,
-    /// Pass count already resolved into `resolve`/`readback`.
     resolved: u32,
 }
 
@@ -53,7 +36,6 @@ static RUN: Mutex<RunState> = Mutex::new(RunState {
 static STATS: Mutex<Option<HashMap<&'static str, Stat>>> = Mutex::new(None);
 static RUNS: Mutex<(u64, u64)> = Mutex::new((0, 0)); // (runs, timed passes)
 
-/// Requested by `RLX_WGPU_STEP_PROFILE=1`.
 pub fn requested() -> bool {
     mahbot_rlx_ir::env::flag("RLX_WGPU_STEP_PROFILE")
 }
@@ -101,7 +83,6 @@ fn gpu() -> Option<&'static Gpu> {
     .as_ref()
 }
 
-/// Profiling is live for this run (requested and supported).
 pub(crate) fn active() -> bool {
     requested() && gpu().is_some()
 }
@@ -115,7 +96,6 @@ pub(crate) fn begin_run() {
     r.resolved = 0;
 }
 
-/// Timestamp writes for the next compute pass, or `None` when inactive / full.
 pub(crate) fn pass_writes() -> Option<wgpu::ComputePassTimestampWrites<'static>> {
     let g = gpu()?;
     if !requested() {
@@ -134,8 +114,6 @@ pub(crate) fn pass_writes() -> Option<wgpu::ComputePassTimestampWrites<'static>>
     })
 }
 
-/// Leak-intern a label. The set of distinct labels is bounded by the distinct
-/// step shapes in the compiled schedules, so this does not grow per run.
 pub(crate) fn intern(s: String) -> &'static str {
     static SEEN: Mutex<Option<std::collections::HashSet<&'static str>>> = Mutex::new(None);
     let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -148,7 +126,6 @@ pub(crate) fn intern(s: String) -> &'static str {
     leaked
 }
 
-/// Name the most recently started pass after the step it dispatched.
 pub(crate) fn label_last(name: &'static str) {
     if !active() {
         return;
@@ -159,7 +136,6 @@ pub(crate) fn label_last(name: &'static str) {
     }
 }
 
-/// Resolve this encoder's new passes; call before `enc.finish()`.
 pub(crate) fn resolve(enc: &mut wgpu::CommandEncoder) {
     let Some(g) = gpu() else { return };
     if !requested() {
@@ -170,9 +146,8 @@ pub(crate) fn resolve(enc: &mut wgpu::CommandEncoder) {
     if hi <= lo {
         return;
     }
-    // `resolve_query_set` needs a 256-aligned destination, so always resolve
-    // at 0 and copy into this run's slot range (copies need only 4-byte
-    // alignment). Queue order keeps a later section's resolve behind this copy.
+    // `resolve_query_set` needs a 256-aligned destination, so always resolve at 0 and copy into this
+    // run's slot range (copies need only 4-byte alignment).
     enc.resolve_query_set(&g.queries, 2 * lo..2 * hi, &g.resolve, 0);
     enc.copy_buffer_to_buffer(
         &g.resolve,
@@ -184,7 +159,6 @@ pub(crate) fn resolve(enc: &mut wgpu::CommandEncoder) {
     r.resolved = hi;
 }
 
-/// After the run's GPU work has completed: read the timestamps and accumulate.
 pub(crate) fn end_run() {
     let Some(g) = gpu() else { return };
     if !requested() {
@@ -241,7 +215,6 @@ pub(crate) fn end_run() {
     }
 }
 
-/// Print the cumulative per-step-kind GPU time table.
 pub fn print_summary() {
     let stats = STATS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(map) = stats.as_ref() else { return };

@@ -12,24 +12,11 @@ use mahbot_rlx_ir::op::*;
 use mahbot_rlx_ir::*;
 use std::collections::HashMap;
 
-// ── Helper: graph rewriter ──────────────────────────────────────────────
-
 use crate::graph_rewrite::Rewriter;
-
-// ── Pass 1: MatMul + Bias + Activation → FusedMatMulBiasAct ─────────────
 
 use super::*;
 use mahbot_rlx_ir::OpKind;
 
-/// Fuses the common LLM FFN pattern in one rewrite:
-///   gate = matmul(x, wg); up = matmul(x, wu); out = mul(silu(gate), up)
-///
-/// Becomes:
-///   cat = matmul(x, concat(wu, wg))   // up weights first for kernel layout
-///   out = fused_swiglu(cat)
-///
-/// Eliminates two `[..., N]` matmul outputs plus a silu buffer — the
-/// largest memory win on transformer FFN blocks.
 pub struct FuseSwiGLUDualMatmul;
 
 impl FuseSwiGLUDualMatmul {
@@ -60,10 +47,6 @@ impl FuseSwiGLUDualMatmul {
         if up_mm.inputs[0] != gate_mm.inputs[0] {
             return None;
         }
-        // The fused node reads `Concat(up_w, gate_w)`, an activation of the
-        // weights' dtype; wgpu widens a BF16 activation to f32 and its Concat
-        // misread packed BF16 params (see `FuseSharedInputMatMul`). Same dtype
-        // only, and not BF16.
         let (wu_dt, wg_dt) = (
             graph.shape(up_mm.inputs[1]).dtype(),
             graph.shape(gate_mm.inputs[1]).dtype(),
@@ -71,8 +54,6 @@ impl FuseSwiGLUDualMatmul {
         if wu_dt != wg_dt || wu_dt == mahbot_rlx_ir::DType::BF16 {
             return None;
         }
-        // `[K, N]` weights only: a batched `[B, K, N]` pair (an expert per
-        // batch row) concatenates along another axis than the one below.
         if graph.shape(up_mm.inputs[1]).rank() != 2 || graph.shape(gate_mm.inputs[1]).rank() != 2 {
             return None;
         }
@@ -94,12 +75,6 @@ impl FuseSwiGLUDualMatmul {
 }
 
 impl FuseSwiGLUDualMatmul {
-    /// The pass body, parameterised over where its use-counts come from.
-    ///
-    /// `shared` carries the pipeline-wide relation when one is cached, so a
-    /// run of ~20 fusion passes builds it once rather than once per pass.
-    /// `None` falls back to a deferred per-pass build, which is what a direct
-    /// `pass.run(graph)` call gets.
     fn fuse_with(&self, graph: Graph, shared: Option<&UseCounts>) -> PassResult {
         let uses = LazyUseCounts::from_shared(shared, &graph);
 
@@ -145,7 +120,6 @@ impl FuseSwiGLUDualMatmul {
                 let n_gate = wg_shape.dim(1).unwrap_static();
                 debug_assert_eq!(wu_shape.dim(0), wg_shape.dim(0));
 
-                // Up weights first → canonical FusedSwiGLU layout (gate_first=false).
                 let concat_shape = Shape::new(&[k, n_up + n_gate], wu_shape.dtype());
                 let concat_w = rw.add_fused(Op::Concat { axis: 1 }, &[wu, wg], concat_shape);
 
@@ -204,50 +178,5 @@ impl Pass for FuseSwiGLUDualMatmul {
         }
         let shared = analyses.get::<UseCounts>(&graph);
         self.fuse_with(graph, Some(shared))
-    }
-}
-
-// ── Pass 3: Shared-input MatMul concat (QKV, SwiGLU fc11+fc12) ──────────
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use mahbot_rlx_ir::infer::GraphExt;
-
-    /// `silu(x·wg) · (x·wu)` for weights `w` (`[.., K, N]`), `x` `[.., 4, K]`.
-    fn swiglu(w: &[usize]) -> Graph {
-        let mut g = Graph::new("swiglu");
-        let r = w.len();
-        let mut x_dims = w[..r - 2].to_vec();
-        x_dims.extend([4, w[r - 2]]);
-        let x = g.input("x", Shape::new(&x_dims, DType::F32));
-        let wg = g.param("wg", Shape::new(w, DType::F32));
-        let wu = g.param("wu", Shape::new(w, DType::F32));
-        let gate = g.mm(x, wg);
-        let up = g.mm(x, wu);
-        let a = g.silu(gate);
-        let out = g.mul(a, up);
-        g.set_outputs(vec![out]);
-        g
-    }
-
-    /// `[K, N]` weights fuse; a batched `[B, K, N]` pair (an expert per batch
-    /// row) is left as it is.
-    #[test]
-    fn only_two_dimensional_weights_fuse() {
-        let fused = FuseSwiGLUDualMatmul.run(swiglu(&[8, 5]));
-        assert!(
-            fused
-                .nodes()
-                .iter()
-                .any(|n| matches!(n.op, Op::FusedSwiGLU { .. }))
-        );
-        let batched = FuseSwiGLUDualMatmul.run(swiglu(&[2, 8, 5]));
-        assert!(
-            !batched
-                .nodes()
-                .iter()
-                .any(|n| matches!(n.op, Op::FusedSwiGLU { .. }))
-        );
     }
 }

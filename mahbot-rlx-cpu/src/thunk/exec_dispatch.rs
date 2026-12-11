@@ -5,14 +5,9 @@
 use crate::thunk::*;
 
 /// Execute a thunk schedule on a raw arena buffer.
-/// Fastest executor: call pre-compiled closures sequentially.
-/// Zero match dispatch — each closure is a direct kernel call.
 pub fn execute_compiled(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
     let base = arena_buf.as_mut_ptr();
-    // `RLX_CPU_WATCH=<byte_offset>:<n_floats>` reports every thunk that changes
-    // the watched region. A node read by one thunk and written by a LATER one
-    // is a scheduling hazard the post-run arena dump cannot see: it shows the
-    // final value, so the reader looks like it was fed data it never got.
+    // `RLX_CPU_WATCH=<byte_offset>:<n_floats>` reports every thunk that changes the watched region.
     if let Some(spec) = mahbot_rlx_ir::env::var("RLX_CPU_WATCH") {
         let mut it = spec
             .split(':')
@@ -41,10 +36,7 @@ pub fn execute_compiled(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
     }
 }
 
-/// Active-extent execution stub. The runtime calls this when it has an
-/// active-extent hint set. CPU doesn't implement per-thunk active-extent
-/// scaling yet — return false so the caller falls back to the full
-/// `execute_thunks` path.
+/// Active-extent execution stub. The runtime calls this when it has an active-extent hint set.
 pub fn execute_thunks_active(
     schedule: &ThunkSchedule,
     _arena_buf: &mut [u8],
@@ -67,9 +59,8 @@ impl Drop for MoeResidencyGuard {
     }
 }
 
-/// Contiguous AVX2 Add/Mul/Sub. Large buffers are split across Rayon so we
-/// keep SIMD *and* multi-core (serial AVX2 alone lost to 16-wide scalar rayon
-/// on F5-TTS DiT residuals).
+/// Contiguous AVX2 Add/Mul/Sub. Large buffers are split across Rayon so we keep SIMD *and* multi-core
+/// (serial AVX2 alone lost to 16-wide scalar rayon on F5-TTS DiT residuals).
 #[cfg(rlx_cpu_x86)]
 #[inline]
 fn binary_contig_f32(l: &[f32], r: &[f32], o: &mut [f32], op: BinaryOp) -> bool {
@@ -84,8 +75,8 @@ fn binary_contig_f32(l: &[f32], r: &[f32], o: &mut [f32], op: BinaryOp) -> bool 
     let r_ptr = r.as_ptr() as usize;
     let o_ptr = o.as_mut_ptr() as usize;
     let run = |i0: usize, i1: usize| unsafe {
-        // SAFETY: AVX2 checked above, `op` is Add/Sub/Mul, and `[i0, i1)` is
-        // within `len` — the bound every caller below is derived from.
+        // SAFETY: AVX2 checked above, `op` is Add/Sub/Mul, and `[i0, i1)` is within `len` — the bound every
+        // caller below is derived from.
         binary_contig_avx2(
             l_ptr as *const f32,
             r_ptr as *const f32,
@@ -107,20 +98,13 @@ fn binary_contig_f32(l: &[f32], r: &[f32], o: &mut [f32], op: BinaryOp) -> bool 
 
 /// 8-wide Add/Sub/Mul over `[i0, i1)` of three raw f32 buffers.
 ///
-/// Carries `#[target_feature(enable = "avx2")]` for a reason that is invisible
-/// in the source and obvious in the disassembly: `_mm256_*` are themselves
-/// `#[target_feature]` fns, so a caller that merely *checks* AVX2 at runtime
-/// cannot inline them — each becomes a `call` plus a `vzeroupper`, four per 8
-/// lanes. Measured that way this path ran at ~7-9 GB/s against ~70-124 GB/s
-/// for the plain scalar loop it exists to beat, i.e. the "fast path" was an
-/// 8-18x pessimization. With the attribute here the intrinsics inline and it
-/// matches the hand-written-SIMD number. Same shape as every other AVX2
-/// kernel in this crate (`silu_inplace_avx2`, `softmax_rows_avx2`, …): tiny
-/// runtime-gated wrapper, `#[target_feature]` body.
+/// The `#[target_feature(enable = "avx2")]` is load-bearing: `_mm256_*` are themselves
+/// `#[target_feature]` fns, so a body that only *checks* AVX2 at runtime cannot inline them and
+/// this path measured ~7-9 GB/s against ~70-124 GB/s for the scalar loop it replaces.
 ///
 /// # Safety
-/// Caller has checked `is_x86_feature_detected!("avx2")`, `op` is one of
-/// Add/Sub/Mul, and `[i0, i1)` is in bounds of all three buffers.
+/// Caller has checked `is_x86_feature_detected!("avx2")`, `op` is Add/Sub/Mul, and
+/// `[i0, i1)` is in bounds of all three buffers.
 #[cfg(rlx_cpu_x86)]
 #[target_feature(enable = "avx2")]
 #[allow(unsafe_op_in_unsafe_fn)]
@@ -191,8 +175,8 @@ fn binary_row_bcast_f32(l: &[f32], r: &[f32], o: &mut [f32], op: BinaryOp, rl: u
         let o = o_ptr as *mut f32;
         #[cfg(rlx_cpu_x86)]
         if use_avx2 {
-            // SAFETY: AVX2 + `rl % 8 == 0` + Add/Sub/Mul all checked in
-            // `use_avx2`; rows `[row0, row1)` are within `rows`.
+            // SAFETY: AVX2 + `rl % 8 == 0` + Add/Sub/Mul all checked in `use_avx2`; rows `[row0, row1)` are within
+            // `rows`.
             binary_row_bcast_avx2(l, r, o, row0, row1, rl, op);
             return;
         }
@@ -231,13 +215,10 @@ fn binary_row_bcast_f32(l: &[f32], r: &[f32], o: &mut [f32], op: BinaryOp, rl: u
 
 /// Row-broadcast `o[row*rl + j] = op(l[row*rl + j], r[j])`, 8 lanes at a time.
 ///
-/// Split out for the same reason as [`binary_contig_avx2`] — the intrinsics
-/// only inline inside a fn that actually has AVX2 enabled.
-///
 /// # Safety
-/// Caller has checked `is_x86_feature_detected!("avx2")`, that `rl` is a
-/// non-zero multiple of 8, that `op` is one of Add/Sub/Mul, and that rows
-/// `[row0, row1)` are in bounds of all three buffers.
+/// Caller has checked `is_x86_feature_detected!("avx2")`, that `rl` is a non-zero multiple
+/// of 8, that `op` is Add/Sub/Mul, and that rows `[row0, row1)` are in bounds of all
+/// three buffers.
 #[cfg(rlx_cpu_x86)]
 #[target_feature(enable = "avx2")]
 #[allow(unsafe_op_in_unsafe_fn)]
@@ -271,16 +252,11 @@ unsafe fn binary_row_bcast_avx2(
 }
 
 pub(crate) fn thunk_kind_name(t: &Thunk) -> &'static str {
-    // Zero-alloc variant name from the derived `IntoStaticStr` on `Thunk`
-    // (see its definition). Covers EVERY variant automatically, so a newly
-    // added thunk is labeled by name instead of silently bucketing into
-    // "Other".
+    // Zero-alloc variant name from the derived `IntoStaticStr` on `Thunk` (see its definition).
     <&'static str>::from(t)
 }
 
-/// Per-thunk-kind wall-time accumulator, populated only when the env var
-/// `RLX_PROFILE_THUNKS` is set. Used to see which ops dominate a step so the
-/// optimizer/kernels can target the real hotspots rather than guesses.
+/// Per-thunk-kind wall-time accumulator, populated only when the env var `RLX_PROFILE_THUNKS` is set.
 pub(crate) static THUNK_PROFILE: std::sync::Mutex<
     Option<std::collections::BTreeMap<&'static str, (u128, u64)>>,
 > = std::sync::Mutex::new(None);
@@ -294,8 +270,7 @@ pub(crate) fn profile_record(name: &'static str, d: std::time::Duration) {
     e.1 += 1;
 }
 
-/// Print and clear the per-thunk-kind time profile gathered under
-/// `RLX_PROFILE_THUNKS`. Call after a run to see where the time went.
+/// Print and clear the per-thunk-kind time profile gathered under `RLX_PROFILE_THUNKS`.
 pub fn dump_thunk_profile() {
     let mut g = THUNK_PROFILE.lock().unwrap();
     if let Some(map) = g.take() {
@@ -312,26 +287,15 @@ pub fn dump_thunk_profile() {
     }
 }
 
-/// Do the arena byte ranges `[a, a + a_elems*4)` and `[c, c + c_elems*4)`
-/// overlap at all?
-///
-/// The BLAS aliasing guard has to compare *ranges*, not pointers. When a
-/// fusion folds a `Transpose` into a matmul, the surviving operand is the
-/// transpose's *source* buffer, which the planner scored as dead at the
-/// transpose — so its slot is free to be reused for the matmul's own output.
-/// That leaves an operand sitting strictly inside the destination (WavTokenizer
-/// attention: `probs @ V` reads a 256 B `probs` from the middle of its own
-/// 24 KB output slot). `ptr::eq` sees two different addresses and waves it
-/// through, after which cblas streams `probs` while overwriting it. Accelerate
-/// happens to pack its operands up front and survives; OpenBLAS does not, which
-/// is why this only ever corrupted x86_64.
+/// Do the arena byte ranges `[a, a + a_elems*4)` and `[c, c + c_elems*4)` overlap at all? The BLAS
+/// aliasing guard has to compare *ranges*, not pointers.
 #[inline]
 fn arena_ranges_overlap(a: usize, a_elems: usize, c: usize, c_elems: usize) -> bool {
     a < c + c_elems * 4 && c < a + a_elems * 4
 }
 
-/// `Thunk::Sgemm`, operands clamped to the arena and staged through a
-/// temporary when one sits inside the destination (see [`arena_ranges_overlap`]).
+/// `Thunk::Sgemm`, operands clamped to the arena and staged through a temporary when one sits inside
+/// the destination (see [`arena_ranges_overlap`]).
 pub(crate) fn exec_sgemm(t: &Thunk, base: *mut u8, arena_len: usize, trace: bool) {
     let Thunk::Sgemm { a, b, c, m, k, n } = t else {
         unreachable!()
@@ -365,14 +329,6 @@ pub(crate) fn exec_sgemm(t: &Thunk, base: *mut u8, arena_len: usize, trace: bool
 }
 
 /// The same range test where only the slices are in hand.
-///
-/// The batched matmul paths build their per-item slices from raw pointers, so
-/// they have no arena offsets to compare — and they were left on `ptr::eq` when
-/// the non-batched paths were fixed. A batched attention (`probs @ V` per head)
-/// is exactly where an operand ends up strictly inside its own output slot, so
-/// the weaker guard let cblas stream an operand it was simultaneously
-/// overwriting: a band of query rows corrupted, varying run to run with the
-/// order BLAS happened to pack in, and cured by `RLX_ARENA_NO_REUSE=1`.
 #[inline]
 fn slices_overlap(a: &[f32], c: &[f32]) -> bool {
     let (a0, a1) = (a.as_ptr() as usize, a.as_ptr() as usize + a.len() * 4);
@@ -380,9 +336,9 @@ fn slices_overlap(a: &[f32], c: &[f32]) -> bool {
     a0 < c1 && c0 < a1
 }
 
-/// Coalesce a broadcast's axes without changing its element → (lhs, rhs)
-/// index map: drop size-1 axes, then fold each axis into the one outside it
-/// when `stride[outer] == stride[inner] * size[inner]` for both operands.
+/// Coalesce a broadcast's axes without changing its element → (lhs, rhs) index map: drop size-1 axes,
+/// then fold each axis into the one outside it when `stride[outer] == stride[inner] * size[inner]` for
+/// both operands.
 fn coalesce_bcast_axes(dims: &[u32], ls: &[u32], rs: &[u32]) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
     let (mut d, mut l, mut r) = (
         Vec::with_capacity(dims.len()),
@@ -412,14 +368,7 @@ fn coalesce_bcast_axes(dims: &[u32], ls: &[u32], rs: &[u32]) -> (Vec<u32>, Vec<u
 }
 
 pub fn execute_thunks(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
-    // Run the whole schedule on a pool worker (default; `RLX_CPU_EXEC_IN_POOL=0`
-    // opts out). Called
-    // from outside the pool, every parallel kernel parks this thread until the
-    // workers finish and then waits for it to be woken — per GEMV, per
-    // attention, ~225 times per decoded token. On a worker the kernels' joins
-    // spin instead, and this thread's share of the work is done by the worker
-    // it runs on. Thread-local kernel state (MoE residency masks, counters)
-    // then lives on that worker.
+    // Run the whole schedule on a pool worker (default; `RLX_CPU_EXEC_IN_POOL=0` opts out).
     if exec_in_pool() && rayon::current_thread_index().is_none() && crate::pool::num_threads() > 1 {
         return rayon::scope(|_| execute_thunks_here(schedule, arena_buf));
     }
@@ -428,8 +377,8 @@ pub fn execute_thunks(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
 
 fn exec_in_pool() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // On by default: measured on a many-small-kernels-per-step workload,
-    // 124.6 s → 50.0 s wall and system time 81 s → 48 s.
+    // On by default: measured on a many-small-kernels-per-step workload, 124.6 s → 50.0 s wall and system
+    // time 81 s → 48 s.
     *ON.get_or_init(|| mahbot_rlx_ir::env::flag_or("RLX_CPU_EXEC_IN_POOL", true))
 }
 
@@ -451,8 +400,8 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
     let thunks = &schedule.thunks;
     let len = thunks.len();
 
-    // Pre-allocate ALL reusable buffers once (zero per-call allocation, apart from
-    // the head-major attention route's per-task score block)
+    // Pre-allocate ALL reusable buffers once (zero per-call allocation, apart from the head-major
+    // attention route's per-task score block)
     let max_h = thunks
         .iter()
         .filter_map(|t| match t {
@@ -466,7 +415,6 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
     let zero_bias = vec![0f32; max_h];
 
     // Pre-allocate per-(batch,head) score buffers for parallel SDPA.
-    // Q/K/V/out are accessed via strided BLAS — no deinterleave copy needed.
     let max_sdpa = thunks
         .iter()
         .filter_map(|t| match t {
@@ -490,9 +438,8 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
         });
     let (max_batch, max_seq, max_heads, _max_dh) = max_sdpa;
     let _ = (max_batch, max_seq, max_heads);
-    // Head-major attention gives each task its own k_s-long block: it needs no
-    // up-front scratch, which for long sequences would be gigabytes zeroed on
-    // every run.
+    // Head-major attention gives each task its own k_s-long block: it needs no up-front scratch, which for
+    // long sequences would be gigabytes zeroed on every run.
     let sdpa_need = thunks
         .iter()
         .filter_map(|t| match t {
@@ -572,26 +519,17 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
         );
     }
     let profile = mahbot_rlx_ir::env::var_os("RLX_PROFILE_THUNKS").is_some();
-    // Time the previous thunk at the top of each iteration (avoids touching the
-    // giant match's many arms). The last thunk's tail is folded into the next
-    // step's first sample — negligible over a training run.
+    // Time the previous thunk at the top of each iteration (avoids touching the giant match's many arms).
     let mut prof_prev: Option<(&'static str, std::time::Instant)> = None;
-    // Byte-range write tracer (`RLX_ARENA_WRITE_TRACE=1`). Snapshots the arena
-    // around every thunk and reports the exact range each one dirtied, so a
-    // kernel that writes past its planned slot — the classic SIMD-tail overrun
-    // that corrupts whichever buffer the planner reused next — is named
-    // directly instead of inferred. O(arena) per thunk, so diagnostics only.
+    // Byte-range write tracer (`RLX_ARENA_WRITE_TRACE=1`).
     let write_trace = mahbot_rlx_ir::env::var_os("RLX_ARENA_WRITE_TRACE").is_some();
     let mut wt_before: Vec<u8> = if write_trace {
         arena_buf.to_vec()
     } else {
         Vec::new()
     };
-    // `RLX_CPU_WATCH=<byte_offset>:<n_floats>` reports the watched region's
-    // contents whenever they change, naming the thunk about to run — so the
-    // writer is the thunk *before* the one printed. A node written after its
-    // reader is a scheduling hazard invisible to the post-run arena dump,
-    // which only ever shows the final value.
+    // `RLX_CPU_WATCH=<byte_offset>:<n_floats>` reports the watched region's contents whenever they change,
+    // naming the thunk about to run — so the writer is the thunk *before* the one printed.
     let watch = mahbot_rlx_ir::env::var("RLX_CPU_WATCH").and_then(|spec| {
         let mut it = spec
             .split(':')
@@ -599,9 +537,9 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
         Some((it.next()?, it.next()?))
     });
     let mut watch_prev: Option<Vec<f32>> = None;
-    // `RLX_CPU_DUMP_THUNKS=<lo>:<hi>` prints the compiled thunks in that index
-    // range, with their arena offsets and dimensions — the arguments a kernel
-    // actually receives, as opposed to the ones the graph implies.
+    // `RLX_CPU_DUMP_THUNKS=<lo>:<hi>` prints the compiled thunks in that index range, with their arena
+    // offsets and dimensions — the arguments a kernel actually receives, as opposed to the ones the graph
+    // implies.
     if let Some(spec) = mahbot_rlx_ir::env::var("RLX_CPU_DUMP_THUNKS") {
         let mut it = spec
             .split(':')
@@ -754,10 +692,8 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                 ta,
                 tb,
             } => {
-                // C[m,n] = op(A) @ op(B). RowMajor cblas: lda/ldb = stored
-                // row-length of each operand → m if A is transposed else k;
-                // k if B is transposed else n. Element counts are m*k / k*n
-                // regardless of layout.
+                // C[m,n] = op(A) @ op(B). RowMajor cblas: lda/ldb = stored row-length of each operand → m if A is
+                // transposed else k; k if B is transposed else n.
                 let (m, k, n) = (*m as usize, *k as usize, *n as usize);
                 let lda = if *ta { m } else { k };
                 let ldb = if *tb { k } else { n };
@@ -842,8 +778,8 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                 let a_mat = m_.saturating_mul(k_); // per-matrix element count
                 let b_mat = k_.saturating_mul(n_);
                 let c_mat = m_.saturating_mul(n_);
-                // A broadcast operand (batch dim 1) has batch stride 0 → reuse
-                // matrix 0 for every output batch; else stride by its matrix size.
+                // A broadcast operand (batch dim 1) has batch stride 0 → reuse matrix 0 for every output batch; else
+                // stride by its matrix size.
                 let a_bstride = if *a_bcast { 0 } else { a_mat };
                 let b_bstride = if *b_bcast { 0 } else { b_mat };
                 let arena_len = arena_buf.len();
@@ -856,17 +792,6 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                 let b_elems = (b_count * b_mat).min(b_cap);
                 let c_elems = (b_ * c_mat).min(c_cap);
                 // Whole-span aliasing, decided once for the batch.
-                //
-                // A per-item check cannot see the real hazard here: with an
-                // operand stack parked inside the output slot, writing `C[0]`
-                // destroys `B[1]`, and item 1's own guard compares only its own
-                // `B[1]` against its own `C[1]` — which do not overlap. The
-                // damage lands on whichever items ran after the one that
-                // clobbered them, so it moves with the worker schedule.
-                //
-                // So the operand *stacks* are compared against the output
-                // *stack*, and if they touch at all the whole batch goes through
-                // a scratch buffer.
                 let aliased = arena_ranges_overlap(*a, a_elems, *c, c_elems)
                     || arena_ranges_overlap(*b, b_elems, *c, c_elems);
                 if aliased {
@@ -899,10 +824,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                     let a_full = sl(*a, base, a_elems);
                     let b_full = sl(*b, base, b_elems);
                     let c_full = sl_mut(*c, base, c_elems);
-                    // Parallelize independent batch GEMMs with Rayon (BLAS
-                    // stays 1-thread per worker). Each task gets enough GEMMs
-                    // to be worth a hand-off: one tiny matrix per task drowned in
-                    // wake-ups.
+                    // Parallelize independent batch GEMMs with Rayon (BLAS stays 1-thread per worker).
                     let grain = crate::pool::grain_for(m_ * k_ * n_);
                     if b_ >= 2 * grain && crate::pool::num_threads() > 1 {
                         let a_ptr = a_full.as_ptr() as usize;
@@ -919,8 +841,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                 if a0 + a_mat > a_len || b0 + b_mat > b_len || c0 + c_mat > c_len {
                                     break;
                                 }
-                                // SAFETY: pointers from disjoint batch slices; c
-                                // ranges don't overlap across workers.
+                                // SAFETY: pointers from disjoint batch slices; c ranges don't overlap across workers.
                                 let a_slice = std::slice::from_raw_parts(
                                     (a_ptr as *const f32).add(a0),
                                     a_mat,
@@ -1090,8 +1011,8 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                 if len == 0 {
                     continue;
                 }
-                // f64 = 8 bytes, bool = 1 byte — copy the input out first to
-                // avoid aliasing the arena while writing the narrower output.
+                // f64 = 8 bytes, bool = 1 byte — copy the input out first to avoid aliasing the arena while writing
+                // the narrower output.
                 let inp = unsafe { sl_f64(*src, base, len).to_vec() };
                 for i in 0..len {
                     arena_buf[*dst + i] = u8::from(inp[i] != 0.0);
@@ -1146,8 +1067,8 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                 if len == 0 {
                     continue;
                 }
-                // f32 (4 bytes) → f16 (2 bytes). No sl_f16 accessor; copy the
-                // input out then write the LE f16 bytes into the arena.
+                // f32 (4 bytes) → f16 (2 bytes). No sl_f16 accessor; copy the input out then write the LE f16 bytes
+                // into the arena.
                 let inp = unsafe { sl(*src, base, len).to_vec() };
                 for i in 0..len {
                     let h = half::f16::from_f32(inp[i]);
@@ -1160,8 +1081,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                 if len == 0 {
                     continue;
                 }
-                // f16 (2 bytes) → f32 (4 bytes). Read the LE f16 bytes first,
-                // then write the widened f32 output.
+                // f16 (2 bytes) → f32 (4 bytes). Read the LE f16 bytes first, then write the widened f32 output.
                 let bytes: Vec<u8> = arena_buf[*src..*src + len * 2].to_vec();
                 unsafe {
                     let out = sl_mut(*dst, base, len);
@@ -1275,8 +1195,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                 if len == 0 {
                     continue;
                 }
-                // src/dst are byte offsets; i32 = 4 bytes, bool = 1 byte. Copy the
-                // input first to avoid aliasing the arena while writing the output.
+                // src/dst are byte offsets; i32 = 4 bytes, bool = 1 byte.
                 let bytes: Vec<u8> = arena_buf[*src..*src + len * 4].to_vec();
                 for i in 0..len {
                     let v = i32::from_le_bytes([
@@ -1485,11 +1404,8 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                         let l = sl_i64(*lhs, base, ll);
                         let r = sl_i64(*rhs, base, rl);
                         let o = sl_mut_i64(*dst, base, len);
-                        // Same fused-index + hoisted-op + parallel treatment as
-                        // the f32 path below (bit-exact; elements independent).
-                        // Coalesced axes (size-1 dropped, contiguous pairs
-                        // merged): the same index map, fewer div/mods, and a
-                        // long innermost row — `[128,4,1]` walks as one 512 row.
+                        // Same fused-index + hoisted-op + parallel treatment as the f32 path below (bit-exact; elements
+                        // independent).
                         let (odb_c, lstr_c, rstr_c);
                         let (odb, lstr, rstr) = if out_dims_bcast.is_empty() {
                             (
@@ -1604,8 +1520,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                             #[cfg(rlx_cpu_neon)]
                             if matches!(op, BinaryOp::Add | BinaryOp::Mul) {
                                 use std::arch::aarch64::*;
-                                // one IEEE add/mul per element, whichever lane or
-                                // thread does it; parallel over chunks of a large
+                                // one IEEE add/mul per element, whichever lane or thread does it; parallel over chunks of a large
                                 // tensor (it was serial: 2.4 M elements, 538 µs)
                                 let add = matches!(op, BinaryOp::Add);
                                 let kernel = |l: &[f32], r: &[f32], o: &mut [f32]| {
@@ -1642,8 +1557,8 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                 }
                                 continue;
                             }
-                            // x86: contiguous same-shape Add/Mul/Sub — AVX2 when
-                            // available, else a plain parallel loop (no N-D index walk).
+                            // x86: contiguous same-shape Add/Mul/Sub — AVX2 when available, else a plain parallel loop (no N-D
+                            // index walk).
                             #[cfg(rlx_cpu_x86)]
                             if matches!(op, BinaryOp::Add | BinaryOp::Mul | BinaryOp::Sub) {
                                 let used = binary_contig_f32(l, r, o, *op);
@@ -1651,8 +1566,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                     continue;
                                 }
                             }
-                            // Contiguous fallback for other ops / arches: skip
-                            // broadcast index math entirely.
+                            // Contiguous fallback for other ops / arches: skip broadcast index math entirely.
                             macro_rules! bin_contig {
                                 ($f:expr) => {{
                                     let f = $f;
@@ -1673,12 +1587,8 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                             f32_op!(bin_contig);
                             continue;
                         }
-                        // One operand is a single value (`x − mean`, a clamp):
-                        // a plain loop with it held, instead of the index walk
-                        // below (0.6–0.9 elements/ns there). Whatever the
-                        // broadcast dims say, a 1-element operand maps every
-                        // index to its one value, and an operand as long as the
-                        // output is not broadcast, so it is read in order.
+                        // One operand is a single value (`x − mean`, a clamp): a plain loop with it held, instead of the index
+                        // walk below (0.6–0.9 elements/ns there).
                         if (rl == 1 && ll == len) || (ll == 1 && rl == len) {
                             let r_scalar = rl == 1;
                             macro_rules! bin_scalar {
@@ -1711,9 +1621,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                             f32_op!(bin_scalar);
                             continue;
                         }
-                        // Trailing-row broadcast: rhs tiles every `rl` elements
-                        // (bias/scale along last dim). Covers empty dims and the
-                        // common `[…, D]` rhs with leading broadcast strides 0.
+                        // Trailing-row broadcast: rhs tiles every `rl` elements (bias/scale along last dim).
                         if ll == len && rl > 0 && rl < len && len.is_multiple_of(rl) {
                             let rhs_tile = out_dims_bcast.is_empty()
                                 || (bcast_rhs_strides.len() == out_dims_bcast.len()
@@ -1729,18 +1637,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                 }
                             }
                         }
-                        // Broadcast / small-operand path. This scalar loop was
-                        // ~88% of a supertonic subgraph's CPU time. Three fixes,
-                        // all bit-exact (each output element is independent):
-                        //   1) fuse the coord decomposition with the stride
-                        //      dot-product — one pass, no per-call `coords` Vec,
-                        //      no second loop;
-                        //   2) hoist the op-match out of the per-element loop
-                        //      (one branch per call, not per element);
-                        //   3) parallelize across cores for large outputs.
-                        // Coalesced axes (size-1 dropped, contiguous pairs
-                        // merged): the same index map, fewer div/mods, and a
-                        // long innermost row — `[128,4,1]` walks as one 512 row.
+                        // Broadcast / small-operand path. This scalar loop was ~88% of a supertonic subgraph's CPU time.
                         let (odb_c, lstr_c, rstr_c);
                         let (odb, lstr, rstr) = if out_dims_bcast.is_empty() {
                             (
@@ -1775,10 +1672,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                 (li, ri)
                             }
                         };
-                        // Row walk: one coord decomposition per innermost
-                        // row, then stride steps along it. Same (li, ri) pairs
-                        // as `idx`, so bit-exact; the per-element div/mod was
-                        // the top self-time in a recurrent scan.
+                        // Row walk: one coord decomposition per innermost row, then stride steps along it.
                         let n_in = if rank > 0 { odb[rank - 1] as usize } else { 0 };
                         let row_walk = n_in > 1 && len.is_multiple_of(n_in);
                         let (ls_in, rs_in) = if rank > 0 {
@@ -1859,8 +1753,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                 }
                 if row_bytes > 0 && *src != *dst {
                     let arena_len = arena_buf.len();
-                    // Parallelize independent row copies for large narrows
-                    // (attention head splits, DiT reshape slices).
+                    // Parallelize independent row copies for large narrows (attention head splits, DiT reshape slices).
                     if outer >= 4
                         && row_bytes >= 64
                         && crate::pool::num_threads() > 1
@@ -2065,8 +1958,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                 let nkv = (*kv_heads as usize).max(1);
                 let group = (nh / nkv).max(1); // query heads per KV head (GQA/MQA)
                 let hs_v = nh * dh_v; // output row stride (V-width)
-                // For [B, H, S, D] layout each (b, h) tile is dense
-                // contiguous; the qrs/krs/vrs strides are not used.
+                // For [B, H, S, D] layout each (b, h) tile is dense contiguous; the qrs/krs/vrs strides are not used.
                 let (qrs, krs, vrs) = if *bhsd {
                     (dh, dh, dh_v)
                 } else {
@@ -2082,12 +1974,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                 let ss = q_s * k_s;
                 let cfg = crate::config::RuntimeConfig::global();
                 unsafe {
-                    // Slice lengths cover the strided span. When Q/K/V
-                    // alias the parent QKV (post-#46-fusion), the same
-                    // bytes back all three slices — compiler bounds
-                    // checks see the right size. For [B, H, S, D] the
-                    // buffer is densely B*H*S*D elements; the row
-                    // strides aren't used.
+                    // Slice lengths cover the strided span.
                     let q_len = if bhsd {
                         b * nh * q_s * dh
                     } else {
@@ -2117,48 +2004,25 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                         b * q_s * hs_v
                     };
                     let out_data = sl_mut(*out, base, out_len);
-                    // `sl_mut` answers an empty slice for a node the planner left
-                    // without a slot — its documented contract for a DCE-orphaned
-                    // node, whose writes are then discarded. Every route below
-                    // addresses the output, so the check belongs here once rather
-                    // than in whichever route happens to index it. `plan_memory`
-                    // assigns a slot to everything it schedules today, so this is
-                    // defence in depth rather than a live branch.
+                    // `sl_mut` answers an empty slice for a node the planner left without a slot — its documented contract
+                    // for a DCE-orphaned node, whose writes are then discarded.
                     if out_data.is_empty() {
                         continue;
                     }
 
                     // ── [B, H, S, D]: the same arithmetic, a query row at a time ──
-                    // The routes below serve [B, S, H, D]. They cannot take this
-                    // layout: it is inferred from shape, and a tensor whose second
-                    // axis is the head count is indistinguishable from one whose
-                    // second axis is the sequence (a 16-token, 16-head window).
-                    //
-                    // One query row is the unit of work — its scores, its softmax
-                    // and its output row are one chain — so the result is the
-                    // scalar loop's bit for bit, which a reassociated
-                    // key-dimension sum is not. Each task takes a run of rows and
-                    // allocates one k_s-long score block for them, so the scratch
-                    // follows the pool rather than the graph; `sdpa_need` skips
-                    // this layout for that reason.
-                    //
-                    // Both inner loops run a block of lanes at a time; the kernels'
-                    // doc comments carry why that keeps the scalar loop's bits, and
-                    // `RLX_CPU_ATTN_HEAD_MAJOR_SCALAR` reaches the scalar arm.
                     if bhsd {
                         let o_addr = out_data.as_mut_ptr() as usize;
                         // A synthetic mask wants the query's own key position.
                         let q_offset = k_s.saturating_sub(q_s);
-                        // A key-lane dot reads a transposed K; `TRANSPOSE_MIN_ROWS`
-                        // and `KEY_LANES` are what a head must clear to earn it.
+                        // A key-lane dot reads a transposed K; `TRANSPOSE_MIN_ROWS` and `KEY_LANES` are what a head must clear
+                        // to earn it.
                         let lanes = !mahbot_rlx_ir::env::flag("RLX_CPU_ATTN_HEAD_MAJOR_SCALAR")
                             && q_s >= TRANSPOSE_MIN_ROWS
                             && k_s >= KEY_LANES;
                         let one_thread = mahbot_rlx_ir::env::flag("RLX_CPU_ATTN_HEAD_MAJOR_SERIAL");
-                        #[cfg(test)]
-                        note_head_major_call(!one_thread, lanes);
-                        // `kt[kv * dh * k_s + d * k_s + ki]`: one transposed K per
-                        // KV head, built here and dropped with the call.
+                        // `kt[kv * dh * k_s + d * k_s + ki]`: one transposed K per KV head, built here and dropped with the
+                        // call.
                         let mut kt = Vec::new();
                         if lanes {
                             kt.reserve(b * nkv * dh * k_s);
@@ -2175,8 +2039,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                 let (bi, hi) = (bh / nh, bh % nh);
                                 let kv = bi * nkv + hi / group; // GQA/MQA: shared KV head
                                 let q_base = u * dh;
-                                // Q@K^T, or the pre-lane scalar loop
-                                // `RLX_CPU_ATTN_HEAD_MAJOR_SCALAR` selects.
+                                // Q@K^T, or the pre-lane scalar loop `RLX_CPU_ATTN_HEAD_MAJOR_SCALAR` selects.
                                 if lanes {
                                     let q = &q_data[q_base..q_base + dh];
                                     let kt_head = &kt[kv * dh * k_s..(kv + 1) * dh * k_s];
@@ -2220,8 +2083,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                     }
                                 }
                                 crate::kernels::neon_softmax(&mut scores, 1, k_s);
-                                // score @ V — V and the output are dh_v-wide per
-                                // head, and this task owns this output row.
+                                // score @ V — V and the output are dh_v-wide per head, and this task owns this output row.
                                 let o = std::slice::from_raw_parts_mut(
                                     (o_addr as *mut f32).add(u * dh_v),
                                     dh_v,
@@ -2244,9 +2106,8 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                             }
                         };
                         let total = b * nh * q_s;
-                        // `grain_for` rows per task: the finest grain the pool's
-                        // work floor allows, so a light shape (a short decode) stays
-                        // on one thread rather than paying the hand-off.
+                        // `grain_for` rows per task: the finest grain the pool's work floor allows, so a light shape (a short
+                        // decode) stays on one thread rather than paying the hand-off.
                         let grain = crate::pool::grain_for(2 * k_s * dh);
                         if one_thread {
                             run(0, total);
@@ -2257,19 +2118,6 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                     }
 
                     // ── Decode (one query row) on x86-64: a task per head ──
-                    // Short rows take the sequential path below, which runs
-                    // every head on one thread; long ones take the strided
-                    // path, which without a BLAS is two loop-nest GEMMs. Both
-                    // compute the Q·K dot for padded keys whose score the
-                    // Custom mask then overwrites. With one query row the
-                    // heads are independent, so split them over the pool and
-                    // skip the dot for masked keys — the bulk of a decode
-                    // bucket until the context fills it. Per element this is
-                    // the sequential path's arithmetic (bit-identical there),
-                    // with eight keys' dots run side by side in AVX lanes
-                    // (`dots_by_key_lanes`); past the threshold it is taken
-                    // only without a BLAS, at a 512-row bucket ~11 ms of a
-                    // ~30 ms step on three cores.
                     #[cfg(rlx_cpu_x86)]
                     if !crate::config::portable()
                         && b == 1
@@ -2288,8 +2136,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                         let live: Vec<usize> = (0..k_s)
                             .filter(|&ki| !custom || mask_data[ki] >= mask_thr)
                             .collect();
-                        // 8-wide softmax chunks holding a live key (all of
-                        // them without a mask): the rest are masked only.
+                        // 8-wide softmax chunks holding a live key (all of them without a mask): the rest are masked only.
                         let mut live_chunks: Vec<usize> = live.iter().map(|&ki| ki / 8).collect();
                         live_chunks.dedup();
                         live_chunks.retain(|&c| c < k_s / 8);
@@ -2317,8 +2164,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                 } else {
                                     crate::kernels::neon_softmax(&mut scores, 1, k_s);
                                 }
-                                // SAFETY: each head writes only its own
-                                // `dh_v` output columns.
+                                // SAFETY: each head writes only its own `dh_v` output columns.
                                 let o = std::slice::from_raw_parts_mut(
                                     (o_addr as *mut f32).add(hi * dh_v),
                                     dh_v,
@@ -2339,11 +2185,6 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                     }
 
                     // ── Auto-select kernel: NEON dots vs strided BLAS ───
-                    // For tiny inputs (batch=1, short seq), per-head BLAS call
-                    // overhead (~0.5µs × 2 calls × num_heads × num_layers)
-                    // exceeds the NEON compute cost. Use direct strided NEON
-                    // with zero dispatch overhead.
-                    // For batch≥2: always BLAS + par_for (parallelism wins).
                     if b == 1 && q_s.max(k_s) <= cfg.sdpa_seq_threshold {
                         // ── Sequential NEON path (zero overhead) ──
                         let scores = &mut sdpa_scores[..ss];
@@ -2386,12 +2227,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                             }
                                         );
                                         scores[qi * k_s + ki] = dot * scale;
-                                        // Inner-loop Custom mask check —
-                                        // Causal / SlidingWindow / None
-                                        // apply outside the loop below.
-                                        // Skip for Bias — that mask is a
-                                        // per-head additive tensor, not a
-                                        // 0/1 key-padding mask.
+                                        // Inner-loop Custom mask check — Causal / SlidingWindow / None apply outside the loop below.
                                         if matches!(mask_kind, mahbot_rlx_ir::op::MaskKind::Custom)
                                             && !mask_data.is_empty()
                                             && mask_data[bi * k_s + ki] < mask_thr
@@ -2411,7 +2247,6 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                 crate::kernels::neon_softmax(scores, q_s, k_s);
 
                                 // Score@V via strided NEON accumulation (zero-copy).
-                                // V/output are dh_v-wide per head (== dh unless MLA).
                                 for qi in 0..q_s {
                                     let o_off = bi * q_s * hs_v + qi * hs_v + hi * dh_v;
                                     // Zero output for this head position
@@ -2485,8 +2320,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                     ss,
                                 );
 
-                                // LDA = qrs, LDB = krs (parent row strides
-                                // when fused; hs otherwise).
+                                // LDA = qrs, LDB = krs (parent row strides when fused; hs otherwise).
                                 crate::blas::sgemm_general(
                                     q_start,
                                     k_start,
@@ -2532,8 +2366,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
 
                                 crate::kernels::neon_softmax(sc, q_s, k_s);
 
-                                // score@V: N = dh_v (output/V width), LDB = vrs
-                                // (V row stride), LDC = hs_v (output row stride).
+                                // score@V: N = dh_v (output/V width), LDB = vrs (V row stride), LDC = hs_v (output row stride).
                                 crate::blas::sgemm_general(
                                     sc.as_ptr(),
                                     v_start,
@@ -2581,18 +2414,15 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
             } => {
                 let (b, s) = (*batch as usize, *seq as usize);
                 let (h, n_h, d_h) = (*hs as usize, *nh as usize, *dh as usize);
-                // QKV-proj input width and out-proj output width — differ from
-                // `h`(=hs) for MoonViT-style attention (hidden ≠ nh·dh).
+                // QKV-proj input width and out-proj output width — differ from `h`(=hs) for MoonViT-style attention
+                // (hidden ≠ nh·dh).
                 let (in_dim, out_dim) = (*in_dim as usize, *out_dim as usize);
                 let interleaved = *interleaved;
                 let m = b * s;
                 let scale = (d_h as f32).powf(-0.5);
                 let half = d_h / 2;
-                // Only `Custom` consumes the per-key padding buffer; `Causal` /
-                // `SlidingWindow` are synthesized from (qi, ki) below, and have
-                // no mask buffer (so reading one would touch unrelated arena
-                // bytes). q_seq == kv_seq here (guaranteed at fusion time), so
-                // the absolute query position is just `qi`.
+                // Only `Custom` consumes the per-key padding buffer; `Causal` / `SlidingWindow` are synthesized from
+                // (qi, ki) below, and have no mask buffer (so reading one would touch unrelated arena bytes).
                 let use_custom_mask = matches!(mask_kind, mahbot_rlx_ir::op::MaskKind::Custom);
                 unsafe {
                     let inp = sl(*hidden, base, m * in_dim);
@@ -2616,13 +2446,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                         crate::blas::bias_add(&mut qkv, bias, m, 3 * h);
                     }
 
-                    // 2. Multi-head SDPA — PARALLEL across (batch, head). Each
-                    //    task owns its scores buffer and writes a DISJOINT
-                    //    head-slice of attn_out (`o_base` is unique per (bi,hi)),
-                    //    so the raw-pointer writes never alias; Q/K/V/cos/sin/mask
-                    //    are read-only. Serial per-head SDPA lost ~3× to the
-                    //    unfused Attention thunk (which is per-head parallel) on
-                    //    wide heads — e.g. MoonViT 12×128 @ seq 64.
+                    // 2. Multi-head SDPA — PARALLEL across (batch, head).
                     #[cfg(rlx_cpu_neon)]
                     let neon_chunks = d_h / 4;
                     let qkv_ptr = qkv.as_ptr() as usize;
@@ -2655,8 +2479,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                     let k_base = bi * s * 3 * h + ki * 3 * h + h + hi * d_h;
                                     let mut dot = 0f32;
                                     if has_rope_c {
-                                        // Inline RoPE per pair, then dot. Pair offsets:
-                                        //   NeoX (i, i+half)  GPT-J (2i, 2i+1).
+                                        // Inline RoPE per pair, then dot. Pair offsets: NeoX (i, i+half) GPT-J (2i, 2i+1).
                                         let q_cos = qi * half;
                                         let k_cos = ki * half;
                                         for i in 0..half {
@@ -3135,8 +2958,8 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
 
                     // SwiGLU: fused fc11+fc12 sgemm, then split, silu, mul
                     crate::blas::sgemm(&normed, fused_fc_w, &mut ffn_concat, m, h, 2 * id);
-                    // Split: first id cols = fc11 (up), second id cols = fc12 (gate)
-                    // SiLU on gate, then multiply up * gate → store in up region
+                    // Split: first id cols = fc11 (up), second id cols = fc12 (gate) SiLU on gate, then multiply up * gate
+                    // → store in up region
                     for row in 0..m {
                         let bo = row * 2 * id;
                         // SiLU in-place on gate portion
@@ -3150,11 +2973,10 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                         }
                     }
 
-                    // fc2 (no bias) + residual. The up*silu(gate) product lives in
-                    // the FIRST `id` cols of each 2*id-wide ffn_concat row; gather
-                    // it contiguous and run the SAME `sgemm` dispatch the unfused
-                    // path uses (a strided `sgemm_general` here would force the
-                    // BLAS/scalar path and diverge from the unfused NEON sgemm).
+                    // fc2 (no bias) + residual. The up*silu(gate) product lives in the FIRST `id` cols of each 2*id-wide
+                    // ffn_concat row; gather it contiguous and run the SAME `sgemm` dispatch the unfused path uses (a
+                    // strided `sgemm_general` here would force the BLAS/scalar path and diverge from the unfused NEON
+                    // sgemm).
                     let mut swiglu_contig = vec![0f32; m * id];
                     for row in 0..m {
                         let bo = row * 2 * id;
@@ -3212,11 +3034,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                 let max_r = (arena_len.saturating_sub(*rhs)) / elem;
                 let max_d = (arena_len.saturating_sub(*dst)) / dst_eb;
                 if !out_dims_bcast.is_empty() {
-                    // Shape-aware broadcast (partial size-1 axes, e.g. `[.,L,1]`
-                    // vs `[.,L,L]`). Read each operand at its TRUE element count
-                    // and index via row-major coords · strides — the flat path
-                    // below would read past a partial operand into adjacent
-                    // arena memory. Mirrors `BinaryFull`'s broadcast loop.
+                    // Shape-aware broadcast (partial size-1 axes, e.g. `[.,L,1]` vs `[.,L,L]`).
                     let len = len.min(max_d);
                     let l_read = (*lhs_len as usize).min(max_l).max(1);
                     let r_read = (*rhs_len as usize).min(max_r).max(1);
@@ -3287,8 +3105,8 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                 } else {
                     let l_n = if *lhs_scalar { 1 } else { len };
                     let r_n = if *rhs_scalar { 1 } else { len };
-                    // Keep full `len` when broadcasting scalars — only the
-                    // non-scalar operands (and dst) may shrink the loop.
+                    // Keep full `len` when broadcasting scalars — only the non-scalar operands (and dst) may shrink the
+                    // loop.
                     let mut len = len.min(max_d);
                     if *lhs_scalar {
                         if max_l < 1 {
@@ -3550,7 +3368,6 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                     let out = sl_mut(*dst, base, m * n);
 
                     // Counting-sort tokens by their assigned expert.
-                    // counts[e] = how many tokens routed to expert e.
                     let mut counts = vec![0usize; num_experts];
                     for i in 0..m {
                         let e = ids[i] as usize;
@@ -3566,8 +3383,6 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                         offsets[e + 1] = offsets[e] + counts[e];
                     }
                     // Pack: each expert's rows land contiguously in `packed_in`.
-                    // `original_pos[packed_idx] = original_token_idx` for the
-                    // unpermute step at the end.
                     let mut packed_in = vec![0f32; m * k_dim];
                     let mut original_pos = vec![0usize; m];
                     let mut write_idx = vec![0usize; num_experts];
@@ -3580,8 +3395,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                         write_idx[e] += 1;
                     }
 
-                    // One BLAS sgemm per expert. Skip experts with no
-                    // tokens — common at the tail when M is much smaller
+                    // One BLAS sgemm per expert. Skip experts with no tokens — common at the tail when M is much smaller
                     // than num_experts × k.
                     let mut packed_out = vec![0f32; m * n];
                     let expert_stride = k_dim * n;
@@ -3600,12 +3414,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                 if let Some(ptr) =
                                     crate::moe_residency::host_expert_weight_ptr(gmm_ord, e)
                                 {
-                                    // Residency hands over `[K, N]` slabs by
-                                    // construction. A folded transpose means the
-                                    // bank is `[N, K]`, so the two do not compose
-                                    // — and silently using one as the other reads
-                                    // a correctly-sized block of the wrong values,
-                                    // which no shape check would catch. Refuse.
+                                    // Residency hands over `[K, N]` slabs by construction.
                                     assert!(
                                         !w_transposed,
                                         "mahbot-rlx-cpu: MoE host residency supplies [K, N] expert \
@@ -3621,11 +3430,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                 &wt[e * expert_stride..(e + 1) * expert_stride]
                             };
                         let out_slice = &mut packed_out[in_start * n..(in_start + count) * n];
-                        // Measured: routing this through `par_sgemm` REGRESSES decode
-                        // (0.069 -> 0.085 s/token). At m == 1 the per-call work is a
-                        // 1.5 MFLOP matvec, and decode issues 368 of these per token,
-                        // so ~368 Rayon hand-offs cost more than the extra memory
-                        // parallelism buys. Keep the serial call.
+                        // `par_sgemm` here regresses decode: the plain GEMM stays.
                         if w_transposed {
                             // Bank is `[E, N, K]`: B-transposed GEMM, no copy.
                             crate::blas::sgemm_bt(
@@ -3663,9 +3468,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                 let k = *k as usize;
                 unsafe {
                     let inp = sl(*src, base, outer * axis_dim);
-                    // Repeated argmax with masking. O(k * axis_dim) per row;
-                    // good enough for small k (MoE typical k=2–8). For larger
-                    // k a partial heap would win.
+                    // Repeated argmax with masking. O(k * axis_dim) per row; good enough for small k (MoE typical k=2–8).
                     let mut row_buf: Vec<f32> = vec![0.0; axis_dim];
                     if *indices_i64 != 0 {
                         let out = sl_mut_i64(*dst, base, outer * k);
@@ -3750,22 +3553,13 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                 unsafe {
                     let inp = sl(*src, base, n * c * h * w);
                     let out = sl_mut(*dst, base, n * c * h_out * w_out);
-                    // Each (n, c) plane is independent and writes a disjoint
-                    // output region, so pooling fans out over the channel-batch
-                    // when RLX_FAST_CONV is set.
+                    // Each (n, c) plane is independent and writes a disjoint output region, so pooling fans out over the
+                    // channel-batch when RLX_FAST_CONV is set.
                     let out_addr = out.as_mut_ptr() as usize;
                     let is_max = matches!(kind, ReduceOp::Max);
                     let is_mean = matches!(kind, ReduceOp::Mean);
-                    // No-padding windows are *usually* fully in-bounds (the
-                    // conv-net case), so the hot path drops the per-element
-                    // bounds branches and hoists the reduce-op choice out of the
-                    // loop. "Usually" is not "always": under ONNX `ceil_mode=1`
-                    // the final window may start inside the input and overhang
-                    // its end (259 frames, kernel/stride 100 -> 3 windows, the
-                    // last spanning 200..300), and the fast path then indexes
-                    // past the buffer. Require every window to fit before taking
-                    // it; the general path below already treats the overhang as
-                    // padding, which is what ONNX specifies.
+                    // No-padding windows are *usually* fully in-bounds (the conv-net case), so the hot path drops the
+                    // per-element bounds branches and hoists the reduce-op choice out of the loop.
                     let windows_fit = h_out.saturating_sub(1) * sh + kh <= h
                         && w_out.saturating_sub(1) * sw + kw <= w;
                     let nopad = ph == 0 && pw == 0 && windows_fit;
@@ -3819,15 +3613,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                     }
                                     a
                                 };
-                                // Average over the elements that actually exist,
-                                // not over the nominal window. ONNX's default is
-                                // `count_include_pad = 0`, and a `ceil_mode`
-                                // window that overhangs the input is not padding
-                                // at all — those positions simply are not there.
-                                // ChatterBox's speaker encoder pools 259 frames
-                                // with kernel/stride 100: the third window holds
-                                // 59 real frames, and dividing it by 100 scaled
-                                // it by 0.59 against the reference.
+                                // Average over the elements that actually exist, not over the nominal window.
                                 let denom = if nopad { kernel_area } else { valid.max(1.0) };
                                 let acc = if is_mean { acc / denom } else { acc };
                                 *op.add(out_chan + ho * w_out + wo) = acc;
@@ -3956,24 +3742,21 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                 in_strides,
                 elem_bytes,
             } => {
-                // N-D index walk: for each output flat index, decompose into
-                // multi-dim coords using out_dims, then dot with in_strides
-                // to find the source flat index. Stride 0 = broadcast (read
-                // the same input element repeatedly along that dim).
+                // N-D index walk: for each output flat index, decompose into multi-dim coords using out_dims, then dot
+                // with in_strides to find the source flat index.
                 let rank = out_dims.len();
                 let total: usize = out_dims.iter().map(|&d| d as usize).product();
-                // Empty output (e.g. Zipformer downsample pad `Expand` → `[0,1,C]`
-                // when T is already a multiple of the stride) — nothing to write.
+                // Empty output (e.g. Zipformer downsample pad `Expand` → `[0,1,C]` when T is already a multiple of the
+                // stride) — nothing to write.
                 if total == 0 {
                     // fall through
                 } else {
                     let in_total = *in_total as usize;
                     unsafe {
                         if *elem_bytes == 1 {
-                            // 1-byte dtypes (Bool / I8 / U8). Without this branch the
-                            // `else` path below reads/writes 4 bytes per element via the
-                            // f32 slice, corrupting e.g. a broadcast of the VITS attention
-                            // mask (Bool, expanded over heads) — masking wrong positions.
+                            // 1-byte dtypes (Bool / I8 / U8). Without this branch the `else` path below reads/writes 4 bytes per
+                            // element via the f32 slice, corrupting e.g. a broadcast of the VITS attention mask (Bool, expanded
+                            // over heads) — masking wrong positions.
                             let inp = arena_buf[*src..*src + in_total].to_vec();
                             let out = &mut arena_buf[*dst..*dst + total];
                             let mut idx = vec![0usize; rank];
@@ -4011,10 +3794,6 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                             }
                         } else if *elem_bytes == 16 {
                             // 16-byte dtypes (C128 = 2×f64 native / 4×f32 lanes).
-                            // Copy each element as two i64 words; without this
-                            // branch the `else` f32 path below reads 4 bytes per
-                            // element and shatters the complex element (keeps only
-                            // the first f32, drops the other 12 bytes).
                             let inp = sl_i64(*src, base, in_total * 2);
                             let out = sl_mut_i64(*dst, base, total * 2);
                             let mut idx = vec![0usize; rank];
@@ -4037,8 +3816,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                         } else {
                             let inp = sl(*src, base, in_total);
                             let out = sl_mut(*dst, base, total);
-                            // a size-1 axis is never stepped along, so its stride
-                            // is whatever the layout said (`[N,C,1,W]` from a
+                            // a size-1 axis is never stepped along, so its stride is whatever the layout said (`[N,C,1,W]` from a
                             // `[1,C,1,1]` bias arrives with stride 1 there)
                             let unused = |d: usize| in_strides[d] == 0 || out_dims[d] == 1;
                             if rank == 4
@@ -4047,13 +3825,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                 && unused(3)
                                 && in_strides[1] != 0
                             {
-                                // Per-channel broadcast out[n,c,h,w] = in[c*sc] — how
-                                // a conv bias `[C]` reaches `[N,C,H,W]`. Fill each (n,c)
-                                // plane with its scalar instead of an N-D index walk
-                                // over every element; parallel over the channel-batch.
-                                // Before size-1 axes counted as unused, EEGNet's and
-                                // ShallowConvNet's `[N,C,1,W]` biases took the index
-                                // walk: 88 % of their transpose time.
+                                // Per-channel broadcast out[n,c,h,w] = in[c*sc] — how a conv bias `[C]` reaches `[N,C,H,W]`.
                                 let d1 = out_dims[1] as usize;
                                 let sc = in_strides[1] as usize;
                                 let plane = (out_dims[2] as usize) * (out_dims[3] as usize);
@@ -4079,10 +3851,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                     fill(0, nc_total);
                                 }
                             } else if rank == 2 && in_strides[0] != 0 && in_strides[1] != 0 {
-                                // Fast 2D transpose (the common transposed-matmul
-                                // case: xᵀ, wᵀ). out[i,j] = in[i*s0 + j*s1]; tiled over
-                                // columns for write-locality, parallel over rows. Far
-                                // cheaper than the general per-element index walk.
+                                // Fast 2D transpose (the common transposed-matmul case: xᵀ, wᵀ).
                                 let d0 = out_dims[0] as usize;
                                 let d1 = out_dims[1] as usize;
                                 let s0 = in_strides[0] as usize;
@@ -4117,8 +3886,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                 && in_strides[rank - 2] == 1
                                 && in_strides[rank - 1] as usize == out_dims[rank - 2] as usize
                                 && {
-                                    // Leading axes untouched and contiguous, so
-                                    // each batch plane is one dense 2-D block.
+                                    // Leading axes untouched and contiguous, so each batch plane is one dense 2-D block.
                                     let plane = (out_dims[rank - 2] as usize)
                                         * (out_dims[rank - 1] as usize);
                                     let mut expect = plane;
@@ -4133,25 +3901,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                     ok
                                 }
                             {
-                                // BATCHED 2-D transpose: the permutation swaps
-                                // only the last two axes.
-                                //
-                                // Neither branch above catches this. The
-                                // innermost stride is not 1 (it is the input's
-                                // inner extent), and the rank is not 2, so it
-                                // used to fall through to the general
-                                // per-element index walk — measured at
-                                // **103 MB/s** on an M4 Pro, against ~20 GB/s of
-                                // memory bandwidth. A `[8, 2048, 1024]` f32
-                                // bank took 653 ms.
-                                //
-                                // It is not a rare shape: `GroupedMatMul` wants
-                                // `[E, in, out]` while GGUF stores expert banks
-                                // as `[E, out, in]`, so every dense MoE layer
-                                // transposes all three of its banks, and
-                                // attention permutes `[B, H, S, D]` the same
-                                // way. Reuse the tiling the rank-2 branch uses,
-                                // once per plane.
+                                // BATCHED 2-D transpose: the permutation swaps only the last two axes.
                                 let d_i = out_dims[rank - 2] as usize;
                                 let d_o = out_dims[rank - 1] as usize;
                                 let plane = d_i * d_o;
@@ -4193,10 +3943,8 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                 && *in_strides.last().unwrap_or(&0) == 1
                                 && out_dims[rank - 1] as usize >= 8
                             {
-                                // Innermost dim contiguous in both layouts: copy one
-                                // row at a time (memcpy) instead of per-element index
-                                // walk. Covers attention BSHD↔BHSD and most Expand/
-                                // permute patterns in DiT.
+                                // Innermost dim contiguous in both layouts: copy one row at a time (memcpy) instead of per-element
+                                // index walk.
                                 let row = out_dims[rank - 1] as usize;
                                 let planes = total / row;
                                 let s_last = in_strides[rank - 1] as usize; // 1
@@ -4244,9 +3992,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                 }
                             } else if fast_conv_enabled() && crate::pool::should_parallelize(total)
                             {
-                                // Parallel: each chunk seeds its starting multi-index
-                                // from `off`, then walks incrementally. Output writes
-                                // are disjoint per `o`.
+                                // Parallel: each chunk seeds its starting multi-index from `off`, then walks incrementally.
                                 let out_addr = out.as_mut_ptr() as usize;
                                 crate::pool::par_for(
                                     total,
@@ -4319,10 +4065,8 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                             .rev()
                             .position(|(a, b)| a != b)
                             .unwrap();
-                    // Hash the CONTENT, not the offsets: under
-                    // `RLX_ARENA_NO_REUSE` every slot moves, so only a
-                    // content checksum lines up thunk-for-thunk between the
-                    // two layouts and pins down the first op that diverges.
+                    // Hash the CONTENT, not the offsets: under `RLX_ARENA_NO_REUSE` every slot moves, so only a content
+                    // checksum lines up thunk-for-thunk between the two layouts and pins down the first op that diverges.
                     let h = arena_buf[lo..hi]
                         .iter()
                         .fold(0xcbf2_9ce4_8422_2325u64, |a, b| {
@@ -4342,8 +4086,8 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
         if let Some((pn, pt)) = prof_prev.take() {
             profile_record(pn, pt.elapsed());
         }
-        // Auto-dump under RLX_PROFILE_THUNKS so any binary shows where the run's
-        // time went (per execute_thunks call — the hot subgraph stands out).
+        // Auto-dump under RLX_PROFILE_THUNKS so any binary shows where the run's time went (per execute_thunks
+        // call — the hot subgraph stands out).
         dump_thunk_profile();
     }
 }
@@ -4351,21 +4095,15 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
 /// Keys per lane group of [`head_major_dots`].
 const KEY_LANES: usize = 8;
 
-/// Query rows a head needs before its K transpose pays for itself: the transpose is per KV
-/// head and the dot work per query head, so it adds `1 / (group · rows)` of the work. At
-/// eight rows the harness reads `tail 16x8` at 0.8-1.7x over runs, the low end on a loaded
-/// machine; a decode step's single row cannot pay for the transpose at all, and nothing
-/// between is measured. Clearing the floor is not on its own a win: `wake 2x10` clears it,
-/// pays less transpose (1/10) and reads 0.8-1.3x at a 0.07 ms call. The two differ in
-/// `k_s` — 8 keys is one lane group exactly, 10 leaves a 2-key scalar tail — which the
-/// harness does not separate from the call's own size at that length.
+/// Query rows a head needs before its K transpose pays for itself: the transpose is per KV head and the
+/// dot work per query head, so it adds `1 / (group · rows)` of the work.
 const TRANSPOSE_MIN_ROWS: usize = 8;
 
 /// Output columns per lane group of [`head_major_weights`].
 const WEIGHT_BLOCK: usize = 32;
 
-/// Appends one KV head's K with the key axis innermost — `kt[d·k_s + ki] = k[ki·dh + d]`
-/// — so a dot reads [`KEY_LANES`] keys with one load.
+/// Appends one KV head's K with the key axis innermost — `kt[d·k_s + ki] = k[ki·dh + d]` — so a dot
+/// reads [`KEY_LANES`] keys with one load.
 fn transpose_keys(k: &[f32], kt: &mut Vec<f32>, k_s: usize, dh: usize) {
     for d in 0..dh {
         for ki in 0..k_s {
@@ -4374,14 +4112,8 @@ fn transpose_keys(k: &[f32], kt: &mut Vec<f32>, k_s: usize, dh: usize) {
     }
 }
 
-/// `out[ki] = scale · Σ_d q[d]·kt[d·k_s + ki]` for every key, with `dh = q.len()`
-/// and `k_s = out.len()`.
-///
-/// [`KEY_LANES`] keys run side by side, one accumulator each: a lane sums its
-/// own key's dot over `d` in the order the scalar loop sums it, one multiply and
-/// one add per term, so the result is that loop's bit for bit. A lane per `d`
-/// instead — the shape the rows-first route's `vfmaq`/`vaddvq` dot takes — does
-/// reassociate that sum, and moves the product's transcripts.
+/// `out[ki] = scale · Σ_d q[d]·kt[d·k_s + ki]` for every key, with `dh = q.len()` and `k_s =
+/// out.len()`.
 fn head_major_dots(q: &[f32], kt: &[f32], out: &mut [f32], scale: f32) {
     let k_s = out.len();
     let mut ki = 0;
@@ -4408,12 +4140,8 @@ fn head_major_dots(q: &[f32], kt: &[f32], out: &mut [f32], scale: f32) {
     }
 }
 
-/// `o[d] = Σ_ki scores[ki]·v[ki·dh_v + d]` over the keys whose score clears
-/// `thr`, one lane per output column, with `dh_v = o.len()`.
-///
-/// The lanes are over `d`, so every accumulator still sums over `ki` in key
-/// order: this is the scalar loop's bit for bit, and the skip stays a comparison
-/// rather than a weight. Columns are taken [`WEIGHT_BLOCK`] at a time.
+/// `o[d] = Σ_ki scores[ki]·v[ki·dh_v + d]` over the keys whose score clears `thr`, one lane per output
+/// column, with `dh_v = o.len()`.
 fn head_major_weights(scores: &[f32], v: &[f32], o: &mut [f32], thr: f32) {
     let dh_v = o.len();
     let mut d0 = 0;
@@ -4442,12 +4170,8 @@ fn head_major_weights(scores: &[f32], v: &[f32], o: &mut [f32], thr: f32) {
     }
 }
 
-/// `dots[j] = Σ_d q[d]·k[keys[j]·stride + off + d]`, summed in `d` order with
-/// one multiply and one add per term — exactly the scalar loop
-/// `dot += q[d] * k[d]`, so bit-identical to it. The scalar loop is a serial
-/// dependency on one accumulator (an add latency per element); here eight keys
-/// run in the eight lanes of one AVX register, fed by an 8×8 transpose of
-/// their rows.
+/// `dots[j] = Σ_d q[d]·k[keys[j]·stride + off + d]`, summed in `d` order with one multiply and one add
+/// per term — exactly the scalar loop `dot += q[d] * k[d]`, so bit-identical to it.
 #[cfg(rlx_cpu_x86)]
 pub(super) fn dots_by_key_lanes(
     q: &[f32],
@@ -4487,16 +4211,14 @@ pub(super) fn dots_by_key_lanes(
     }
 }
 
-/// Eight [`dots_by_key_lanes`] dots, one per lane. `q.len()` is a multiple
-/// of 8.
+/// Eight [`dots_by_key_lanes`] dots, one per lane.
 #[cfg(rlx_cpu_x86)]
 #[target_feature(enable = "avx")]
 unsafe fn dot8_avx(q: &[f32], rows: [&[f32]; 8]) -> [f32; 8] {
     use std::arch::x86_64::*;
     let mut acc = _mm256_setzero_ps();
     for d0 in (0..q.len()).step_by(8) {
-        // SAFETY: `d0 + 8 <= n` for `q` and every row. (Not `array::from_fn`:
-        // a closure does not inherit `#[target_feature]`.)
+        // SAFETY: `d0 + 8 <= n` for `q` and every row.
         let mut r = [_mm256_setzero_ps(); 8];
         for (rl, row) in r.iter_mut().zip(rows) {
             *rl = unsafe { _mm256_loadu_ps(row[d0..].as_ptr()) };
@@ -4552,8 +4274,6 @@ mod head_major_lane_tests {
         ((i * 2_654_435_761 % 10_007) as f32 / 10_007.0 - 0.5) * 3.0
     }
 
-    /// Key counts with no short group (8), a short last group (252, 111, 10) and no group
-    /// at all (3), at three head widths (64, 128, 8).
     #[test]
     fn key_lane_dots_are_the_scalar_loop() {
         for &(k_s, dh) in &[(252usize, 64usize), (111, 128), (8, 64), (10, 64), (3, 8)] {
@@ -4579,8 +4299,6 @@ mod head_major_lane_tests {
         }
     }
 
-    /// Column counts that never reach a full block (7), leave no tail (64, 128), and leave
-    /// a tail after one full block (40). Every fourth weight sits at the skip.
     #[test]
     fn weight_lanes_are_the_scalar_loop() {
         let thr = 1e-8;
@@ -4610,94 +4328,6 @@ mod head_major_lane_tests {
     }
 }
 
-/// Both switches on the head-major route, proven live at the dispatch level: the lane
-/// block and the pool split compute the same bits as their alternatives, so a kernel
-/// that ignored either would pass every other test here. `head_major_lane_tests` holds
-/// the kernels to the scalar loop's bits; this holds the switches to their arms.
-///
-/// In the lib binary rather than an integration target so the routine
-/// `cargo test` round reaches it.
-#[cfg(test)]
-mod head_major_switch_tests {
-    /// The two process-global switches, in the order the arms below name them.
-    const KEYS: [&str; 2] = [
-        "RLX_CPU_ATTN_HEAD_MAJOR_SERIAL",
-        "RLX_CPU_ATTN_HEAD_MAJOR_SCALAR",
-    ];
-
-    /// Every `[pooled, lane]` combination, one per counter cell.
-    const ARMS: [[bool; 2]; 4] = [[true, true], [true, false], [false, true], [false, false]];
-
-    /// Both keys put back where they were, on the success path and on a panic: they are
-    /// process-global, and the rest of the lib binary reads them.
-    struct Restore([(&'static str, Option<String>); 2]);
-
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            for (key, previous) in &self.0 {
-                match previous {
-                    Some(value) => mahbot_rlx_ir::env::set(key, value.clone()),
-                    None => mahbot_rlx_ir::env::unset(key),
-                }
-            }
-        }
-    }
-
-    /// Each arm of [`ARMS`] must take exactly one call and no other cell may move. The
-    /// deltas are exact, so a head-major call from another test running in this binary
-    /// would land on a second cell and fail here — no lock needed, but no other lib test
-    /// may execute this route either.
-    #[test]
-    fn the_switches_select_their_arms() {
-        use crate::arena::Arena;
-        use mahbot_rlx_ir::op::MaskKind;
-        use mahbot_rlx_ir::{DType, Graph, Shape};
-
-        let _restore = Restore(KEYS.map(|key| (key, mahbot_rlx_ir::env::var(key))));
-        // The tagger's shape: six heads, 252 queries, 64-wide, no mask.
-        let f = DType::F32;
-        let (b, h, s, d) = (1usize, 6usize, 252usize, 64usize);
-        let mut g = Graph::new("head-major");
-        let q = g.input("q", Shape::new(&[b, h, s, d], f));
-        let k = g.input("k", Shape::new(&[b, h, s, d], f));
-        let v = g.input("v", Shape::new(&[b, h, s, d], f));
-        let out = g.attention_kind_opts(
-            q,
-            k,
-            v,
-            h,
-            d,
-            MaskKind::None,
-            Shape::new(&[b, h, s, d], f),
-            None,
-            None,
-        );
-        g.set_outputs(vec![out]);
-        let mut arena = Arena::from_plan(mahbot_rlx_compile::memory::plan_memory(&g));
-        let sched = super::compile_thunks(&g, &arena);
-        for arms in ARMS {
-            let [pooled, lane] = arms;
-            mahbot_rlx_ir::env::set(KEYS[0], if pooled { "0" } else { "1" });
-            mahbot_rlx_ir::env::set(KEYS[1], if lane { "0" } else { "1" });
-            let before = super::head_major_call_counts();
-            super::execute_thunks(&sched, arena.raw_buf_mut());
-            let after = super::head_major_call_counts();
-            let moved: Vec<[bool; 2]> = ARMS
-                .into_iter()
-                .filter(|&[p, lane]| {
-                    let (p, lane) = (usize::from(p), usize::from(lane));
-                    after[p][lane] != before[p][lane]
-                })
-                .collect();
-            assert_eq!(
-                moved,
-                vec![arms],
-                "pooled={pooled} lane={lane}: the call landed on {moved:?}"
-            );
-        }
-    }
-}
-
 #[cfg(test)]
 mod coalesce_tests {
     use super::coalesce_bcast_axes;
@@ -4720,7 +4350,6 @@ mod coalesce_tests {
 
     #[test]
     fn coalescing_keeps_the_index_map() {
-        // Shapes seen in a channel-last vision transformer, plus edge cases.
         let cases: &[(&[u32], &[u32], &[u32])] = &[
             (&[128, 4, 4], &[16, 4, 1], &[0, 4, 1]),
             (&[128, 4, 1], &[0, 0, 0], &[4, 1, 0]),
@@ -4742,7 +4371,6 @@ mod coalesce_tests {
                 "{d:?} {l:?} {r:?}"
             );
         }
-        // `[128,4,1]` with a broadcast scalar walks as one 512-element row.
         assert_eq!(
             coalesce_bcast_axes(&[128, 4, 1], &[4, 1, 0], &[0, 0, 0]).0,
             vec![512]

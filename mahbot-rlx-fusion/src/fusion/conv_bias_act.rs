@@ -16,26 +16,10 @@ use std::collections::HashMap;
 use super::*;
 use mahbot_rlx_ir::OpKind;
 
-/// Activations `FusedConvBiasAct` folds — ONLY `Relu` (plus identity, i.e. no
-/// activation node). These are exactly what cuDNN's fused
-/// `cudnnConvolutionBiasActivationForward` applies natively, and rig benchmarks
-/// ([conv+bias+relu on an NVIDIA GPU]) show that fully-fused cuDNN path is 1.5–2.1×
-/// the unfused `conv → bias → relu` for batch-1.
-///
-/// Sigmoid/Tanh/SiLU/GELU are deliberately NOT folded: cuDNN's fused call
-/// rejects them, so they'd fall to the direct-conv + `conv_bias_act_epilogue`
-/// path — which the same benchmarks show is SLOWER than the unfused
-/// conv + elementwise-region the pipeline already produces (the naive
-/// per-element channel-index epilogue loses to the region kernel). Fusing them
-/// would be a perf regression, so we leave them for the region path.
 pub fn fusible_conv_activation(a: Activation) -> bool {
     matches!(a, Activation::Relu)
 }
 
-/// True for the conv shapes cuDNN's fused conv-bias-activation serves well and
-/// wins on: 2-D, un-grouped, kernel > 1×1. 1×1 / depthwise / grouped convs fall
-/// to the epilogue path, which benchmarks slower than the unfused region — so
-/// they are not fused.
 fn cudnn_friendly_conv(kernel_size: &[usize], groups: usize) -> bool {
     groups == 1 && kernel_size.len() == 2 && kernel_size[0] > 1 && kernel_size[1] > 1
 }
@@ -92,12 +76,6 @@ fn trace_rank1_bias(graph: &Graph, mut id: NodeId, c_out: usize) -> Option<NodeI
 pub struct FuseConvBiasAct;
 
 impl FuseConvBiasAct {
-    /// The pass body, parameterised over where its use-counts come from.
-    ///
-    /// `shared` carries the pipeline-wide relation when one is cached, so a
-    /// run of ~20 fusion passes builds it once rather than once per pass.
-    /// `None` falls back to a deferred per-pass build, which is what a direct
-    /// `pass.run(graph)` call gets.
     fn fuse_with(&self, graph: Graph, shared: Option<&UseCounts>) -> PassResult {
         let uses = LazyUseCounts::from_shared(shared, &graph);
 
@@ -109,10 +87,6 @@ impl FuseConvBiasAct {
                 continue;
             }
 
-            // Pattern: Conv → Add(bias) → [Relu]. Only cuDNN-friendly shapes
-            // with a Relu / no-op epilogue are fused — that's the fully-fused
-            // cuDNN path that benchmarks faster; other shapes/activations stay
-            // on the (faster) conv + elementwise-region path.
             if let Op::Conv {
                 kernel_size,
                 stride,
@@ -122,7 +96,6 @@ impl FuseConvBiasAct {
             } = &node.op
                 && cudnn_friendly_conv(kernel_size, *groups)
             {
-                // conv weight is [C_out, C_in/groups, kH, kW]; C_out = dim 0.
                 let c_out = graph.shape(node.inputs[1]).dim(0).unwrap_static();
                 let conv_id = node.id;
                 let conv_users = uses.users(conv_id);
@@ -130,7 +103,6 @@ impl FuseConvBiasAct {
                 if uses.has_single_use(conv_id) {
                     let add_node = graph.node(conv_users[0]);
                     if let Op::Binary(BinaryOp::Add) = &add_node.op {
-                        // The non-conv operand carries the bias.
                         let bias_operand = if add_node.inputs[0] == conv_id {
                             add_node.inputs[1]
                         } else {
@@ -195,7 +167,6 @@ impl FuseConvBiasAct {
                 }
             }
 
-            // No fusion — copy as-is.
             rw.copy_node(node);
         }
 
@@ -204,7 +175,6 @@ impl FuseConvBiasAct {
 }
 
 impl Pass for FuseConvBiasAct {
-    // Required by construction: the scan anchors on `Op::Conv`.
     fn trigger_kinds(&self) -> &[OpKind] {
         &[OpKind::Conv]
     }
@@ -236,7 +206,6 @@ impl Pass for FuseConvBiasAct {
     }
 }
 
-/// The operand of a binary `node` that is NOT `this_id`.
 fn other_operand(node: &mahbot_rlx_ir::Node, this_id: NodeId) -> NodeId {
     if node.inputs[0] == this_id {
         node.inputs[1]
@@ -261,24 +230,15 @@ fn other_operand(node: &mahbot_rlx_ir::Node, this_id: NodeId) -> NodeId {
 /// near-exact (not bit-exact) rewrite.
 pub struct FuseConvAffineAct;
 
-/// A matched `Conv → Mul(scale) → Add(shift) → [Add(residual)] → Relu` chain.
 struct AffineMatch {
     scale_id: NodeId,
     shift_id: NodeId,
-    /// Full `[N,C,H,W]` residual (cuDNN `z`), when the chain has a residual add.
     residual_id: Option<NodeId>,
     out_shape: Shape,
-    /// Intermediate nodes to fuse away: Mul, shift-Add, [residual-Add], Relu.
     fuse_ids: Vec<NodeId>,
 }
 
 impl FuseConvAffineAct {
-    /// The pass body, parameterised over where its use-counts come from.
-    ///
-    /// `shared` carries the pipeline-wide relation when one is cached, so a
-    /// run of ~20 fusion passes builds it once rather than once per pass.
-    /// `None` falls back to a deferred per-pass build, which is what a direct
-    /// `pass.run(graph)` call gets.
     fn fuse_with(&self, graph: Graph, shared: Option<&UseCounts>) -> PassResult {
         let uses = LazyUseCounts::from_shared(shared, &graph);
 
@@ -316,8 +276,6 @@ impl FuseConvAffineAct {
                     let scale_new = rw.map(m.scale_id);
                     let shift_new = rw.map(m.shift_id);
 
-                    // Fold per-output-channel scale into the weights:
-                    // scale [C] → [C,1,1,1], then w' = w · scale (broadcast).
                     let scale_r = rw.new_graph.add_node(
                         Op::Reshape {
                             new_shape: vec![c_out as i64, 1, 1, 1],
@@ -364,7 +322,6 @@ impl FuseConvAffineAct {
 }
 
 impl Pass for FuseConvAffineAct {
-    // Required by construction: the scan anchors on `Op::Conv`.
     fn trigger_kinds(&self) -> &[OpKind] {
         &[OpKind::Conv]
     }
@@ -396,10 +353,6 @@ impl Pass for FuseConvAffineAct {
     }
 }
 
-/// Match `Conv → Mul(scale) → Add(shift) → [Add(residual)] → Relu` — every link
-/// single-use, `scale`/`shift` rank-1 `[C_out]` (traced through Reshape). The
-/// optional residual is a full-shape `[N,C,H,W]` tensor (distinguished from a
-/// per-channel bias by requiring an exact shape match, not a broadcast).
 fn match_conv_affine(
     graph: &Graph,
     uses: &LazyUseCounts,
@@ -435,12 +388,10 @@ fn match_conv_affine(
     let mut fuse_ids = vec![mul.id, shift_add.id];
     let mut residual_id = None;
 
-    // Either a terminal Relu (no residual) or an `Add(residual) → Relu`.
     let relu = if matches!(after.op, Op::Activation(Activation::Relu)) {
         after
     } else if let Op::Binary(BinaryOp::Add) = &after.op {
         let resid = other_operand(after, shift_add.id);
-        // Residual is the full block tensor — exact shape match, not a broadcast.
         if graph.shape(resid).dims() != shift_add.shape.dims() {
             return None;
         }

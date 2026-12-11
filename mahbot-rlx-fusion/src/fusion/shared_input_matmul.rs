@@ -11,43 +11,17 @@ use mahbot_rlx_ir::op::*;
 use mahbot_rlx_ir::*;
 use std::collections::HashMap;
 
-// ── Helper: graph rewriter ──────────────────────────────────────────────
-
 use crate::graph_rewrite::Rewriter;
-
-// ── Pass 1: MatMul + Bias + Activation → FusedMatMulBiasAct ─────────────
 
 use super::*;
 use mahbot_rlx_ir::OpKind;
 
-/// Detects two MatMul nodes with the same input and concatenates their
-/// weight matrices into a single larger MatMul.
-///
-/// Pattern:
-///   %a = matmul(%x, %w1)
-///   %b = matmul(%x, %w2)
-/// Becomes:
-///   %ab = matmul(%x, concat(%w1, %w2))
-///   %a = narrow(%ab, ..., 0, n1)
-///   %b = narrow(%ab, ..., n1, n2)
-///
-/// This saves one full input read (the shared input is read once instead
-/// of twice). Critical for SwiGLU (fc11+fc12) and QKV fusion.
-///
-/// Groups larger than `MAX_SHARED_INPUT_MATMULS` (or whose concatenated
-/// weights exceed `MAX_SHARED_INPUT_WEIGHT_ELEMS`) are left unfused.
-/// F5 DiT otherwise packs ~23 AdaLN linears on the same time embed into one
-/// ~0.5 GiB Concat weight; sharded wgpu cannot bind/stage that B correctly
-/// (MatMul term collapses; AdaLN Gemm matches bias alone).
 pub struct FuseSharedInputMatMul;
 
-/// SwiGLU (2), QKV (3), and MoE shared-expert tails (4) stay fused.
 const MAX_SHARED_INPUT_MATMULS: usize = 4;
-/// Soft cap (~128 MiB f32) — keeps moderate packs; skips F5-scale AdaLN packs.
 const MAX_SHARED_INPUT_WEIGHT_ELEMS: usize = 32 * 1024 * 1024;
 
 impl Pass for FuseSharedInputMatMul {
-    // Required by construction: the pattern groups MatMuls sharing an input.
     fn trigger_kinds(&self) -> &[OpKind] {
         &[OpKind::MatMul]
     }
@@ -192,5 +166,3 @@ impl Pass for FuseSharedInputMatMul {
         rw.finish_reporting(&graph.outputs)
     }
 }
-
-// ── Pass 4: Detect SwiGLU pattern → FusedSwiGLU ────────────────────────

@@ -2,13 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! `mahbot_rlx_wgpu::set_fast_math(true)` swaps the correctly-rounded `/` and `sqrt`
-//! for the native WGSL operators. Results stay within WGSL's own bounds (2.5
-//! ULP for `/`, `sqrt` inherited from `inverseSqrt`), and on Metal — whose fast
-//! math rounds about a quarter of quotients and roots differently — they must
-//! actually differ from the CPU, or the switch did nothing. The switch is
-//! process-wide and kernels are built once, so this file holds one test.
-
+mod common;
 use mahbot_rlx_ir::op::{Activation, BinaryOp};
 use mahbot_rlx_ir::{DType, Graph, Shape};
 use mahbot_rlx_runtime::{Device, Session};
@@ -28,11 +22,7 @@ fn ulps(a: f32, b: f32) -> u32 {
 #[test]
 fn fast_math_stays_within_wgsl_bounds_and_takes_effect() {
     mahbot_rlx_wgpu::set_fast_math(true);
-    if mahbot_rlx_ir::env::skip_unless_device(
-        "wgpu",
-        true,
-        mahbot_rlx_runtime::is_available(Device::Gpu),
-    ) {
+    if common::no_gpu_device() {
         return;
     }
     let s = Shape::new(&[N], DType::F32);
@@ -62,9 +52,6 @@ fn fast_math_stays_within_wgsl_bounds_and_takes_effect() {
         )
     };
     let ((div_off, div_max), (sqrt_off, sqrt_max)) = (stats(0), stats(1));
-    eprintln!(
-        "fast math: div {div_off}/{N} off (max {div_max} ulp), sqrt {sqrt_off}/{N} off (max {sqrt_max} ulp)"
-    );
     assert!(div_max <= 3, "fast `/` beyond WGSL's 2.5 ulp: {div_max}");
     assert!(sqrt_max <= 3, "fast sqrt beyond a few ulp: {sqrt_max}");
     let metal = mahbot_rlx_wgpu::device::wgpu_device()

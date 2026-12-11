@@ -33,41 +33,12 @@
 // genuinely different and must NOT be unified. These Vulkan kernels were
 // deliberately left alone.
 //
-// ⚠ UNRESOLVED INCONSISTENCY — this file contradicts its own sibling.
-//
-// `matmul_coop_f16_vulkan.wgsl` and `matmul_coop_f16_vulkan_widen.wgsl` differ
-// by EXACTLY ONE TOKEN (`coopLoadT` vs `coopLoad` on B) and nothing else — same
-// `b_ptr = b_base + k_off * params.n + tile_col`, same `params.n` stride, same
-// body. Which one runs is measured, not chosen by size:
+// Which of the two f16 Vulkan siblings runs is measured, not chosen by size:
 // `coop_probe::f16_vk_widen_choice` runs a non-commuting probe on the device and
 // returns the variant that computes `a·b`, with the size rule only a tie-break.
 // (`use_wide_matmul` is the separate wide-f32 decision, in `src/coop_f16_vk.rs`.)
 //
-// A memory layout is a property of the bytes, not of N. The same buffer cannot
-// be row-major at n=768 and column-major at n=769, so one of these two kernels
-// is describing its operand wrongly and returning a transposed product for its
-// half of the N range. The same split exists in the `matmul_qkv_coop_f16_vk*`
-// pair, and `matmul_coop_f32_portable.wgsl` uses the plain `coopLoad` on BOTH
-// operands, matching neither.
-//
-// It cannot be settled on any machine here: neither Mesa lavapipe nor MoltenVK
-// exposes a cooperative-matrix extension, so the Linux Vulkan run and an
-// Apple box both fall short of reaching this code. It needs a device reporting
-// VK_KHR_cooperative_matrix.
-//
-// The decisive probe, on such a device — it multiplies a column vector by a row
-// vector, so `a·b` is a dense rank-1 outer product while `b·a` collapses to one
-// value per fragment (1008/1024 exact zeros):
-//
-//     RLX_WGPU_FORCE_COOP_F32=1 cargo test -p mahbot-rlx-wgpu \
-//         --test coop_f32_correctness coop_f32_operand_order_is_not_commuted
-//
-// Run it at an N on BOTH sides of the 768 threshold. An all-ones probe is 256³
-// of all-ones, which commutes with itself — it passes for either operand order.
-// The K=8 rank-1 probe that discriminates the orders is the one above, in
-// `coop_f32_correctness.rs`, and it runs against the f32 kernels.
-//
-// HOW THIS IS HANDLED NOW: `src/coop_probe.rs` runs a non-commuting GEMM probe
+// HOW THIS IS HANDLED: `src/coop_probe.rs` runs a non-commuting GEMM probe
 // through this kernel on the actual device, once per process, and
 // `derive_matmul_compute` / `pick_coop_f16_vk_matmul` believe the result. If
 // this shader computes `a·b` here it is used; if it does not, it is reported

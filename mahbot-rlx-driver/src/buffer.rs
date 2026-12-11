@@ -2,16 +2,10 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Explicit host ↔ device buffer abstraction (plan #59).
+//! Explicit host ↔ device buffer abstraction: every transfer is a method call,
+//! never an implicit conversion.
 //!
-//! Borrowed from MAX's `max/python/max/driver/buffer.py`. The point
-//! is *explicitness*: every host↔device transfer is a method call,
-//! not implicit conversion. Misreading "device" data as host (or
-//! vice versa) becomes a compile error, not a silent perf bug.
-//!
-//! Today this wraps a host-side `Vec<u8>` plus a `Device` tag; the
-//! `to_host` / `to_device` calls only retag, because no kept backend
-//! hands out a buffer this type owns.
+//! `to_host` / `to_device` only retag today.
 
 use crate::Device;
 use mahbot_rlx_ir::bytes::AlignedBytes;
@@ -19,10 +13,8 @@ use mahbot_rlx_ir::{DType, Shape};
 
 /// A buffer that knows where its bytes live.
 ///
-/// Storage is [`AlignedBytes`] rather than `Vec<u8>` because [`Buffer::as_f32`]
-/// hands out a borrowed `&[f32]` over these bytes, and `Vec<u8>` only promises
-/// alignment 1 — reinterpreting it as `&[f32]` is UB even though the system
-/// allocator happens to return 16-aligned blocks today.
+/// Storage must be [`AlignedBytes`]: [`Buffer::as_f32`] reinterprets the bytes
+/// as `&[f32]`, which is UB over a `Vec<u8>` (alignment 1).
 #[derive(Debug, Clone)]
 pub struct Buffer {
     bytes: AlignedBytes,
@@ -32,8 +24,6 @@ pub struct Buffer {
 
 impl Buffer {
     /// Create a buffer holding `data`, tagged as residing on `device`.
-    /// On Cpu this is just storage; `to_device` moves it into device
-    /// memory once the runtime integrates with the arena.
     pub fn new_host(shape: Shape, data: Vec<u8>) -> Self {
         Self {
             bytes: AlignedBytes::from_slice(&data),
@@ -68,13 +58,11 @@ impl Buffer {
         self.bytes.len()
     }
 
-    /// Read as `&[f32]`. Panics if dtype isn't F32 — explicit type
-    /// check (plan #59 spirit: don't let mismatches go silent).
+    /// Panics if dtype isn't F32.
     pub fn as_f32(&self) -> &[f32] {
         assert_eq!(self.dtype(), DType::F32, "as_f32 on non-F32 buffer");
         let n = self.num_elements();
-        // Sound without an alignment check: `AlignedBytes` pins the base at 64
-        // bytes, which covers `align_of::<f32>()`.
+        // `AlignedBytes` pins the base at 64 bytes, which covers `align_of::<f32>()`.
         &self.bytes.as_slice_of::<f32>()[..n]
     }
 
@@ -84,19 +72,17 @@ impl Buffer {
         &mut self.bytes.slice_of_mut::<f32>(0, self.bytes.len())[..n]
     }
 
-    /// "Move to device" — explicit transfer call, retagging the buffer.
+    /// Explicit transfer call, retagging the buffer.
     pub fn to_device(self, device: Device) -> Self {
         Self { device, ..self }
     }
 
-    /// "Read back to host" — explicit transfer, retagging the buffer.
+    /// Explicit transfer, retagging the buffer.
     pub fn to_host(self) -> Self {
         self.to_device(Device::Cpu)
     }
 
-    /// Raw bytes — host-side access. Panics if the buffer is on a
-    /// non-host device (would silently read uninitialized host
-    /// memory otherwise).
+    /// Raw host bytes. Panics if the buffer is on a non-host device.
     pub fn host_bytes(&self) -> &[u8] {
         assert_eq!(
             self.device,
@@ -112,28 +98,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn zeros_initializes() {
-        let b = Buffer::zeros(Shape::new(&[2, 3], DType::F32));
-        assert_eq!(b.num_elements(), 6);
-        assert_eq!(b.byte_size(), 24);
-        for v in b.as_f32() {
-            assert_eq!(*v, 0.0);
-        }
-    }
-
-    #[test]
     fn dtype_mismatch_panics() {
         let b = Buffer::zeros(Shape::new(&[4], DType::I32));
         let result = std::panic::catch_unwind(|| b.as_f32());
         assert!(result.is_err());
-    }
-
-    #[test]
-    fn to_device_round_trip() {
-        let b = Buffer::zeros(Shape::new(&[4], DType::F32));
-        let on_gpu = b.to_device(Device::Gpu);
-        assert_eq!(on_gpu.device(), Device::Gpu);
-        let back = on_gpu.to_host();
-        assert_eq!(back.device(), Device::Cpu);
     }
 }

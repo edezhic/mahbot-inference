@@ -2,8 +2,6 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! `dispatch` — extracted from the `backend` module for navigability (see `mod.rs`).
-
 #![allow(unused_imports)]
 
 use crate::buffer::{
@@ -61,8 +59,8 @@ impl WgpuExecutable {
         let nbytes = nbytes
             .min(self.arena.len_of(src_id))
             .min(self.arena.len_of(dst_id)) as u64;
-        // A request of zero bytes, or one the clamp above shrinks to nothing
-        // because a slot is empty: a copy of zero bytes moves nothing.
+        // A request of zero bytes, or one the clamp above shrinks to nothing because a slot is empty: a
+        // copy of zero bytes moves nothing.
         if nbytes == 0 {
             return;
         }

@@ -3,18 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Lower `Op::DotGeneral` to primitive ops (MatMul + Transpose + Reshape).
-//!
-//! DotGeneral is XLA's fully general matmul: arbitrary contracting axes,
-//! batch dimensions, etc. Implementing it as a backend primitive is a lot
-//! of work. Instead we rewrite it to MatMul at the IR level. The existing
-//! matmul kernels then handle dispatch — same code path as user-written
-//! MatMuls, including all fusion benefits.
-//!
-//! Currently handles the common pattern that matters in practice:
-//!   `dot_general(lhs[m, k], rhs[k, n], lhs_contracting=[1], rhs_contracting=[0])`
-//! collapses to a plain MatMul. Other patterns (batched, non-standard
-//! contracting axes) bail out — those are future work, but the coverage
-//! report will tell us when one shows up.
 
 use crate::pass::Pass;
 use mahbot_rlx_ir::*;
@@ -23,8 +11,6 @@ use std::collections::HashMap;
 pub struct LowerDotGeneral;
 
 impl Pass for LowerDotGeneral {
-    // Lifted from the scan `run` already performs: without these kinds
-    // the pass rebuilds the graph node-for-node and returns it unchanged.
     fn trigger_kinds(&self) -> &[OpKind] {
         &[OpKind::DotGeneral]
     }
@@ -34,7 +20,6 @@ impl Pass for LowerDotGeneral {
     }
 
     fn run(&self, graph: Graph) -> Graph {
-        // Quick scan: is there anything to lower?
         if !graph
             .nodes()
             .iter()
@@ -54,11 +39,6 @@ impl Pass for LowerDotGeneral {
                     lhs_batch,
                     rhs_batch,
                 } => {
-                    // Only the canonical 2D pattern (no batch dims, contract on
-                    // lhs's last axis and rhs's first axis) reduces to a plain
-                    // MatMul. For everything else, leave the node intact —
-                    // the coverage report flags it as MISSING and we fix it
-                    // when a model needs it.
                     if lhs_batch.is_empty()
                         && rhs_batch.is_empty()
                         && lhs_contracting.as_slice() == [1]

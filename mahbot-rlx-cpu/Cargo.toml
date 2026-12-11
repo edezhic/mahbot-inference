@@ -58,12 +58,6 @@ strum_macros = "0.28"
 # Shared-memory weight pages across executables (`shared_params`).
 libc = "0.2"
 
-[dev-dependencies]
-# Oracle test only: `tests/gpu_indexing_plan_parity.rs` replays the GPU indexing
-# kernels' addressing (planned in mahbot-rlx-gpu-dispatch) against the CPU kernels here.
-# mahbot-rlx-gpu-dispatch is dependency-free, so this adds nothing to the build graph.
-mahbot-rlx-gpu-dispatch = { workspace = true }
-
 [lints]
 workspace = true
 
@@ -77,15 +71,7 @@ name = "gguf_single_row_cache_pressure"
 required-features = ["hand-run"]
 
 [[test]]
-name = "gpu_indexing_plan_parity"
-required-features = ["hand-run"]
-
-[[test]]
 name = "rope_style_fusion"
-required-features = ["hand-run"]
-
-[[test]]
-name = "decode_attention_m1"
 required-features = ["hand-run"]
 
 [[test]]

@@ -2,10 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Algebraic simplification on graphs with constant leaves.
-//!
-//! Complements [`crate::const_fold::ConstantFolding`] by rewriting ops that have
-//! one constant operand and one dynamic operand (e.g. `mul(x, 0) → 0`).
+//! Algebraic identities over one constant operand (`mul(x, 0) → 0`).
 
 use mahbot_rlx_fusion::pass::Pass;
 use mahbot_rlx_ir::op::BinaryOp;
@@ -54,7 +51,6 @@ fn zeros_like(graph: &mut Graph, shape: &mahbot_rlx_ir::Shape) -> NodeId {
     )
 }
 
-/// One pass of local binary simplification.
 pub fn algebraic_simplify(graph: &Graph) -> Graph {
     let mut out = Graph::new(graph.name.clone());
     let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
@@ -70,12 +66,6 @@ pub fn algebraic_simplify(graph: &Graph) -> Graph {
                 let b_const = constant_f32_values(&out, b);
                 let out_elems = node.shape.num_elements().unwrap_or(0);
                 let const_matches = |c: &[f32]| c.len() == out_elems || c.len() == 1;
-                // Folding `x + 0` away is only sound when `x` already HAS the
-                // node's shape. `add(param[1,G,d], zeros[B,G,d])` is the idiom
-                // for broadcasting a learned query across the batch — dropping
-                // the add leaves consumers with a [1,G,d] tensor where [B,G,d]
-                // was declared. A kernel that broadcasts on the fly hides it;
-                // one that rejects the reshape kills the model on that device.
                 let keeps_shape = |id: NodeId| out.node(id).shape == node.shape;
                 match (op, a_const.as_deref(), b_const.as_deref()) {
                     (BinaryOp::Add, Some(c), None)

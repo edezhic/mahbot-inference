@@ -5,8 +5,7 @@
 // Argmax along the last axis. Returns f32-encoded indices (rlx
 // convention); ties go to the smaller index. One 256-thread workgroup per
 // row: each thread scans a strided slice, then the workgroup reduces
-// (value, index) pairs. One thread per row used to scan a whole LM-head row
-// (248k logits for Qwen3.5) alone.
+// (value, index) pairs.
 
 struct Params {
     outer: u32,

@@ -2,19 +2,10 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! **Lower F64 to double-single** for backends without native f64.
+//! Pair an F64 graph into `(hi, lo)` F32 tensors (double-single).
 //!
-//! Every F64 tensor of shape `[…]` becomes an F32 tensor `[…, 2]` of
-//! `(hi, lo)` pairs ([`mahbot_rlx_ir::double_single`]). Arithmetic becomes
-//! `Op::DoubleSingle`; data movement keeps its op with the pair axis carried
-//! along; casts are spelled with existing ops (`f32 → df` pads a zero `lo`,
-//! `df → f32` is `hi + lo`). F64 graph inputs, params and outputs keep their
-//! names and change representation, which [`LoweredF64`] records so the
-//! runtime can convert at the boundary.
-//!
-//! Ops with no df lowering yet are rejected rather than run wrong: the point
-//! of the pass is that an F64 graph either computes in ~48-bit precision or
-//! says it cannot.
+//! Arithmetic becomes `Op::DoubleSingle` and data movement keeps its op with the
+//! pair axis carried along; [`LoweredF64`] records the boundary conversions.
 
 use std::collections::HashMap;
 
@@ -22,19 +13,14 @@ use mahbot_rlx_ir::double_single::DfOp;
 use mahbot_rlx_ir::op::{Activation, BinaryOp, ReduceOp};
 use mahbot_rlx_ir::{DType, Graph, NodeId, Op, Shape};
 
-/// A graph after [`lower_f64`], plus what changed representation.
 #[derive(Debug, Clone)]
 pub struct LoweredF64 {
     pub graph: Graph,
-    /// Inputs that were F64 and now take `[…, 2]` F32 pairs.
     pub df_inputs: Vec<String>,
-    /// Params likewise.
     pub df_params: Vec<String>,
-    /// Indices of graph outputs that are pair tensors standing for F64.
     pub df_outputs: Vec<usize>,
 }
 
-/// Does `g` compute anything in F64?
 pub fn has_f64(g: &Graph) -> bool {
     g.nodes().iter().any(|n| n.shape.dtype() == DType::F64)
 }
@@ -54,7 +40,6 @@ fn pair_shape(s: &Shape) -> Result<Shape, String> {
 /// Rewrite `g`'s F64 computation into double-single form.
 pub fn lower_f64(g: &Graph) -> Result<LoweredF64, String> {
     let mut out = Graph::new(&g.name);
-    // old node → (new node, carries df pairs)
     let mut map: HashMap<NodeId, (NodeId, bool)> = HashMap::new();
     let (mut df_inputs, mut df_params) = (Vec::new(), Vec::new());
     for n in g.nodes() {
@@ -65,7 +50,6 @@ pub fn lower_f64(g: &Graph) -> Result<LoweredF64, String> {
         let new = if !is_f64 && !any_df {
             (out.add_node(n.op.clone(), ids, n.shape.clone()), false)
         } else if !is_f64 {
-            // A df value leaving F64: only a cast can do that.
             match &n.op {
                 Op::Cast { to: DType::F32 } => (df_to_f32(&mut out, ids[0], &n.shape)?, false),
                 op => {
@@ -76,8 +60,6 @@ pub fn lower_f64(g: &Graph) -> Result<LoweredF64, String> {
                 }
             }
         } else {
-            // A narrower float operand of an F64 op (an f16 LM head, say) is
-            // widened on entry: exact, and what native f64 kernels do.
             let (mut ins, mut ids) = (ins, ids);
             if !matches!(n.op, Op::Cast { .. } | Op::Input { .. } | Op::Param { .. })
                 && ins.iter().any(|i| i.1)
@@ -178,7 +160,6 @@ pub fn lower_f64(g: &Graph) -> Result<LoweredF64, String> {
                     t.push(2);
                     out.add_node(Op::Expand { target_shape: t }, ids, ps)
                 }
-                // Data movement: same op, pair axis appended / carried.
                 Op::Reshape { new_shape } => {
                     let mut ns = new_shape.clone();
                     ns.push(2);
@@ -193,7 +174,6 @@ pub fn lower_f64(g: &Graph) -> Result<LoweredF64, String> {
                     require_df(&ins, &n.op)?;
                     out.add_node(n.op.clone(), ids, ps)
                 }
-                // Indices stay plain; only the table is df.
                 Op::Gather { .. } if ins[0].1 => out.add_node(n.op.clone(), ids, ps),
                 op => return Err(format!("lower_f64: no double-single lowering for {op}")),
             };
@@ -230,7 +210,6 @@ fn require_df(ins: &[(NodeId, bool)], op: &Op) -> Result<(), String> {
     }
 }
 
-/// `x` (F32) as df: `(x, 0)`.
 fn f32_to_df(g: &mut Graph, x: NodeId, pairs: &Shape) -> Result<NodeId, String> {
     let dims: Vec<usize> = pairs.dims().iter().map(|d| d.unwrap_static()).collect();
     let mut col = dims.clone();
@@ -260,7 +239,6 @@ fn f32_to_df(g: &mut Graph, x: NodeId, pairs: &Shape) -> Result<NodeId, String> 
     ))
 }
 
-/// df `x` as F32: `hi + lo`, rounded once.
 fn df_to_f32(g: &mut Graph, x: NodeId, out: &Shape) -> Result<NodeId, String> {
     let dims: Vec<usize> = out.dims().iter().map(|d| d.unwrap_static()).collect();
     let mut col = dims.clone();

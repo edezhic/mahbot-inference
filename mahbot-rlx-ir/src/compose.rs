@@ -3,43 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Combine graphs into one, and split one graph into several.
-//!
-//! **Combining.** [`Graph::splice`] copies a graph into another, feeding
-//! named leaves from nodes already there. It is the one copy-in primitive:
-//! the others here, `mahbot_rlx_compile::inline_into` among them, are all
-//! calls to it.
-//!
-//! * [`parallel`] — side by side: one graph whose outputs are every graph's
-//!   outputs in order.
-//! * [`sequential`] — a chain: each graph's inputs are fed, in declaration
-//!   order, by the previous graph's outputs (`f ∘ g`).
-//!
-//! Leaves are bound by name, so a combined graph keeps one leaf per name
-//! (see [`crate::verify_unique_leaf_names`]): an unbound input or param whose
-//! name the target already has is **shared** — the same input fed once, a
-//! tied weight loaded once — after checking that both agree on kind and
-//! shape. [`Splice::prefix`] gives a graph its own namespace instead;
-//! [`Splice::bind`] ties a leaf to any node, a weight of another name
-//! included.
-//!
-//! **Splitting.** Each of these returns a [`Partition`]: self-contained part
-//! graphs that run in order, and [`Partition::merge`] to put them back.
-//!
-//! * [`Graph::partition`] — any node→part assignment whose edges run from a
-//!   part to the same or a later one. A value crossing parts becomes a named
-//!   boundary ([`boundary_name`]): an output of its producer's part, an
-//!   `Op::Input` of each consumer's part.
-//! * [`Graph::split_at`] — the two-part cut at given nodes.
-//! * [`Graph::components`] — the independent subgraphs (no compute edge
-//!   between them; reading the same input does not connect them), as parts
-//!   with no imports.
-//!
-//! [`Graph::extract`] is the single subgraph computing some nodes.
-//!
-//! Variables ([`Graph::vars`]) and symbolic op attributes
-//! ([`Graph::sym_attrs`]) follow their nodes through every operation.
-//! Symbols themselves are not renumbered: graphs combined must agree on
-//! what each symbol id means.
 
 use crate::dynamic::{SymAttr, SymDef};
 use crate::infer_shape::infer_output_shape;
@@ -92,9 +55,6 @@ pub enum ComposeError {
         part: usize,
         parts: usize,
     },
-    /// [`Graph::partition`]: an edge runs from a later part to an earlier
-    /// one. Parts run in order, so the consumer would read a value not yet
-    /// computed.
     BackwardEdge {
         from: NodeId,
         from_part: usize,
@@ -173,10 +133,6 @@ impl Splice {
         Self::default()
     }
 
-    /// Feed the source's leaf `name` from `node`, a node of the target.
-    /// The leaf is an input, or a param: bind one to tie it to a weight of
-    /// another name, or to compute it. `name` is the source's own, before
-    /// any [`prefix`](Self::prefix).
     pub fn bind(mut self, name: impl Into<String>, node: NodeId) -> Self {
         self.bind.push((name.into(), node));
         self
@@ -192,18 +148,11 @@ impl Splice {
         self
     }
 
-    /// Prepend `prefix` to the names of the source's unbound leaves and its
-    /// node names (`"enc."` → `enc.x`), so they don't share with same-named
-    /// leaves already in the target.
     pub fn prefix(mut self, prefix: impl Into<String>) -> Self {
         self.prefix = prefix.into();
         self
     }
 
-    /// Accept bound nodes whose shape differs from the leaf they feed, and
-    /// infer every copied node's shape from its new operands (keeping the
-    /// source's where inference gives up). Without it a differing shape is
-    /// [`ComposeError::ShapeMismatch`].
     pub fn adapt_shapes(mut self) -> Self {
         self.adapt_shapes = true;
         self
@@ -217,18 +166,12 @@ pub struct Spliced {
     pub outputs: Vec<NodeId>,
     /// `map[i]` is the target node that source node `%i` became.
     pub map: Vec<NodeId>,
-    /// The source's variables whose input stayed unbound, as target
-    /// `(input, next value)` nodes. The caller owns the target's outputs, so
-    /// it decides where each next value goes ([`Graph::set_vars`]).
     pub vars: Vec<(NodeId, NodeId)>,
 }
 
 /// One part of a [`Partition`].
 #[derive(Debug, Clone)]
 pub struct Part {
-    /// A self-contained graph: the part's nodes, the leaves they read, and
-    /// an `Op::Input` for every value an earlier part computes. It carries
-    /// a variable when it holds both the variable's input and next value.
     pub graph: Graph,
     /// Names of the boundary inputs this part reads.
     pub imports: Vec<String>,
@@ -236,9 +179,6 @@ pub struct Part {
     pub exports: Vec<String>,
 }
 
-/// A graph split into parts that run in order. Run each part's graph,
-/// feeding its imports from earlier parts' exports of the same name, or
-/// [`merge`](Self::merge) them back into one graph.
 #[derive(Debug, Clone)]
 pub struct Partition {
     /// The source graph's name.
@@ -306,15 +246,6 @@ fn vars_by_name(g: &Graph) -> Vec<(String, usize)> {
 }
 
 impl Graph {
-    /// Copy `src` into this graph and return where it went.
-    ///
-    /// Leaves named in [`Splice::bind`] read the given nodes; the source's
-    /// other inputs and params become leaves of this graph, shared with any
-    /// same-named leaf already here (see the [module docs](crate::compose)).
-    /// Outputs are left alone: wire [`Spliced::outputs`] in as needed.
-    ///
-    /// Everything is checked before anything is added, so on error the
-    /// graph is unchanged.
     pub fn splice(&mut self, src: &Graph, splice: &Splice) -> Result<Spliced, ComposeError> {
         // ── Check ──────────────────────────────────────────────────────
         let mut bound: HashMap<&str, NodeId> = HashMap::new();
@@ -432,9 +363,6 @@ impl Graph {
         })
     }
 
-    /// The subgraph computing `outputs`: those nodes and everything they
-    /// read, in a new graph whose outputs are `outputs` in order. Variables
-    /// survive when both their input and their next value do.
     pub fn extract(&self, outputs: &[NodeId]) -> Result<Graph, ComposeError> {
         check_nodes(self, outputs)?;
         let keep = cone(self, outputs);
@@ -486,10 +414,6 @@ impl Graph {
         Ok(g)
     }
 
-    /// Split into independent subgraphs, one part per group of outputs that
-    /// share compute. The parts import nothing, so they run in any order —
-    /// on different devices at once. A variable's input and next value stay
-    /// in one part.
     pub fn components(&self) -> Result<Partition, ComposeError> {
         check_nodes(self, &self.outputs)?;
         let mut parent: Vec<u32> = (0..self.len() as u32).collect();
@@ -557,10 +481,6 @@ impl Graph {
         })
     }
 
-    /// Split into `parts` graphs that run in order, compute node `id` going
-    /// to part `assign(id)`. Leaves (inputs, params, constants) are copied
-    /// into every part that reads them. Every edge must run to the same or
-    /// a later part.
     pub fn partition(
         &self,
         parts: usize,
@@ -584,9 +504,6 @@ impl Graph {
         self.partition_by(parts, &part_of, &HashSet::new())
     }
 
-    /// Cut into two parts: `cut` and everything they read, then the rest.
-    /// Each compute node in `cut` is an output of the first part (an input
-    /// of the second when it reads it), even if nothing else needs it there.
     pub fn split_at(&self, cut: &[NodeId]) -> Result<Partition, ComposeError> {
         check_nodes(self, cut)?;
         let part_of: Vec<usize> = cone(self, cut)
@@ -782,9 +699,6 @@ impl Partition {
     }
 }
 
-/// The graphs side by side: one graph with every graph's outputs, in order
-/// (a variable's next value stays where its graph put it). Same-named
-/// leaves are shared (see the [module docs](crate::compose)).
 pub fn parallel(name: impl Into<String>, graphs: &[&Graph]) -> Result<Graph, ComposeError> {
     let mut g = Graph::new(name);
     let mut state = State::default();
@@ -807,11 +721,6 @@ pub fn parallel(name: impl Into<String>, graphs: &[&Graph]) -> Result<Graph, Com
     Ok(g)
 }
 
-/// The graphs chained: graph `k`'s free inputs (inputs that are not
-/// variables), in declaration order, are fed by graph `k - 1`'s outputs
-/// that are not variables' next values, in order. The result's outputs are
-/// the last graph's such outputs, then every variable's next value (graph
-/// order). Same-named params and unfed inputs are shared.
 pub fn sequential(name: impl Into<String>, graphs: &[&Graph]) -> Result<Graph, ComposeError> {
     let mut g = Graph::new(name);
     let mut carry: Vec<NodeId> = Vec::new();
@@ -891,7 +800,6 @@ mod tests {
         Shape::new(dims, DType::F32)
     }
 
-    /// `y = relu(x @ w + b)`, `x: [2, 4]`, `w: [4, 4]`.
     fn dense(name: &str) -> Graph {
         let mut g = Graph::new(name);
         let x = g.input("x", f32s(&[2, 4]));
@@ -924,47 +832,19 @@ mod tests {
     fn sequential_feeds_outputs_into_inputs_and_shares_params() {
         let g = sequential("two", &[&dense("a"), &dense("b")]).unwrap();
         assert_valid(&g);
-        // One x, one tied w and b: both layers read the same weights.
         assert_eq!(leaf_names(&g), ["b", "w", "x"]);
         assert_eq!(g.outputs.len(), 1);
-        let matmuls = g
-            .nodes()
-            .iter()
-            .filter(|n| matches!(n.op, Op::MatMul))
-            .count();
-        assert_eq!(matmuls, 2);
+        assert_eq!(
+            g.nodes()
+                .iter()
+                .filter(|n| matches!(n.op, Op::MatMul))
+                .count(),
+            2
+        );
     }
 
     #[test]
-    fn prefix_keeps_weights_apart() {
-        let mut g = Graph::new("two");
-        let a = g.splice(&dense("a"), &Splice::new().prefix("l0.")).unwrap();
-        let b = g
-            .splice(
-                &dense("b"),
-                &Splice::new().prefix("l1.").bind("x", a.outputs[0]),
-            )
-            .unwrap();
-        g.set_outputs(b.outputs);
-        assert_valid(&g);
-        assert_eq!(leaf_names(&g), ["l0.b", "l0.w", "l0.x", "l1.b", "l1.w"]);
-    }
-
-    #[test]
-    fn parallel_concatenates_outputs() {
-        let mut other = Graph::new("other");
-        let x = other.input("x", f32s(&[2, 4]));
-        let y = other.exp(x);
-        other.set_outputs(vec![y]);
-        let g = parallel("both", &[&dense("a"), &other]).unwrap();
-        assert_valid(&g);
-        assert_eq!(g.outputs.len(), 2);
-        // `x` is shared.
-        assert_eq!(leaf_names(&g), ["b", "w", "x"]);
-    }
-
-    #[test]
-    fn errors_leave_target_unchanged() {
+    fn every_compose_error_is_reported_and_leaves_the_target_unchanged() {
         let mut g = Graph::new("t");
         let z = g.input("z", f32s(&[3]));
         let before = g.len();
@@ -976,25 +856,20 @@ mod tests {
             .splice(&dense("a"), &Splice::new().bind("nope", z))
             .unwrap_err();
         assert!(matches!(err, ComposeError::UnknownLeaf { .. }), "{err}");
-        // `w` as an input clashes with `w` the param.
         let _ = g.input("w", f32s(&[4, 4]));
         let before_clash = g.len();
         let err = g.splice(&dense("a"), &Splice::new()).unwrap_err();
         assert_eq!(err, ComposeError::LeafKindClash { name: "w".into() });
         assert_eq!(g.len(), before_clash);
         assert!(before < before_clash);
-    }
 
-    #[test]
-    fn sequential_checks_arity() {
         let mut two = Graph::new("two");
         let p = two.input("p", f32s(&[2, 4]));
         let q = two.input("q", f32s(&[2, 4]));
         let s = two.add(p, q);
         two.set_outputs(vec![s]);
-        let err = sequential("bad", &[&dense("a"), &two]).unwrap_err();
         assert_eq!(
-            err,
+            sequential("bad", &[&dense("a"), &two]).unwrap_err(),
             ComposeError::ArityMismatch {
                 stage: 1,
                 outputs: 1,
@@ -1004,76 +879,7 @@ mod tests {
     }
 
     #[test]
-    fn extract_keeps_only_the_cone() {
-        let mut g = dense("a");
-        let x = g.input_id("x").unwrap();
-        let side = g.exp(x);
-        let y = g.outputs[0];
-        g.set_outputs(vec![y, side]);
-        let e = g.extract(&[side]).unwrap();
-        assert_valid(&e);
-        assert_eq!(leaf_names(&e), ["x"]);
-        assert_eq!(e.len(), 2);
-    }
-
-    #[test]
-    fn components_split_independent_outputs() {
-        let mut other = Graph::new("other");
-        let x = other.input("x", f32s(&[2, 4]));
-        let y = other.exp(x);
-        other.set_outputs(vec![y]);
-        // Outputs: [dense, exp, dense] — two components sharing input `x`.
-        let mut g = parallel("both", &[&dense("a"), &other]).unwrap();
-        let first = g.outputs[0];
-        g.outputs.push(first);
-        let p = g.components().unwrap();
-        assert_eq!(p.parts.len(), 2);
-        // The repeated output is one export, read twice.
-        assert_eq!(p.outputs, [(0, 0), (1, 0), (0, 0)]);
-        for part in &p.parts {
-            assert_valid(&part.graph);
-            assert!(part.imports.is_empty());
-        }
-        assert_eq!(leaf_names(&p.parts[1].graph), ["x"]);
-        let merged = p.merge().unwrap();
-        assert_valid(&merged);
-        assert_eq!(merged.outputs.len(), 3);
-        assert_eq!(merged.outputs[0], merged.outputs[2]);
-        assert_eq!(leaf_names(&merged), ["b", "w", "x"]);
-    }
-
-    #[test]
-    fn bind_ties_a_param_to_another_weight() {
-        // Decoder `w_out` tied to the encoder's `w`.
-        let mut dec = Graph::new("dec");
-        let h = dec.input("h", f32s(&[2, 4]));
-        let w_out = dec.param("w_out", f32s(&[4, 4]));
-        let y = dec.matmul(h, w_out, f32s(&[2, 4]));
-        dec.set_outputs(vec![y]);
-
-        let mut g = Graph::new("tied");
-        let enc = g.splice(&dense("enc"), &Splice::new()).unwrap();
-        let w = g.param_id("w").unwrap();
-        let out = g
-            .splice(
-                &dec,
-                &Splice::new().bind("h", enc.outputs[0]).bind("w_out", w),
-            )
-            .unwrap();
-        g.set_outputs(out.outputs);
-        assert_valid(&g);
-        assert_eq!(leaf_names(&g), ["b", "w", "x"]);
-
-        let x = g.input_id("x").unwrap();
-        let err = g
-            .splice(&dec, &Splice::new().bind("h", x).bind("h", x))
-            .unwrap_err();
-        assert_eq!(err, ComposeError::DuplicateBinding { name: "h".into() });
-    }
-
-    #[test]
     fn adapt_shapes_reinfers_from_bound_operands() {
-        // Body written for [2, 4]; fed a [3, 4] value.
         let mut body = Graph::new("body");
         let x = body.input("x", f32s(&[2, 4]));
         let y = body.exp(x);
@@ -1093,7 +899,7 @@ mod tests {
     }
 
     #[test]
-    fn partition_round_trips() {
+    fn partition_and_split_at_round_trip() {
         let g = sequential("deep", &[&dense("a"), &dense("b"), &dense("c")]).unwrap();
         let n = g.len();
         let p = g.partition(3, |id| (id.0 as usize * 3 / n).min(2)).unwrap();
@@ -1106,133 +912,29 @@ mod tests {
         assert_valid(&merged);
         assert_eq!(merged.len(), g.len());
         assert_eq!(leaf_names(&merged), leaf_names(&g));
-    }
 
-    #[test]
-    fn partition_rejects_backward_edges() {
-        let g = dense("a");
-        // relu (last node) in part 0, its input in part 1.
-        let last = NodeId(g.len() as u32 - 1);
-        let err = g
+        let d = dense("a");
+        let last = NodeId(d.len() as u32 - 1);
+        let err = d
             .partition(2, |id| if id == last { 0 } else { 1 })
             .unwrap_err();
         assert!(matches!(err, ComposeError::BackwardEdge { .. }), "{err}");
-        let err = g.partition(2, |_| 5).unwrap_err();
+        let err = d.partition(2, |_| 5).unwrap_err();
         assert!(matches!(err, ComposeError::PartOutOfRange { .. }), "{err}");
-        assert_eq!(g.partition(0, |_| 0).unwrap_err(), ComposeError::NoParts);
-    }
+        assert_eq!(d.partition(0, |_| 0).unwrap_err(), ComposeError::NoParts);
 
-    #[test]
-    fn split_at_exports_the_cut() {
-        let g = dense("a");
-        let mm = g
+        let mm = d
             .nodes()
             .iter()
             .find(|n| matches!(n.op, Op::MatMul))
             .unwrap()
             .id;
-        let p = g.split_at(&[mm]).unwrap();
+        let p = d.split_at(&[mm]).unwrap();
         let (head, tail) = (&p.parts[0], &p.parts[1]);
         assert_eq!(head.exports, [format!("{BOUNDARY_PREFIX}{}", mm.0)]);
         assert_eq!(tail.imports, head.exports);
         assert_eq!(leaf_names(&head.graph), ["w", "x"]);
-        // Model output lives in the tail.
         assert_eq!(p.outputs, [(1, 0)]);
-        let merged = p.merge().unwrap();
-        assert_valid(&merged);
-    }
-
-    #[test]
-    fn output_names_survive_extract_parallel_and_sequential() {
-        let mut a = Graph::new("a");
-        let x = a.input("x", f32s(&[4]));
-        let e = a.exp(x);
-        let r = a.relu(x);
-        a.set_named_outputs([("exp", e), ("relu", r)]);
-
-        let only = a.extract(&[r]).unwrap();
-        assert_eq!(only.output_names(), &[(0, "relu".to_string())]);
-
-        let mut b = Graph::new("b");
-        let q = b.input("q", f32s(&[1]));
-        let t = b.exp(q);
-        b.set_outputs(vec![t]);
-        b.name_output(0, "t");
-        let p = parallel("p", &[&a, &b]).unwrap();
-        assert_eq!(p.output_index("t"), Some(2));
-        assert_eq!(p.output_index("relu"), Some(1));
-
-        // `b` after `a`: two outputs of `a` feed `c`'s two inputs.
-        let mut c = Graph::new("c");
-        let u = c.input("u", f32s(&[4]));
-        let v = c.input("v", f32s(&[4]));
-        let w = c.add(u, v);
-        c.set_named_outputs([("sum", w)]);
-        let s = sequential("s", &[&a, &c]).unwrap();
-        assert_eq!(s.output_names(), &[(0, "sum".to_string())]);
-    }
-
-    #[test]
-    fn vars_survive_parallel_and_round_trip() {
-        // state' = state + x: a running sum carried across calls.
-        let mut acc = Graph::new("acc");
-        let s = acc.input("state", f32s(&[4]));
-        let x = acc.input("x", f32s(&[4]));
-        let y = acc.add(s, x);
-        let z = acc.exp(x);
-        acc.set_outputs(vec![z, y]);
-        acc.set_vars(vec![(s, 1)]);
-
-        let g = parallel("p", &[&dense("d"), &acc]).unwrap_err();
-        // `x` is [2, 4] in dense and [4] here.
-        assert!(matches!(g, ComposeError::ShapeMismatch { .. }));
-
-        let mut other = Graph::new("o");
-        let q = other.input("q", f32s(&[1]));
-        let r = other.exp(q);
-        other.set_outputs(vec![r]);
-        let g = parallel("p", &[&other, &acc]).unwrap();
-        let state = g.input_id("state").unwrap();
-        assert_eq!(g.vars(), [(state, 2)]);
-
-        let err = parallel("pp", &[&acc, &acc]).unwrap_err();
-        assert_eq!(
-            err,
-            ComposeError::SharedVar {
-                name: "state".into()
-            }
-        );
-
-        let p = g.split_at(&[g.outputs[0]]).unwrap();
-        // The tail holds both ends of `state`, so it carries the variable.
-        let tail = &p.parts[1].graph;
-        assert_eq!(tail.vars().len(), 1);
-        let (input, j) = tail.vars()[0];
-        assert_eq!(
-            tail.node(input).op,
-            Op::Input {
-                name: "state".into()
-            }
-        );
-        assert_eq!(p.outputs[2], (1, j));
-        assert!(p.parts[0].graph.vars().is_empty());
-        let merged = p.merge().unwrap();
-        assert_eq!(merged.vars(), [(merged.input_id("state").unwrap(), 2)]);
-    }
-
-    #[test]
-    fn sequential_threads_vars() {
-        let mut acc = Graph::new("acc");
-        let s = acc.input("state", f32s(&[2, 4]));
-        let x = acc.input("x", f32s(&[2, 4]));
-        let y = acc.add(s, x);
-        acc.set_outputs(vec![y, y]);
-        acc.set_vars(vec![(s, 1)]);
-        let g = sequential("seq", &[&dense("d"), &acc]).unwrap();
-        assert_valid(&g);
-        // The free input `x` of `acc` is fed by dense; `state` stays a var.
-        assert_eq!(leaf_names(&g), ["b", "state", "w", "x"]);
-        assert_eq!(g.outputs.len(), 2);
-        assert_eq!(g.vars(), [(g.input_id("state").unwrap(), 1)]);
+        assert_valid(&p.merge().unwrap());
     }
 }

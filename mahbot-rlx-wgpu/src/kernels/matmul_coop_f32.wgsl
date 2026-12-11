@@ -19,8 +19,7 @@ enable wgpu_cooperative_matrix;
 // IR tags broke BERT cosine (0.4-0.6 vs 1.0) — the f16 accumulator
 // overflows on FFN sums. Naga 29 can't compile the mixed
 // `coop_mat<f32, C>` + `coop_mat<f16, A/B>` form, so the fix is to
-// stay all-f32: same 7-13× speedup over `matmul_wide` (if Apple ALU
-// is similar for float8x8 vs half8x8) without the precision cliff.
+// stay all-f32, without the precision cliff.
 //
 // Bind group: 0=arena (f32 rw), 1=params (uniform). Reads A and B
 // directly from arena, no f16 shadow buffer needed — which is why the
@@ -180,15 +179,11 @@ fn matmul_coop_f32(
         // it into `RowMajorKHR`/`ColumnMajorKHR` on
         // `OpCooperativeMatrixLoadKHR`. So the same WGSL does NOT mean the same
         // thing on Metal and Vulkan, and a convention validated on one is not
-        // transferable to the other. Measured both ways (see below).
+        // transferable to the other.
         //
         // With the non-T forms this kernel computed `b·a` instead of `a·b`: for
         // unrelated matrices those are near-orthogonal, which is the cos≈0.016
-        // "orthogonal garbage" that kept Metal CoopF32 opt-in. Probe, at
-        // M=N=32/K=8 with A a column vector and B a row vector — `a·b` is a dense
-        // rank-1 outer product, `b·a` collapses to one value per 8x8 fragment:
-        // out[0][0] was 0.01*SUM (c+1)^2 = 2.04 and out[0][8] was
-        // 0.01*SUM (c+1)(c+9) = 4.92, both exactly `b·a`.
+        // "orthogonal garbage" that kept Metal CoopF32 opt-in.
         //
         // The Vulkan siblings use a DIFFERENT and equally deliberate convention
         // (`coopLoad` on A, `coopLoadT` on B — see the header of

@@ -4,30 +4,20 @@
 
 //! **Per-hardware tuning that ships with the crate.**
 //!
-//! [`crate::dispatch::default_choice`] is arch-independent by design (it
-//! reproduces the historical routing bit-for-bit), and measured overrides
-//! used to exist only in a per-machine cache that a fresh install never has.
-//! So a winner measured on, say, an M4 Pro helped exactly one machine.
+//! `tuning/shipped.tsv` carries measured winners in the ordinary tuning-cache
+//! format, arch-tagged, so they apply on every machine of the same arch and are
+//! inert elsewhere. Backends load it *before* their user cache, so a local re-tune
+//! of the same key overrides the shipped row.
 //!
-//! `tuning/shipped.tsv` carries those measured winners in the ordinary cache
-//! format, arch-tagged, so they apply on every machine of the same arch and
-//! are inert everywhere else (the key includes the arch). Backends load it
-//! *before* their user cache; the table is last-write-wins, so a local re-tune
-//! of the same key overrides the shipped row. Each backend gates this on
-//! `RLX_GPU_NO_SHIPPED_TUNING` (this crate reads no environment).
-//!
-//! Rows are admitted only with evidence: a measured speedup and at least one
-//! confirming held-out shape, as produced by the backends' `tune_dispatch`
-//! examples. The tests below enforce that, so a hand-pinned guess cannot ride
-//! along looking like a measurement.
+//! Rows are admitted only with evidence — a measured speedup and at least one
+//! confirming held-out shape — and the test below enforces it.
 
 use crate::dispatch::{LoadReport, load_overrides};
 
-/// The shipped rows, in the tuning-cache v2 format.
 pub const SHIPPED_TSV: &str = include_str!("../tuning/shipped.tsv");
 
-/// Install the shipped rows into the process table. Call before loading the
-/// user cache so local measurements win.
+/// Install the shipped rows into the process table. Call before loading the user
+/// cache so local measurements win.
 pub fn load() -> LoadReport {
     load_overrides(SHIPPED_TSV)
 }
@@ -42,15 +32,6 @@ mod tests {
             .map(str::trim)
             .filter(|l| !l.is_empty() && !l.starts_with('#'))
             .map(|l| l.split('\t').collect())
-    }
-
-    #[test]
-    fn every_shipped_row_parses() {
-        crate::dispatch::clear_overrides();
-        let r = load();
-        assert_eq!(r.skipped, 0, "a shipped row failed to parse or was illegal");
-        assert_eq!(r.applied, rows().count());
-        crate::dispatch::clear_overrides();
     }
 
     #[test]

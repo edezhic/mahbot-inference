@@ -2,9 +2,8 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! glibc 2.43's `atanh`: CORE-MATH's correctly rounded binary64 `atanh`
-//! (`sysdeps/ieee754/dbl-64/e_atanh.c`, MIT), statement for statement.
-//! Correctly rounded, so where gcc fuses does not reach the result.
+//! glibc 2.43's `atanh`: CORE-MATH's, statement for statement. Correctly
+//! rounded, so where gcc fuses does not reach the result.
 
 #[path = "atanh_data.rs"]
 mod data;
@@ -24,13 +23,11 @@ fn atanh_zero(x: f64) -> f64 {
     y0 + nudge(y1, y2)
 }
 
-/// glibc `atanh`.
 pub fn atanh(x: f64) -> f64 {
     let ax = x.abs();
     let aix = ax.to_bits();
     if aix >= 0x3ff0_0000_0000_0000 {
         if aix == 0x3ff0_0000_0000_0000 {
-            // __math_divzero(x < 0)
             return (if x < 0.0 { -1.0 } else { 1.0 }) / 0.0;
         }
         if aix > 0x7ff0_0000_0000_0000 {

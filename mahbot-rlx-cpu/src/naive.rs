@@ -3,14 +3,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Naive reference implementations — for correctness testing and benchmarking.
-//!
-//! These are intentionally simple, unoptimized implementations that serve as:
-//! 1. Ground truth for verifying SIMD/BLAS kernels produce correct results
-//! 2. Baseline for benchmarking speedups from optimized implementations
-//! 3. Fallback when no BLAS is linked
 
-/// Naive matrix multiply: C = A @ B
-/// A: [m, k], B: [k, n], C: [m, n], all row-major.
+/// Naive matrix multiply: C = A @ B A: [m, k], B: [k, n], C: [m, n], all row-major.
 pub fn matmul(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
     c.fill(0.0);
     for i in 0..m {
@@ -111,9 +105,8 @@ pub fn matmul_bias_gelu(
     }
 }
 
-/// Naive SDPA: softmax(Q @ K^T * scale + mask) @ V
-/// mask: per-position mask where 0.0 = attend, 1.0 = ignore.
-/// Pass empty slice for no masking.
+/// Naive SDPA: softmax(Q @ K^T * scale + mask) @ V mask: per-position mask where 0.0 = attend, 1.0 =
+/// ignore.
 pub fn sdpa(
     q: &[f32],
     k: &[f32],

@@ -29,7 +29,7 @@ fn lround_f32(x: f32) -> i32 {
     }
 }
 
-/// Quantize one TQ2_0 block (256 fp32 → 66 bytes).
+/// 256 fp32 → 66 bytes.
 pub fn quantize_tq2_0_block(src: &[f32], out: &mut [u8]) {
     assert!(src.len() >= QK_K && out.len() >= TQ2_0_BLOCK_BYTES);
     let mut amax = 0f32;
@@ -55,7 +55,7 @@ pub fn quantize_tq2_0_block(src: &[f32], out: &mut [u8]) {
     }
 }
 
-/// Quantize one TQ1_0 block (256 fp32 → 54 bytes).
+/// 256 fp32 → 54 bytes.
 pub fn quantize_tq1_0_block(src: &[f32], out: &mut [u8]) {
     assert!(src.len() >= QK_K && out.len() >= TQ1_0_BLOCK_BYTES);
     let mut amax = 0f32;
@@ -136,33 +136,24 @@ mod tests {
     use super::*;
     use crate::tq_dequant::{dequant_tq1_0, dequant_tq2_0};
 
-    #[test]
-    fn tq2_roundtrip() {
-        let x: Vec<f32> = (0..256)
+    fn ternary(n: usize) -> Vec<f32> {
+        (0..n)
             .map(|i| match i % 3 {
                 0 => -0.5,
                 1 => 0.0,
                 _ => 0.5,
             })
-            .collect();
-        let q = quantize_tq2_0(&x).unwrap();
-        let out = dequant_tq2_0(&q, 256).unwrap();
-        for i in 0..256 {
-            assert!((out[i] - x[i]).abs() < 0.05, "i={i}");
-        }
+            .collect()
     }
 
     #[test]
-    fn tq1_roundtrip_alternating() {
-        let x: Vec<f32> = (0..256)
-            .map(|i| match i % 3 {
-                0 => -0.5,
-                1 => 0.0,
-                _ => 0.5,
-            })
-            .collect();
-        let q = quantize_tq1_0(&x).unwrap();
-        let out = dequant_tq1_0(&q, 256).unwrap();
+    fn roundtrip_reproduces_ternary_values() {
+        let x = ternary(256);
+        let out = dequant_tq2_0(&quantize_tq2_0(&x).unwrap(), 256).unwrap();
+        for i in 0..256 {
+            assert!((out[i] - x[i]).abs() < 0.05, "i={i}");
+        }
+        let out = dequant_tq1_0(&quantize_tq1_0(&x).unwrap(), 256).unwrap();
         for i in 0..256 {
             assert!((out[i] - x[i]).abs() < 0.05, "i={i}");
         }

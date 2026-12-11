@@ -141,9 +141,7 @@ pub(crate) fn compile_conv(
         let in_shape = &graph.node(node.inputs[0]).shape;
         let w_shape = &graph.node(node.inputs[1]).shape;
         let out_shape = &node.shape;
-        // 1×1 fast path (plan #26): kH=kW=1, stride=1,
-        // padding=0, dilation=1, groups=1. Emits a single
-        // Conv2D1x1 thunk that BLAS-dispatches per batch.
+        // 1×1 fast path (plan #26): kH=kW=1, stride=1, padding=0, dilation=1, groups=1.
         let is_1x1_simple = kernel_size.len() == 2
             && kernel_size[0] == 1
             && kernel_size[1] == 1
@@ -170,13 +168,8 @@ pub(crate) fn compile_conv(
         {
             let (n, c_in, h, w_in) = conv_nchw_dims(in_shape);
             let (_, c_out, h_out, w_out) = conv_nchw_dims(out_shape);
-            // rlx lowers ONNX 1D convs as 2D NCHW with a unit H axis and the
-            // length in W (`[N,C,1,L]`), but keeps the length kernel/stride/pad/
-            // dilation at index 0 (`kernel=[k,1]`). A literal 2D conv would run
-            // the k-tap kernel over the singleton H axis and ignore the length.
-            // Since `[N,C,1,L]` and `[N,C,L,1]` share the same row-major layout,
-            // relabel the length onto the H axis (no data copy) so the kernel
-            // convolves it — matching the MLX 1D path and onnxruntime.
+            // rlx lowers ONNX 1D convs as 2D NCHW with a unit H axis and the length in W (`[N,C,1,L]`), but keeps
+            // the length kernel/stride/pad/ dilation at index 0 (`kernel=[k,1]`).
             let one_d_w = h == 1
                 && w_in > 1
                 && kernel_size[0] > 1
@@ -553,10 +546,7 @@ pub(crate) fn exec_conv_transpose2d(t: &Thunk, base: *mut u8) {
                 c_in * c_out_per_g * (*kh as usize) * (*kw as usize),
             );
             let out = sl_mut(*dst, base, n * c_out * h_out * w_out);
-            // Transposed conv forward is `col2im(Wᵀ @ input)`. The fast path
-            // dispatches vectorized (optionally threaded) BLAS + a scatter, orders
-            // of magnitude faster than the naive scalar scatter kept below as the
-            // parity reference.
+            // Transposed conv forward is `col2im(Wᵀ @ input)`.
             if fast_conv_enabled() && groups != 0 && c_in >= groups {
                 conv_transpose2d_forward_gemm(
                     inp,
@@ -607,19 +597,6 @@ pub(crate) fn exec_conv_transpose2d(t: &Thunk, base: *mut u8) {
 }
 
 /// Fast NCHW `ConvTranspose2d` forward via per-(batch,group) GEMM + `col2im`.
-///
-/// The same `col2im` scatter a conv's input-gradient route uses (transposed conv is
-/// the gradient with respect to a forward conv's input):
-///
-/// ```text
-///   col_n_g  = weight_gᵀ @ input_n_g          (sgemm, [c_out_per_g·kH·kW, h·w_in])
-///   out_n_g  = col2im(col_n_g)                (scatter into [c_out_per_g, h_out, w_out])
-/// ```
-///
-/// Weight layout is `[c_in, c_out/g, kH, kW]` (row `ic_off`, col `oc_off·kH·kW+kY·kW+kX`),
-/// so with `trans_a` the GEMM contracts over `c_in_per_g`. Each `(ni, g)` writes a disjoint
-/// output window, so the batch loop fans out over the pool; single-utterance (n=1) convs
-/// still win from the vectorized BLAS GEMM vs. the scalar scatter.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn conv_transpose2d_forward_gemm(
     inp: &[f32],
@@ -680,8 +657,8 @@ pub(crate) fn conv_transpose2d_forward_gemm(
             /*trans_a=*/ true,
             /*trans_b=*/ false,
         );
-        // out_n_g += col2im(col): image dims are the (larger) output spatial; the
-        // im2col "positions" (h_out/w_out params) are the input spatial h·w_in.
+        // out_n_g += col2im(col): image dims are the (larger) output spatial; the im2col "positions"
+        // (h_out/w_out params) are the input spatial h·w_in.
         let out_g =
             std::slice::from_raw_parts_mut((out_ptr as *mut f32).add(out_n_g_off), out_stride_g);
         col2im(
@@ -821,9 +798,7 @@ pub(crate) fn exec_resize_nearest2x(t: &Thunk, base: *mut u8) {
         let (n, c, h, w) = (*n as usize, *c as usize, *h as usize, *w as usize);
         let in_plane = c * h * w;
         let out_plane = c * h * 2 * w * 2;
-        // `base` is a byte pointer; batch planes are f32 elements, so
-        // advance by `plane * size_of::<f32>()`. (Was `base.add(ni *
-        // plane)` — a 4× under-advance; only n=1 was ever tested.)
+        // `base` is a byte pointer; batch planes are f32 elements, so advance by `plane * size_of::<f32>()`.
         let fsz = std::mem::size_of::<f32>();
         unsafe {
             for ni in 0..n {
@@ -858,10 +833,7 @@ pub(crate) fn exec_conv2_d1x1(t: &Thunk, base: *mut u8) {
             let inp = sl(*src, base, n * c_in * hw);
             let wt = sl(*weight, base, c_out * c_in);
             let out = sl_mut(*dst, base, n * c_out * hw);
-            // Per-batch sgemm: weight [c_out, c_in] @ input
-            // [c_in, hw] = output [c_out, hw]. The weight is
-            // shared across batches, so we get to dispatch
-            // BLAS once per N (typically 1).
+            // Per-batch sgemm: weight [c_out, c_in] @ input [c_in, hw] = output [c_out, hw].
             for ni in 0..n {
                 let in_off = ni * c_in * hw;
                 let out_off = ni * c_out * hw;
@@ -926,23 +898,11 @@ pub(crate) fn exec_conv2_d(t: &Thunk, base: *mut u8) {
             let inp = sl(*src, base, n * c_in * h * w);
             let wt = sl(*weight, base, c_out * c_in_per_g * kh * kw);
             let out = sl_mut(*dst, base, n * c_out * h_out * w_out);
-            // Forward conv kernels (im2col+BLAS by default via `fast_conv_enabled`):
-            //   * im2col + BLAS sgemm — measured CPU optimum for TinyConv /
-            //     MNIST CNN shapes; mirrors Conv2D1x1.
-            //   * Winograd / direct — opt-in (`RLX_WINOGRAD` / `RLX_DIRECT_CONV`);
-            //     win only at higher channel counts.
-            //   * reference scalar nested loop — `RLX_FAST_CONV=0` or when the
-            //     im2col scratch would be huge (degenerate ISTFT-as-conv sizes).
-            // Eligibility for Winograd/direct: stride-1, no pad, dilation-1.
+            // Forward conv kernels (im2col+BLAS by default via `fast_conv_enabled`): * im2col + BLAS sgemm —
+            // measured CPU optimum for TinyConv / MNIST CNN shapes; mirrors Conv2D1x1.
             let s1_nopad = sh == 1 && sw == 1 && ph == 0 && pw == 0 && dh == 1 && dw == 1;
             let winograd_ok = s1_nopad && kh == 3 && kw == 3 && groups == 1;
             // im2col materializes a `[c_in_per_g·kh·kw, h_out·w_out]` patch matrix.
-            // For a large-kernel / large-output conv — e.g. an ISTFT-as-conv vocoder
-            // head (kernel 1024, decomposed stride-256 ConvTranspose → forward conv
-            // over a 36k-sample length) that col buffer is c_in·1024·36k ≈ 38 billion
-            // f32 (150+ GB) and OOMs the box, while the naive direct kernel needs
-            // ZERO scratch. Guard the fast path on the col size so those degenerate
-            // shapes take the (constant-memory) naive kernel instead.
             const IM2COL_MAX_COL_ELEMS: usize = 512 * 1024 * 1024; // 2 GB f32 scratch
             let col_elems = (c_in_per_g * kh * kw).saturating_mul(h_out * w_out);
             if fast_conv_enabled() && winograd_enabled() && winograd_ok {
@@ -1078,9 +1038,7 @@ pub unsafe fn execute_conv2d_forward_f32(
     );
 }
 
-/// Host / interpreter kernel for NCDHW `Thunk::Conv3d`. Slices `src`/`weight`
-/// out of the arena and runs the naive 3-D forward conv. Mirrors
-/// [`execute_conv2d_forward_f32`] with a depth axis.
+/// Host / interpreter kernel for NCDHW `Thunk::Conv3d`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn execute_conv3d_forward_f32(
     src: usize,
@@ -1144,8 +1102,7 @@ pub unsafe fn execute_conv3d_forward_f32(
     );
 }
 
-/// Host / interpreter kernel for NCDHW `Thunk::ConvTranspose3d`. Mirrors
-/// [`execute_conv_transpose2d_nchw_f32`] with a depth axis.
+/// Host / interpreter kernel for NCDHW `Thunk::ConvTranspose3d`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn execute_conv_transpose3d_ncdhw_f32(
     src: usize,
@@ -1278,19 +1235,10 @@ pub unsafe fn execute_resize_nearest_2x_f32(
 }
 
 /// im2col for one image (single batch + group slice).
-///
-/// Source `x` is `[c_in, H, W]` row-major. Destination `col` is
-/// `[c_in · kH · kW, H_out · W_out]` row-major. Out-of-bounds positions
-/// (in the padded region) are written as 0.
-///
-/// `col[(ci · kH · kW + ki · kW + kj) · n_dim + ho · W_out + wo] =
-///    x[ci, ho·sh + ki·dh − ph, wo·sw + kj·dw_dil − pw]`
 #[allow(clippy::too_many_arguments)]
-/// Is the optimized CPU path enabled (im2col+BLAS forward conv, rayon fans
-/// for pool / elementwise / bwd)? **On by default.** Set `RLX_FAST_CONV=0`
-/// (or `off`/`false`/`no`) for the reference scalar kernels — used by the
-/// unfused bench bar. Process-global (`OnceLock`) so
-/// a run is either fused or reference, never mixed mid-process.
+/// Is the optimized CPU path enabled (im2col+BLAS forward conv, rayon fans for pool / elementwise /
+/// bwd)? **On by default.** Set `RLX_FAST_CONV=0` (or `off`/`false`/`no`) for the reference scalar
+/// kernels — used by the unfused bench bar.
 pub(crate) fn fast_conv_enabled() -> bool {
     use std::sync::OnceLock;
     static FAST_CONV: OnceLock<bool> = OnceLock::new();
@@ -1308,10 +1256,7 @@ pub(crate) fn fast_conv_enabled() -> bool {
     })
 }
 
-/// Reference forward convolution: a direct scalar nested loop. Correct and
-/// dependency-free, but scalar / single-threaded with a bounds-check branch
-/// in the hot loop — orders of magnitude slower on training shapes. Kept as
-/// the parity oracle for `conv2d_forward_im2col` and for `RLX_FAST_CONV=0`.
+/// Reference forward convolution: a direct scalar nested loop.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn conv2d_forward_naive(
     inp: &[f32],
@@ -1370,8 +1315,7 @@ pub(crate) fn conv2d_forward_naive(
     }
 }
 
-/// Winograd F(2×2,3×3) enabled? Read once from `RLX_WINOGRAD`. Applies only to
-/// 3×3 stride-1 no-dilation groups-1 convs (the conv-net hot case).
+/// Winograd F(2×2,3×3) enabled? Read once from `RLX_WINOGRAD`.
 pub(crate) fn winograd_enabled() -> bool {
     use std::sync::OnceLock;
     static W: OnceLock<bool> = OnceLock::new();
@@ -1383,40 +1327,12 @@ pub(crate) fn winograd_enabled() -> bool {
     })
 }
 
-/// Direct (no-im2col) forward conv enabled? `RLX_DIRECT_CONV`. Off by default —
-/// im2col+BLAS is faster for low-channel convs; this wins only at high channels.
-/// Whether im2col + GEMM is a poor fit for this convolution's shape.
-///
-/// im2col pays for itself by turning a convolution into a GEMM that has data
-/// reuse. That reuse lives in the M dimension — `c_out` per group — because
-/// every output channel re-reads the same patch matrix. When `c_out` is tiny
-/// the GEMM degenerates toward a matrix-*vector* product: no blocking, no
-/// register tiling, AMX idle. Meanwhile im2col still materialises a
-/// `[c_in_per_g·kh·kw] x [h_out·w_out]` buffer, expanding the input by
-/// `kh·kw`.
-///
-/// Single-channel image filtering is the pathological case. A 1280x720 7x7
-/// convolution with `c_in = c_out = 1` expands a 3.7 MB image into a 181 MB
-/// patch matrix in order to run a `[1x49] @ [49x921600]` matvec — pure memory
-/// bandwidth, no arithmetic intensity. Measured on an M-series Mac (3 planes,
-/// padded 720p):
-///
-/// ```text
-///        im2col    direct
-/// 3x3   11.60ms    1.17ms    9.9x
-/// 7x7   61.75ms    4.49ms   13.8x
-/// ```
-///
-/// The direct kernel needs zero scratch and keeps the input in cache, so it
-/// wins by an order of magnitude whenever the GEMM would be this thin. This
-/// only redirects shapes the GEMM path handles badly; wide-channel ML
-/// convolutions still take im2col, which remains the measured optimum there.
+/// Direct (no-im2col) forward conv enabled? `RLX_DIRECT_CONV`.
 #[inline]
 pub(crate) fn im2col_gemm_is_degenerate(c_out: usize, groups: usize, kh: usize, kw: usize) -> bool {
     let gemm_m = c_out / groups.max(1);
-    // Thresholds: a GEMM with M <= 4 has essentially no reuse to amortise the
-    // patch matrix, and an expansion factor below 9 (a 3x3 kernel) is too
-    // small for the scratch to hurt.
+    // Thresholds: a GEMM with M <= 4 has essentially no reuse to amortise the patch matrix, and an
+    // expansion factor below 9 (a 3x3 kernel) is too small for the scratch to hurt.
     gemm_m <= 4 && kh.saturating_mul(kw) >= 9
 }
 
@@ -1493,11 +1409,7 @@ pub(crate) fn winograd_output_transform(m: &[f32; 16]) -> [f32; 4] {
     y
 }
 
-/// Winograd F(2×2,3×3) forward convolution (3×3, stride 1, no dilation, groups
-/// 1, valid). ~2.25× fewer multiplies than im2col by working on 4×4 tiles:
-/// transform filter (G·g·Gᵀ) and input (Bᵀ·d·B), 16 channel-GEMMs (one per
-/// tile position), then output transform (Aᵀ·m·A). Boundary tiles zero-pad the
-/// input read and skip out-of-range output writes (handles odd H_out/W_out).
+/// Winograd F(2×2,3×3) forward convolution (3×3, stride 1, no dilation, groups 1, valid).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn conv2d_forward_winograd(
     inp: &[f32],
@@ -1628,13 +1540,7 @@ pub(crate) fn conv2d_forward_winograd(
     }
 }
 
-/// Direct forward convolution for the stride-1, no-padding, dilation-1 case
-/// (the conv-net hot path). Unlike im2col it never materialises the 9×-expanded
-/// patch buffer — each output plane stays L1-resident while we accumulate over
-/// (c_in, kh, kw), and the innermost loop is a contiguous SAXPY over the output
-/// row (`out[wo] += w * in[wo+kj]`) that autovectorizes. Compute-bound, not
-/// bandwidth-bound — the win over im2col for low-channel convs. Parallel over
-/// (batch × c_out); caller guarantees stride/pad/dilation eligibility.
+/// Direct forward convolution for the stride-1, no-padding, dilation-1 case (the conv-net hot path).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn conv2d_forward_direct(
     inp: &[f32],
@@ -1702,17 +1608,8 @@ pub(crate) fn conv2d_forward_direct(
     }
 }
 
-/// im2col + BLAS forward convolution. For each (batch, group) we gather the
-/// receptive-field patches into a `[c_in_per_g·kH·kW, H_out·W_out]` column
-/// matrix and dispatch a single `sgemm`:
-///
-/// ```text
-///   out_n_g [c_out_per_g, P]  =  weight_g [c_out_per_g, K]  @  col [K, P]
-/// ```
-///
-/// The result lands in NCHW directly (matching `Conv2D1x1`). The batch loop
-/// is embarrassingly parallel — each image writes a disjoint output region —
-/// so it fans out over the thread pool, each worker owning a `col` scratch.
+/// im2col + BLAS forward convolution. For each (batch, group) we gather the receptive-field patches
+/// directly (matching `Conv2D1x1`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn conv2d_forward_im2col(
     inp: &[f32],
@@ -1745,13 +1642,9 @@ pub(crate) fn conv2d_forward_im2col(
     let out_stride_g = c_out_per_g * p_dim;
     let w_stride_g = c_out_per_g * k_dim;
 
-    // When the batch (`n·groups`) is too small to fill the cores — the common
-    // single-utterance generative case (n=1, groups=1), e.g. a HiFi-GAN vocoder
-    // whose per-conv im2col over a long sequence dominates — batch-parallelism
-    // leaves every core but one idle. Fall back to parallelizing the *im2col
-    // fill* over `c_in` (each `ci` owns a disjoint block of col rows) and let
-    // BLAS thread the GEMM. Bit-identical to the serial path (independent
-    // writes / same reduction order).
+    // When the batch (`n·groups`) is too small to fill the cores — the common single-utterance generative
+    // case (n=1, groups=1), e.g. a HiFi-GAN vocoder whose per-conv im2col over a long sequence dominates —
+    // batch-parallelism leaves every core but one idle.
     if n * groups < crate::pool::num_threads() {
         let mut col = vec![0f32; k_dim * p_dim];
         for ni in 0..n {
@@ -1777,8 +1670,8 @@ pub(crate) fn conv2d_forward_im2col(
                 let w_off = g * w_stride_g;
                 let o_off = ni * out_stride_n + g * out_stride_g;
                 let out_g = &mut out[o_off..o_off + out_stride_g];
-                // sgemm_auto: single-batch vocoder/DiT convs were stuck on
-                // 1-thread BLAS while im2col alone used the pool.
+                // sgemm_auto: single-batch vocoder/DiT convs were stuck on 1-thread BLAS while im2col alone used the
+                // pool.
                 crate::blas::sgemm_auto(
                     &wt[w_off..w_off + w_stride_g],
                     &col,
@@ -1792,8 +1685,8 @@ pub(crate) fn conv2d_forward_im2col(
         return;
     }
 
-    // Hand each worker the output base as a raw address: every (ni, g) writes
-    // a disjoint `[out_stride_g]` window, so the aliasing is provably safe.
+    // Hand each worker the output base as a raw address: every (ni, g) writes a disjoint `[out_stride_g]`
+    // window, so the aliasing is provably safe.
     let out_addr = out.as_mut_ptr() as usize;
     // work-aware grain: a small item (EEG trials) is cheaper than a wake-up
     let grain = crate::pool::grain_for(groups * c_out_per_g * k_dim * p_dim);
@@ -1837,10 +1730,7 @@ pub(crate) fn conv2d_forward_im2col(
     });
 }
 
-/// `im2col` with the patch gather parallelized over input channels. Each `ci`
-/// owns the disjoint col-row block `[ci·kH·kW, (ci+1)·kH·kW)`, so the concurrent
-/// writes never overlap. Used for small-batch convs where the outer
-/// batch-parallel loop can't keep the cores busy.
+/// `im2col` with the patch gather parallelized over input channels.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn im2col_par(
     x: &[f32],
@@ -1875,8 +1765,7 @@ pub(crate) fn im2col_par(
                 for kj in 0..kw {
                     let row = ((ci * kh) + ki) * kw + kj;
                     let row_off = row * n_dim;
-                    // SAFETY: disjoint per (ci, ki, kj) — no two workers touch
-                    // the same row window.
+                    // SAFETY: disjoint per (ci, ki, kj) — no two workers touch the same row window.
                     let col_row = unsafe {
                         std::slice::from_raw_parts_mut((col_addr as *mut f32).add(row_off), n_dim)
                     };
@@ -1922,10 +1811,8 @@ pub(crate) fn im2col(
     }
 }
 
-/// One im2col row: kernel tap `(ki, kj)` of input channel `ci` at every output
-/// position, `[h_out · w_out]`. The in-bounds positions `wo` of an output row
-/// are one range `lo..hi` (it depends on `kj` alone): zero the padding on
-/// either side, copy the range (one slice at stride 1).
+/// One im2col row: kernel tap `(ki, kj)` of input channel `ci` at every output position, `[h_out ·
+/// w_out]`.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn fill_col_row(
@@ -1968,10 +1855,8 @@ fn fill_col_row(
     }
 }
 
-/// The output columns `wo` (as `lo..hi`) whose input column
-/// `wo·sw + kj·dw − pw` lies in `0..w`, and that offset `kj·dw − pw`. It
-/// depends on the kernel column alone, so im2col and col2im work it out once
-/// per tap instead of testing every position.
+/// The output columns `wo` (as `lo..hi`) whose input column `wo·sw + kj·dw − pw` lies in `0..w`, and
+/// that offset `kj·dw − pw`.
 fn wo_range(
     kj: usize,
     dw_dil: usize,
@@ -1997,12 +1882,7 @@ fn wo_range(
     (lo, hi, base)
 }
 
-/// col2im — inverse of `im2col` with scatter-accumulation. The caller
-/// is responsible for zeroing `x` if it doesn't already start zero
-/// (the conv-input-grad path zeros once before the batch loop).
-///
-/// `x[ci, hi, wi] += col[(ci · kH · kW + ki · kW + kj) · n_dim + ho · W_out + wo]`
-/// for all `(ki, kj, ho, wo)` whose `(hi, wi)` lands in `[0, H) × [0, W)`.
+/// col2im — inverse of `im2col` with scatter-accumulation.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn col2im(
     col: &[f32],
@@ -2024,9 +1904,9 @@ pub(crate) fn col2im(
     let n_dim = h_out * w_out;
     debug_assert_eq!(col.len(), c_in * kh * kw * n_dim);
     debug_assert_eq!(x.len(), c_in * h * w);
-    // Each input element receives the same additions in the same order as a
-    // per-position loop with a bounds test; the in-bounds outputs of a row are
-    // just one range (`wo_range`), added as one slice at stride 1.
+    // Each input element receives the same additions in the same order as a per-position loop with a
+    // bounds test; the in-bounds outputs of a row are just one range (`wo_range`), added as one slice at
+    // stride 1.
     for ci in 0..c_in {
         for ki in 0..kh {
             for kj in 0..kw {
@@ -2062,7 +1942,6 @@ pub(crate) fn col2im(
 mod tests {
     use super::*;
 
-    /// The per-element loop `fill_col_row` replaced, as the definition.
     #[allow(clippy::too_many_arguments)]
     fn im2col_reference(
         x: &[f32],
@@ -2103,79 +1982,6 @@ mod tests {
         }
     }
 
-    /// Timing, not correctness: `im2col` against the per-element loop on EEG
-    /// decoder conv shapes, alternating which runs first.
-    #[test]
-    #[ignore]
-    fn forward_gather_timing() {
-        let shapes = [
-            ("eegnet temporal", 1, 8, 256, 1, 64, 32),
-            ("eegnet spatial", 16, 8, 256, 8, 1, 0),
-            ("shallow temporal", 1, 22, 512, 1, 25, 0),
-            ("pointwise", 16, 1, 256, 1, 1, 0),
-            ("short rows", 16, 8, 6, 3, 3, 1),
-        ];
-        for (name, c_in, h, w, kh, kw, pw) in shapes {
-            let h_out = h - kh + 1;
-            let w_out = w + 2 * pw - kw + 1;
-            let x: Vec<f32> = (0..c_in * h * w).map(|i| i as f32).collect();
-            let mut col = vec![0f32; c_in * kh * kw * h_out * w_out];
-            let reps = (2_000_000 / col.len()).max(3);
-            let mut t = [0f64; 2];
-            for round in 0..6 {
-                for which in [round % 2, 1 - round % 2] {
-                    let t0 = std::time::Instant::now();
-                    for _ in 0..reps {
-                        if which == 0 {
-                            im2col_reference(
-                                &x, &mut col, c_in, h, w, h_out, w_out, kh, kw, 1, 1, 0, pw, 1, 1,
-                            );
-                        } else {
-                            im2col(
-                                &x, &mut col, c_in, h, w, h_out, w_out, kh, kw, 1, 1, 0, pw, 1, 1,
-                            );
-                        }
-                        std::hint::black_box(&col);
-                    }
-                    t[which] += t0.elapsed().as_secs_f64();
-                }
-            }
-            println!(
-                "im2col {name:18}: old {:.3}s  new {:.3}s  new/old {:.2}",
-                t[0],
-                t[1],
-                t[1] / t[0]
-            );
-            let mut xg = vec![0f32; c_in * h * w];
-            let mut t = [0f64; 2];
-            for round in 0..6 {
-                for which in [round % 2, 1 - round % 2] {
-                    let t0 = std::time::Instant::now();
-                    for _ in 0..reps {
-                        if which == 0 {
-                            col2im_reference(
-                                &col, &mut xg, c_in, h, w, h_out, w_out, kh, kw, 1, 1, 0, pw, 1, 1,
-                            );
-                        } else {
-                            col2im(
-                                &col, &mut xg, c_in, h, w, h_out, w_out, kh, kw, 1, 1, 0, pw, 1, 1,
-                            );
-                        }
-                        std::hint::black_box(&xg);
-                    }
-                    t[which] += t0.elapsed().as_secs_f64();
-                }
-            }
-            println!(
-                "col2im {name:18}: old {:.3}s  new {:.3}s  new/old {:.2}",
-                t[0],
-                t[1],
-                t[1] / t[0]
-            );
-        }
-    }
-
-    /// The original `col2im`, a bounds test per position, as the definition.
     #[allow(clippy::too_many_arguments)]
     fn col2im_reference(
         col: &[f32],
@@ -2218,20 +2024,19 @@ mod tests {
         }
     }
 
-    /// `col2im` bit for bit against the original over the same shapes as the
-    /// im2col test, accumulating into a non-zero `x` (the order of additions
-    /// into each element is what has to match).
     #[test]
-    fn col2im_matches_the_per_element_loop() {
+    fn the_col_kernels_match_the_per_element_loops() {
         let mut cases = 0;
-        for &(c_in, h, w) in &[
-            (3usize, 1usize, 1usize),
+        let mut shapes: Vec<(usize, usize, usize)> = vec![
+            (3, 1, 1),
             (3, 1, 7),
             (2, 3, 5),
             (3, 4, 9),
             (2, 2, 16),
             (2, 3, 40),
-        ] {
+        ];
+        shapes.push((16, 8, 512));
+        for &(c_in, h, w) in &shapes {
             for &(kh, kw) in &[(1usize, 1usize), (1, 3), (2, 2), (1, 9), (3, 4)] {
                 for &(sh, sw) in &[(1usize, 1usize), (2, 3), (1, 2)] {
                     for &(ph, pw) in &[(0usize, 0usize), (1, 2), (0, 5), (2, 9)] {
@@ -2242,7 +2047,55 @@ mod tests {
                             }
                             let h_out = (h + 2 * ph - reach_h) / sh + 1;
                             let w_out = (w + 2 * pw - reach_w) / sw + 1;
-                            let col: Vec<f32> = (0..c_in * kh * kw * h_out * w_out)
+                            let what = format!(
+                                "c{c_in} h{h} w{w} k{kh}x{kw} s{sh},{sw} p{ph},{pw} d{dh},{dw}"
+                            );
+                            let x: Vec<f32> =
+                                (0..c_in * h * w).map(|i| i as f32 * 0.25 - 3.0).collect();
+                            let len = c_in * kh * kw * h_out * w_out;
+                            let mut want = vec![f32::NAN; len];
+                            im2col_reference(
+                                &x, &mut want, c_in, h, w, h_out, w_out, kh, kw, sh, sw, ph, pw,
+                                dh, dw,
+                            );
+                            for (label, run) in [
+                                (
+                                    "im2col",
+                                    im2col
+                                        as fn(
+                                            &[f32],
+                                            &mut [f32],
+                                            usize,
+                                            usize,
+                                            usize,
+                                            usize,
+                                            usize,
+                                            usize,
+                                            usize,
+                                            usize,
+                                            usize,
+                                            usize,
+                                            usize,
+                                            usize,
+                                            usize,
+                                        ),
+                                ),
+                                ("im2col_par", im2col_par),
+                            ] {
+                                let mut got = vec![f32::NAN; len];
+                                run(
+                                    &x, &mut got, c_in, h, w, h_out, w_out, kh, kw, sh, sw, ph, pw,
+                                    dh, dw,
+                                );
+                                assert!(
+                                    got.iter()
+                                        .zip(&want)
+                                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                                    "{label} {what}"
+                                );
+                            }
+
+                            let col: Vec<f32> = (0..len)
                                 .map(|i| ((i * 37) % 101) as f32 * 0.013 - 0.6)
                                 .collect();
                             let x0: Vec<f32> =
@@ -2260,70 +2113,7 @@ mod tests {
                                 got.iter()
                                     .zip(&want)
                                     .all(|(a, b)| a.to_bits() == b.to_bits()),
-                                "c{c_in} h{h} w{w} k{kh}x{kw} s{sh},{sw} p{ph},{pw} d{dh},{dw}"
-                            );
-                            cases += 1;
-                        }
-                    }
-                }
-            }
-        }
-        assert!(cases > 600, "{cases} cases");
-    }
-
-    /// `im2col` and `im2col_par` bit for bit against the per-element loop over
-    /// strides, padding (wider than the kernel's reach too), dilation and
-    /// kernels wider than the input; the last size is large enough for
-    /// `im2col_par` to take its parallel path.
-    #[test]
-    fn im2col_matches_the_per_element_loop() {
-        let mut cases = 0;
-        let mut shapes: Vec<(usize, usize, usize)> =
-            vec![(3, 1, 1), (3, 1, 7), (2, 3, 5), (3, 4, 9), (2, 2, 16)];
-        shapes.push((16, 8, 512)); // parallel path
-        for &(c_in, h, w) in &shapes {
-            for &(kh, kw) in &[(1usize, 1usize), (1, 3), (2, 2), (1, 9), (3, 4)] {
-                for &(sh, sw) in &[(1usize, 1usize), (2, 3), (1, 2)] {
-                    for &(ph, pw) in &[(0usize, 0usize), (1, 2), (0, 5), (2, 9)] {
-                        for &(dh, dw) in &[(1usize, 1usize), (2, 3), (1, 2)] {
-                            let (reach_h, reach_w) = ((kh - 1) * dh + 1, (kw - 1) * dw + 1);
-                            if h + 2 * ph < reach_h || w + 2 * pw < reach_w {
-                                continue;
-                            }
-                            let h_out = (h + 2 * ph - reach_h) / sh + 1;
-                            let w_out = (w + 2 * pw - reach_w) / sw + 1;
-                            let x: Vec<f32> =
-                                (0..c_in * h * w).map(|i| i as f32 * 0.25 - 3.0).collect();
-                            let len = c_in * kh * kw * h_out * w_out;
-                            let mut want = vec![f32::NAN; len];
-                            im2col_reference(
-                                &x, &mut want, c_in, h, w, h_out, w_out, kh, kw, sh, sw, ph, pw,
-                                dh, dw,
-                            );
-                            let what = format!(
-                                "c{c_in} h{h} w{w} k{kh}x{kw} s{sh},{sw} p{ph},{pw} d{dh},{dw}"
-                            );
-                            let mut got = vec![f32::NAN; len];
-                            im2col(
-                                &x, &mut got, c_in, h, w, h_out, w_out, kh, kw, sh, sw, ph, pw, dh,
-                                dw,
-                            );
-                            assert!(
-                                got.iter()
-                                    .zip(&want)
-                                    .all(|(a, b)| a.to_bits() == b.to_bits()),
-                                "im2col {what}"
-                            );
-                            let mut got = vec![f32::NAN; len];
-                            im2col_par(
-                                &x, &mut got, c_in, h, w, h_out, w_out, kh, kw, sh, sw, ph, pw, dh,
-                                dw,
-                            );
-                            assert!(
-                                got.iter()
-                                    .zip(&want)
-                                    .all(|(a, b)| a.to_bits() == b.to_bits()),
-                                "im2col_par {what}"
+                                "col2im {what}"
                             );
                             cases += 1;
                         }

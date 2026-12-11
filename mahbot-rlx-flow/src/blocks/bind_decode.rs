@@ -13,10 +13,7 @@ pub struct BindDecodeInputsStage {
     pub num_layers: usize,
     pub use_custom_mask: bool,
     pub need_past_kv: bool,
-    /// Rows of real history in `past_k_*`/`past_v_*` when those inputs are
-    /// declared with spare capacity. See [`crate::DecodeBindings::past_len`] —
-    /// this is the only place the distinction can enter the flow, because the
-    /// two cache shapes are indistinguishable once built.
+    /// Rows of real history in `past_k_*`/`past_v_*` when those inputs are declared with spare capacity.
     pub kv_past_len: Option<usize>,
 }
 
@@ -46,20 +43,10 @@ impl BindDecodeInputsStage {
             }
         }
         // Validate the CACHE CONTRACT against the shapes actually declared.
-        //
-        // `kv_past_len = Some(p)` promises the caches hold `p` rows of history
-        // inside a buffer with room for at least one more, so a decode layer can
-        // write the new row in place. Nothing else can check that promise: the
-        // two cache shapes are indistinguishable once built, which is why the
-        // contract is passed explicitly in the first place. If a flow declares
-        // the contract but sizes its caches to exactly `p`, the layer's in-place
-        // write lands on the last REAL row and returns a prefix one row short —
-        // wrong logits, no error, on every backend. Fail at build instead.
         if let Some(past_len) = self.kv_past_len {
             for (i, &id) in past_k.iter().chain(past_v.iter()).enumerate() {
                 let dims = ctx.hir().node(id).shape.clone();
-                // Only a statically-shaped cache can be checked (and only a
-                // statically-shaped one can carry a spare row at all).
+                // Only a statically-shaped cache can be checked (and only a statically-shaped one can carry a spare row at all).
                 let axis1 = dims.dim(1);
                 if axis1.is_static() {
                     let cap = axis1.unwrap_static();

@@ -2,12 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Fusion-friendly block builders — canonical subgraph shapes the
-//! optimizer passes in `mahbot-rlx-fusion` already recognize.
-//!
-//! Model authors should prefer these over hand-wiring `MatMul → Add →
-//! Activation` so fusion succeeds regardless of param declaration
-//! order elsewhere in the graph.
+//! Fusion-friendly block builders — canonical subgraph shapes the optimizer passes already recognize.
 
 use crate::infer::GraphExt;
 use crate::op::Activation;
@@ -43,12 +38,6 @@ impl Graph {
         self.fused_matmul_bias_act(input, weight, bias, activation, out_shape)
     }
 
-    /// Two matmuls sharing the same input — canonical gate+up / QKV
-    /// pattern for `FuseSharedInputMatMul`.
-    ///
-    /// Returns `(first, second)` in declaration order. For SwiGLU,
-    /// pass **up** weight first and **gate** weight second so the
-    /// post-concat narrow layout matches `FuseSwiGLU` (up @ 0, gate @ N).
     pub fn shared_matmul_pair(
         &mut self,
         input: NodeId,
@@ -61,9 +50,6 @@ impl Graph {
     }
 
     /// SwiGLU FFN block: shared-input gate+up → `silu(gate) * up` → down proj.
-    ///
-    /// Weight order matches `FuseSwiGLU`'s canonical narrow layout
-    /// (up projection first, gate projection second).
     pub fn swiglu_ffn(
         &mut self,
         input: NodeId,
@@ -77,10 +63,6 @@ impl Graph {
         self.mm(hidden, down_w)
     }
 
-    /// Fully fused SwiGLU FFN: concat weights → single matmul →
-    /// [`Op::FusedSwiGLU`] → down projection. Matches the rewrite
-    /// performed by `FuseSwiGLUDualMatmul` in `mahbot-rlx-fusion`
-    /// without relying on the pass.
     pub fn fused_swiglu_ffn(
         &mut self,
         input: NodeId,

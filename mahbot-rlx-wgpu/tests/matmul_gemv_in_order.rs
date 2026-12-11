@@ -2,19 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! An `m <= 4` matmul (`matmul_gemv`) must round exactly like the same rows of
-//! a larger one (`matmul.wgsl`): K summed in order.
-//!
-//! `matmul_gemv` used to split K eight ways and add the partial sums, so a
-//! batch of up to four rows came out a few ULP away from the same rows in a
-//! batch of five. On Metal, CoopF32 takes these shapes and sums in order;
-//! a browser has no cooperative matrix and fell to the split gemv, so the
-//! same model gave different features in Chrome and natively (bcgfm's
-//! squeeze-excite `[N, 42]·[42, 10]`). The split form is fast math only now.
-//!
-//! Cooperative matrices are switched off here so the gemv path is the one
-//! measured on every adapter. One test per file: the switch is process-wide.
-
+mod common;
 use mahbot_rlx_ir::{DType, Graph, GraphExt, Shape};
 use mahbot_rlx_runtime::{Device, Session};
 
@@ -30,7 +18,6 @@ fn noise(n: usize, seed: u64) -> Vec<f32> {
         .collect()
 }
 
-/// `a [m, k] · b [k, n] + bias` on wgpu, `b` and `bias` params.
 fn mm(m: usize, k: usize, n: usize, a: &[f32], b: &[f32], bias: &[f32]) -> Vec<f32> {
     let mut g = Graph::new("gemv_order");
     let x = g.input("a", Shape::new(&[m, k], DType::F32));
@@ -47,15 +34,10 @@ fn mm(m: usize, k: usize, n: usize, a: &[f32], b: &[f32], bias: &[f32]) -> Vec<f
 
 #[test]
 fn small_m_matmul_rounds_like_the_tiled_kernel() {
-    // SAFETY: set before any kernel is built; this file runs one test.
     unsafe {
         std::env::set_var("RLX_WGPU_NO_COOP_F32", "1");
     }
-    if mahbot_rlx_ir::env::skip_unless_device(
-        "wgpu",
-        true,
-        mahbot_rlx_runtime::is_available(Device::Gpu),
-    ) {
+    if common::no_gpu_device() {
         return;
     }
     const BIG: usize = 8; // above the gemv cut-off, below `matmul_wide`'s

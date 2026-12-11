@@ -104,12 +104,6 @@ fn repeat_kv(
     g.concat_(pieces, last_ax)
 }
 
-/// Lower [`super::HirOp::Qwen35MtpHead`].
-///
-/// Inputs (29): `h_pre_norm`, `input_ids`, `cos`, `sin`, `last_token_idx`,
-/// `embed_w`, `hnorm_{w,b}`, `enorm_{w,b}`, `eh_w`, full-attn
-/// `{attn_norm, q_gate, k, v, q_norm, k_norm, o, post_norm, ffn gate/up/down}`,
-/// `head_norm_{w,b}`, `lm_head_w`.
 #[allow(clippy::too_many_arguments)]
 pub fn lower_qwen35_mtp_head(
     g: &mut Graph,
@@ -367,12 +361,6 @@ pub fn lower_qwen35_mtp_head(
 
     let idx_2d = g.reshape_(last_token_idx, vec![batch as i64, 1]);
     let gathered = g.gather_(h_ffn, idx_2d, 1);
-    // ONNX `Gather` splices the index's own shape in, so a rank-2 index on a
-    // rank-3 input yields rank 4: `[batch, 1, 1, n_embd]`. The element count is
-    // unchanged and the trailing matmul is numerically unaffected, which is why
-    // this survived — but the node's shape then disagrees with the `out_shape`
-    // this head declares, and the assertion below is a hard panic in any test
-    // build. Drop the spurious unit axis so the declared shape is the real one.
     let last = g.reshape_(gathered, vec![batch as i64, 1, n_embd as i64]);
     let last_norm = g.rms_norm(last, head_norm_w, head_norm_b, eps);
     let logits = g.mm(last_norm, lm_head_w);

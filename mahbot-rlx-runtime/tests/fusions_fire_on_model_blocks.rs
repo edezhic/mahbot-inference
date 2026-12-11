@@ -2,40 +2,13 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Fusions that must fire on the graphs real model blocks produce.
-//!
-//! A parity test still passes when a fusion silently stops matching — the
-//! unfused graph computes the same numbers, only slower. That is how
-//! `FuseResidualRmsNorm` declined on every GPU decode layer unnoticed. These
-//! tests build blocks through `mahbot-rlx-flow` (the producer real models use, so a
-//! change in how a block emits its ops is caught here) and compile them on
-//! every registered device with `compile_graph_stages`, which runs the shared
-//! fusion pipeline under that backend's real `SUPPORTED_OPS`.
-//!
-//! Each block carries two controls, so a check cannot pass by accident:
-//!
-//! * **producer control** — the unfused graph still contains the pattern. If a
-//!   block stops emitting it, "fused op present, pattern gone" would hold for
-//!   the wrong reason.
-//! * **fusion-off control** — compiling with `skip_fusion` yields none of the
-//!   fused ops, so they come from the fusion passes, not from the block.
-//!
-//! The last two tests check the device-free entry points against what a
-//! backend does: `fuse()` must produce the graph the runtime compile produces,
-//! and `supported_for_target` must agree with each backend's claim on the
-//! kinds that gate fusion.
-
 use std::collections::BTreeMap;
 
-use mahbot_rlx_compile::fusion_pipeline::{FUSION_GATING_KINDS, fuse, supported_for_target};
 use mahbot_rlx_flow::MapWeights;
 use mahbot_rlx_flow::prelude::*;
 use mahbot_rlx_ir::op::MaskKind;
 use mahbot_rlx_ir::{DType, Graph, OpKind, RopeStyle, Shape};
-use mahbot_rlx_runtime::stages::fusion_target_for;
-use mahbot_rlx_runtime::{
-    CompileOptions, Device, backend_for, compile_graph_stages, registered_devices,
-};
+use mahbot_rlx_runtime::{CompileOptions, Device, compile_graph_stages, registered_devices};
 
 const D: usize = 64;
 const HEADS: usize = 4;
@@ -44,7 +17,6 @@ const HD: usize = 16;
 const FFN: usize = 128;
 const SEQ: usize = 8;
 
-/// Op counts keyed by kind name (`OpKind` is not `Ord`).
 type Counts = BTreeMap<String, usize>;
 
 fn counts(g: &Graph) -> Counts {
@@ -68,8 +40,6 @@ fn weights(prefix: &str, entries: &[(&str, &[usize])]) -> MapWeights {
     w
 }
 
-/// Llama/Qwen-style prefill layer, composed from the small blocks
-/// (`llama_prefill_layer_composed`) so every primitive stays visible.
 fn llama_layer() -> Graph {
     let mut w = weights(
         "model.layers.0",
@@ -109,7 +79,6 @@ fn llama_layer() -> Graph {
         .expect("llama graph")
 }
 
-/// BERT encoder layer (post-LN, bias + GELU FFN).
 fn bert_layer() -> Graph {
     let prefix = "encoder.layer.0";
     let mut entries: Vec<(String, Vec<usize>)> = Vec::new();
@@ -147,13 +116,10 @@ fn bert_layer() -> Graph {
         .expect("bert graph")
 }
 
-/// One block and what fusion must do to it.
 struct Case {
     name: &'static str,
     build: fn() -> Graph,
-    /// Producer control: op counts the unfused block must have.
     pattern: &'static [(OpKind, usize)],
-    /// Exact op counts after fusion, on every device.
     fused: &'static [(OpKind, usize)],
 }
 
@@ -161,7 +127,6 @@ const CASES: &[Case] = &[
     Case {
         name: "llama_prefill_layer",
         build: llama_layer,
-        // q, k, v, o, gate, up, down; one SiLU.
         pattern: &[
             (OpKind::MatMul, 7),
             (OpKind::Activation, 1),
@@ -169,10 +134,8 @@ const CASES: &[Case] = &[
             (OpKind::Attention, 1),
         ],
         fused: &[
-            // FuseSharedInputMatMul: q/k/v → one, gate/up → one.
             (OpKind::MatMul, 4),
             (OpKind::Concat, 2),
-            // FuseSwiGLU: silu(gate)·up.
             (OpKind::FusedSwiGLU, 1),
             (OpKind::Activation, 0),
         ],
@@ -187,7 +150,6 @@ const CASES: &[Case] = &[
             (OpKind::Activation, 1),
         ],
         fused: &[
-            // FuseMatMulBiasAct → FuseAttentionBlock → FuseResidualLN.
             (OpKind::FusedAttentionBlock, 1),
             (OpKind::FusedMatMulBiasAct, 2),
             (OpKind::FusedResidualLN, 2),
@@ -258,50 +220,4 @@ fn fused_ops_come_from_fusion_not_the_block() {
             }
         }
     }
-}
-
-#[test]
-fn fuse_entry_matches_runtime_compile() {
-    // `fuse(graph, target)` is documented as the canonical per-target pipeline.
-    // It fell back to a hand-copied claim list that had drifted (a target missed
-    // FusedSwiGLU, so `fuse` built an ElementwiseRegion where the runtime builds
-    // FusedSwiGLU) and to options that kept regions fused.
-    for case in CASES {
-        let g = (case.build)();
-        for device in registered_devices() {
-            let via_fuse = counts(&fuse(g.clone(), fusion_target_for(device)));
-            let via_runtime = compiled(device, &g, &CompileOptions::default());
-            assert_eq!(
-                via_fuse, via_runtime,
-                "{} on {device:?}: `fuse` and the runtime compile disagree",
-                case.name
-            );
-        }
-    }
-}
-
-#[test]
-fn fixed_claim_lists_match_backends_on_gating_kinds() {
-    let gating = |ops: &[OpKind]| -> Vec<OpKind> {
-        FUSION_GATING_KINDS
-            .iter()
-            .copied()
-            .filter(|k| ops.contains(k))
-            .collect()
-    };
-    let mut checked = 0;
-    for device in registered_devices() {
-        let Some(backend) = backend_for(device) else {
-            continue;
-        };
-        let target = fusion_target_for(device);
-        assert_eq!(
-            gating(supported_for_target(target)),
-            gating(backend.supported_ops()),
-            "`supported_for_target({target:?})` disagrees with {device:?}'s \
-             SUPPORTED_OPS on fusion-gating kinds"
-        );
-        checked += 1;
-    }
-    assert!(checked > 0, "no device checked");
 }

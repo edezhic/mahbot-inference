@@ -2,18 +2,8 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! A producer that is also a graph output must not be absorbed by a fusion.
-//!
-//! `FuseMatMulBiasAct`, `FuseConvBiasAct`/`FuseConvAffineAct` and
-//! `FuseMatMulResidual` checked "one consumer" with `users().len() == 1`, which
-//! says nothing about graph outputs. With the matmul exported as well, the
-//! rewrite pointed that output at the fused node, so it returned the post-bias
-//! value (rlx CPU: `x·w` came back as `x·w + b`). Found by an export round trip
-//! that exposes every op. The check is
-//! `has_single_use`, which also excludes graph outputs.
-//!
-//! Each case: the pattern fuses when the interior value is private (so the
-//! check below is not vacuous), and keeps that value's op when it is exported.
+//! A producer that is also a graph output must not be absorbed: "one consumer"
+//! says nothing about outputs, so the check is `has_single_use`.
 
 use mahbot_rlx_fusion::fusion::{
     FuseConvAffineAct, FuseConvBiasAct, FuseMatMulBiasAct, FuseMatMulResidual,
@@ -28,7 +18,6 @@ fn kinds(g: &Graph) -> Vec<OpKind> {
     g.nodes().iter().map(|n| n.op.kind()).collect()
 }
 
-/// `relu(x·w + b)`; `export` = the interior node to also expose.
 fn mm_bias_act(export: fn(&[NodeId; 2]) -> Option<NodeId>) -> Graph {
     let mut g = Graph::new("mm_bias_act");
     let x = g.input("x", Shape::new(&[2, 3], F));
@@ -92,7 +81,6 @@ fn per_channel(g: &mut Graph, name: &str, s: &Shape) -> NodeId {
     )
 }
 
-/// `relu(conv(x) + b)`.
 fn conv_bias_act(export_conv: bool) -> Graph {
     let mut g = Graph::new("conv_bias_act");
     let (c, s) = conv(&mut g);
@@ -103,7 +91,6 @@ fn conv_bias_act(export_conv: bool) -> Graph {
     g
 }
 
-/// `relu(conv(x)·scale + shift)` (host-folded BatchNorm).
 fn conv_affine_act(export: fn(&[NodeId; 2]) -> Option<NodeId>) -> Graph {
     let mut g = Graph::new("conv_affine_act");
     let (c, s) = conv(&mut g);
@@ -118,82 +105,64 @@ fn conv_affine_act(export: fn(&[NodeId; 2]) -> Option<NodeId>) -> Graph {
     g
 }
 
-/// The output at `idx` is still produced by an op of `kind`.
 fn output_kind(g: &Graph, idx: usize) -> OpKind {
     g.node(g.outputs[idx]).op.kind()
 }
 
-#[test]
-fn matmul_bias_act() {
-    let fused = FuseMatMulBiasAct.run(mm_bias_act(|_| None));
+/// `control` fuses, `exported` exposes the interior value and must keep its op.
+fn check(
+    label: &str,
+    control: Graph,
+    exported: Graph,
+    pass: &dyn Pass,
+    idx: usize,
+    kept: OpKind,
+    fused: OpKind,
+) {
     assert!(
-        kinds(&fused).contains(&OpKind::FusedMatMulBiasAct),
-        "control: should fuse"
+        kinds(&pass.run(control)).contains(&fused),
+        "{label}: control should fuse"
     );
+    let g = pass.run(exported);
+    assert_eq!(output_kind(&g, idx), kept, "{label}: interior was absorbed");
+}
 
-    let g = FuseMatMulBiasAct.run(mm_bias_act(|ids| Some(ids[0])));
-    assert_eq!(
-        output_kind(&g, 1),
+#[test]
+fn an_exported_interior_value_keeps_its_op() {
+    check(
+        "matmul+bias+act",
+        mm_bias_act(|_| None),
+        mm_bias_act(|ids| Some(ids[0])),
+        &FuseMatMulBiasAct,
+        1,
         OpKind::MatMul,
-        "exported matmul was absorbed"
+        OpKind::FusedMatMulBiasAct,
     );
-
-    // The bias add exported: matmul+bias may fuse, the activation must not.
-    let g = FuseMatMulBiasAct.run(mm_bias_act(|ids| Some(ids[1])));
-    assert_ne!(
-        output_kind(&g, 0),
-        output_kind(&g, 1),
-        "relu and add outputs merged"
-    );
-}
-
-#[test]
-fn matmul_residual() {
-    let fused = FuseMatMulResidual.run(mm_residual(false));
-    assert!(
-        kinds(&fused).contains(&OpKind::FusedMatMulResidual),
-        "control: should fuse"
-    );
-    let g = FuseMatMulResidual.run(mm_residual(true));
-    assert_eq!(
-        output_kind(&g, 1),
+    check(
+        "matmul+residual",
+        mm_residual(false),
+        mm_residual(true),
+        &FuseMatMulResidual,
+        1,
         OpKind::MatMul,
-        "exported matmul was absorbed"
+        OpKind::FusedMatMulResidual,
     );
-}
-
-#[test]
-fn conv_bias_act_keeps_an_exported_conv() {
-    let fused = FuseConvBiasAct.run(conv_bias_act(false));
-    assert!(
-        kinds(&fused).contains(&OpKind::FusedConvBiasAct),
-        "control: should fuse"
-    );
-    let g = FuseConvBiasAct.run(conv_bias_act(true));
-    assert_eq!(
-        output_kind(&g, 1),
+    check(
+        "conv+bias+act",
+        conv_bias_act(false),
+        conv_bias_act(true),
+        &FuseConvBiasAct,
+        1,
         OpKind::Conv,
-        "exported conv was absorbed"
+        OpKind::FusedConvBiasAct,
     );
-}
-
-#[test]
-fn conv_affine_act_keeps_exported_interiors() {
-    let fused = FuseConvAffineAct.run(conv_affine_act(|_| None));
-    assert!(
-        kinds(&fused).contains(&OpKind::FusedConvBiasAct),
-        "control: should fuse"
-    );
-    let g = FuseConvAffineAct.run(conv_affine_act(|ids| Some(ids[0])));
-    assert_eq!(
-        output_kind(&g, 1),
+    check(
+        "conv+affine+act",
+        conv_affine_act(|_| None),
+        conv_affine_act(|ids| Some(ids[0])),
+        &FuseConvAffineAct,
+        1,
         OpKind::Conv,
-        "exported conv was absorbed"
-    );
-    let g = FuseConvAffineAct.run(conv_affine_act(|ids| Some(ids[1])));
-    assert_eq!(
-        output_kind(&g, 1),
-        OpKind::Binary,
-        "exported scale multiply was absorbed"
+        OpKind::FusedConvBiasAct,
     );
 }

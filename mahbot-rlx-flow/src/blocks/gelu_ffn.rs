@@ -11,13 +11,9 @@ use crate::context::FlowCtx;
 use crate::value::FlowValue;
 
 /// Activation applied between the two FFN linears (`fc2(act(fc1(x)))`).
-///
-/// Generalizes the FFN stage so post-norm / ReLU trunks (PyTorch's default
-/// `nn.TransformerEncoderLayer` activation) can be assembled in-graph without a
-/// custom-stage escape hatch, alongside the GELU variants used by ViT encoders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FfnActivation {
-    /// Exact erf GELU (`torch.nn.GELU()`), e.g. BERT / LaBraM / EEGPT.
+    /// Exact erf GELU (`torch.nn.GELU()`).
     GeluErf,
     /// tanh-approx GELU (`torch.nn.GELU(approximate="tanh")`), DINOv2 default.
     GeluTanh,
@@ -83,8 +79,7 @@ impl GeluFfnStage {
         Self::dinov2_with(layer_prefix, true)
     }
 
-    /// DINOv2 ViT MLP with exact (erf) GELU — for parity with checkpoints
-    /// trained against `torch.nn.GELU()` (e.g. LaBraM, EEGPT).
+    /// DINOv2 ViT MLP with exact (erf) GELU, for parity with `torch.nn.GELU()` checkpoints.
     pub fn dinov2_exact(layer_prefix: impl Into<String>) -> Self {
         Self::dinov2_with(layer_prefix, false)
     }

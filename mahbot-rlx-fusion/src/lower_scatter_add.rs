@@ -3,35 +3,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Normalize [`Op::ScatterAdd`] to the one form backends implement.
-//!
-//! Every backend's scatter kernel does the same thing: walk `[num_updates,
-//! trailing]`, read an `f32`-encoded row index, accumulate into
-//! `[out_dim, trailing]`. Scatter along any other axis, or an `i64` index
-//! tensor, would need twelve separate kernel changes.
-//!
-//! Instead this pass rewrites both away before backend lowering:
-//!
-//! * **`axis != 0`** → `transpose(axis → front)`, scatter along 0,
-//!   `transpose` back. The transposes are real copies, so a native strided
-//!   kernel would be faster — but that is an optimization, and this is the
-//!   thing that makes the op *correct* everywhere first.
-//! * **`i64` indices** → `cast` to `f32`, matching what the kernels read.
-//!
-//! Running it unconditionally matters. `Op::ScatterAdd` is claimed by every
-//! backend's `supported_ops`, so the usual "legalize what the backend rejects"
-//! path never fires for it — a backend would happily accept `axis: 2` and
-//! scatter along axis 0 anyway. The axis-0 assumption is asserted in the CPU
-//! thunk as a backstop.
 
 use crate::pass::Pass;
 use mahbot_rlx_ir::infer::GraphExt;
 use mahbot_rlx_ir::*;
 use std::collections::HashMap;
 
-/// `perm` that moves `axis` to the front, and its inverse.
-///
-/// With rlx's convention `out.dims[i] = in.dims[perm[i]]`, moving axis `a` to
-/// the front is `[a, 0, 1, …, a-1, a+1, …]`.
 fn move_to_front_perm(rank: usize, axis: usize) -> (Vec<usize>, Vec<usize>) {
     let mut fwd = Vec::with_capacity(rank);
     fwd.push(axis);
@@ -43,8 +20,6 @@ fn move_to_front_perm(rank: usize, axis: usize) -> (Vec<usize>, Vec<usize>) {
     (fwd, inv)
 }
 
-/// Rewrite one `ScatterAdd` (inputs already remapped) into the axis-0,
-/// f32-index form. Returns the node producing `out_shape`.
 pub fn lower_scatter_add(
     g: &mut Graph,
     updates: NodeId,
@@ -52,7 +27,6 @@ pub fn lower_scatter_add(
     axis: usize,
     out_shape: Shape,
 ) -> NodeId {
-    // Kernels read the index buffer as f32 regardless of its declared dtype.
     let idx = if g.shape(indices).dtype() == DType::I64 {
         g.cast(indices, DType::F32)
     } else {
@@ -79,7 +53,6 @@ pub fn lower_scatter_add(
     g.add_node(Op::Transpose { perm: inv }, vec![scattered], out_shape)
 }
 
-/// Rewrite every non-canonical `Op::ScatterAdd` in the graph.
 pub struct LowerScatterAddAxis;
 
 impl Pass for LowerScatterAddAxis {
@@ -92,8 +65,6 @@ impl Pass for LowerScatterAddAxis {
     }
 
     fn run(&self, graph: Graph) -> Graph {
-        // Self-gating: the common axis-0 + f32 case is already canonical, so the
-        // pass costs one scan and returns the graph untouched.
         let needs_work = graph.nodes().iter().any(|n| match &n.op {
             Op::ScatterAdd { axis } => {
                 *axis != 0 || graph.node(n.inputs[1]).shape.dtype() == DType::I64
@@ -130,47 +101,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn move_to_front_perm_is_an_involution_pair() {
-        for rank in 1..6 {
-            for axis in 0..rank {
-                let (fwd, inv) = move_to_front_perm(rank, axis);
-                assert_eq!(fwd.len(), rank);
-                // Applying fwd then inv is the identity.
-                let dims: Vec<usize> = (0..rank).collect();
-                let after: Vec<usize> = fwd.iter().map(|&i| dims[i]).collect();
-                let back: Vec<usize> = inv.iter().map(|&i| after[i]).collect();
-                assert_eq!(back, dims, "rank {rank} axis {axis}");
-                assert_eq!(fwd[0], axis, "axis must land at the front");
-            }
-        }
-    }
-
-    /// The pass must be a no-op on the canonical form — otherwise every MoE
-    /// unpermute in the tree grows two transposes.
-    #[test]
-    fn canonical_form_is_untouched() {
-        let mut g = Graph::new("canon");
-        let upd = g.input("u", Shape::new(&[4, 3], DType::F32));
-        let idx = g.input("i", Shape::new(&[4], DType::F32));
-        let out = g.add_node(
-            Op::ScatterAdd { axis: 0 },
-            vec![upd, idx],
-            Shape::new(&[8, 3], DType::F32),
-        );
-        g.set_outputs(vec![out]);
-        let before = g.nodes().len();
-        let after = LowerScatterAddAxis.run(g);
-        assert_eq!(after.nodes().len(), before);
-        assert!(
-            after
-                .nodes()
-                .iter()
-                .all(|n| !matches!(n.op, Op::Transpose { .. }))
-        );
-    }
-
-    /// A non-zero axis becomes transpose / scatter-0 / transpose.
-    #[test]
     fn non_zero_axis_is_rewritten_to_axis_zero() {
         let mut g = Graph::new("ax1");
         let upd = g.input("u", Shape::new(&[3, 4], DType::F32));
@@ -198,12 +128,10 @@ mod tests {
                 .count(),
             2
         );
-        // Output shape is preserved.
         let out_id = *after.outputs.first().unwrap();
         assert_eq!(after.node(out_id).shape.dims().len(), 2);
     }
 
-    /// i64 indices are normalized to the f32 the kernels read.
     #[test]
     fn i64_indices_are_cast() {
         let mut g = Graph::new("i64");

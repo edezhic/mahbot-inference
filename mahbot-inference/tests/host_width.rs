@@ -2,21 +2,9 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The recognition encoder's two graphs built under both host-width arms, in one session:
-//! the file's width on the host (`MAHBOT_HOST_F16` unset) against the f32 image it replaced
-//! (`MAHBOT_HOST_F16=0`).
-//!
-//! The two arms are one process each — the parent re-runs this binary with the switch in the
-//! child's environment, because the f32 image the old arm keeps is an anonymous allocation
-//! this platform never gives back, so the two cannot share a footprint. What the parent
-//! compares is what the change is about: the answers must be **identical** (the widening is
-//! the loaders' own, so any difference is a defect, not a drift), the bytes handed to the
-//! device must be no more than the f32 image's, and the resting system memory must be lower
-//! on the new arm.
-//!
-//! Needs the installed model directory; a machine without it skips. Run with
-//! `cargo test -p mahbot-inference --release --features hand-run --test host_width --
-//! --ignored --nocapture` (add `MAHBOT_DEVICE=cpu` for the processor's own record).
+//! The recognition encoder under both host-width arms (`MAHBOT_HOST_F16` unset against `=0`),
+//! one child process each: the answers must be identical bit for bit, the bytes handed to the
+//! device no more than the f32 image's, and the resting system memory lower on the new arm.
 
 use std::process::Stdio;
 
@@ -29,12 +17,8 @@ const CHILD: &str = "MAHBOT_HOST_WIDTH_CHILD";
 /// How long one child may run: two graphs of the encoder's front and tail, at three rungs.
 const CHILD_BUDGET: std::time::Duration = std::time::Duration::from_secs(900);
 
-/// The rungs the tail is built at — the ladder's own arrangement, where a tensor the tail binds
-/// is asked for once per rung. Three rungs make the two arms' widening counts differ: the f32
-/// image is made on the first ask and every later rung uploads the copy, while the file's width
-/// is widened on every compile — one materialisation against three widens. On the graphics
-/// device the upload figure is then equal on both arms and only the memory column moves; on the
-/// processor the new arm's upload also falls, because a later rung finds the parameter resident.
+/// Three rungs make the two arms' widening counts differ: one materialisation against three
+/// widens.
 const RUNGS: [usize; 3] = [128, 256, 384];
 
 #[test]
@@ -69,16 +53,13 @@ fn the_host_keeps_the_files_width() {
         on.digest, off.digest,
         "the two arms must produce the same answer, bit for bit"
     );
-    // The new route asks whether the device already holds a parameter before reading it at all,
-    // which the f32 image never did: the bytes it hands over are never more than that arm's.
     assert!(
         on.upload <= off.upload,
         "the new arm uploaded {} bytes against the f32 image's {}",
         on.upload,
         off.upload,
     );
-    // The columns the change exists to move. A platform without the footprint basis reports
-    // none, and then there is nothing here to compare.
+    // A platform without the footprint basis reports none, and then there is nothing to compare.
     if off.resting == 0 {
         eprintln!("this platform reports no footprint — the memory columns were not compared");
         return;
@@ -151,8 +132,7 @@ fn child(arm: &str) -> Arm {
         status.success(),
         "the MAHBOT_HOST_F16={arm} child failed:\n{text}"
     );
-    // The child's output shares its stream with the harness's own progress line, so a field is
-    // found wherever its `key=` appears rather than at the start of a line.
+    // A field is found wherever its `key=` appears: the child's output shares the harness's stream.
     let field = |key: &str| -> String {
         let needle = format!("{key}=");
         text.lines()
@@ -175,8 +155,7 @@ fn child(arm: &str) -> Arm {
     }
 }
 
-/// The child's body: build, compile and run the encoder's front and tail under this arm, and
-/// print what the parent compares — one `key=value` line each.
+/// The child's body: the front and tail under this arm, printed as one `key=value` line each.
 #[test]
 #[ignore = "the child half of the_host_keeps_the_files_width"]
 fn the_host_keeps_the_files_width_child() {
@@ -194,8 +173,7 @@ fn the_host_keeps_the_files_width_child() {
     let mut widened: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut upload = 0u64;
 
-    // The front's three convolution kernels, then the tail's `conv_out` — the four tensors
-    // the file stores at half width — at each rung the ladder builds.
+    // The front's three convolution kernels, then the tail's `conv_out`, at each rung.
     let mel_bins = model.clip().mel_bins;
     let built = graphs::asr_encoder_front(model.clone(), RUNGS[0]).expect("the front builds");
     widened.extend(file_width_names());
@@ -215,8 +193,7 @@ fn the_host_keeps_the_files_width_child() {
         digest = digest.wrapping_mul(31) ^ report::digest(&tokens[0]);
     }
 
-    // The stand's resting-system column: the footprint at rest less the graphics-tagged
-    // pages, so what is compared is the host image rather than the device's own allocations.
+    // The stand's resting-system column: the host image, not the device's own allocations.
     let memory = report::Memory::take();
     let resting = memory
         .now

@@ -11,8 +11,6 @@ use crate::fusion_benefit::profile_graph_io_outputs;
 use crate::fusion_pipeline::{FusionTarget, should_fuse_with_target};
 use crate::fusion_target::active_fusion_target;
 
-/// When an FFT spectrum is a graph output but `Op::WelchPeaks` consumes it,
-/// drop spectrum from outputs if the per-target IO gate favors peaks-only readback.
 pub struct SelectPeaksOnlyOutputs;
 
 impl Pass for SelectPeaksOnlyOutputs {
@@ -53,7 +51,6 @@ impl Pass for SelectPeaksOnlyOutputs {
                 after_outputs.push(peaks_id);
             }
             if peaks_already_out {
-                // Redundant spectrum readback when peaks are already materialized.
                 outputs = after_outputs;
                 changed = true;
                 continue;
@@ -111,22 +108,16 @@ mod tests {
 
     #[test]
     fn wgpu_gate_drops_spectrum_output() {
-        let g = fused_graph_with_spectrum_output(1024, 256, 16);
-        let before = profile_graph_io(&g);
-        assert!(before.host_output_bytes > 1_000_000);
+        for (batch, n_fft) in [(1024, 256), (8192, 256)] {
+            let g = fused_graph_with_spectrum_output(batch, n_fft, 16);
+            let before = profile_graph_io(&g);
+            assert!(before.host_output_bytes > 1_000_000);
 
-        let out = with_fusion_target(FusionTarget::Wgpu, || SelectPeaksOnlyOutputs.run(g));
-        let after = profile_graph_io(&out);
-        assert_eq!(out.outputs.len(), 1);
-        assert!(matches!(out.node(out.outputs[0]).op, Op::WelchPeaks { .. }));
-        assert!(after.host_output_bytes < before.host_output_bytes);
-    }
-
-    #[test]
-    fn dual_output_always_drops_redundant_spectrum() {
-        let g = fused_graph_with_spectrum_output(8192, 256, 16);
-        let out = with_fusion_target(FusionTarget::Wgpu, || SelectPeaksOnlyOutputs.run(g));
-        assert_eq!(out.outputs.len(), 1);
-        assert!(matches!(out.node(out.outputs[0]).op, Op::WelchPeaks { .. }));
+            let out = with_fusion_target(FusionTarget::Wgpu, || SelectPeaksOnlyOutputs.run(g));
+            let after = profile_graph_io(&out);
+            assert_eq!(out.outputs.len(), 1);
+            assert!(matches!(out.node(out.outputs[0]).op, Op::WelchPeaks { .. }));
+            assert!(after.host_output_bytes < before.host_output_bytes);
+        }
     }
 }

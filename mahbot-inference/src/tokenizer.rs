@@ -2,35 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The tokenizer that lives in the GGUF itself.
-//!
-//! The Qwen files carry `tokenizer.ggml.tokens` and `tokenizer.ggml.merges` — the
-//! same GPT-2 byte-level BPE the reference uses. [`Encoder`] reads those two
-//! tables and applies them: pre-tokenize, map UTF-8 bytes to the byte-level
-//! alphabet, merge the lowest-ranked adjacent pair until the word is stable, and
-//! look the final pieces up in the vocabulary. [`Decoder`] is the reverse, with
-//! the control tokens left out of the text.
-//!
-//! **One half per path.** Each direction reads its own tables, and each half
-//! builds only those: synthesis encodes and never decodes, recognition decodes
-//! and never encodes — its prompt ids are fixed constants. Measured on the two
-//! 1.7B bodies, opening one and building a whole vocabulary costs 70.9 MiB of
-//! physical footprint on recognition and 71.3 MiB on synthesis; with one half
-//! built, recognition retains 1.8 MiB and synthesis 47.2 MiB.
-//!
-//! The tables themselves are read out of the file's mapping, not from the
-//! metadata [`Model::open`] parsed: the open leaves those three arrays in the
-//! file (see [`mahbot_rlx_gguf::GgufFile::skipped`]) rather than materialising them, so
-//! the ear path — which builds no tokenizer at all — holds none of it.
-//!
-//! The file names its own rule set in `tokenizer.ggml.model`, and a name this
-//! module does not implement is refused rather than read through the byte
-//! alphabet: tokenising a sequence with another pre-tokenizer produces different
-//! ids under the right model hash, which no later check would catch. `gpt2` is
-//! the one name this crate reads.
-//!
-//! [`Encoder::encode`] never adds the special tokens: a caller states its own
-//! convention around the returned ids.
+//! The Qwen byte-level BPE decoder.
 
 use std::collections::HashMap;
 
@@ -39,30 +11,20 @@ use mahbot_rlx_gguf::{MetaValue, Skipped};
 
 use crate::loader::Model;
 
-/// Text → ids: the half the synthesis path reads.
 pub struct Encoder {
     ids: HashMap<String, usize>,
-    /// `(left, right) -> rank`; a lower rank is merged first.
     merges: HashMap<(String, String), u32>,
     byte_to_char: [char; 256],
 }
 
-/// Ids → text: the half the recognition path reads.
 pub struct Decoder {
-    /// Every token's bytes, mapped out of the byte alphabet at build time and
-    /// concatenated in id order.
     text: Vec<u8>,
-    /// `starts[i]..starts[i + 1]` is token `i`'s slice of `text`.
     starts: Vec<u32>,
-    /// The file's `tokenizer.ggml.token_type`, as "is this an ordinary token"
-    /// (`1`): unknown, control, user-defined, unused and byte tokens are not text.
     ordinary: Vec<bool>,
 }
 
 impl Encoder {
     pub fn from_model(model: &Model) -> Result<Self> {
-        // The rule set is checked before a table is read: a vocabulary this
-        // crate cannot apply is refused without building one.
         rule_set(model)?;
         check_specials(model)?;
         let tokens = table(model, "tokenizer.ggml.tokens")?;
@@ -74,17 +36,11 @@ impl Encoder {
         let mut merges = HashMap::with_capacity(pairs.count());
         for (rank, item) in pairs.strings()?.enumerate() {
             let pair = item?;
-            // llama.cpp finds the separator from the second byte on
-            // (`strchr(word + 1, ' ')`), so a one-character first token —
-            // including `" "` itself — cannot be mistaken for an empty one.
             let at = pair
                 .char_indices()
                 .find(|(i, c)| *c == ' ' && *i >= 1)
                 .map(|(i, _)| i)
                 .ok_or_else(|| anyhow!("merge `{pair}` has no separator"))?;
-            // First writer wins, as `std::unordered_map::emplace` does: this
-            // vocabulary's merge list is not guaranteed free of a repeated pair,
-            // and taking the later rank would reorder merges it shares.
             merges
                 .entry((pair[..at].to_string(), pair[at + 1..].to_string()))
                 .or_insert(rank as u32);
@@ -96,9 +52,6 @@ impl Encoder {
         })
     }
 
-    /// Encode text into the model's ids, **without** BOS/EOS. The pre-tokenizer
-    /// is the Qwen2/GPT-2 one (a word with its leading space, a single digit, a
-    /// punctuation run, or a whitespace run).
     pub fn encode(&self, text: &str) -> Vec<usize> {
         let mut out = Vec::new();
         for piece in pretokenize(text) {
@@ -150,8 +103,6 @@ impl Decoder {
         let tokens = table(model, "tokenizer.ggml.tokens")?;
         let kinds = table(model, "tokenizer.ggml.token_type")?;
         let back = char_to_byte();
-        // Every token's bytes and nothing else: an upper bound on the decoded
-        // text, reserved once and never regrown.
         let mut text = Vec::with_capacity(tokens.text_len());
         let mut ordinary = Vec::with_capacity(kinds.count());
         let mut starts = Vec::with_capacity(tokens.count() + 1);
@@ -174,9 +125,6 @@ impl Decoder {
         })
     }
 
-    /// The generated text. Control tokens (the chat/audio markers) are skipped;
-    /// every ordinary token goes back through the byte alphabet, which
-    /// [`Self::from_model`] already undid.
     pub fn decode(&self, ids: &[usize]) -> String {
         let mut bytes = Vec::new();
         for &id in ids {
@@ -194,11 +142,6 @@ impl Decoder {
     }
 }
 
-/// A vocabulary table, out of the file's mapping rather than the open's metadata
-/// — see the module doc. Present only when the open deferred that key
-/// ([`Model::open`] defers all three); an open that materialised it, or a file
-/// that writes it as something other than an array, has nothing to serve here and
-/// is refused rather than materialised on demand.
 fn table<'m>(model: &'m Model, key: &str) -> Result<Skipped<'m>> {
     model
         .file
@@ -206,9 +149,6 @@ fn table<'m>(model: &'m Model, key: &str) -> Result<Skipped<'m>> {
         .ok_or_else(|| anyhow!("`{key}` is missing or not an array"))
 }
 
-/// The file names its own rule set, and another one is not interchangeable: an
-/// unknown name is a vocabulary this crate cannot read, not a reason to read it
-/// through the byte alphabet.
 fn rule_set(model: &Model) -> Result<()> {
     let kind = model
         .file
@@ -222,9 +162,6 @@ fn rule_set(model: &Model) -> Result<()> {
     Ok(())
 }
 
-/// A present-but-mistyped prompt id is a malformed file and is refused here. The
-/// ids themselves are not kept: neither half reads them — the talker prompt and
-/// the recognition markers state their own.
 fn check_specials(model: &Model) -> Result<()> {
     for key in ["tokenizer.ggml.bos_token_id", "tokenizer.ggml.eos_token_id"] {
         if let Some(value) = model.file.metadata.get(key) {
@@ -236,9 +173,6 @@ fn check_specials(model: &Model) -> Result<()> {
     Ok(())
 }
 
-/// The GPT-2 byte-level alphabet: every byte, in the reference's order, paired
-/// with the char that stands for it. `b'!'..=b'~'`, `0xA1..=0xAC` and
-/// `0xAE..=0xFF` stand for themselves; the rest are `U+0100 + n`.
 fn alphabet() -> [(u8, char); 256] {
     let mut pairs: Vec<(u8, char)> = (b'!'..=b'~')
         .chain(0xA1..=0xAC)
@@ -297,9 +231,6 @@ fn pretokenize(text: &str) -> Vec<String> {
             }
             out.push(chars[start..i].iter().collect());
         } else if c == '\'' && i + 1 < chars.len() {
-            // GPT-2/Qwen2's contraction alternative (`'s`, `'t`, `'re`, …) is
-            // one pre-token, not punctuation followed by a word: `people's` is
-            // ` people` + `'s`, and the merge table has `'`+`s`.
             let rest: String = chars[i + 1..].iter().take(3).collect();
             let lower = rest.to_ascii_lowercase();
             let take =
@@ -363,12 +294,8 @@ fn pretokenize(text: &str) -> Vec<String> {
 mod tests {
     use super::*;
 
-    /// Needs the synthesis pair installed; without it the test prints that it did
-    /// not run and returns, so it proves nothing here.
     #[test]
     fn qwen3_tts_known_phrase() {
-        // The models are inputs, not repository content: a machine without them
-        // skips this check instead of failing on a path the checkout lacks.
         let Ok(dir) = crate::loader::models_dir() else {
             eprintln!("skipped: the model directory is not installed");
             return;

@@ -2,19 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! GPU kernels for ops that used to run as host steps: `ArgMax` / `ArgMin` and
-//! `Reverse`.
-//!
-//! A host step makes the run wait on the GPU mid-graph, which the browser
-//! cannot do (`run_async` refuses such a schedule), so a WebGPU model with one
-//! argmax or flip fell back to the CPU there. Both ops are pure indexing, so
-//! they run here as [`crate::wgpu_gpu_custom`] kernels against an arena window:
-//! `params = [out_off, out_len, n_inputs=1, 0, in_off, in_len, extra…]`, all
-//! offsets in f32 elements relative to the window.
-//!
-//! Semantics are mahbot-rlx-cpu's exactly. Argreduce is a sequential scan per output
-//! with a strict comparison, so ties keep the first index and a NaN never wins
-//! (a NaN in the first slot keeps index 0); the index is written as `f32`.
+//! GPU kernels for the indexing ops `ArgMax` / `ArgMin` and `Reverse`.
 
 use std::sync::{Arc, Once};
 
@@ -23,10 +11,8 @@ use crate::wgpu_gpu_custom::{WgpuGpuKernel, register_wgpu_gpu_kernel};
 pub const ARGREDUCE: &str = "rlx.argreduce";
 pub const REVERSE: &str = "rlx.reverse";
 
-/// Up to this many dims in a reversed tensor (rlx graphs stay well below).
 pub const REVERSE_MAX_RANK: usize = 8;
 
-/// 2-D grid for `n` threads at 64 per workgroup (≤ 65535 groups per axis).
 fn grid(n: u32) -> (u32, u32, u32) {
     let groups = n.div_ceil(64).max(1);
     let gx = groups.min(65535);
@@ -63,7 +49,6 @@ impl WgpuGpuKernel for Reverse {
     }
 }
 
-/// Register both kernels (idempotent).
 pub fn ensure_registered() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
@@ -72,7 +57,6 @@ pub fn ensure_registered() {
     });
 }
 
-// params: [out_off, out_len, 1, 0, in_off, in_len, outer, reduced, inner, is_max]
 const ARGREDUCE_WGSL: &str = r#"
 @group(0) @binding(0) var<storage, read_write> arena: array<f32>;
 @group(0) @binding(1) var<storage, read> params: array<u32>;
@@ -103,7 +87,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 }
 "#;
 
-// params: [out_off, out_len, 1, 0, in_off, in_len, rank, flip_mask, dims[0..8]]
 const REVERSE_WGSL: &str = r#"
 @group(0) @binding(0) var<storage, read_write> arena: array<f32>;
 @group(0) @binding(1) var<storage, read> params: array<u32>;

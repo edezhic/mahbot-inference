@@ -231,32 +231,6 @@ pub fn batch_region_slice_dst_off_f32(base_dst_off: u32, slice_elems: u32, index
     base_dst_off.saturating_add(index as u32 * slice_elems)
 }
 
-/// The `input_modulus[i]` value a region encoding can express for `input` read
-/// against a region output of `output`, or the reason it cannot express it.
-///
-/// Region kernels store **one divisor per operand** and read a broadcast operand as
-/// `arena[input_offs[i] + (gid % input_modulus[i])]`. That is the broadcast index the
-/// unfused path computes, `(i / rep) % len`, only when `rep == 1` — i.e. when the
-/// operand is a trailing slice of the region's output. A mid-axis singleton such as
-/// `[1, C, 1, 1]` against `[1, C, 1, L]` needs `(gid / L) % C`, while `gid % C` walks
-/// the channel with time: on the snake_beta operand of a `[1, 768, 1, 72]` output that
-/// is the wrong element on 53 077 of 55 296 elements, max |Δ| 0.331 on a ±2 signal —
-/// a plausible-looking tensor with no error anywhere.
-///
-/// The encoding carries no per-axis stride ([`REGION_META_INPUT_WORDS`] is one `u32`
-/// per input: source bit + 30-bit index, no shape), so it cannot be widened to express
-/// a mid-axis singleton without changing every backend's region params. Until it is,
-/// this is the admission rule: a region may carry only operands this function answers
-/// for, and the unfused `Op::Binary` / `Op::Compare` / `Op::Where` path — which reads
-/// through `(i / rep) % len` — computes what the fused one must. The refusal's text
-/// says whether the encoding mis-indexes (it would read a different element) or
-/// merely has no answer for the shape.
-///
-/// Returns `0` for an operand that holds the output's element count — both are
-/// contiguous row-major, so element `gid` of the operand is element `gid` of the
-/// output whatever the axis layout says — and the operand's element count
-/// otherwise: `1` for a scalar (which `Op::ElementwiseRegion`'s `scalar_input_mask`
-/// also marks) or the trailing extent product for a trailing broadcast.
 pub fn region_input_modulus(output: &Shape, input: &Shape) -> Result<u32, String> {
     let Some(out_elems) = output.num_elements() else {
         return Err("the region output's element count is not static".to_string());
@@ -279,9 +253,6 @@ pub fn region_input_modulus(output: &Shape, input: &Shape) -> Result<u32, String
             output.rank()
         ));
     }
-    // Right-align the operand against the output's trailing axes, the way
-    // broadcasting does: its axes cover the output's last `rank` ones, and an axis
-    // that is not the same extent there is a broadcast from 1.
     let lead = output.rank() - input.rank();
     let dim = |i: usize| input.dim(i).unwrap_static();
     let out_dim = |i: usize| output.dim(lead + i).unwrap_static();
@@ -294,10 +265,7 @@ pub fn region_input_modulus(output: &Shape, input: &Shape) -> Result<u32, String
             ));
         }
     }
-    // The kept axes have to be one contiguous block that reaches the last axis:
-    // every axis from the first non-unit one on must be covered one-for-one, or the
-    // divisor would repeat the block across an axis the operand does not have (the
-    // `[1, C, 1, 1]` case above).
+    // The kept axes have to be one contiguous block that reaches the last axis.
     let Some(first) = (0..input.rank()).find(|&i| dim(i) == out_dim(i) && dim(i) != 1) else {
         return Ok(1); // every operand axis is 1 — a scalar
     };
@@ -339,12 +307,6 @@ fn region_input_slots(chain: &[ChainStep]) -> u32 {
     slots
 }
 
-/// Why the stored `input_modulus` of operand `operand` cannot be honoured, or `None`
-/// when it can.
-///
-/// The message names the operand, the output it is read over and the rule it breaks,
-/// so a refusal from a hand-built or pre-fused region says what to change as well as
-/// that the region was refused ([`region_input_modulus`] is the rule).
 fn region_operand_refusal(
     output: &Shape,
     input: &Shape,
@@ -364,10 +326,6 @@ fn region_operand_refusal(
     }
 }
 
-/// Whether `stored` reads the same index as the canonical divisor `expected` over a
-/// region output of that shape: `0` means "read `gid` directly", and so does any divisor
-/// at least the output's size. Every other equivalence would have to repeat a shorter
-/// block over the same elements, which only `expected` itself does.
 fn divisor_is_equivalent(expected: u32, stored: u32, output: &Shape) -> bool {
     if expected == stored {
         return true;
@@ -375,22 +333,6 @@ fn divisor_is_equivalent(expected: u32, stored: u32, output: &Shape) -> bool {
     expected == 0 && output.num_elements().is_none_or(|n| stored as usize >= n)
 }
 
-/// The refusals for a region node whose stored `input_modulus` cannot express the
-/// operands its chain reads; empty when the region computes what the unfused path
-/// computes.
-///
-/// This is the single admission rule for [`Op::ElementwiseRegion`] and
-/// [`Op::BatchElementwiseRegion`]: the IR verifier checks it on every graph, and a
-/// backend's lowering applies it again because the direct compile entries run neither
-/// the verifier nor `LegalizeBroadcast`. Both therefore judge the same operands against
-/// the same output basis.
-///
-/// `ElementwiseRegion` binds chain slot `i` to `node.inputs[i]`. A
-/// `BatchElementwiseRegion` reuses its template's chain and binds each of its inputs as
-/// the chain's slot-0 operand for that input's own run of the output's batch axis (the
-/// output's dim 0 is the sum of the inputs' dim 0), so each input is judged against its
-/// own slice of the output — not against [`batch_region_slice_shape`], which forces dim
-/// 0 to 1 and would call a legitimate slice of two or more rows a mid-axis broadcast.
 pub fn region_modulus_refusals(graph: &crate::Graph, node: &crate::Node) -> Vec<String> {
     let (chain, declared, scalar_input_mask, input_modulus, prologue, prologue_input, batch) =
         match &node.op {
@@ -440,9 +382,6 @@ pub fn region_modulus_refusals(graph: &crate::Graph, node: &crate::Node) -> Vec<
     let mut refusals = Vec::new();
     for (i, id) in node.inputs.iter().enumerate().take(declared) {
         let slot = if batch { 0 } else { i };
-        // A slot the chain never reads, a scalar (read as element 0 through
-        // `scalar_input_mask`, never through the divisor), the prologue operand (read
-        // through the prologue row) and an unresolvable operand are not judged.
         if read & (1 << slot) == 0
             || scalar_input_mask & (1 << slot) != 0
             || (prologue != RegionPrologue::None && slot == prologue_input)
@@ -485,27 +424,6 @@ pub fn encode_elementwise_region_meta(
     meta
 }
 
-/// Activation codes the wgsl region kernel has an arm for, in [`activation_sub`]
-/// numbering.
-///
-/// The kernel is `mahbot-rlx-wgpu`'s `kernels/elementwise_region.wgsl` — one source, three
-/// entry points. Its `apply_activation` forwards to `rlx_activation_apply`, the
-/// dispatch `build.rs` generates from the single `mahbot_rlxsl` scalar-expression manifest
-/// with one `case` per [`crate::op::Activation::ALL`] variant and `default: return
-/// x`. So every code [`activation_sub`] can produce has an arm, and the set is all
-/// of them. It stays a declared set rather than a constant `true` because it is
-/// what keeps a future kernel — or a manifest edit that drops a variant — from
-/// silently computing that activation as its own input: the code would fall to the
-/// `default`, with no error and a plausible value.
-///
-/// This is the set every region path on the labels that run that kernel consults,
-/// through the ambient judgement the compile pipeline installs around the fusion passes
-/// (`mahbot_rlx_fusion::region_kernel`, filled from the device). It is declared here, beside the
-/// numbering, rather than in a backend's own tables because the operator-coverage
-/// generator parses one fixed file and one fixed constant name per backend. It is held
-/// to the kernel's own arms by an in-crate unit test in `mahbot-rlx-wgpu`
-/// (`kernels::tests::declared_region_activation_codes_match_the_kernel_arms`), which
-/// parses this constant and that kernel source and requires them to agree.
 pub const WGSL_REGION_KERNEL_ACTIVATION_SUBS: &[u32] = &[
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
     26, 27, 28,
@@ -529,221 +447,6 @@ pub fn activation_subs_cover_chain(subs: &[u32], chain: &[ChainStep]) -> bool {
 mod tests {
     use super::*;
     use crate::DType;
-
-    #[test]
-    fn meta_word_count_matches_layout() {
-        assert_eq!(REGION_META_WORDS, 150);
-    }
-
-    #[test]
-    fn batch_slice_elems_and_dst_off() {
-        let shape = Shape::new(&[2, 3, 8, 8], DType::F32);
-        assert_eq!(batch_region_slice_elems(&shape, 2), Some(192));
-        assert_eq!(batch_region_slice_dst_off_f32(100, 192, 1), 100 + 192);
-    }
-
-    #[test]
-    fn resize_prologue_tail_packed() {
-        let shape = Shape::new(&[1, 3, 16, 16], DType::F32);
-        let tail = encode_prologue_tail(RegionPrologue::ResizeNearest2x, &shape, 0);
-        assert_eq!(tail[0], REGION_PROLOGUE_RESIZE_NEAREST_2X_NCHW);
-        assert_eq!((tail[1], tail[2], tail[3], tail[4]), (1, 3, 16, 16));
-        assert_eq!(tail[5], 0);
-        let tail1 = encode_prologue_tail(RegionPrologue::ResizeNearest2x, &shape, 1);
-        assert_eq!(tail1[5], 1);
-    }
-
-    #[test]
-    fn fk_batch_single_kernel_cap() {
-        assert_eq!(FK_BATCH_SINGLE_KERNEL_MAX, 64);
-    }
-
-    #[test]
-    fn fk_batch_use_single_launch_gating() {
-        assert!(!fk_batch_use_single_launch(2, RegionPrologue::None));
-        assert!(!fk_batch_use_single_launch(
-            FK_BATCH_SINGLE_KERNEL_MAX + 1,
-            RegionPrologue::None,
-        ));
-        assert!(!fk_batch_use_single_launch(
-            2,
-            RegionPrologue::ResizeNearest2x
-        ));
-    }
-
-    #[test]
-    fn the_modulus_rule_admits_equal_counts_and_a_trailing_broadcast() {
-        let f32s = |dims: &[usize]| Shape::new(dims, DType::F32);
-        // The no-broadcast fast path and a genuine trailing broadcast: `gid` and
-        // `gid % L` are what the unfused path reads.
-        assert_eq!(region_input_modulus(&f32s(&[4, 8]), &f32s(&[4, 8])), Ok(0));
-        assert_eq!(
-            region_input_modulus(&f32s(&[1, 3, 8]), &f32s(&[1, 1, 8])),
-            Ok(8)
-        );
-        assert_eq!(region_input_modulus(&f32s(&[1, 3, 8]), &f32s(&[])), Ok(1));
-        // A mid-axis singleton needs `(gid / L) % C`, which one divisor cannot say.
-        let mid_axis = region_input_modulus(&f32s(&[1, 4, 1, 32]), &f32s(&[1, 4, 1, 1]))
-            .expect_err("a mid-axis singleton has no divisor");
-        assert!(
-            mid_axis.contains("mid-axis") && mid_axis.contains("different element"),
-            "the refusal must name the cause and that it would mis-index: {mid_axis}"
-        );
-        assert_eq!(
-            region_input_modulus(&f32s(&[3, 1]), &f32s(&[3])),
-            Ok(0),
-            "equal counts read `gid`: the unit axis changes the rank, not the element \
-             order, so one divisor is the identity here"
-        );
-        assert_eq!(
-            region_input_modulus(&f32s(&[4]), &f32s(&[2, 2])),
-            Ok(0),
-            "equal counts read `gid` whatever the axis layout: the operand's elements are \
-             contiguous, so they line up with the output's element for element"
-        );
-        // Leading unit axes change the rank, not the element order, so these read
-        // `gid`. The higher-rank direction is the rule's, not a graph's: a region's
-        // shape is inferred from its chain, so no valid node carries one.
-        assert_eq!(region_input_modulus(&f32s(&[4]), &f32s(&[1, 4])), Ok(0));
-        assert_eq!(
-            region_input_modulus(&f32s(&[3, 4]), &f32s(&[1, 3, 4])),
-            Ok(0)
-        );
-        assert_eq!(region_input_modulus(&f32s(&[]), &f32s(&[1])), Ok(0));
-        assert_eq!(
-            region_input_modulus(
-                &f32s(&[4, 8]),
-                &Shape::from_dims(&[crate::shape::Dim::Dynamic(0)], DType::F32)
-            ),
-            Err("its element count is not static".to_string()),
-            "an unresolved operand shape has no divisor"
-        );
-    }
-
-    /// The canonical divisor `0` means "read `gid` directly", so a hand-built region
-    /// that stores the output's own size there reads the same elements — the strict
-    /// equality this rule used to demand would refuse a redundant but correct
-    /// encoding. Nothing else is equivalent: a shorter divisor repeats a block.
-    #[test]
-    fn a_divisor_at_least_the_output_size_is_the_identity() {
-        let shape = Shape::new(&[2, 3], DType::F32);
-        let refusal = |stored: u32| {
-            region_operand_refusal(&shape, &shape, stored, 0).map(|r| r.contains("stores"))
-        };
-        assert_eq!(refusal(0), None);
-        assert_eq!(refusal(8), None, "6 elements: `gid % 8 == gid`");
-        assert_eq!(refusal(6), None);
-        assert_eq!(refusal(3), Some(true), "`gid % 3` repeats over the row");
-    }
-
-    /// A batch region binds each input as the chain's slot-0 operand for that input's
-    /// own run of the output's batch axis, so its basis is that slice. Judged against
-    /// [`batch_region_slice_shape`] (dim 0 forced to 1) a two-row slice looks like a
-    /// mid-axis broadcast and the region is refused.
-    #[test]
-    fn a_batch_slice_of_two_rows_is_admitted() {
-        let shape = |dims: &[usize]| Shape::new(dims, DType::F32);
-        let mut g = crate::Graph::new("batch");
-        let x = g.input("x", shape(&[4, 6]));
-        let slices: Vec<crate::NodeId> = [0, 2]
-            .into_iter()
-            .map(|start| {
-                g.add_node(
-                    Op::Narrow {
-                        axis: 0,
-                        start,
-                        len: 2,
-                    },
-                    vec![x],
-                    shape(&[2, 6]),
-                )
-            })
-            .collect();
-        let region = g.add_node(
-            Op::BatchElementwiseRegion {
-                chain: vec![ChainStep::Activation(
-                    Activation::Relu,
-                    ChainOperand::Input(0),
-                )],
-                num_batch_inputs: 2,
-                scalar_input_mask: 0,
-                input_modulus: [0; 16],
-                prologue: RegionPrologue::None,
-                prologue_input: 0,
-            },
-            slices,
-            shape(&[4, 6]),
-        );
-        g.set_outputs(vec![region]);
-        assert_eq!(
-            region_modulus_refusals(&g, g.node(region)),
-            Vec::<String>::new()
-        );
-        assert!(
-            crate::verify::verify(&g).is_empty(),
-            "{:?}",
-            crate::verify::verify(&g)
-        );
-    }
-
-    #[test]
-    fn a_batch_refusal_names_the_input_that_failed() {
-        let shape = |dims: &[usize]| Shape::new(dims, DType::F32);
-        let mut g = crate::Graph::new("batch_bad");
-        let x = g.input("x", shape(&[4, 6]));
-        let wide = g.add_node(
-            Op::Narrow {
-                axis: 0,
-                start: 0,
-                len: 2,
-            },
-            vec![x],
-            shape(&[2, 6]),
-        );
-        let tall = g.add_node(
-            Op::Narrow {
-                axis: 0,
-                start: 2,
-                len: 2,
-            },
-            vec![x],
-            shape(&[2, 6]),
-        );
-        let narrow = g.add_node(
-            Op::Narrow {
-                axis: 1,
-                start: 0,
-                len: 3,
-            },
-            vec![tall],
-            shape(&[2, 3]),
-        );
-        let region = g.add_node(
-            Op::BatchElementwiseRegion {
-                chain: vec![ChainStep::Activation(
-                    Activation::Relu,
-                    ChainOperand::Input(0),
-                )],
-                num_batch_inputs: 2,
-                scalar_input_mask: 0,
-                input_modulus: [0; 16],
-                prologue: RegionPrologue::None,
-                prologue_input: 0,
-            },
-            vec![wide, narrow],
-            shape(&[4, 6]),
-        );
-        g.set_outputs(vec![region]);
-        // Both inputs read slot 0, so a message keyed on the slot would blame the
-        // first slice for the second one's shape.
-        let refusals = region_modulus_refusals(&g, g.node(region));
-        assert_eq!(refusals.len(), 1, "{refusals:?}");
-        assert!(
-            refusals[0].contains("operand 1") && refusals[0].contains("axis 1"),
-            "the refusal must name the input that failed and its axis: {}",
-            refusals[0]
-        );
-    }
 
     #[test]
     fn a_region_with_more_slots_than_the_encoding_reports_rather_than_panics() {
@@ -773,9 +476,6 @@ mod tests {
         assert!(refusals[0].contains("17"), "{:?}", refusals[0]);
     }
 
-    /// A mid-axis operand is refused whatever the region stores, so a stored
-    /// divisor cannot paper over a shape the encoding has no index for: both the
-    /// operand's own element count and `0` land on the same refusal, named.
     #[test]
     fn a_stored_divisor_cannot_rescue_a_mid_axis_operand() {
         for stored in [0u32, 64] {

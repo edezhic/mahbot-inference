@@ -13,18 +13,6 @@ use crate::context::FlowCtx;
 use crate::value::FlowValue;
 
 /// Export RoPE(K) and V after Gemma input RMSNorm (prefill KV-cache fill).
-///
-/// Configuration mirrors [`crate::blocks::SelfAttnPrefillSpec`] for the
-/// fields that affect K/V shape and rotation:
-/// - `head_dim` — per-head width (per layer; Gemma 4 12B uses 256 for
-///   sliding layers, 512 for full-attention layers).
-/// - `n_rot` — number of leading per-head dims that get rotated
-///   (partial rotary; `head_dim` for plain RoPE).
-/// - `rope_table` — optional named slot in `state.named` (the
-///   `"global"` slot when Gemma 4 full-attention layers ship distinct
-///   `rope_theta` / `partial_rotary_factor`).
-/// - `k_eq_v` — reuse the K projection as V (skip the V matmul +
-///   `v_proj.weight` load).
 #[derive(Debug, Clone)]
 pub struct GemmaKvTapStage {
     pub layer_prefix: String,
@@ -32,15 +20,13 @@ pub struct GemmaKvTapStage {
     pub n_rot: usize,
     pub rope_table: Option<String>,
     pub k_eq_v: bool,
-    /// Per-head K (and V) norms, as in the attention block; the cache must
-    /// hold the same K/V the attention computes.
+    /// Per-head K (and V) norms, as in the attention block; the cache must hold the same K/V the attention computes.
     pub head_norm: Option<super::HeadNormSpec>,
     pub outputs: Arc<Mutex<Vec<mahbot_rlx_ir::HirNodeId>>>,
 }
 
 impl GemmaKvTapStage {
-    /// Backwards-compatible default: full rotation, default RoPE
-    /// table, no K=V aliasing. Matches Gemma 1 / 2 / 3.
+    /// Backwards-compatible default: full rotation, default RoPE table, no K=V aliasing.
     pub fn layer(
         layer_idx: usize,
         head_dim: usize,
@@ -70,9 +56,7 @@ impl GemmaKvTapStage {
         self
     }
 
-    /// Skip the V projection and alias V to the K projection output
-    /// (pre-RoPE). Matches the SelfAttn emit's `k_eq_v` semantics so
-    /// the cache holds the same V the attention block computes.
+    /// Skip the V projection and alias V to the K projection output (pre-RoPE).
     pub fn with_k_eq_v(mut self) -> Self {
         self.k_eq_v = true;
         self

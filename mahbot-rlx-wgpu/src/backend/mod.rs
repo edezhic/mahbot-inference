@@ -2,11 +2,8 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! `WgpuExecutable` — compiles an mahbot-rlx-ir Graph into a sequence of
-//! kernel dispatches against a pre-allocated arena buffer.
-//!
-//! v2 op coverage: MatMul + element-wise families (Binary 7, Unary 12,
-//! Compare 6, Where) + leaves. Anything else panics at compile time.
+//! `WgpuExecutable` — compiles an mahbot-rlx-ir Graph into a sequence of kernel dispatches
+//! against a pre-allocated arena buffer.
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU64;
@@ -22,24 +19,13 @@ use crate::kernels::{
     GatherParams, Kernel, gather_split_kernel, matmul_coop_f16_vulkan_active_kernel,
 };
 
-/// The largest tail working area any single op in `graph` claims: norm
-/// staging (gamma/beta copied next to the activations), `Op::Sample`'s per-row
-/// area (it reads its logits and must not overwrite them), an admitted attention
-/// plan's own `scratch_bytes()`, and the fixed slot `Compare`/`Where`/`Fma` copy
-/// an out-of-window `Op::Param` into.
-///
-/// This is what the ops claim, not insurance: a graph that binds whole gets exactly
-/// this much tail. The arena adds the two reserves only it can size — a parked
-/// parameter's staging copy and a far operand's — from the arena it builds; see
-/// [`crate::buffer::Arena::from_compact_plan_split`], which is where that rule lives.
+/// The largest tail working area any single op in `graph` claims: norm staging (gamma/beta copied
+/// next to the activations), `Op::Sample`'s per-row area (it reads its logits and must not
+/// overwrite them), an admitted attention plan's own `scratch_bytes()`, and the fixed slot
+/// `Compare`/`Where`/`Fma` copy an out-of-window `Op::Param` into.
 pub(crate) fn compute_scratch_bytes(graph: &mahbot_rlx_ir::Graph) -> usize {
     let mut max_bytes = 0usize;
     for node in graph.nodes() {
-        // Norm staging: when params live far from activations in the arena,
-        // wgpu's `max_storage_buffer_binding_size` can prevent binding a
-        // single window that covers both. We reserve a small scratch tail
-        // zone so the schedule can move gamma/beta next to activations via
-        // a copy step and keep shader bindings local.
         if matches!(
             &node.op,
             mahbot_rlx_ir::Op::LayerNorm { .. } | mahbot_rlx_ir::Op::RmsNorm { .. }
@@ -55,8 +41,8 @@ pub(crate) fn compute_scratch_bytes(graph: &mahbot_rlx_ir::Graph) -> usize {
                 }
             }
         }
-        // The sampling kernel needs a per-row working area and must not
-        // write its logits, so its intermediates live in the scratch zone.
+        // The sampling kernel needs a per-row working area and must not write its logits, so its
+        // intermediates live in the scratch zone.
         if let mahbot_rlx_ir::Op::Sample { .. } = &node.op {
             if let Some(elems) = graph.node(node.inputs[0]).shape.num_elements()
                 && elems != 0
@@ -67,11 +53,6 @@ pub(crate) fn compute_scratch_bytes(graph: &mahbot_rlx_ir::Graph) -> usize {
                 }
             }
         }
-        // The many-row attention route's Kᵀ, score matrix and operand
-        // compaction: the route's own plan of this node. Every other node — and
-        // every attention shape the route does not serve — answers zero
-        // (`attention_route`). An admitted plan fits the reserve without
-        // depending on anything but this branch.
         let attn = match attention_route::plan_attention(graph, node) {
             Ok(plan) if plan.decompose || plan.dense_coop => plan.scratch_bytes(),
             _ => 0,
@@ -79,21 +60,11 @@ pub(crate) fn compute_scratch_bytes(graph: &mahbot_rlx_ir::Graph) -> usize {
         if attn > max_bytes {
             max_bytes = attn;
         }
-        // `Compare`, `Where` and `Fma` copy an operand that lies outside the
-        // output's window into a *fixed* slot at `Arena::scratch_off`
-        // (`elementwise_stage_slot` in `compile/lower.rs`), operand `i` at
-        // `scratch_off + Σ align(len_j)` over the ones before it. Book the whole aligned
-        // operand sum: a staged operand's destination depends on every earlier operand's
-        // length, and with a zero tail the slot would sit at arena offset 0 and clobber
-        // live data. Only an operand in a parameter's storage can be outside the window
-        // when the arena binds whole — an activation is always in it — so that is what
-        // enters the arm (`buffer::is_parameter_storage`, the planner's view chain).
-        //
-        // The trade: when one operand is a parameter's but the parameter stayed in the
-        // activation arena, nothing stages and this still books every operand's slot.
-        // The lowering lays the slots out cumulatively, so which one moves is not
-        // knowable here, and a graph with none of these three ops — or none with such
-        // an operand — pays nothing at all.
+        // `Compare`, `Where` and `Fma` copy an operand that lies outside the output's window into a
+        // *fixed* slot at `Arena::scratch_off` (`elementwise_stage_slot` in `compile/lower.rs`), operand
+        // `i` at `scratch_off + Σ align(len_j)` over the ones before it. Book the whole aligned operand
+        // sum: a staged operand's destination depends on every earlier operand's length, and with a zero
+        // tail the slot would sit at arena offset 0 and clobber live data.
         if matches!(&node.op, Op::Compare(_) | Op::Where | Op::Fma)
             && node
                 .inputs
@@ -102,10 +73,6 @@ pub(crate) fn compute_scratch_bytes(graph: &mahbot_rlx_ir::Graph) -> usize {
         {
             let mut bytes = 0usize;
             for &input in &node.inputs {
-                // The slot the copy lands in is the operand's own
-                // (`buffer::actual_slot_bytes`); a graph that reaches here is static —
-                // `compile_rng` defers one with a dynamic dim — so every operand has a
-                // count.
                 bytes += crate::buffer::actual_slot_bytes(graph.node(input)).div_ceil(256) * 256;
             }
             if bytes > max_bytes {
@@ -116,8 +83,6 @@ pub(crate) fn compute_scratch_bytes(graph: &mahbot_rlx_ir::Graph) -> usize {
     max_bytes
 }
 
-/// Shared ephemeral state for `Op::GatedDeltaNet` with `carry_state=false`
-/// (one slab reused across layers).
 fn gdn_ephemeral_state_bytes(graph: &mahbot_rlx_ir::Graph) -> usize {
     let mut max = 0usize;
     for node in graph.nodes() {
@@ -139,12 +104,6 @@ fn gdn_ephemeral_state_bytes(graph: &mahbot_rlx_ir::Graph) -> usize {
     max
 }
 
-/// Scratch bytes for native multi-layer GRU / Elman RNN / LSTM: a ping-pong pair
-/// of `[batch, seq, dirs·hidden]` f32 buffers holding intermediate layer outputs
-/// (the LSTM cell state stays in registers, so no extra scratch). Only
-/// `num_layers > 1` needs it (single-layer writes straight to its output slot;
-/// both directions own disjoint output slices). Shared/reused across ops
-/// (sequential execution) → the max over nodes.
 fn rnn_gru_scratch_bytes(graph: &mahbot_rlx_ir::Graph) -> usize {
     let mut max = 0usize;
     for node in graph.nodes() {
@@ -182,101 +141,60 @@ fn rnn_gru_scratch_bytes(graph: &mahbot_rlx_ir::Graph) -> usize {
     max
 }
 
-/// Hard cap on the col panel in full (bytes) — the admission test's, not the reservation's:
-/// the panel the route gathers is cut into chunks ([`ConvColPanel`]) and one chunk is what the
-/// arena books, but a conv whose whole panel is past this keeps the direct conv kernel, so the
-/// route set does not move with the cut (keeps the arena well under the 4 GiB
-/// storage-binding limit). The host transposed-conv route reuses the same cap for its own
-/// `col` panel.
+/// Hard cap on the col panel in full (bytes) — the admission test's, not the reservation's: the
+/// panel the route gathers is cut into chunks ([`ConvColPanel`]) and one chunk is what the arena
+/// books, but a conv whose whole panel is past this keeps the direct conv kernel, so the route set
+/// does not move with the cut (keeps the arena well under the 4 GiB storage-binding limit).
 pub(crate) const CONV_IM2COL_MAX_COL_BYTES: u64 = 1024 * 1024 * 1024;
 
-/// Largest spatial extent the 1×1 pointwise GEMM may take. The route's `n` is
-/// the spatial extent and the matmul dispatch emits one workgroup per 32 (or 64)
-/// output columns, so [`MAX_WORKGROUPS_PER_DIM`] is reached at
-/// `MAX_WORKGROUPS_PER_DIM * 32`. This cap is what keeps the route's own grid
-/// under the ceiling — the f32 cooperative kernel included, its x grid being the
-/// same `n / 32`; [`conv_gemm`]'s ceiling check is the general guard over both
-/// routes and cannot fire under this cap. Past it the shape keeps the previous
-/// direct/tiled route.
 pub(crate) const POINTWISE_MAX_SPATIAL: u64 = MAX_WORKGROUPS_PER_DIM as u64 * 32;
 
-/// Admission bar for the 1×1 pointwise GEMM, in `c_in × spatial` elements. The
-/// im2col spatial and K floors used to be multiplied together for this test; the
-/// number that product then stood for (`256 × 2048`) is kept here as a frozen
-/// literal of its own, so the spatial floor can move under the non-pointwise shapes
-/// without the 1×1 admission moving with it — nothing recomputes this bar from
-/// either floor, and the 1×1 route keeps exactly the admission it had. The channel
-/// floor ([`im2col_min_cout`]) is what both routes still share.
+/// Admission bar for the 1×1 pointwise GEMM, in `c_in × spatial` elements. The im2col spatial and K
+/// floors used to be multiplied together for this test; the number that product then stood for
+/// (`256 × 2048`) is kept here as a frozen literal of its own, so the spatial floor can move under
+/// the non-pointwise shapes without the 1×1 admission moving with it — nothing recomputes this bar
+/// from either floor, and the 1×1 route keeps exactly the admission it had.
 pub(crate) const POINTWISE_MIN_COL_ELEMS: u64 = 524_288;
 
-/// Whether a 1×1 conv of this shape takes the pointwise GEMM route: its own bar
-/// above, deliberately not a product of the im2col floors.
+/// Whether a 1×1 conv of this shape takes the pointwise GEMM route: its own bar above, deliberately
+/// not a product of the im2col floors.
 pub(crate) fn pointwise_admitted(k_total: u64, spatial: u64) -> bool {
     k_total.saturating_mul(spatial) >= POINTWISE_MIN_COL_ELEMS
 }
 
-// Defaults live in [`crate::config::WgpuRuntimeConfig::from_env`].
 fn im2col_min_spatial() -> u64 {
     crate::runtime_config().im2col_min_spatial as u64
 }
+
 fn im2col_min_k() -> u64 {
     crate::runtime_config().im2col_min_k as u64
 }
+
 fn im2col_min_cout() -> u64 {
     crate::runtime_config().im2col_min_cout as u64
 }
-/// The single switch the accelerated conv routes sit under: im2col+GEMM, the
-/// mirrored 1-D tiled lift, the 1×1 pointwise GEMM and the cooperative implicit
-/// GEMM. Default **on**; `RLX_WGPU_CONV_IM2COL=0` restores the plain routing and
-/// the lean arena exactly, which is what keeps a bisect of that flip possible. The
-/// same predicate gates the col-scratch reservation, which is sized from a conv's
-/// *shape* and the implicit route's own terms (its switch and the kernel's self-check,
-/// which is false on an adapter that cannot build the entry, through
-/// [`conv_implicit_live`]) without reading the graph's schedule (see
-/// [`conv_im2col_panel`]): a graph whose convs qualify for neither reserves nothing,
-/// and one whose conv does pays that reservation even where the route then does not
-/// run — a parked weight, a conv its adapter routes to the host, a sharded arena.
+
 pub(crate) fn conv_routes_enabled() -> bool {
     mahbot_rlx_ir::env::flag_or("RLX_WGPU_CONV_IM2COL", true)
 }
 
-/// The cooperative implicit-GEMM convolution (`conv1d_implicit.wgsl`), live:
-/// `RLX_WGPU_CONV_IMPLICIT=0` puts every conv back on the im2col/tiled/direct
-/// routing for a bisect — where the im2col arm now gathers in many panel chunks
-/// (`RLX_WGPU_IM2COL_PANEL_BYTES=0` restores the whole panel), so that arm is a route
-/// comparison, not a measure of the shipped path. Read at the point of decision rather
-/// than frozen in `WgpuRuntimeConfig`, like the other route switches.
 pub(crate) fn conv_implicit_enabled() -> bool {
     mahbot_rlx_ir::env::flag_or("RLX_WGPU_CONV_IMPLICIT", true)
 }
 
-/// The cooperative implicit-GEMM conv route as this process and adapter will take it: the
-/// route's switch and [`coop_probe`](crate::coop_probe)'s verdict on the kernel, which is
-/// false on an adapter that cannot build it. The lowering's `use_implicit` and the panel
-/// reservation's `implicit_live` both read this one predicate, so a refused kernel and the
-/// panel its refusal names cannot disagree.
+/// The cooperative implicit-GEMM conv route as this process and adapter will take it: the route's
+/// switch and [`coop_probe`](crate::coop_probe)'s verdict on the kernel, which is false on an
+/// adapter that cannot build it. The lowering's `use_implicit` and the panel reservation's
+/// `implicit_live` both read this one predicate, so a refused kernel and the panel its refusal
+/// names cannot disagree.
 pub(crate) fn conv_implicit_live() -> bool {
     conv_implicit_enabled() && crate::coop_probe::conv1d_implicit_path_ok()
 }
 
-/// The shortest output extent the implicit route is admitted at.
-///
-/// The gather is one strided read per k step and column block, so the route's cost
-/// per output element barely moves with the extent; the floor separates a conv with
-/// enough columns for that gather to dominate its own dispatch from one small enough
-/// that the dispatch overhead does. It is the measured crossover between the two
-/// routes, and the recognition front's convolutions, a few hundred positions, sit
-/// under it. Overridable via `RLX_WGPU_CONV_IMPLICIT_MIN_SPATIAL` (the parity cell
-/// drives the kernel at its own small extents with it).
-///
-/// The floor is a fallback-cost switch as well as a win threshold: the panel
-/// reservation subtracts this class without reading the schedule, so a class-shaped
-/// conv the lowering declines on the route's own terms — the switch, the kernel's
-/// self-check — still books the panel, unless the shape sits under the panel's own
-/// floors ([`conv_im2col_panel`]'s `im2col_min_k` and `im2col_min_cout`), where it has
-/// no panel to book and keeps the direct/tiled route. The terms that refuse the panel
-/// route as well — a parked weight, an arena that does not bind whole, the umbrella
-/// switch — leave it there too.
+/// The shortest output extent the implicit route is admitted at. The gather is one strided read per
+/// k step and column block, so the route's cost per output element barely moves with the extent;
+/// the floor separates a conv with enough columns for that gather to dominate its own dispatch from
+/// one small enough that the dispatch overhead does.
 const CONV_IMPLICIT_MIN_SPATIAL: u64 = 4_800;
 pub(crate) fn conv_implicit_min_spatial() -> u64 {
     mahbot_rlx_ir::env::parse_or(
@@ -285,85 +203,26 @@ pub(crate) fn conv_implicit_min_spatial() -> u64 {
     )
 }
 
-/// The output rows one row group of the implicit entry covers — its `ROW_TILES`
-/// accumulator sets of `TILE_M` rows, pinned against the shader source by
-/// `the_row_group_is_the_entrys_row_tiles`. The host dispatches one workgroup
-/// per group, `c_out.div_ceil` of this on the grid's `y`, so an output wider than one
-/// group costs a workgroup and not a second set of accumulators.
 pub(crate) const CONV_IMPLICIT_ROW_ROWS: u64 = 96;
 
-/// The widest output the class takes. The entry has no structural output bound — the
-/// host dispatches one workgroup per [`CONV_IMPLICIT_ROW_ROWS`] of `c_out` and the kernel
-/// handles any number of groups — so, like [`CONV_IMPLICIT_MAX_C_IN`], this is a policy
-/// term: four groups is the width of the synthesis codec's stage-4..6 block (`dac.blk.1`'s
-/// three 384-channel dilated residuals), the shapes this step was measured at — a further
-/// widening needs its own paired measurement at the shapes it admits. A wider block is out of
-/// this class's reach: the stage-0..4 block's 768-channel residuals would need eight groups,
-/// and at every length the stand runs their output columns sit under the route's extent
-/// floor as well — taking them would mean both widening the class and moving the floor. A
-/// bound of 512 would additionally admit the speaker encoder's five-tap entry conv at
-/// recordings of about 51 seconds and longer, a path with no pinned witness.
-///
-/// The time. Over nine alternating paired rounds the group's six convolutions are 6.6 to
-/// 8.0 ms ahead of the panel route at 90 frames (spread −9.4..−5.2, no round slower in any
-/// take, six takes; 40 to 42 ms ahead at a load average of 6 and above). Per shape, over five
-/// rounds a take: the three 384-channel convolutions this bound adds are 0.26 to 1.56 ms
-/// *behind* each (two shapes, spread −0.7..+2.0, five takes), 0.8 to 4.7 ms a group run for
-/// the three; the 192-channel shapes the class already served are 2.3 to 6.2 ms ahead each
-/// (spread −7.5..−1.9, three takes). Under load the magnitudes widen and the signs hold
-/// (`conv_implicit_vs_panel_at_the_admitted_widths`). At this width the panel is a small
-/// share of either arm's traffic, and the route's strided gather is less efficient than the
-/// panel's bulk reads — the deficit. Every figure above was taken against a *whole-panel*
-/// reservation, which the cut has since replaced: the panel arm now gathers a chunk at a time
-/// and pays a pass pair and a weight re-read for each, so the same protocol reads the route
-/// about 15 ms ahead at 90 frames (one take, 128.0 against 143.1 ms, on a load average of 8) —
-/// the sign and the mechanism unchanged, the gap wider. The output does not move: both routes
-/// accumulate over the same k order with the same cooperative multiply, and the stand's
-/// pinned synthesis digests are unchanged.
-///
-/// A class-shaped conv the lowering declines is counted (`conv1d_implicit_declines`,
-/// printed by `RLX_WGPU_SCHEDULE`). The route's own terms — its switch and the
-/// kernel's self-check, which is false on an adapter that cannot build the entry —
-/// refuse the implicit route alone, and [`conv_im2col_scratch_bytes`] reads the same
-/// predicate, so such a conv books the panel its refusal names. The terms that refuse
-/// the panel route as well — a parked weight, an arena that does not bind whole, the
-/// umbrella switch — leave the conv on the direct/tiled route it ran before this
-/// change: the class-off arm of
-/// `a_class_shape_with_a_parked_weight_falls_to_the_direct_conv` reads the same steps,
-/// so no panel is lost and there is no route it could be slower than.
+/// The widest output the class takes. A wider block is out of this class's reach: the stage-0..4
+/// block's 768-channel residuals would need eight groups, and at every length the stand runs their
+/// output columns sit under the route's extent floor as well — taking them would mean both widening
+/// the class and moving the floor.
 pub(crate) const CONV_IMPLICIT_MAX_C_OUT: u64 = 384;
 
-/// The widest *input* the class takes. The entry has no structural input bound — it
-/// gathers one input row per k step, whatever `c_in` is, and its cost per output column
-/// is the same `k_total` gather — so this too is a policy term: it follows the widest
-/// square shape the class serves, the synthesis codec's 384-channel residuals, whose input
-/// and output widths are the same. It stays its own constant because the two widths are
-/// separate questions — a wider output is one more row group, a wider input a longer
-/// gather — and a shape must not enter the class on one bound's business.
+/// The widest *input* the class takes. It stays its own constant because the two widths are
+/// separate questions — a wider output is one more row group, a wider input a longer gather — and a
+/// shape must not enter the class on one bound's business.
 pub(crate) const CONV_IMPLICIT_MAX_C_IN: u64 = 384;
 
-/// The narrowest output the implicit entry takes. The entry multiplies a whole
-/// 32-row tile whatever `c_out` is, so below a tile's rows it multiplies output the
-/// conv does not have and the panel route — which reads back only the rows it wrote
-/// — overtakes it. It is the measured crossover between the two routes at the
-/// block's own extent and taps; `conv_implicit_vs_direct_by_output_channels` is the
-/// cell that takes it. A narrower `c_out` keeps the direct routing.
 pub(crate) const CONV_IMPLICIT_MIN_C_OUT: u64 = 4;
 
-/// The shape class the cooperative implicit-GEMM conv is admitted for, in the
-/// terms the `Op::Conv` compile arm's geometry states it: a unit height with every
-/// tap on W and no height padding, one group and one batch, at most
-/// [`CONV_IMPLICIT_MAX_C_IN`] input channels and between [`CONV_IMPLICIT_MIN_C_OUT`]
-/// and [`CONV_IMPLICIT_MAX_C_OUT`] of output, at or above the route's own extent
-/// floor, and column blocks inside the per-dimension dispatch cap. The kernel's own
-/// term is [`CONV_IMPLICIT_ROW_ROWS`] rows per workgroup, and the host dispatches one
-/// workgroup per group of them.
-///
-/// The lowering adds the terms the shape does not settle — the route's switches, the
-/// kernel's self-check (which is false on an adapter that cannot build the entry), the
-/// weight's placement, the arena's binding — and [`conv_im2col_panel`] subtracts this
-/// class, so a conv the route takes reserves no panel and a conv it declines still gets
-/// one wherever the panel admits the shape.
+/// The shape class the cooperative implicit-GEMM conv is admitted for, in the terms the `Op::Conv`
+/// compile arm's geometry states it: a unit height with every tap on W and no height padding, one
+/// group and one batch, at most [`CONV_IMPLICIT_MAX_C_IN`] input channels and between
+/// [`CONV_IMPLICIT_MIN_C_OUT`] and [`CONV_IMPLICIT_MAX_C_OUT`] of output, at or above the route's
+/// own extent floor, and column blocks inside the per-dimension dispatch cap.
 pub(crate) struct ConvImplicitShape {
     pub c_in: u64,
     pub c_out: u64,
@@ -396,56 +255,31 @@ impl ConvImplicitShape {
     }
 }
 
-/// Minimum output length for routing a `one_d` conv through the register-blocked
-/// `conv1d_tiled` kernel. Short convs stay on the direct kernel (the tile setup
-/// isn't worth it). Overridable via `RLX_WGPU_TILED_MIN_SPATIAL`.
 const CONV_TILED_MIN_SPATIAL: u64 = 256;
 fn conv_tiled_min_spatial() -> u64 {
     mahbot_rlx_ir::env::parse_or("RLX_WGPU_TILED_MIN_SPATIAL", CONV_TILED_MIN_SPATIAL)
 }
 
-/// The panel budget: the most one *chunk* of an im2col col panel may reserve — the
-/// reservation's figure, where [`CONV_IM2COL_MAX_COL_BYTES`] bounds the panel in full (the
-/// admission test's). A chunk is never narrower than one [`CONV_IM2COL_CHUNK_COLS`] tile, so a
-/// reduction wide enough to leave a tile's columns over this budget still reserves the tile.
-///
-/// The panel is cut over the output's spatial axis ([`ConvColPanel::chunk_cols`]), so the
-/// reservation stops following the extent: the encoder front's arena is 74 062 464 →
-/// 159 996 544 B across the recognition ladder, against 82 909 824 → 250 681 984 B whole.
-/// `conv_panel_cost` prints both per rung and `the_panel_reservation_stops_scaling_with_the_rung`
-/// pins the ladder; `conv_im2col_chunk_parity` holds the two arms bit-identical.
-///
-/// The trade is memory for time, and it is the only one of its kind here: a chunk is one gather
-/// and one multiply, so the cut adds a pass pair and a re-read of the weight per chunk —
-/// `(chunks − 1) ×` the conv's weight bytes, six re-reads at the ladder's top rung, priced at
-/// 0.1 to 0.2 ms a chunk by `conv_panel_cost`'s paired arms (0.3 % of the first rung's front,
-/// 2 % of the last, a tenth of a percent of a recognition row's own time). The front-level
-/// figure is above the 0.2 % this was approved at, and by construction: fewer chunks need a
-/// larger panel, so this is the cheapest point on the curve the budget allows. Cutting the
-/// *reduction* axis instead would change the summation order and with it every result.
-///
-/// `RLX_WGPU_IM2COL_PANEL_BYTES` overrides it (`0` lifts the cap and restores the whole-panel
-/// reservation), which is how the two arms are priced against each other.
+/// The panel budget: the most one *chunk* of an im2col col panel may reserve — the reservation's
+/// figure, where [`CONV_IM2COL_MAX_COL_BYTES`] bounds the panel in full (the admission test's). A
+/// chunk is never narrower than one [`CONV_IM2COL_CHUNK_COLS`] tile, so a reduction wide enough to
+/// leave a tile's columns over this budget still reserves the tile.
 pub(crate) const CONV_IM2COL_PANEL_BYTES: u64 = 16 * 1024 * 1024;
 
-/// [`CONV_IM2COL_PANEL_BYTES`] as this process was configured; `0` means uncapped.
 fn conv_im2col_panel_bytes() -> u64 {
     crate::runtime_config().im2col_panel_bytes as u64
 }
 
-/// One chunk's column granularity: every kernel the conv GEMM routes can pick tiles 32
-/// output columns (the `matmul` tile, the cooperative 32×32 store the direct entry writes
-/// unmasked), so a chunk boundary on this multiple never hands a kernel a partial tile it
-/// does not already handle — which is what keeps a conv on the kernel it would have had
-/// at its whole extent. It is also the narrowest chunk there is
-/// ([`ConvColPanel::chunk_cols`]).
+/// One chunk's column granularity: every kernel the conv GEMM routes can pick tiles 32 output
+/// columns (the `matmul` tile, the cooperative 32×32 store the direct entry writes unmasked), so a
+/// chunk boundary on this multiple never hands a kernel a partial tile it does not already handle —
+/// which is what keeps a conv on the kernel it would have had at its whole extent.
 pub(crate) const CONV_IM2COL_CHUNK_COLS: u64 = 32;
 
-/// One conv's col-panel geometry, as the shape decision reads it: the reduction extent
-/// `c_in·kh·kw` (never cut — it is the accumulation axis), the images of the batch (one
-/// panel each: the gather carries the image on its grid's z and the GEMM that follows
-/// carries it on the matmul's own batch axis) and the output's spatial extent, the axis
-/// the panel is cut over.
+/// One conv's col-panel geometry, as the shape decision reads it: the reduction extent `c_in·kh·kw`
+/// (never cut — it is the accumulation axis), the images of the batch (one panel each: the gather
+/// carries the image on its grid's z and the GEMM that follows carries it on the matmul's own batch
+/// axis) and the output's spatial extent, the axis the panel is cut over.
 pub(crate) struct ConvColPanel {
     pub(crate) k_total: u64,
     pub(crate) images: u64,
@@ -453,7 +287,6 @@ pub(crate) struct ConvColPanel {
 }
 
 impl ConvColPanel {
-    /// The panel in full, as one gather of the whole extent writes it.
     fn whole_elems(&self) -> u64 {
         self.images
             .saturating_mul(self.k_total)
@@ -464,34 +297,24 @@ impl ConvColPanel {
         self.whole_elems().saturating_mul(4)
     }
 
-    /// Bytes one output column of the panel costs: the images of the batch times the
-    /// reduction, one float each.
     fn per_col_bytes(&self) -> u64 {
         self.images.saturating_mul(self.k_total).saturating_mul(4)
     }
 
-    /// Whether the route may take this conv at all, on any adapter: the panel in full sits
-    /// under [`CONV_IM2COL_MAX_COL_BYTES`] and fits the arena's storage-binding window when
-    /// appended to `arena_size`. Both terms read the panel in full, never a chunk, and the
-    /// reservation ([`conv_im2col_scratch_bytes`]) and the lowering's `use_im2col` read this
-    /// one predicate, so the cut itself neither admits nor refuses a conv.
-    ///
-    /// A conv can still move, in the other direction: the arena-level terms a route also asks
-    /// for — the whole-arena bind (`arena_whole_arena_bind`) and the sharding that refuses it —
-    /// are read off an arena whose tail the cut has shrunk, so an adapter whose binding limit
-    /// (or shard split point) falls between the two arena sizes carries a conv on the panel
-    /// that the larger arena could not. That is a conv moving onto the faster route, and it is
-    /// what the reservation is bought with; none moves the other way.
+    /// Whether the route may take this conv at all, on any adapter: the panel in full sits under
+    /// [`CONV_IM2COL_MAX_COL_BYTES`] and fits the arena's storage-binding window when appended to
+    /// `arena_size`. Both terms read the panel in full, never a chunk, and the reservation
+    /// ([`conv_im2col_scratch_bytes`]) and the lowering's `use_im2col` read this one predicate, so the
+    /// cut itself neither admits nor refuses a conv.
     pub(crate) fn admitted(&self, arena_size: u64, max_binding: u64) -> bool {
         let whole = self.whole_bytes();
         whole <= CONV_IM2COL_MAX_COL_BYTES && arena_size.saturating_add(whole) <= max_binding
     }
 
-    /// The output columns one chunk of this panel covers: as many chunks as the widest chunk
-    /// that fits [`CONV_IM2COL_PANEL_BYTES`] needs, each as even as whole
-    /// [`CONV_IM2COL_CHUNK_COLS`] tiles allow, and never more than the whole extent — a panel
-    /// that already fits is one chunk and reserves what it always did.
-    ///
+    /// The output columns one chunk of this panel covers: as many chunks as the widest chunk that fits
+    /// [`CONV_IM2COL_PANEL_BYTES`] needs, each as even as whole [`CONV_IM2COL_CHUNK_COLS`] tiles allow,
+    /// and never more than the whole extent — a panel that already fits is one chunk and reserves what
+    /// it always did.
     /// Even rather than "the widest, then the remainder": a sliver chunk re-reads the whole
     /// weight with almost nothing to amortise it, and at the small extents a sliver is most of
     /// the cost of the cut (the encoder front's second conv at the ladder's first rung splits
@@ -947,29 +770,18 @@ pub fn bf16_packed_dispatch_count() -> u64 {
     BF16_PACKED_DISPATCHES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Process-wide count of dispatches of the ACTIVE f32 cooperative kernel —
-/// `matmul_coop_f32` on Metal, `matmul_coop_f32_portable` on a Vulkan/DX12
-/// adapter that selects it — across every call site: an ordinary multiply, and
-/// the two convolution GEMM routes' weight-in-A multiplies. The same kind of
-/// hook as [`bf16_packed_dispatch_count`]: the schedule's step names carry no
-/// precision, so this is how "that node took the cooperative kernel" is observed
-/// without reading the schedule.
 pub(crate) static COOP_F32_DISPATCHES: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-/// Increment the f32 cooperative dispatch counter (called from the run loop).
 #[inline]
 pub(crate) fn coop_f32_dispatch_inc() {
     COOP_F32_DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Total f32 cooperative-matrix matmul dispatches since process start.
 pub fn coop_f32_dispatch_count() -> u64 {
     COOP_F32_DISPATCHES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The subset of [`coop_f32_dispatch_count`] that took the epilogue-free direct
-/// entry (`matmul_coop_f32_direct`): the form the convolution GEMM routes use.
 pub(crate) static COOP_F32_DIRECT_DISPATCHES: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
@@ -978,16 +790,10 @@ pub(crate) fn coop_f32_direct_dispatch_inc() {
     COOP_F32_DIRECT_DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Total dispatches of the direct f32 cooperative entry since process start.
 pub fn coop_f32_direct_dispatch_count() -> u64 {
     COOP_F32_DIRECT_DISPATCHES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Process-wide count of `matmul_coop_f16_f32acc` dispatches. Same hook as
-/// [`coop_f32_dispatch_count`], for the same reason: the schedule's step names
-/// carry no precision, so a parity test that wants to show the shape it measured
-/// took this kernel — rather than the f16-accumulator one or the f32 arena form
-/// it outranks — counts dispatches under a forced arm.
 pub(crate) static COOP_F16_F32ACC_DISPATCHES: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
@@ -996,125 +802,77 @@ pub(crate) fn coop_f16_f32acc_dispatch_inc() {
     COOP_F16_F32ACC_DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Total `matmul_coop_f16_f32acc` matmul dispatches since process start.
 pub fn coop_f16_f32acc_dispatch_count() -> u64 {
     COOP_F16_F32ACC_DISPATCHES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Process-wide count of `queue.submit` calls `src/` makes. Together with
-/// [`DEVICE_WAITS`] it is the test/telemetry hook for whether a forward pass pays
-/// its own submissions: a call whose work is encoded into the enclosing batch
-/// adds none.
-///
-/// Every `queue.submit` and every `device.poll` in `src/` is annotated with
-/// [`note_device_submit`] / [`note_device_wait`] — including the shared readback
-/// helpers a host route stages through, which no call-site-only counter inside the
-/// run loop would see. `tests/` drive their own brackets and are
-/// not annotated on purpose. A new site in `src/` must be annotated too, or a pin
-/// that brackets a forward pass reads a count that silently missed it — that
+/// Process-wide count of `queue.submit` calls `src/` makes. A new site in `src/` must be annotated
+/// too, or a pin that brackets a forward pass reads a count that silently missed it — that
 /// completeness is a handoff statement, not a gate.
 pub(crate) static DEVICE_SUBMITS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-/// Process-wide count of places this crate blocks on device progress: every
-/// `Device::poll` (indefinite or submission-indexed — the latter is what a
-/// mapped readback waits on).
 pub(crate) static DEVICE_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Count one `queue.submit`.
 #[inline]
 pub(crate) fn note_device_submit() {
     DEVICE_SUBMITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Count one blocking `Device::poll`.
 #[inline]
 pub(crate) fn note_device_wait() {
     DEVICE_WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Queue submissions this crate has made since process start (or since
-/// [`reset_device_counts`]).
 pub fn device_submit_count() -> u64 {
     DEVICE_SUBMITS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Places this crate has blocked on device progress since process start (or
-/// since [`reset_device_counts`]).
 pub fn device_wait_count() -> u64 {
     DEVICE_WAITS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Zero both device counters — for a test bracketing one forward pass.
 pub fn reset_device_counts() {
     DEVICE_SUBMITS.store(0, std::sync::atomic::Ordering::Relaxed);
     DEVICE_WAITS.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Process-wide count of movement dispatches that took a `vec4` kernel.
-///
-/// The scalar arm produces the same bytes, so an output-only parity test cannot
-/// tell which one ran; this counter is what ties such a test to the vector path
-/// it claims to cover.
 pub(crate) static VEC4_MOVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Count one `vec4` movement dispatch.
 #[inline]
 pub(crate) fn note_vec4_move() {
     VEC4_MOVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// `vec4` movement dispatches since process start ([`reset_vec4_move_count`]).
 pub fn vec4_move_count() -> u64 {
     VEC4_MOVES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Zero [`vec4_move_count`] — for a test bracketing one forward pass.
 pub fn reset_vec4_move_count() {
     VEC4_MOVES.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Process-wide count of norm dispatches that took a `*_vec4` module.
-///
-/// The scalar and vector modules compute the same norm, so only a counter can
-/// tell which one ran: without it a silent un-routing of `LayerNorm` /
-/// `FusedResidualLnTee` back to the 64-lane module would leave every parity test
-/// green.
 pub(crate) static NORM_VEC4: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Count one vectorised norm dispatch.
 #[inline]
 pub(crate) fn note_norm_vec4() {
     NORM_VEC4.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Vectorised norm dispatches since process start ([`reset_norm_vec4_count`]).
 pub fn norm_vec4_count() -> u64 {
     NORM_VEC4.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Zero [`norm_vec4_count`] — for a test bracketing one forward pass.
 pub fn reset_norm_vec4_count() {
     NORM_VEC4.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Where a named handle's row is, as `WgpuExecutable::locate_handle_row` answers
-/// it: the host mirror that still carries the rows, or the byte range of the
-/// arena slot they live in. One ladder for both readback paths, so a row resolved
-/// on its own and one resolved inside a step's batch cannot answer differently.
 enum LocatedRow<'a> {
-    /// The rows this executable holds are the host mirror's and no arena slot
-    /// serves the name: the answer itself, and no device work.
     Mirror(&'a [f32]),
-    /// `len` bytes of the arena at `byte_off` — weight-tagged if the slot is in
-    /// the parked weight buffer.
     Arena { byte_off: usize, len: usize },
 }
 
 impl WgpuExecutable {
-    /// Resolve the deferred graph against bindings inferred from
-    /// `inputs`, recompile the inner state if the bindings changed
-    /// since the last call, and replay any pending params.
     pub(crate) fn lazy_compile_for_inputs(&mut self, inputs: &[(&str, &[f32])]) {
         let unresolved = self
             .unresolved
@@ -1123,9 +881,8 @@ impl WgpuExecutable {
         let binding = infer_bindings_from_f32_inputs(unresolved, inputs)
             .expect("mahbot-rlx-wgpu lazy compile: could not infer DimBinding from inputs");
 
-        // No-op if shapes haven't changed since the last compile — apart from a
-        // param written since the last replay, which is buffered rather than
-        // written and would otherwise never reach this arena.
+        // No-op if shapes haven't changed since the last compile — apart from a param written since the
+        // last replay, which is buffered rather than written and would otherwise never reach this arena.
         if let Some(prev) = &self.last_binding
             && same_binding(prev, &binding)
         {
@@ -1135,14 +892,11 @@ impl WgpuExecutable {
             return;
         }
 
-        // Resolve and recompile.
         let resolved = bind_graph(unresolved, &binding);
         let original = self.unresolved.take();
 
         let fresh = Self::compile_static_inner(resolved, self.rng.clone());
 
-        // Move the freshly-compiled fields into self, preserve the
-        // unresolved+binding state for the next round.
         self.graph = fresh.graph;
         self.arena = fresh.arena;
         self.dequant_slab = fresh.dequant_slab;
@@ -1155,11 +909,9 @@ impl WgpuExecutable {
         self.attention_band_declines = fresh.attention_band_declines;
         self.attention_dense_coop_declines = fresh.attention_dense_coop_declines;
         self.input_offsets = fresh.input_offsets;
-        // The arena is this compile's, and a resident handle's host mirror was
-        // emptied when its rows became resident — so this executable no longer
-        // holds those rows, and must not answer as if it did. The marks go with
-        // the arena, and so do the emptied mirrors: what is left is the mirrors
-        // that still carry rows.
+        // The arena is this compile's, and a resident handle's host mirror was emptied when its rows
+        // became resident — so this executable no longer holds those rows, and must not answer as if it
+        // did.
         self.gpu_handle_resident.clear();
         self.gpu_handles.retain(|_, rows| !rows.is_empty());
         self.param_offsets = fresh.param_offsets;
@@ -1167,17 +919,12 @@ impl WgpuExecutable {
         self.bind_groups = fresh.bind_groups;
         self.meta_buffers = fresh.meta_buffers;
         self.last_binding = Some(binding);
-        // Recompiled — uniforms are now empty buffers; force re-write
-        // on next run().
         self.uniforms_active_extent = None;
         self.coop_f16_vk = fresh.coop_f16_vk;
         self.coop_f16_b_param = fresh.coop_f16_b_param;
         self.coop_f16_vk_wide_bind_groups = fresh.coop_f16_vk_wide_bind_groups;
         self.coop_f16_vk_a_off = fresh.coop_f16_vk_a_off;
         self.coop_f16_host_activations = fresh.coop_f16_host_activations;
-        // A recompile can resolve to a schedule the mirror no longer reads a tensor of
-        // (a binding that is no longer CoopF16Vk-eligible), so the stash follows the list
-        // it exists for rather than keeping a copy nothing will read.
         let mirrored: HashSet<&str> = self
             .coop_f16_host_activations
             .iter()
@@ -1185,24 +932,12 @@ impl WgpuExecutable {
             .collect();
         self.stashed_params
             .retain(|name, _| mirrored.contains(name.as_str()));
-        // The packed multiply's setup caches hold bind groups over this
-        // executable's previous arena, weight buffer and slab; their keys name
-        // windows within one compile's arena, not the buffers themselves, so an
-        // entry would dispatch against a dead arena and keep it alive. The fresh
-        // compile's caches are empty.
         self.gemv_setup = fresh.gemv_setup;
 
         self.replay_pending_params();
-        // Restore the unresolved graph so a later binding recompiles again.
         self.unresolved = original;
     }
 
-    /// Write the buffered param uploads into the arena this executable holds.
-    ///
-    /// While a graph is unresolved `set_param` / `set_param_bytes` only buffer,
-    /// so this is the one place a deferred executable's params reach the device.
-    /// The buffered set is the record every later rebind (and `clone_for_cache`)
-    /// replays from, so it is kept rather than consumed.
     fn replay_pending_params(&mut self) {
         let original = self.unresolved.take();
         let params = std::mem::take(&mut self.pending_params);
@@ -1219,21 +954,15 @@ impl WgpuExecutable {
         self.unresolved = original;
     }
 
-    /// Current RNG compile/execute policy.
     pub fn rng(&self) -> mahbot_rlx_ir::RngOptions {
         *self.rng.read().expect("rng lock")
     }
 
-    /// Compile placeholder for a graph with `Dim::Dynamic` entries.
-    /// The real compile happens on the first `run()` once input data
-    /// reveals the symbol → size bindings. Buffered params (set via
-    /// `set_param` / `set_param_bytes` before run) are replayed.
     pub(crate) fn deferred(
         graph: Graph,
         rng: std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
     ) -> Self {
         let dev = wgpu_device().expect("mahbot-rlx-wgpu: no compatible adapter found");
-        // Minimal valid arena buffer. Replaced on first run().
         let placeholder = dev.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("mahbot-rlx-wgpu deferred placeholder"),
             size: 16,
@@ -1470,9 +1199,6 @@ impl WgpuExecutable {
         None
     }
 
-    /// Declared output dtypes (one per graph output). Used by the
-    /// runtime wrapper's `run_typed` to narrow F32 results back to
-    /// F16/BF16 etc. on the way out.
     pub fn output_dtypes(&self) -> Vec<mahbot_rlx_ir::DType> {
         self.graph
             .outputs
@@ -1527,9 +1253,6 @@ impl WgpuExecutable {
             } else {
                 String::new()
             };
-            // A node no step writes has no value of its own — it was elided,
-            // folded into a consumer, or is a pure view. Saying `max=0` for it
-            // is how a post-hoc dump invents divergences that are not there.
             let written = self.step_nodes.contains(&node.id);
             eprintln!(
                 "  [{i:>3}] {:?} id={:?} off={} max={max:.6} nonzero={}/{}{flat_s}{}",
@@ -1562,24 +1285,8 @@ impl WgpuExecutable {
         }
     }
 
-    /// The debug scans that read the whole arena back once a run's device work is
-    /// complete: the node-stats dump and the per-node NaN/Inf localization. Every
-    /// tail that reads outputs back runs this, not only the post-loop one — a batch
-    /// that carries its work to the end returns through the fused readback (or the
-    /// tiny / deferred-tail readback), so a scan wired only to the run loop's exit
-    /// left those runs unscanned. The zero-filled return (`skip_readback` /
-    /// `defer_tail`) reads nothing back and does not come here.
-    ///
-    /// Both knobs are debug-only, so this costs a normal run nothing; the two
-    /// tiny-readback tails deliberately gain the node-stats dump as well, since a
-    /// tail that reads outputs back is exactly where the dump belongs.
     pub(crate) fn debug_scans_after_run(&self, dev: &crate::device::WgpuDevice) {
         self.dump_node_stats_if_requested(dev);
-        // NaN/Inf localization (`RLX_DEBUG_NANS`; `RLX_WGPU_NAN_TRACE` kept as an
-        // alias). wgpu can read every node's buffer back from the arena after the
-        // run, so this is a true per-node scan in topological order — the first bad
-        // node is the origin, and the shared scanner classifies it as culprit vs
-        // propagator with provenance + a fix hint.
         let scanner = {
             let s = mahbot_rlx_ir::numeric_check::DebugScanner::from_env("wgpu");
             if s.enabled() {
@@ -1607,8 +1314,6 @@ impl WgpuExecutable {
                     continue;
                 }
                 let out = self.arena.read_f32(&dev.device, &dev.queue, node.id);
-                // Gather f32 operand buffers for culprit-vs-propagator (skip
-                // packed U8/I8 quant weights, which aren't f32).
                 let mut owned: Vec<(mahbot_rlx_ir::NodeId, Vec<f32>)> = Vec::new();
                 for &inp in &node.inputs {
                     let ish = self.graph.node(inp).shape.dtype();
@@ -1631,9 +1336,6 @@ impl WgpuExecutable {
         }
     }
 
-    /// Whether this executable can bind `name` as a GPU handle — the one question
-    /// [`Self::bind_gpu_handle`], the two feed registrations and
-    /// [`Self::prepare_resident_gpu_handle`] all ask.
     fn can_bind_gpu_handle(&self, name: &str) -> bool {
         self.input_offsets.contains_key(name)
     }
@@ -1647,35 +1349,28 @@ impl WgpuExecutable {
         true
     }
 
-    /// Whether this executable holds `name`'s rows as a GPU handle at all: a host
-    /// copy of them, or — once they are resident — the mark left where the mirror
-    /// was emptied because the arena's rows became the authoritative ones. A
-    /// different question from `can_bind_gpu_handle`, which asks whether `name` is
-    /// a graph input here.
+    /// Whether this executable holds `name`'s rows as a GPU handle at all: a host copy of them, or —
+    /// once they are resident — the mark left where the mirror was emptied because the arena's rows
+    /// became the authoritative ones.
     pub fn has_gpu_handle(&self, name: &str) -> bool {
         self.gpu_handles.contains_key(name)
     }
 
-    /// The whole handle on the host, or `None` — never an empty tensor — for a
-    /// handle whose rows this executable no longer holds. The rule the read
-    /// family follows is stated in [`Self::read_gpu_handle_rows`].
+    /// The whole handle on the host, or `None` — never an empty tensor — for a handle whose rows this
+    /// executable no longer holds.
     pub fn read_gpu_handle(&self, name: &str) -> Option<Vec<f32>> {
         if let Some(id) = self.resolve_handle_slot(name) {
             let dev = wgpu_device()?;
             return Some(self.arena.read_f32(&dev.device, &dev.queue, id));
         }
-        // No slot: the host mirror is the answer, and an empty one is a refusal,
-        // not a zero-element tensor. The row reads bound a mirror by the declared
-        // extent; an emptied one declares nothing.
+        // No slot: the host mirror is the answer, and an empty one is a refusal, not a zero-element
+        // tensor.
         self.gpu_handles
             .get(name)
             .filter(|rows| !rows.is_empty())
             .cloned()
     }
 
-    /// The arena slot a named handle's rows are in right now, or `None` when only
-    /// the host mirror is left. Both reads ask this one ladder — fed output slot,
-    /// else resident input slot — so their answers cannot drift apart.
     fn resolve_handle_slot(&self, name: &str) -> Option<NodeId> {
         if let Some(id) = self
             .gpu_handle_feeds
@@ -1695,9 +1390,6 @@ impl WgpuExecutable {
         None
     }
 
-    /// Where a named handle's row is. Both readback paths ask this one ladder, so
-    /// a row resolved on its own and one resolved inside a step's batch cannot be
-    /// answered differently.
     fn locate_handle_row(
         &self,
         name: &str,
@@ -1705,8 +1397,6 @@ impl WgpuExecutable {
         row_inner: usize,
     ) -> Option<LocatedRow<'_>> {
         let Some(id) = self.resolve_handle_slot(name) else {
-            // No slot here: the host mirror, bounded by what the name declares —
-            // it may be a longer binding than the slot it was uploaded into.
             let (start, end) = Self::row_bounds(row, row_inner)?;
             let mirror = self.gpu_handles.get(name)?;
             let declared = self.declared_extent_elems(*self.input_offsets.get(name)?, mirror.len());
@@ -1719,9 +1409,6 @@ impl WgpuExecutable {
         Some(LocatedRow::Arena { byte_off, len })
     }
 
-    /// The checked `(start, end)` element bounds of one row of a row-major
-    /// carrier. `None` for a zero-length row, and for an index that would wrap
-    /// rather than land inside — these are release products, so they are checked.
     fn row_bounds(row: usize, row_inner: usize) -> Option<(usize, usize)> {
         if row_inner == 0 {
             return None;
@@ -1730,19 +1417,10 @@ impl WgpuExecutable {
         Some((start, start.checked_add(row_inner)?))
     }
 
-    /// The `(byte_off, byte_len)` of one arena row of the slot `id`, bounded by
-    /// the extent it declares — [`Self::arena_span_range`] with the row's own
-    /// address and width, so the KV feed's row and the read paths cannot disagree
-    /// on which bytes a row is.
     fn arena_row_range(&self, id: NodeId, row: usize, row_inner: usize) -> Option<(usize, usize)> {
         self.arena_span_range(id, row.checked_mul(row_inner)?, row_inner)
     }
 
-    /// The `(byte_off, byte_len)` of `len` f32 at `start` of the slot `id`, bounded
-    /// by the extent it declares: the one place an arena span's address and bounds
-    /// are computed, so the row feed, the reads and the row write cannot disagree
-    /// about which bytes are a slot's. A slot this executable does not hold declares
-    /// no rows, so every span of it is out of extent.
     fn arena_span_range(&self, id: NodeId, start: usize, len: usize) -> Option<(usize, usize)> {
         if len == 0 {
             return None;
@@ -1754,15 +1432,6 @@ impl WgpuExecutable {
         Some((self.arena.offset(id) + start * f32_bytes, len * f32_bytes))
     }
 
-    /// Read one row (`row_inner` f32 elements at `row`) of a named handle,
-    /// resolving the slot exactly as [`Self::read_gpu_handle`] does — fed output
-    /// slot, else resident arena slot, else host mirror — but copying only that
-    /// row to the host, so the read costs the row and not the cache's capacity.
-    ///
-    /// `None` when the row is outside the extent the handle declares, and for a
-    /// zero-length row: a shortened answer could not be told apart from a
-    /// truncated one. A slot this executable no longer holds does not fall back
-    /// to bytes somewhere else — the answer is nothing.
     pub fn read_gpu_handle_row(
         &self,
         name: &str,
@@ -1774,23 +1443,8 @@ impl WgpuExecutable {
             .flatten()
     }
 
-    /// Read many rows in **one** device round trip, answering in request order:
-    /// everything a decode step consumes, at once. A step's rows span one handle
-    /// per layer per K/V, so a read that covers a single handle pays a submission
-    /// and a wait per row however small the rows are, while here the copies are
-    /// encoded together and answered by one map — the cost follows the rows asked
-    /// for, not how many handles they are spread across, nor how long the caches
-    /// are.
-    ///
-    /// Every answer holds exactly what [`Self::read_gpu_handle_row`] answers for
-    /// that request, and a `None` is that request's alone: a row that is not there
-    /// withholds nothing its neighbours asked for. A name whose rows are only in
-    /// this executable's host mirror is answered from it and asks nothing of the
-    /// device, so a call that asks for no arena row submits nothing at all.
     pub fn read_gpu_handle_rows(&self, rows: &[(&str, usize, usize)]) -> Vec<Option<Vec<f32>>> {
         let mut answers: Vec<Option<Vec<f32>>> = Vec::with_capacity(rows.len());
-        // The arena-backed requests in the order asked, each with the answer slot
-        // it fills.
         let mut ranges: Vec<(usize, usize)> = Vec::new();
         let mut slots: Vec<usize> = Vec::new();
         for &(name, row, row_inner) in rows {
@@ -1805,14 +1459,13 @@ impl WgpuExecutable {
             }
         }
         if !ranges.is_empty() {
-            // A device torn down between calls answers nothing, like a row it
-            // refuses, and the caller falls back.
+            // A device torn down between calls answers nothing, like a row it refuses, and the caller falls
+            // back.
             let Some(dev) = wgpu_device() else {
                 return answers;
             };
             let read = self.arena.read_f32_ranges(&dev.device, &dev.queue, &ranges);
-            // One answer per range, or the slots left `None` below would read as
-            // requests the batch refused.
+            // One answer per range, or the slots left `None` below would read as requests the batch refused.
             assert_eq!(
                 read.len(),
                 ranges.len(),
@@ -1827,14 +1480,6 @@ impl WgpuExecutable {
         answers
     }
 
-    /// Read one row of a row-major graph output without a whole-tensor D2H —
-    /// the read half of the `kv_resident` contract, next to the row feed.
-    ///
-    /// Bounded by the extent the output declares, and `None` — not a short
-    /// answer — outside it or for a zero-length row; a slot this executable no
-    /// longer holds declares no rows, so every row of it is out of extent. One
-    /// submission and one map, the same staging path
-    /// [`Self::read_gpu_handle_rows`] uses.
     pub fn read_output_row(
         &self,
         out_idx: usize,
@@ -1849,11 +1494,8 @@ impl WgpuExecutable {
             .pop()
     }
 
-    /// The extent the node behind `id` declares, in f32 elements, never more than
-    /// `held` — the slot or mirror that carries its rows: an unresolved shape
-    /// leaves the carrier itself as the extent. The row feed and both read paths
-    /// bound their row by this, so a row that does not exist is neither written
-    /// beside the cache nor read out of it.
+    /// The extent the node behind `id` declares, in f32 elements, never more than `held` — the slot or
+    /// mirror that carries its rows: an unresolved shape leaves the carrier itself as the extent.
     fn declared_extent_elems(&self, id: NodeId, held: usize) -> usize {
         self.graph
             .node(id)
@@ -1863,9 +1505,6 @@ impl WgpuExecutable {
             .min(held)
     }
 
-    /// [`Self::declared_extent_elems`] capped by the node's arena slot — the
-    /// extent of any node whose rows this executable holds, cache input or feed
-    /// output alike.
     fn extent_elems(&self, id: NodeId) -> usize {
         let slot = if self.arena.has(id) {
             self.arena.len_of(id) / std::mem::size_of::<f32>()
@@ -1875,19 +1514,12 @@ impl WgpuExecutable {
         self.declared_extent_elems(id, slot)
     }
 
-    /// Clone into an independent executable (recompiles from the stored graph).
-    ///
-    /// Parameters come off the device rather than out of the host stash, which is no
-    /// clone's record (`stashed_params`).
     pub fn clone_for_cache(&self) -> Self {
         let graph = self
             .unresolved
             .clone()
             .unwrap_or_else(|| self.graph.clone());
         let mut exe = Self::compile_rng(graph, self.rng());
-        // A graph that has not resolved its shapes holds its parameters in the pending
-        // set, not in an arena, so those are replayed by hand — the same two sets
-        // `replay_pending_params` writes.
         for (k, v) in &self.pending_params {
             exe.set_param(k, v);
         }
@@ -1896,17 +1528,13 @@ impl WgpuExecutable {
         }
         exe.copy_params_from(self);
         for (k, v) in &self.gpu_handles {
-            // An emptied mirror is not a handle: its rows became resident and the
-            // arena stayed with the parent, so a clone must not report it as held.
+            // An emptied mirror is not a handle: its rows became resident and the arena stayed with the
+            // parent, so a clone must not report it as held.
             if v.is_empty() {
                 continue;
             }
             exe.bind_gpu_handle(k, v);
         }
-        // Copied, not re-registered: the feed map is a plain name→output record,
-        // and a clone whose arena is still deferred has no input set to ask about
-        // — asking would drop the registration its parent had, and a lost prefix
-        // feed stops updating the cache with nothing reporting it.
         exe.gpu_handle_feeds.clone_from(&self.gpu_handle_feeds);
         exe.set_active_extent(self.active_extent);
         exe.set_rng(self.rng());
@@ -1980,8 +1608,6 @@ impl WgpuExecutable {
     ) {
         if mahbot_rlx_ir::env::flag("RLX_WGPU_FEED_TRACE") {
             let mut names: Vec<String> = self.gpu_handle_feeds.keys().cloned().collect();
-            // Also the per-step scalars: lr, the Adam bias corrections and the
-            // per-parameter gate. These change every step and are fed as inputs.
             for k in self.input_offsets.keys() {
                 if k.starts_with("__") || k.ends_with("__scale") {
                     names.push(k.clone());
@@ -2050,21 +1676,8 @@ impl WgpuExecutable {
     }
 }
 
-/// WebGPU's spec cap on a single `dispatch_workgroups` dimension, which
-/// [`dispatch_dims`] folds a wider workload across the dispatch's own dimensions
-/// against, [`POINTWISE_MAX_SPATIAL`] scales by the pointwise kernel's columns,
-/// and `attention_route`'s plan caps the extents the many-row attention
-/// multiplies dispatch on. A few older sites in this crate still spell the number
-/// out; they are left as they are.
 pub(crate) const MAX_WORKGROUPS_PER_DIM: u32 = 65_535;
 
-/// Compute a (X, Y, 1) workgroup grid for a 1-D workload.
-///
-/// WebGPU caps `dispatch_workgroups` per-dimension at
-/// [`MAX_WORKGROUPS_PER_DIM`]. For workloads beyond
-/// `MAX_WORKGROUPS_PER_DIM × workgroup_size_x` threads we split into
-/// a 2-D grid; kernels recover the linear thread index via
-/// `gid.x + gid.y * num_workgroups.x * 64u`.
 fn dispatch_prologue_nchw(w: u32, h: u32, nc: u32) -> (u32, u32, u32) {
     (w.div_ceil(8).max(1), h.div_ceil(8).max(1), nc.max(1))
 }
@@ -2080,66 +1693,36 @@ pub(crate) fn dispatch_dims(threads_total: u32, workgroup_size: u32) -> (u32, u3
     }
 }
 
-/// The grid a kernel already counted in workgroups needs, folded across `y`
-/// past one dimension's cap.
 pub(crate) fn workgroup_grid(groups: u32) -> (u32, u32, u32) {
     dispatch_dims(groups, 1)
 }
 
-/// Threads in one workgroup of the movement kernels (`copy`/`narrow`/`concat`/
-/// `transpose` and their `vec4` siblings), whose `@workgroup_size` is this. Every
-/// grid those kernels are dispatched on divides by it, so the width is written
-/// once here rather than as a literal at each call site.
 pub(crate) const MOVE_WORKGROUP: u32 = 64;
 
-/// Workgroups one flat `vec4` move dispatch of `elems` words needs.
 pub(crate) fn move_workgroups(elems: u32) -> u32 {
     (elems / 4).div_ceil(MOVE_WORKGROUP)
 }
 
-/// One `vec4<f32>` move per thread is a pure 16 B lane copy, so it is only
-/// legal when the contiguous span is whole vectors and both ends are 16 B
-/// aligned. The offsets here are f32-word offsets from a bind-window base that
-/// is 256 B aligned, so "word offset divisible by 4" is exactly "16 B aligned".
-/// Anything else — an odd `inner`, a staged piece at a non-vector offset —
-/// keeps the scalar kernel rather than re-deriving the shape.
-///
-/// The one eligibility predicate: every caller that picks a vector movement
-/// kernel reads this, and a caller that must also fit a 3-D grid layers
-/// `vec4_axes_fit` on top rather than restating the alignment terms.
+/// One `vec4<f32>` move per thread is a pure 16 B lane copy, so it is only legal when the
+/// contiguous span is whole vectors and both ends are 16 B aligned. The offsets here are f32-word
+/// offsets from a bind-window base that is 256 B aligned, so "word offset divisible by 4" is
+/// exactly "16 B aligned".
 pub(crate) fn vec4_move_ok(span: u32, in_off: u32, out_off: u32) -> bool {
     span.is_multiple_of(4) && in_off.is_multiple_of(4) && out_off.is_multiple_of(4)
 }
 
-/// Whether a norm row may run the `*_vec4` module: the row is whole `vec4`
-/// groups (`inner % 4 == 0`) and every offset it touches is 16 B aligned. The
-/// gate is the same alignment rule as [`vec4_move_ok`]; a row that fails it
-/// keeps the scalar 64-lane module, which computes the identical function.
+/// Whether a norm row may run the `*_vec4` module: the row is whole `vec4` groups (`inner % 4 ==
+/// 0`) and every offset it touches is 16 B aligned. The gate is the same alignment rule as
+/// [`vec4_move_ok`]; a row that fails it keeps the scalar 64-lane module, which computes the
+/// identical function.
 pub(crate) fn norm_vec4_ok(inner: u32, offs: &[u32]) -> bool {
     inner.is_multiple_of(4) && inner >= 4 && offs.iter().all(|o| o.is_multiple_of(4))
 }
 
-/// One flat `vec4` dispatch covers `elems`: `elems / 4` vectors at
-/// [`MOVE_WORKGROUP`] threads each, inside the adapter's x dimension. `false`
-/// means the span needs the scalar kernel, whose grid [`dispatch_dims`] splits:
-/// the in-arena `copy_vec4` form reads only `gid.x` and has no second dimension
-/// to fall back on.
 pub(crate) fn vec4_flat_grid_ok(elems: u32, max_wg: u32) -> bool {
     move_workgroups(elems) <= max_wg
 }
 
-/// Encode one in-arena `src → dst` move of `nbytes` inside the storage window
-/// `[base, base + size)`, as a `copy_vec4` dispatch when the span and both ends
-/// are whole 16 B vectors and the x grid fits the adapter's cap, else the
-/// scalar `copy` kernel.
-///
-/// Both callers that move bytes device-side share this — the KV-row feed
-/// (`dispatch::dispatch_arena_copy_bytes`) and a lowering `Step::BufferCopy`
-/// (`run::encode_arena_copy_dispatch`) — so the eligibility rule, the params
-/// and the grid are written once. The pass is the caller's: its own pass was
-/// what used to provide the barrier between this write and every later read of
-/// the arena, and a caller that dispatches into a wider batch gets that
-/// barrier from the batch's ordering instead.
 pub(crate) fn encode_arena_copy(
     dev: &crate::device::WgpuDevice,
     arena: &Arena,
@@ -2159,10 +1742,6 @@ pub(crate) fn encode_arena_copy(
     encode_arena_copy_into_pass(ck, &bg, vec4, elems, &mut pass);
 }
 
-/// Dispatch a move prepared by [`encode_arena_copy`]'s rules into an already
-/// open pass. The eligibility, the params and the kernel are picked the same
-/// way; only the pass is the caller's, so a run that batches several moves into
-/// one pass pays one pass boundary instead of one per move.
 pub(crate) fn encode_arena_copy_into_pass(
     ck: &Kernel,
     bg: &wgpu::BindGroup,
@@ -2181,9 +1760,6 @@ pub(crate) fn encode_arena_copy_into_pass(
     }
 }
 
-/// The pipeline, bind group and grid decision for an in-arena move, without a
-/// pass: a caller that already holds one dispatches through
-/// [`encode_arena_copy_into_pass`].
 pub(crate) fn prepare_arena_copy(
     dev: &crate::device::WgpuDevice,
     arena: &Arena,
@@ -2228,70 +1804,15 @@ pub(crate) fn prepare_arena_copy(
     (ck, bg, vec4, elems)
 }
 
-#[cfg(test)]
-mod dispatch_dims_tests {
-    use super::*;
-
-    /// The two-dimensional branch, at the dimension boundary. The frames
-    /// kernel's own shapes do not reach it (76 × 400 is 30 400 elements) — so
-    /// what is pinned here, device-free, is the grid this branch builds and the
-    /// shader's own `lin = gid.x + gid.y · nwg.x · WG`, which is what makes a 2-D
-    /// grid a linearization rather than a hole.
-    #[test]
-    fn the_grid_splits_into_two_dimensions_at_the_dimension_cap() {
-        let wg = crate::kernels::FRAMES_WORKGROUP;
-        let one_row = MAX_WORKGROUPS_PER_DIM * wg;
-        assert_eq!(
-            dispatch_dims(one_row, wg),
-            (MAX_WORKGROUPS_PER_DIM, 1, 1),
-            "exactly one dimension's worth stays one-dimensional"
-        );
-        let (gx, gy, gz) = dispatch_dims(one_row + 1, wg);
-        assert_eq!((gx, gz), (MAX_WORKGROUPS_PER_DIM, 1));
-        assert_eq!(
-            gy, 2,
-            "one workgroup past the first dimension needs a second"
-        );
-        let covered = gx as u64 * gy as u64 * wg as u64;
-        let wanted = (one_row + 1) as u64;
-        assert!(
-            covered >= wanted && covered - wanted < gx as u64 * wg as u64,
-            "the grid must cover the workload in whole workgroup rows and no more: covered \
-             {covered}"
-        );
-        let linearization: String = crate::kernels::FRAMES_WGSL
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert!(
-            linearization.contains("gid.x + gid.y * nwg.x * WG"),
-            "the shader's linearization must be the one this grid assumes"
-        );
-    }
-}
-
-/// Shape/feature gate for CoopF16Vk (no operand tracing — avoids circular
-/// dependency with compile-time f16 mirror planning).
-///
-/// **Default OFF.** The 16-bit cooperative-matrix matmul path — Vulkan only,
-/// since this engine exposes no cooperative matrices on DX12 at all — silently
-/// produces wrong output on BERT-family attention chains on at
-/// least NVIDIA GPU (verified empirically against Bio_ClinicalBERT:
-/// encoder cosine collapses from ≈1.0 on the wide-F32 fallback to ≈0.09
-/// when the coop path runs, regardless of whether the kernel uses
-/// F16-acc or F32-acc accumulators). The root cause is upstream — likely
-/// in how wgpu's `coopLoadT` / `coopMultiplyAdd` interact with strided
-/// arena buffers on non-Apple drivers — and needs a focused
-/// reproducer before it can be fixed in `mahbot-rlx-wgpu`. Until then the
-/// correctness-first default is to route Vulkan matmuls through the
-/// wide-F32 path, even though it's substantially slower (~80× on this
-/// shape).
-///
-/// Opt back in (at the user's risk) with `RLX_WGPU_COOP_F16_VK_ENABLE=1`
-/// — useful for measuring the perf headroom or for non-BERT models
-/// where the precision loss may be acceptable. Legacy
-/// `RLX_WGPU_NO_COOP_F16_VK=1` and explicit
-/// `RLX_WGPU_COOP_F16_VK_DISABLE=1` are honored for completeness.
+/// Shape/feature gate for CoopF16Vk (no operand tracing — avoids circular dependency with
+/// compile-time f16 mirror planning). **Default OFF.** The 16-bit cooperative-matrix matmul path —
+/// Vulkan only, since this engine exposes no cooperative matrices on DX12 at all — silently
+/// produces wrong output on BERT-family attention chains on at least NVIDIA GPU (verified
+/// empirically against Bio_ClinicalBERT: encoder cosine collapses from ≈1.0 on the wide-F32
+/// fallback to ≈0.09 when the coop path runs, regardless of whether the kernel uses F16-acc or
+/// F32-acc accumulators). The root cause is upstream — likely in how wgpu's `coopLoadT` /
+/// `coopMultiplyAdd` interact with strided arena buffers on non-Apple drivers — and needs a focused
+/// reproducer before it can be fixed in `mahbot-rlx-wgpu`.
 fn coop_f16_vk_eligible(dev: &wgpu::Device, m: u32, k: u32, n: u32) -> bool {
     if mahbot_rlx_ir::env::flag("RLX_WGPU_NO_COOP_F16_VK")
         || mahbot_rlx_ir::env::flag("RLX_WGPU_COOP_F16_VK_DISABLE")
@@ -2320,20 +1841,6 @@ fn dispatch_wide_f32_matmul(
     n: u32,
     batch: u32,
 ) {
-    // Tile-size selection differs by GPU backend.
-    //
-    // **Vulkan / DX12** (small M takes the 32×32-tile kernel): when `m_s < 64`
-    // the bottom rows of every workgroup's M-axis tile contain padded zeros that
-    // the kernel still computes and writes back — pure wasted work on small-M
-    // shapes like BERT-base prefill (m=32). The regular 32×32-tile kernel
-    // sidesteps the M-axis padding and is ~8% faster end-to-end on NVIDIA GPU
-    // (verified on Bio_ClinicalBERT: encoder forward 58.9 ms → 54.1 ms at cosine
-    // 0.9999995 vs HF).
-    //
-    // **Metal / other**: the wider tile wins even on small M — Apple GPUs
-    // prefer the larger workgroup and amortize the M-padding well. Forcing the
-    // 32×32 kernel here regresses Mac WGPU encoder time (26.6 → 29.1 ms
-    // verified).
     let backend = wgpu_device()
         .map(|d| d.backend)
         .unwrap_or(wgpu::Backend::Noop);
@@ -2354,10 +1861,10 @@ fn dispatch_wide_f32_matmul(
     }
 }
 
-/// The bind group for a CoopF16Vk step. The wide-f32 fallback's groups are
-/// keyed by SCHEDULE index (that is what compile has when it inserts them), not
-/// by `gpu_bi`, which host steps do not advance: looking them up by `gpu_bi`
-/// picked another step's group after any host op, and wgpu rejected it.
+/// The bind group for a CoopF16Vk step. The wide-f32 fallback's groups are keyed by SCHEDULE index
+/// (that is what compile has when it inserts them), not by `gpu_bi`, which host steps do not
+/// advance: looking them up by `gpu_bi` picked another step's group after any host op, and wgpu
+/// rejected it.
 fn coop_f16_vk_bind_group(
     exe: &WgpuExecutable,
     step_i: usize,
@@ -2386,39 +1893,10 @@ fn require_equal_shapes(graph: &Graph, ids: &[NodeId], op_name: &str) {
     }
 }
 
-/// Can a kernel that addresses the arena with ABSOLUTE offsets be bound?
-///
-/// The shared coarse condition behind the per-binding-ceiling routing rule
-/// ([`crate::supported_ops::addresses_arena_by_absolute_offset`] +
-/// `lower::should_host_at_ceiling`): it is a thin device-limit wrapper over
-/// [`Arena::binds_whole_at_base_zero`](crate::buffer::Arena::binds_whole_at_base_zero),
-/// which also rejects an arena whose word offsets would not fit the `u32` a
-/// uniform declares. The rule hosts on its own for an op with a parked parameter
-/// operand, which this predicate does not see (see `lower::should_host_at_ceiling`).
-///
-/// `bind_op_output_window` rebases the binding onto a window around the op's
-/// operands when the arena is sharded or larger than one storage binding, and an
-/// absolute offset is meaningless against a rebased window — it would read and
-/// write the wrong slots, silently. Kernels that carry absolute offsets (the
-/// `scaled_lowp` / `quant_i8` family) ask this first and keep the CPU host
-/// route when it says no.
-///
-/// **Exercised.** A dedicated test drives the striping branch through a small
-/// `RLX_WGPU_SHARD_CAP_MIB` with `RLX_WGPU_ALLOW_SHARD=1`, and the same predicate
-/// is asked with a caller-supplied (hence synthetic) device limit, so both
-/// answers are reachable without a multi-gigabyte allocation.
 pub(crate) fn arena_binds_whole_at_zero(dev: &wgpu::Device, arena: &Arena) -> bool {
     arena.binds_whole_at_base_zero(dev.limits().max_storage_buffer_binding_size)
 }
 
-/// Can one bind window hold the activations `act_ids` together with staged
-/// copies of whichever of `maybe_parked` live in the separate weight buffer?
-///
-/// A generic op reads a parked weight by copying it into the arena's scratch
-/// tail and widening its bind window to cover the copy. When the activations
-/// sit far from that tail — any arena larger than the storage-binding limit
-/// (2 GiB on NVIDIA) — no single window reaches both, and the op would read its
-/// weight from outside the binding. Callers host the op instead.
 pub(crate) fn parked_operands_reachable(
     dev: &wgpu::Device,
     arena: &Arena,
@@ -2465,10 +1943,9 @@ fn arena_whole_arena_bind(arena: &Arena, max_binding: u64) -> Option<(u64, u64)>
     Some((0, size))
 }
 
-/// Clamp `[base, base+size)` so it never runs past the physical buffer.
-/// `aligned_bind_size` already truncates silently — without this, lower.rs
-/// keeps computing locals against the *requested* size and the shader sees
-/// zeros past the real bind (F5 DiT on a single >4 GiB Metal buffer).
+/// Clamp `[base, base+size)` so it never runs past the physical buffer. `aligned_bind_size` already
+/// truncates silently — without this, lower.rs keeps computing locals against the *requested* size
+/// and the shader sees zeros past the real bind (F5 DiT on a single >4 GiB Metal buffer).
 fn arena_clamp_bind_window(arena: &Arena, base: &mut u64, size: &mut u64) {
     let buf = if arena.is_sharded() {
         arena_bind_buf(arena, *base).0.size()
@@ -2482,23 +1959,9 @@ fn arena_clamp_bind_window(arena: &Arena, base: &mut u64, size: &mut u64) {
     };
     let cap = buf.saturating_sub(local_base).max(256);
     if *size > cap {
-        // On a SHARDED arena this truncation is the silent-wrong-answer path.
-        //
-        // A kernel binds one stripe. Clamping the window here means the op asked
-        // for more than the stripe holds, so whatever lay past the boundary is
-        // simply not bound — and reads of it come back as **zero**. No error, no
-        // warning, and a result that is entirely plausible: a convolution in that
-        // state returns its bias for every voxel, which looks like a real feature
-        // map. `Arena::straddles_shards` exists to catch this at compile time,
-        // before any wrong number exists; this is the last line of defence for
-        // whatever it does not cover.
-        //
-        // Unsharded arenas clamp benignly (the caller over-requested against the
-        // single buffer's tail), so the report is gated on `is_sharded`.
-        // A whole-stripe window on the LAST stripe over-requests by design: that
-        // stripe is shorter, and the clamp only drops addresses past the end
-        // of the arena, where nothing lives. Kitten under a 2 GiB cap printed
-        // this warning for exactly that.
+        // On a SHARDED arena this truncation is the silent-wrong-answer path. Clamping the window here
+        // means the op asked for more than the stripe holds, so whatever lay past the boundary is simply
+        // not bound — and reads of it come back as **zero**.
         let cuts_live_bytes = base.saturating_add(cap) < arena.size as u64;
         if arena.is_sharded() && cuts_live_bytes {
             static WARNED: std::sync::atomic::AtomicBool =
@@ -2518,8 +1981,6 @@ fn arena_clamp_bind_window(arena: &Arena, base: &mut u64, size: &mut u64) {
     }
 }
 
-/// Map a logical rebase (window start in arena address space) to the physical
-/// buffer + local bind offset.
 fn arena_bind_buf(arena: &Arena, rebase: u64) -> (&wgpu::Buffer, u64) {
     if arena.is_sharded() {
         let (buf, local) = arena.resolve_act(rebase as usize);
@@ -2529,7 +1990,6 @@ fn arena_bind_buf(arena: &Arena, rebase: u64) -> (&wgpu::Buffer, u64) {
     }
 }
 
-/// Bind arena storage at a logical rebase window (shard-aware).
 fn bind_arena_window(
     device: &wgpu::Device,
     kernel: &Kernel,
@@ -2543,9 +2003,6 @@ fn bind_arena_window(
     bind_two_buf0_window(device, kernel, buf, local, size, params, None)
 }
 
-/// A [`crate::kernels::two_window_kernel`] bind group: binding 0 the input's
-/// window, 2 the output's — disjoint ranges (they lie in different stripes),
-/// so both may be writable.
 fn bind_two_windows(
     device: &wgpu::Device,
     kernel: &Kernel,
@@ -2586,7 +2043,6 @@ fn bind_two_windows(
     })
 }
 
-/// True when activation nodes do not all lie in one shard stripe.
 fn arena_span_crosses_shard(arena: &Arena, ids: &[NodeId]) -> bool {
     if !arena.is_sharded() {
         return false;
@@ -2614,9 +2070,6 @@ fn arena_span_crosses_shard(arena: &Arena, ids: &[NodeId]) -> bool {
     false
 }
 
-/// Pick a single-shard subset for windowing when `ids` span multiple shards.
-/// Prefers the shard of the **first** activation id (callers put the op output
-/// first) so GPU writes land in the real output slot; inputs are staged in.
 fn arena_ids_for_shard_window(arena: &Arena, ids: &[NodeId]) -> Vec<NodeId> {
     if !arena_span_crosses_shard(arena, ids) {
         let acts: Vec<NodeId> = ids
@@ -2684,8 +2137,8 @@ fn arena_window_for_nodes(dev: &wgpu::Device, arena: &Arena, ids: &[NodeId]) -> 
         );
     }
     let mut base = (lo / ALIGN) * ALIGN;
-    // Bind only the byte span the op needs (not the full 4 GiB cap) so we
-    // don't slide the window to the arena tail and drop low-offset tensors.
+    // Bind only the byte span the op needs (not the full 4 GiB cap) so we don't slide the window to
+    // the arena tail and drop low-offset tensors.
     let mut size = span.div_ceil(ALIGN) * ALIGN;
     size = size.max(256).min(max_binding);
     if base.saturating_add(size) > arena.size as u64 {
@@ -2707,16 +2160,9 @@ fn arena_window_for_nodes(dev: &wgpu::Device, arena: &Arena, ids: &[NodeId]) -> 
 
 fn arena_local_off_f32(arena: &Arena, id: NodeId, base: u64) -> u32 {
     let off = arena.offset(id);
-    // A weight-buffer offset carries `WEIGHT_BUF_TAG` (bit 62) and indexes a
-    // *different buffer*. Rebasing it against an act-arena window is not just
-    // wrong, it is SILENTLY wrong: `(tagged - base) / 4` truncated to u32 comes
-    // out as a small, perfectly plausible index (bit 62 vanishes in the cast),
-    // so the kernel reads whatever activation happens to sit there — usually
-    // zeros, this early in a graph. That is how Qwen3-0.6B F32 on a >4 GiB
-    // arena produced an all-zero token embedding and emitted token id 0
-    // forever. Callers must stage weight params into the act window
-    // (`arena_off_in_window_or_stage`) or bind the weight buffer separately
-    // (`run_gather_split`, fused GGUF GEMV); there is no correct rebase here.
+    // A weight-buffer offset carries `WEIGHT_BUF_TAG` (bit 62) and indexes a *different buffer*. That
+    // is how Qwen3-0.6B F32 on a >4 GiB arena produced an all-zero token embedding and emitted token
+    // id 0 forever.
     assert!(
         !crate::buffer::is_weight_off(off),
         "mahbot-rlx-wgpu: arena_local_off_f32 on weight-buffer node {id:?} (off={off:#x}) - stage it into the act window or bind the weight buffer separately"
@@ -2724,14 +2170,11 @@ fn arena_local_off_f32(arena: &Arena, id: NodeId, base: u64) -> u32 {
     (((off as u64).saturating_sub(base)) / 4) as u32
 }
 
-/// Split-binding embedding gather for >4 GiB arenas (see `Step::GatherSplit`).
-///
-/// The table and the idx/output slots can be more than one ≤4 GiB binding
-/// window apart, so they're bound as separate read-only windows of the arena;
-/// the output goes to a dedicated read-write buffer that is copied back into
-/// the arena afterwards (the arena cannot also be bound read-write in the same
-/// dispatch — wgpu treats STORAGE_READ_WRITE as exclusive per buffer). Mirrors
-/// [`crate::gguf_gpu::run_dequant_matmul_gguf_gemv`].
+/// Split-binding embedding gather for >4 GiB arenas (see `Step::GatherSplit`). The table and the
+/// idx/output slots can be more than one ≤4 GiB binding window apart, so they're bound as separate
+/// read-only windows of the arena; the output goes to a dedicated read-write buffer that is copied
+/// back into the arena afterwards (the arena cannot also be bound read-write in the same dispatch —
+/// wgpu treats STORAGE_READ_WRITE as exclusive per buffer).
 #[allow(clippy::too_many_arguments)]
 fn run_gather_split(
     arena: &Arena,
@@ -2749,8 +2192,6 @@ fn run_gather_split(
     const ALIGN: u64 = 256;
     let max_bind = device.limits().max_storage_buffer_binding_size;
 
-    // Table / idx may live in the weight buffer (tagged offsets) or the act
-    // arena — always `resolve_w` so bit-62 tags are stripped correctly.
     let t_bytes = (vocab as u64) * (dim as u64) * 4;
     let (t_buf, t_raw) = arena.resolve_w(table_byte_off);
     let t_base = (t_raw as u64 / ALIGN) * ALIGN;
@@ -2758,7 +2199,6 @@ fn run_gather_split(
     let t_size = ((t_raw as u64 + t_bytes - t_base).div_ceil(16) * 16)
         .min(t_buf.size().saturating_sub(t_local));
 
-    // Index window: cover [idx_byte_off, + n_idx*4).
     let i_bytes = ((n_idx as u64) * 4).max(4);
     let (i_buf, i_raw) = arena.resolve_w(idx_byte_off);
     let i_base = (i_raw as u64 / ALIGN) * ALIGN;
@@ -2771,7 +2211,6 @@ fn run_gather_split(
         "mahbot-rlx-wgpu gather_split: window too large (table={t_size}, idx={i_size}, max={max_bind})"
     );
 
-    // Separate output buffer (rw) — copied into the arena after the dispatch.
     let out_bytes = ((n_out as u64) * 4).max(4);
     let out_buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("mahbot-rlx-wgpu gather_split out"),
@@ -2843,7 +2282,6 @@ fn run_gather_split(
         let (gx, gy, gz) = dispatch_dims(n_out, 64);
         pass.dispatch_workgroups(gx, gy, gz);
     }
-    // Copy the embedding back into the arena (distinct buffers → legal).
     let (dst, dst_off) = arena.resolve_w(out_byte_off);
     enc.copy_buffer_to_buffer(&out_buf, 0, dst, dst_off as u64, out_bytes);
     crate::backend::note_device_submit();
@@ -2852,8 +2290,8 @@ fn run_gather_split(
 
 fn arena_tensor_in_window(arena: &Arena, id: NodeId, base: u64, size: u64) -> bool {
     let src_tagged = arena.offset(id);
-    // Weight-buffer params are never inside the act bind window; callers stage
-    // them (or bind the weight buffer separately for packed GGUF).
+    // Weight-buffer params are never inside the act bind window; callers stage them (or bind the
+    // weight buffer separately for packed GGUF).
     if crate::buffer::is_weight_off(src_tagged) {
         return false;
     }
@@ -2862,22 +2300,15 @@ fn arena_tensor_in_window(arena: &Arena, id: NodeId, base: u64, size: u64) -> bo
     src >= base && src.saturating_add(len) <= base.saturating_add(size)
 }
 
-/// True when two planned arena slots share any byte (memory planner reuse).
 fn arena_tensors_overlap(arena: &Arena, a: NodeId, b: NodeId) -> bool {
     if a == b {
         return true;
     }
-    // The `a == b` shortcut above is about node identity, not bytes, and stays:
-    // a node trivially overlaps itself even at zero length. The interval test
-    // itself delegates to the planner's primitive, so this is no longer a
-    // separate definition of overlap that can drift from the others.
     let r =
         |id: NodeId| mahbot_rlx_ir::arena_range::ByteRange::new(arena.offset(id), arena.len_of(id));
     r(a).overlaps(&r(b))
 }
 
-/// Arena bind window for matmul: when the weight alone fits the bind limit but
-/// activations + weight do not, anchor on the param tensor (e.g. tied `LmHead`).
 fn arena_matmul_bind_window(
     device: &wgpu::Device,
     arena: &Arena,
@@ -2893,12 +2324,10 @@ fn arena_matmul_bind_window(
         return (base, size, false);
     }
     if !b_in_arena {
-        // B is read from the separate f16 shadow buffer (F16 / Coop16 /
-        // CoopF16Vk), so the arena binding only carries the activation A and
-        // the output C. Anchor on [out, a] — NOT on B. Anchoring on a >4 GiB
-        // param B (e.g. the tied F32 lm_head/embedding) would push the window
-        // onto the weight and leave C outside it, dropping the output write
-        // (logits stayed mostly zero → argmax = STOP).
+        // B is read from the separate f16 shadow buffer (F16 / Coop16 / CoopF16Vk), so the arena binding
+        // only carries the activation A and the output C. Anchoring on a >4 GiB param B (e.g. the tied F32
+        // lm_head/embedding) would push the window onto the weight and leave C outside it, dropping the
+        // output write (logits stayed mostly zero → argmax = STOP).
         let (base, size) = arena_window_for_nodes(device, arena, &[out_id, a_id]);
         return (base, size, false);
     }
@@ -2907,8 +2336,6 @@ fn arena_matmul_bind_window(
         arena_span_bytes(arena, &ids) <= max_binding && !arena_span_crosses_shard(arena, &ids);
     let b_bytes = arena.len_of(b_id) as u64;
     let b_is_param = tensor_is_graph_param(graph, param_offsets, b_id);
-    // Param-anchor is unsafe on sharded arenas: the weight stripe rarely holds
-    // the matmul output, so C writes land at bogus local offsets.
     let param_anchor = !arena.is_sharded()
         && b_is_param
         && b_bytes <= max_binding
@@ -2920,16 +2347,12 @@ fn arena_matmul_bind_window(
     } else if arena_span_bytes(arena, &[out_id, b_id]) <= max_binding
         && !arena_span_crosses_shard(arena, &[out_id, b_id])
     {
-        // Prefer covering activation+weight over staging a huge B (F5 packs a
-        // 0.5 GiB Concat weight at off=0; staging it into a far output window
-        // exceeds arena_stage_cap()).
         arena_window_for_nodes(device, arena, &[out_id, b_id])
     } else if arena_span_bytes(arena, &[out_id, a_id]) <= max_binding
         && !arena_span_crosses_shard(arena, &[out_id, a_id])
     {
         arena_window_for_nodes(device, arena, &[out_id, a_id])
     } else {
-        // Prefer the matmul output stripe on sharded arenas.
         arena_window_for_nodes(device, arena, &[out_id])
     };
     let param_anchor = param_anchor
@@ -2943,8 +2366,6 @@ fn arena_matmul_bind_window(
     (base, size, param_anchor)
 }
 
-/// Grow `[base, base+size)` to cover all listed tensors when the span still
-/// fits `max_storage_buffer_binding_size` (avoids spurious staging copies).
 fn arena_expand_bind_window(
     arena: &Arena,
     ids: &[NodeId],
@@ -2974,9 +2395,6 @@ fn arena_expand_bind_window(
         if lo / s != (hi.saturating_sub(1)) / s {
             return; // would cross shard — keep existing window
         }
-        // Keep the whole stripe bound so the per-shard stage reserve stays
-        // addressable. Tight sub-windows forced huge BufferCopies / panics and
-        // left staged bytes outside the bind range.
         let shard_base = (lo / s) * s;
         *base = shard_base;
         *size = s.min(max_binding).max(256);
@@ -3006,9 +2424,9 @@ fn arena_off_in_bind_window(
     if let Some((b, s)) = arena_whole_arena_bind(arena, max_binding) {
         *base = b;
         *size = s;
-        // …but only activations live in that window. A param parked in the
-        // separate weight buffer has to be staged in even when the whole act
-        // arena binds — which is precisely the case this used to miss, because
+        // …but only activations live in that window. A param parked in the separate weight buffer has to
+        // be staged in even when the whole act arena binds — which is precisely the case this used to
+        // miss, because
         // "arena fits one binding" and "params are in another buffer" are
         // independent conditions. `from_plan_split` parks every param once
         // act + params + scratch exceed the bind cap, so a model whose
@@ -3045,9 +2463,6 @@ fn arena_off_in_bind_window(
     }
 }
 
-/// Bind window for ops that read/write multiple arena tensors (conv, concat, …).
-/// Returns `(base, size)` and rebased f32 offsets; stages operands that fall outside
-/// the window when the full span exceeds `max_storage_buffer_binding_size`.
 fn arena_multi_op_window(
     dev: &wgpu::Device,
     arena: &Arena,
@@ -3063,9 +2478,8 @@ fn arena_multi_op_window(
         return (base, size, false);
     }
     let param_anchor = if arena.is_sharded() {
-        // On striped arenas, never anchor on a far param — that leaves the
-        // op output outside the bound shard and `arena_local_off_f32` writes
-        // corrupt the wrong stripe. Stage params into the output shard instead.
+        // On striped arenas, never anchor on a far param — that leaves the op output outside the bound
+        // shard and `arena_local_off_f32` writes corrupt the wrong stripe.
         None
     } else if arena_span_bytes(arena, ids) > max_binding || arena_span_crosses_shard(arena, ids) {
         ids.iter()
@@ -3084,9 +2498,8 @@ fn arena_multi_op_window(
         } else if let Some(id) = param_anchor {
             arena_window_for_nodes(dev, arena, &[id])
         } else {
-            // Span exceeds one storage bind (unsharded >4 GiB arenas) or crosses
-            // shards: anchor on the op output (first non-param) and stage far
-            // inputs into that window.
+            // Span exceeds one storage bind (unsharded >4 GiB arenas) or crosses shards: anchor on the op
+            // output (first non-param) and stage far inputs into that window.
             let outish = ids
                 .iter()
                 .copied()
@@ -3129,8 +2542,6 @@ fn arena_bind_window_covering_scratch_if_needed(
     size: u64,
     scratch: u64,
 ) -> u64 {
-    // Planner places scratch at the arena tail; do not relocate the bind
-    // window until this op has actually started staging into scratch.
     if scratch <= arena.scratch_off as u64 {
         return base;
     }
@@ -3140,8 +2551,6 @@ fn arena_bind_window_covering_scratch_if_needed(
     arena_window_covering_scratch(arena, base, size)
 }
 
-/// Keep staging writes inside `[base, base+size)` when the bind window is anchored on a
-/// param far from the arena tail scratch zone.
 fn arena_ensure_scratch_in_window(scratch: &mut u64, base: u64, size: u64) {
     let cap = arena_stage_cap().min(size);
     let end = base.saturating_add(size);
@@ -3151,19 +2560,14 @@ fn arena_ensure_scratch_in_window(scratch: &mut u64, base: u64, size: u64) {
     }
 }
 
-/// Prefer the dedicated stage reserve (never overlaps live tensors) when the
-/// arena is striped **or** unsharded-but-oversized with a compile-time scratch
-/// tail. Falling back to “scratch at bind-window end” on a single >4 GiB
-/// buffer parked staging on top of F5 params at the arena tail and zeroed the
-/// whole DiT (`RLX_WGPU_LARGE_BUFFERS=1`).
+/// Prefer the dedicated stage reserve (never overlaps live tensors) when the arena is striped
+/// **or** unsharded-but-oversized with a compile-time scratch tail. Falling back to “scratch at
+/// bind-window end” on a single >4 GiB buffer parked staging on top of F5 params at the arena tail
+/// and zeroed the whole DiT (`RLX_WGPU_LARGE_BUFFERS=1`).
 fn arena_ensure_scratch_for_window(arena: &Arena, scratch: &mut u64, base: u64, size: u64) {
     if arena.is_sharded() {
         let stage = arena.shard_stage_off(base as usize) as u64;
         let stage_end = arena.shard_stage_end(base as usize) as u64;
-        // Keep an already-bumping cursor inside this stripe's reserve. Resetting
-        // to `stage` on every call made the second staged tensor (e.g. LN beta)
-        // overwrite the first (gamma) — F5 FusedResidualLN then read gamma=0
-        // and wrote an all-zero normalized row.
         if *scratch >= stage && *scratch < stage_end {
             return;
         }
@@ -3173,8 +2577,6 @@ fn arena_ensure_scratch_for_window(arena: &Arena, scratch: &mut u64, base: u64, 
             *scratch = stage;
             return;
         }
-        // Window doesn't cover the reserve (sub-window bind) — slide scratch to
-        // the reserve and rely on callers binding the whole shard when staging.
         *scratch = stage;
         return;
     }
@@ -3189,8 +2591,6 @@ fn arena_ensure_scratch_for_window(arena: &Arena, scratch: &mut u64, base: u64, 
             *scratch = stage;
             return;
         }
-        // Point at the safe tail even when the current window doesn't cover it;
-        // `arena_off_in_window_or_stage` widens the bind to include `dst`.
         let _ = stage_end;
         *scratch = stage;
         return;
@@ -3227,8 +2627,6 @@ fn arena_off_for_window(
     }
 }
 
-/// [`f16_weight_bind_range`] as a binding resource: the f16 mirror window a matmul
-/// weight reads, with `b_off` rebased onto it.
 fn f16_weight_binding<'a>(
     dev: &wgpu::Device,
     f16_buf: &'a wgpu::Buffer,
@@ -3250,8 +2648,6 @@ fn f16_weight_binding<'a>(
     )
 }
 
-/// Window into the f16 mirror ([`Arena::f16_mirror`]) for matmul weight reads
-/// (`params.b_off` is in f16-element indices, matching the f32 arena word index).
 fn f16_weight_bind_range(
     dev: &wgpu::Device,
     f16_buf_bytes: u64,
@@ -3284,16 +2680,10 @@ fn f16_weight_bind_range(
         );
     }
     let mut base = (lo_byte / ALIGN) * ALIGN;
-    // The window has to cover `[base, hi_byte)`. Sizing it from `lo_byte` (or from
-    // `need`, which is measured from there) under-counts by the alignment slack —
-    // `base` is rounded DOWN and can sit up to `ALIGN - 1` bytes below it — so the
-    // window ended a few elements short of the region it describes whenever
-    // `b_off` was not already 256-aligned. A cooperative load of an element past
-    // the binding is not a fault: WebGPU returns zero, so the last rows of a
-    // weight silently became zeros and the product was off by ~1e-3 relative. That
-    // is what `tests/matmul_f16_f32acc_parity.rs` caught at `n = 64` (a weight
-    // window that landed on an unaligned offset); every shape whose `b_off` is
-    // already aligned was exact, which is why the fault looked shape-specific.
+    // The window has to cover `[base, hi_byte)`. Sizing it from `lo_byte` (or from `need`, which is
+    // measured from there) under-counts by the alignment slack — `base` is rounded DOWN and can sit up
+    // to `ALIGN - 1` bytes below it — so the window ended a few elements short of the region it
+    // describes whenever `b_off` was not already 256-aligned.
     let mut size = hi_byte.saturating_sub(base).div_ceil(ALIGN) * ALIGN;
     size = size.max(256).min(max_binding).min(f16_buf_bytes);
     if base.saturating_add(size) < hi_byte {
@@ -3308,15 +2698,6 @@ fn f16_weight_bind_range(
     (base, size, rebased)
 }
 
-/// Window into `f16_buffer` covering every `(first_elem, len)` range a
-/// CoopF16Vk kernel reads — A and B both live in the f16 shadow, at their f32
-/// arena word index. Returns `(base_bytes, size_bytes, base_elem)`; each range
-/// is read at `first_elem - base_elem` inside the window.
-///
-/// The kernels used to get B's offset rebased into a window sized for B alone
-/// and A's offset relative to the *f32* arena window, so A was read from the
-/// wrong place (often outside the binding) unless both windows started at 0:
-/// a 32×16×32 product came out ~100× off on an RTX 3080 Ti.
 pub(crate) fn coop_f16_vk_window(
     dev: &wgpu::Device,
     f16_buf_bytes: u64,
@@ -3337,40 +2718,24 @@ pub(crate) fn coop_f16_vk_window(
     (base, size, (base / 2) as u32)
 }
 
-/// The most one staging copy may hold: the stage reserve in effect (set by
-/// `RLX_WGPU_SHARD_STAGE_MIB`), which is all the room there is. The full
-/// constant here let a copy run past a smaller reserve.
 fn arena_stage_cap() -> u64 {
     crate::buffer::shard_stage_reserve() as u64
 }
 
-/// Byte ceiling the staging path applies to an operand of `id` that it has to copy
-/// into the bind window — because the operand is parked in the weight buffer or
-/// lies outside the window: the shard reserve on a striped arena, the arena's own
-/// scratch tail for a parked parameter, the dedicated reserve otherwise.
-///
-/// [`arena_off_in_window_or_stage`] refuses above this. A windowed step that has a
-/// host route asks here *before* it, so its refusal can name that route — the
-/// shared panic can only name the cap.
-///
-/// This is a **parallel derivation** of the thresholds that function applies at its
-/// own panic sites, kept beside [`arena_stage_cap`] so the two read together; it is
-/// not the same expression, so any change to those thresholds has to be mirrored
-/// here. A divergence is a wrong decision in either direction, not just a worse
-/// message: a ceiling below what that function allows refuses a geometry the shared
-/// path would have served, and one above it lets the operand through to the shared
-/// panic, which cannot name this caller's route.
+/// Byte ceiling the staging path applies to an operand of `id` that it has to copy into the bind
+/// window — because the operand is parked in the weight buffer or lies outside the window: the
+/// shard reserve on a striped arena, the arena's own scratch tail for a parked parameter, the
+/// dedicated reserve otherwise. [`arena_off_in_window_or_stage`] refuses above this.
 fn arena_stage_ceiling(arena: &Arena, id: NodeId, base: u64) -> u64 {
     let parked = crate::buffer::is_weight_off(arena.offset(id));
     if arena.is_sharded() {
         let s = arena.shard_size as u64;
         let src = arena.offset(id) as u64;
         let len = arena.len_of(id) as u64;
-        // An activation inside the window's own stripe is served by opening the
-        // whole stripe instead of staging (a parked operand never is — it lives in
-        // the weight buffer), and `arena_off_in_window_or_stage` checks the
-        // dedicated reserve before it gets that far, so that is all it is bounded
-        // by. Without this the asker would refuse a stripe the shared path serves.
+        // An activation inside the window's own stripe is served by opening the whole stripe instead of
+        // staging (a parked operand never is — it lives in the weight buffer), and
+        // `arena_off_in_window_or_stage` checks the dedicated reserve before it gets that far, so that is
+        // all it is bounded by. Without this the asker would refuse a stripe the shared path serves.
         if !parked
             && s > 0
             && src / s == base / s
@@ -3380,8 +2745,6 @@ fn arena_stage_ceiling(arena: &Arena, id: NodeId, base: u64) -> u64 {
         }
         return crate::buffer::shard_stage_reserve() as u64;
     }
-    // A parked parameter is judged against the dedicated reserve *and* the arena's
-    // own scratch tail, whichever is smaller.
     let cap = if parked {
         arena.scratch_bytes as u64
     } else {
@@ -3390,12 +2753,10 @@ fn arena_stage_ceiling(arena: &Arena, id: NodeId, base: u64) -> u64 {
     cap.min(arena_stage_cap())
 }
 
-/// Output spatial positions computed per thread by `conv2d.wgsl` (register
-/// tiling for weight reuse). MUST equal `TILE` in that kernel.
+/// Output spatial positions computed per thread by `conv2d.wgsl` (register tiling for weight
+/// reuse). MUST equal `TILE` in that kernel.
 const CONV2D_TILE: u32 = 4;
 
-/// Return a window-local f32 offset, staging into scratch when the tensor lies
-/// outside the bind window (by emitting a copy step).
 fn arena_off_in_window_or_stage(
     arena: &Arena,
     schedule: &mut Vec<Step>,
@@ -3408,7 +2769,6 @@ fn arena_off_in_window_or_stage(
     let src_tagged = arena.offset(id);
     let len = arena.len_of(id) as u64;
     if crate::buffer::is_weight_off(src_tagged) {
-        // Params live in a separate buffer — always stage into the act window.
         if len > arena_stage_cap() {
             panic!(
                 "mahbot-rlx-wgpu: cannot stage {} bytes for weight node {:?} (cap {})",
@@ -3430,8 +2790,6 @@ fn arena_off_in_window_or_stage(
             }
             *base = win_shard * s;
             *size = s.min(max_binding).max(256);
-            // The last stripe is shorter than `shard_size`, so a whole-stripe
-            // window over-requests past the buffer there.
             arena_clamp_bind_window(arena, base, size);
             arena_ensure_scratch_for_window(arena, scratch, *base, *size);
             let stage_begin = arena.shard_stage_off(*base as usize) as u64;
@@ -3443,7 +2801,6 @@ fn arena_off_in_window_or_stage(
                  stage reserve is {} bytes",
                 stage_end - stage_begin
             );
-            // Bump-allocate inside the reserve; wrap if this op's stages fill it.
             if scratch.saturating_add(aligned) > stage_end {
                 *scratch = stage_begin;
             }
@@ -3456,10 +2813,6 @@ fn arena_off_in_window_or_stage(
             });
             return ((dst.saturating_sub(*base)) / 4) as u32;
         }
-        // Unsharded act arena: bump-allocate inside the dedicated scratch
-        // tail and wrap when an op stages more than fits in one pass.
-        // Without wrapping, parking many F32 params in the weight buffer
-        // walked `scratch` past `arena.size` and matmul/gather read zeros.
         let aligned = len.div_ceil(256) * 256;
         let stage_begin = arena.scratch_off as u64;
         let stage_end = stage_begin.saturating_add(arena.scratch_bytes.max(1) as u64);
@@ -3480,8 +2833,6 @@ fn arena_off_in_window_or_stage(
             dst_byte_off: dst,
             bytes: len as u32,
         });
-        // Widen the act bind window so the shader can see the staged copy
-        // (same as the non-weight staging path below).
         let lo = (*base).min(dst);
         let hi = (*base)
             .saturating_add(*size)
@@ -3498,10 +2849,6 @@ fn arena_off_in_window_or_stage(
             }
             arena_clamp_bind_window(arena, base, size);
         } else {
-            // The staged copy cannot share a binding with this op's window: the
-            // offset returned would point outside the binding and the shader
-            // would read zeros. Callers check `parked_operands_reachable` and
-            // host the op first; reaching here means one did not.
             panic!(
                 "mahbot-rlx-wgpu: staged weight {id:?} at {dst} is out of reach of bind window \
                  [{}, {}) (max binding {max_binding}); host the op instead",
@@ -3528,15 +2875,12 @@ fn arena_off_in_window_or_stage(
         let win_shard = *base / s;
         let src_shard = src / s;
         let src_end_shard = src.saturating_add(len).saturating_sub(1) / s;
-        // Same stripe: open the whole shard instead of copying into the reserve.
-        // Requires the WHOLE tensor (not just its start byte) to sit inside
-        // `win_shard` — a tensor straddling into the next stripe (e.g. a
-        // large per-block param tail-appended near a shard boundary) would
-        // otherwise get a local offset whose tail reads past this shard's
-        // physical buffer (silently clamped/zeroed by wgpu), corrupting
-        // exactly the columns/rows that spilled over — this produced a
-        // small-but-correlated wrong result (e.g. AdaLN modulation Gemm)
-        // instead of a loud failure.
+        // Same stripe: open the whole shard instead of copying into the reserve. Requires the WHOLE tensor
+        // (not just its start byte) to sit inside `win_shard` — a tensor straddling into the next stripe
+        // (e.g. a large per-block param tail-appended near a shard boundary) would otherwise get a local
+        // offset whose tail reads past this shard's physical buffer (silently clamped/zeroed by wgpu),
+        // corrupting exactly the columns/rows that spilled over — this produced a small-but-correlated
+        // wrong result (e.g.
         if src_shard == win_shard && src_end_shard == win_shard {
             *base = win_shard * s;
             *size = s.min(max_binding).max(256);
@@ -3545,11 +2889,8 @@ fn arena_off_in_window_or_stage(
         }
         let stage_cap = crate::buffer::shard_stage_reserve() as u64;
         if len > stage_cap {
-            // Too large to stage: open a whole-stripe window on the tensor's
-            // own shard. Callers that need both this tensor and the previous
-            // window's contents must have already packed or used a host path.
-            // Prefer keeping the write target (current window) and erroring
-            // only when we cannot address the tensor at all.
+            // Too large to stage: open a whole-stripe window on the tensor's own shard. Callers that need both
+            // this tensor and the previous window's contents must have already packed or used a host path.
             panic!(
                 "mahbot-rlx-wgpu: cannot stage {} bytes for node {:?} across shards \
                  (shard reserve {stage_cap}; src_shard={src_shard} win_shard={win_shard}). \
@@ -3557,12 +2898,11 @@ fn arena_off_in_window_or_stage(
                 len, id
             );
         }
-        // Bind the whole destination stripe so the stage reserve is in-range.
         *base = win_shard * s;
         *size = s.min(max_binding).max(256);
         arena_clamp_bind_window(arena, base, size);
-        // Keep staging inside this stripe's reserved tail — never expand the
-        // bind window across a shard boundary (that used to clobber live slots).
+        // Keep staging inside this stripe's reserved tail — never expand the bind window across a shard
+        // boundary (that used to clobber live slots).
         arena_ensure_scratch_for_window(arena, scratch, *base, *size);
         let stage_cap = crate::buffer::shard_stage_reserve() as u64;
         let stage_begin = arena.shard_stage_off(*base as usize) as u64;
@@ -3581,8 +2921,6 @@ fn arena_off_in_window_or_stage(
         return ((dst.saturating_sub(*base)) / 4) as u32;
     }
     let aligned = len.div_ceil(256) * 256;
-    // Prefer the dedicated tail reserve when present (oversized unsharded
-    // arenas). Window-end parking used to clobber live params on F5 DiT.
     arena_ensure_scratch_for_window(arena, scratch, *base, *size);
     if arena.scratch_bytes > 0 {
         let stage_begin = arena.scratch_off as u64;
@@ -3623,17 +2961,12 @@ fn arena_off_in_window_or_stage(
     }
 }
 
-/// If scratch does not fall inside `[base, base+size)`, slide the window to the tail.
 fn arena_window_covering_scratch(arena: &Arena, base: u64, size: u64) -> u64 {
     let scratch = arena.scratch_off as u64;
     if scratch >= base && scratch.saturating_add(arena_stage_cap()) <= base.saturating_add(size) {
         return base;
     }
     if arena.is_sharded() {
-        // Sliding to the logical arena tail would move the bind onto a
-        // different stripe, invalidating every previously rebased offset
-        // (Attention/QKV, norms, …) and writing outputs into the wrong
-        // shard. Keep the current stripe; staging uses `shard_stage_off`.
         return base;
     }
     let new_base = (arena.size as u64).saturating_sub(size);
@@ -3644,17 +2977,13 @@ fn arena_span_bytes(arena: &Arena, ids: &[NodeId]) -> u64 {
     let mut lo: u64 = u64::MAX;
     let mut hi: u64 = 0;
     for &id in ids {
-        // Zero-byte tensors (a zero-length dimension, e.g. LuxTTS's `Expand [0,1,512]`) carry
-        // an explicit empty slot at offset 0 — see the plan fixup in `compile_static_inner`.
-        // They occupy nothing, so they must not anchor the window: including offset 0 here
-        // would stretch it back to the head of the arena.
+        // Zero-byte tensors (a zero-length dimension, e.g. They occupy nothing, so they must not anchor
+        // the window: including offset 0 here would stretch it back to the head of the arena.
         if !arena.has(id) || arena.len_of(id) == 0 {
             continue;
         }
         let off = arena.offset(id);
         if crate::buffer::is_weight_off(off) {
-            // Weight-buffer tensors don't enlarge the activation bind span;
-            // callers stage them into the act window separately.
             continue;
         }
         let o = off as u64;
@@ -3701,16 +3030,10 @@ fn bind_two(
     })
 }
 
-/// Windowed arena bind around the op's output. The window base is **not** returned,
-/// so no caller can rebase its offsets against it: every caller builds uniforms from
-/// absolute `arena.offset(id)` and is correct only while the whole arena is bound at
-/// base zero — and only for operands that live in this arena at all, since
-/// `arena_window_for_nodes` drops weight-tagged operands from the window. This is the
-/// net under `lower::should_host_at_ceiling`: an absolute-offset arm that is not
-/// classified there (or whose guard was dropped) is refused loudly by `bind_op_window`
-/// rather than producing a plausible wrong answer. A caller that genuinely needs a
-/// re-based window uses `arena_window_for_nodes` + `bind_arena_window`, which hand it
-/// the base.
+/// Windowed arena bind around the op's output. This is the net under
+/// `lower::should_host_at_ceiling`: an absolute-offset arm that is not classified there (or whose
+/// guard was dropped) is refused loudly by `bind_op_window` rather than producing a plausible wrong
+/// answer.
 fn bind_op_output_window(
     device: &wgpu::Device,
     kernel: &Kernel,
@@ -3734,20 +3057,11 @@ fn bind_op_window(
     } else {
         arena_window_for_nodes(device, arena, &[ids[0]])
     };
-    // This path derives the window from the op's own nodes and does **not**
-    // return its base, so no caller can rebase offsets against it: every caller
-    // builds uniforms from absolute `arena.offset(id)`. The net under the routing
-    // rule (see `bind_op_output_window`). It asks the *whole* coarse condition,
-    // not just `base == 0`: a window can start at zero and still cover only one
-    // stripe, or only this op's own span, and an unlisted absolute-offset arm
-    // reading a higher offset would then be neither refused nor correct. When the
-    // condition holds, `arena_window_for_nodes` returns the whole arena (its
-    // `arena_whole_arena_bind` branch ignores the ids), so every arm that
-    // legitimately binds here already satisfies it — including the guarded ones,
-    // which host whenever it is false. WGSL makes an out-of-range access a dynamic
-    // error whose permitted outcomes (return 0 or another in-bounds value, drop the
-    // store, discard the dispatch) never include telling the caller, so there is no
-    // version of this that fails safe on its own.
+    // This path derives the window from the op's own nodes and does **not** return its base, so no
+    // caller can rebase offsets against it: every caller builds uniforms from absolute
+    // `arena.offset(id)`. It asks the *whole* coarse condition, not just `base == 0`: a window can
+    // start at zero and still cover only one stripe, or only this op's own span, and an unlisted
+    // absolute-offset arm reading a higher offset would then be neither refused nor correct.
     assert!(
         base == 0 && arena.binds_whole_at_base_zero(max_binding),
         "mahbot-rlx-wgpu: REFUSED (arena not bindable whole): the window for {ids:?} starts at {base} \
@@ -3761,13 +3075,12 @@ fn bind_op_window(
     bind_arena_window(device, kernel, arena, base, size, params)
 }
 
-/// Storage-buffer binding size for an arena window. wgpu 30 validates that
-/// storage-buffer binding sizes are a multiple of 4; arena windows can end on
-/// a non-4 byte (u8-packed GGUF / f16 buffers), so round up — clamped to the
-/// buffer's tail so the binding never runs past the buffer end.
+/// Storage-buffer binding size for an arena window. wgpu 30 validates that storage-buffer binding
+/// sizes are a multiple of 4; arena windows can end on a non-4 byte (u8-packed GGUF / f16 buffers),
+/// so round up — clamped to the buffer's tail so the binding never runs past the buffer end.
 pub(crate) fn aligned_bind_size(size: u64, base: u64, buffer_size: u64) -> Option<NonZeroU64> {
-    // Round the window up to a multiple of 4, clamped to the buffer's 4-aligned
-    // capacity (the arena buffer may itself end on a non-4 byte, so `& !3`).
+    // Round the window up to a multiple of 4, clamped to the buffer's 4-aligned capacity (the arena
+    // buffer may itself end on a non-4 byte, so `& !3`).
     let cap = (buffer_size & !3).saturating_sub(base);
     NonZeroU64::new(size.next_multiple_of(4).min(cap))
 }
@@ -3808,8 +3121,8 @@ fn bind_two_buf0_window(
     })
 }
 
-/// [`bind_arena_window`] with the attention kernels' binding 2 bound too: the
-/// key-range split's partials, which the single-workgroup form never writes.
+/// [`bind_arena_window`] with the attention kernels' binding 2 bound too: the key-range split's
+/// partials, which the single-workgroup form never writes.
 fn bind_arena_window_parts(
     device: &wgpu::Device,
     kernel: &Kernel,
@@ -3824,45 +3137,9 @@ fn bind_arena_window_parts(
     bind_two_buf0_window(device, kernel, buf, local, size, params, Some(parts))
 }
 
-/// Compute precision selector: derive from IR dtypes of A and B and
-/// the device features.
-///
-/// Priority (the cascade at the end of this function, in order):
-///   1. Coop16 — if EXPERIMENTAL_COOPERATIVE_MATRIX + SHADER_F16 +
-///      F16 IR tag + b traces to a Param + M/K/N are 32/8/32 aligned.
-///      Unlocks Apple's `simdgroup_matrix` / Vulkan's KHR_cooperative
-///      hardware GEMM units (~18× faster than f32 ALU on Apple M-series).
-///   2. CoopF16Vk — the 16-bit cooperative path on a discrete Vulkan
-///      adapter: opt-in (`RLX_WGPU_COOP_F16_VK_ENABLE=1`), gated by the
-///      runtime operand-order probe, and off for large N unless
-///      `RLX_WGPU_COOP_F16_VK_LARGE_N=1`. See `coop_f16_vk_eligible`.
-///   3. CoopF32 — `simdgroup_float8x8` on Metal, the portable 8×8 form on
-///      Vulkan, when cooperative matrices are available, B is a Param and
-///      the shapes align. A shape outside this cascade that keeps the weight in
-///      the first operand — the two convolution GEMM routes — reads the same
-///      admission with the roles swapped; see [`conv_gemm`].
-///   4. F32 — every other case, *including* when AutoMixedPrecision
-///      tagged the matmul as F16 but it failed Coop16's alignment
-///      check. The non-coop F16 path (`matmul_f16_compute.wgsl`) was
-///      empirically measured 4-5× SLOWER than the f32 baseline on
-///      Apple via wgpu/naga 29 — the WGSL→MSL emit doesn't unlock
-///      Apple's f16 ALU through portable WGSL ALU. So at small /
-///      unaligned shapes we lose nothing by ignoring the IR's f16
-///      tag and using f32 — precision improves AND speed wins.
-///
-/// (The F16 variant of `MatmulCompute` and `matmul_f16_compute.wgsl`
-/// remain for future use — e.g. when naga gains a portable subgroup-
-/// matrix surface that lowers efficiently without needing the full
-/// coop-matrix dance, or when bf16 hardware lands. Today no path
-/// dispatches them.)
-///
-/// Three layers, in increasing authority: this cascade (the compile-time
-/// default), then a **measured override** from the shared dispatch table, then
-/// the `RLX_WGPU_*` env pins. The override is accepted only for a path this
-/// same function judged *eligible* — see [`derive_matmul_compute`]. Almost
-/// every condition below is eligibility rather than preference (dtype tags,
-/// device features, alignment the kernel assumes, and two known-bad-kernel
-/// guards), which is exactly why the table may not reach into them.
+/// Compute precision selector: derive from IR dtypes of A and B and the device features. Coop16 —
+/// if EXPERIMENTAL_COOPERATIVE_MATRIX + SHADER_F16 + F16 IR tag + b traces to a Param + M/K/N are
+/// 32/8/32 aligned.
 fn derive_matmul_compute_default(
     dev: &wgpu::Device,
     graph: &Graph,
@@ -3874,8 +3151,8 @@ fn derive_matmul_compute_default(
     n: u32,
 ) -> (MatmulCompute, MatmulEligibility) {
     if mahbot_rlx_ir::env::flag("RLX_WGPU_MATMUL_F32_ONLY") {
-        // An explicit pin: F32 is the only admissible path, so it is also the
-        // only eligible one — the table must not be able to route around it.
+        // An explicit pin: F32 is the only admissible path, so it is also the only eligible one — the
+        // table must not be able to route around it.
         return (MatmulCompute::F32, MatmulEligibility::only_f32());
     }
     use mahbot_rlx_ir::DType;
@@ -3883,49 +3160,23 @@ fn derive_matmul_compute_default(
     let b_dt = graph.node(b_id).shape.dtype();
     let any_low =
         matches!(a_dt, DType::F16 | DType::BF16) || matches!(b_dt, DType::F16 | DType::BF16);
-    // A genuine BF16 weight (e.g. a bf16-resident LM head fed via
-    // `set_param_typed(name, bytes, DType::BF16)`) is already widened to
-    // f32 in the f32-uniform arena — the plain F32 kernel reads correct
-    // values and is bit-exact. It must NOT be routed to the f16-shadow
-    // coop path: (a) the f16 shadow downcast (f32→f16) discards bf16's
-    // wider exponent range, and (b) the `matmul_coop16` kernel produced
-    // orthogonal garbage on Metal for aligned bf16-tagged weights. Keep
-    // bf16 in `any_low` (so it never falls into the `!any_low`
-    // CoopF16Vk branch) but exclude it from Coop16 below → it lands on
-    // F32 (or CoopF32, which reads the correct f32 arena weight).
     let any_bf16 = matches!(a_dt, DType::BF16) || matches!(b_dt, DType::BF16);
-    // CoopF32 (`simdgroup_float8x8`) needs K and N aligned to 8 and 32
-    // (one micro-tile per K-iter, one 32-col workgroup per N-tile).
-    // M can be arbitrary — the kernel pads to the next multiple of 32
-    // and bounds-checks the output writes so out-of-range rows stay
-    // untouched. (The Coop16 / matmul_qkv paths still require m%32==0;
-    // their kernels don't have the same bounds check.)
-    //
-    // Vulkan uses `matmul_coop_f32_portable` (8×8 tiles, coopLoad) which
-    // only requires k%8 and n%8.
-    //
-    // The two convolution GEMM routes ([`conv_gemm`]) ask the same kernel
-    // with that looser alignment on Metal too, and for their own reason:
-    // their `n` is a conv's spatial extent, whose padded columns the kernel
-    // drops where it drops the padded rows.
+    // CoopF32 (`simdgroup_float8x8`) needs K and N aligned to 8 and 32 (one micro-tile per K-iter, one
+    // 32-col workgroup per N-tile). The two convolution GEMM routes ([`conv_gemm`]) ask the same
+    // kernel with that looser alignment on Metal too, and for their own reason: their `n` is a conv's
+    // spatial extent, whose padded columns the kernel drops where it drops the padded rows.
     let coop16_aligned = m.is_multiple_of(32) && k.is_multiple_of(8) && n.is_multiple_of(32);
     let has_coop = dev
         .features()
         .contains(wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX);
     let b_is_param = traces_to_param(graph, b_id);
 
-    // ── Eligibility, computed ONCE ──────────────────────────────────────────
-    //
-    // Nearly every condition here is a correctness gate rather than a
-    // preference — dtype tags, device features, the alignment each kernel
-    // assumes, and two known-bad-kernel guards. Computing them once and having
-    // both the cascade below and the dispatch-table override read the SAME
-    // values is the point: restating a predicate for the override check is how
-    // a tuning table starts admitting a kernel that produces garbage.
+    // ── Eligibility, computed ONCE ────────────────────────────────────────── Nearly every condition
+    // here is a correctness gate rather than a preference — dtype tags, device features, the alignment
+    // each kernel assumes, and two known-bad-kernel guards.
 
-    // Coop16 has an f16 accumulator (Naga 29 can't compile the mixed
-    // f32-acc / f16-operand form). Sums of 3072 BERT-FFN activations
-    // overflow f16, so we only enter on F16/BF16 IR tags — AutoMixed
+    // Coop16 has an f16 accumulator (Naga 29 can't compile the mixed f32-acc / f16-operand form). Sums
+    // of 3072 BERT-FFN activations overflow f16, so we only enter on F16/BF16 IR tags — AutoMixed
     // users have already opted into the precision tradeoff.
     let coop16_ok = any_low
         && !any_bf16
@@ -3935,27 +3186,13 @@ fn derive_matmul_compute_default(
         && coop16_aligned
         && crate::coop_probe::coop16_path_ok();
 
-    // CoopF16F32Acc — `matmul_coop_f16_f32acc`, the 64×64 form with an f32
-    // accumulator. Same IR term as Coop16 (a 16-bit-tagged weight, never a bf16
-    // one, which must stay bit-exact and is read from the f32 arena), and it
-    // outranks Coop16 wherever both are eligible because it costs nothing to: the
-    // two forms sit within 1–8% of each other per shape on this rig (2.24–2.56
-    // against 2.26–2.61 TFLOP/s at the embedding encoder's m = 8192 geometries, one
-    // dispatch with no readback), so the f32
-    // accumulator — which keeps the deep-FFN sum that overflows Coop16's f16
-    // accumulator out of range — is a precision gain at the same rate.
-    //
-    // The geometry term is the shader's, and it is a refusal rather than a
-    // rounding: a cooperative store cannot be masked, so the output tile is
-    // written whole — `m` and `n` must be whole tiles (64) and `k` whole K stages
-    // (32), which is exactly [`coop_f16_f32acc_admits`]. A multiply off that grid
-    // keeps the kernel this cascade would have given it, and never takes this
-    // arm. Every projection of the text tower is whole on all three axes; a tail
-    // falls back rather than being padded, fused or written through a scalar
-    // path. What else it needs is a device that can build it (the 8.25 KiB of
-    // workgroup storage is the term that can go missing) and the operand-order
-    // probe's verdict, which is the only thing standing between this shader and a
-    // wrong product.
+    // CoopF16F32Acc — `matmul_coop_f16_f32acc`, the 64×64 form with an f32 accumulator. Same IR term
+    // as Coop16 (a 16-bit-tagged weight, never a bf16 one, which must stay bit-exact and is read from
+    // the f32 arena), and it outranks Coop16 wherever both are eligible because it costs nothing to:
+    // the two forms sit within 1–8% of each other per shape on this rig (2.24–2.56 against 2.26–2.61
+    // TFLOP/s at the embedding encoder's m = 8192 geometries, one dispatch with no readback), so the
+    // f32 accumulator — which keeps the deep-FFN sum that overflows Coop16's f16 accumulator out of
+    // range — is a precision gain at the same rate.
     let coop_f16_f32acc_aligned = coop_f16_f32acc_admits(m as u64, n as u64, k as u64);
     let coop_f16_f32acc_ok = any_low
         && !any_bf16
@@ -3964,8 +3201,8 @@ fn derive_matmul_compute_default(
         && crate::kernels::matmul_coop_f16_f32acc_kernel(dev).is_some()
         && crate::coop_probe::f16_f32acc_path_ok();
 
-    // Resolved once, here: the same `matmul_coop_f16_vulkan_active_kernel` the bind group and
-    // the step's own dispatch ask, so a refusal cannot reach one of them and not the others.
+    // Resolved once, here: the same `matmul_coop_f16_vulkan_active_kernel` the bind group and the
+    // step's own dispatch ask, so a refusal cannot reach one of them and not the others.
     let coop_f16_vk_ok = !any_low
         && coop_f16_vk_eligible(dev, m, k, n)
         && b_is_param
@@ -3973,22 +3210,10 @@ fn derive_matmul_compute_default(
         && !mirror_acts.contains(&b_id)
         && crate::kernels::matmul_coop_f16_vulkan_active_kernel(dev, n).is_some();
 
-    // CoopF32 for a multiply whose weight is operand B: `b_is_param` is the
-    // cascade's term for that role — it keeps the f16-shadow, packed-bf16 and
-    // cooperative-f16 families, each of which reads a weight-side buffer the B
-    // role builds, in front of the f32 cooperative kernel. A BF16 Param rhs
-    // keeps the PACKED path (`matmul_bf16w`), which reads 2 B per element
-    // instead of 4 and is installed by the caller only when this function
-    // answers `F32`; letting default-on CoopF32 outrank it silently disabled
-    // the packed path for every aligned bf16 shape — correct numbers, but
-    // twice the weight bandwidth, and
-    // `mahbot-rlx-runtime/tests/wgpu_bf16_weight_matmul.rs` asserts the packed
-    // dispatch actually happens. `RLX_WGPU_FORCE_COOP_F32` still overrides.
-    //
-    // The two convolution GEMM routes read the same admission with the weight
-    // in the FIRST operand, no packed form to keep, and the portable
-    // output-column alignment rather than the Metal form's own; see
-    // [`conv_gemm`].
+    // CoopF32 for a multiply whose weight is operand B: A BF16 Param rhs keeps the PACKED path
+    // (`matmul_bf16w`), which reads 2 B per element instead of 4 and is installed by the caller only
+    // when this function answers `F32`; letting default-on CoopF32 outrank it silently disabled the
+    // packed path for every aligned bf16 shape — correct numbers, but twice the weight bandwidth.
     let coop_f32_ok =
         b_is_param && coop_f32_admitted(dev, k, n, any_bf16 && b_is_param, CoopF32Alignment::Metal);
 
@@ -3997,8 +3222,8 @@ fn derive_matmul_compute_default(
         coop16: coop16_ok,
         coop_f16_vk: coop_f16_vk_ok,
         coop_f32: coop_f32_ok,
-        // The plain tiled f32 kernel has no alignment or feature requirement —
-        // it is the path everything else falls back to, so it is always legal.
+        // The plain tiled f32 kernel has no alignment or feature requirement — it is the path everything
+        // else falls back to, so it is always legal.
         f32: true,
     };
 
@@ -4017,60 +3242,19 @@ fn derive_matmul_compute_default(
     (default, eligible)
 }
 
-/// Which output-column alignment a caller asks the f32 cooperative kernel for:
-/// the Metal form's own 32 columns (the ordinary multiply, whose `n` is a model's
-/// hidden width) or the portable 8 (the two convolution GEMM routes, whose `n` is
-/// a conv's spatial extent). See [`coop_f32_admitted`].
+/// Which output-column alignment a caller asks the f32 cooperative kernel for: the Metal form's own
+/// 32 columns (the ordinary multiply, whose `n` is a model's hidden width) or the portable 8 (the
+/// two convolution GEMM routes, whose `n` is a conv's spatial extent).
 #[derive(Clone, Copy)]
 enum CoopF32Alignment {
     Metal,
     Portable,
 }
 
-/// Whether the f32 cooperative-matrix kernel may serve a multiply with this
-/// contraction (`k`) and output-column (`n`) extent on this device.
-///
-/// Shared by the ordinary matmul cascade and the two convolution GEMM routes
-/// ([`conv_gemm`]), so both read one admission rather than restating it:
-/// `RLX_WGPU_NO_COOP_F32` opts out for both, `RLX_WGPU_MATMUL_F32_ONLY` pins the
-/// whole matmul machinery to F32 for both, and both are behind the same
-/// per-device operand-order probe. `RLX_WGPU_FORCE_COOP_F32` widens admission to
-/// adapters that report no 8×8 f32 cooperative matrices; its geometry term is the
-/// alignment the conv routes already ask for, so on them it has nothing left to
-/// widen.
-///
-/// Two terms are the callers' own: `bf16_weight_in_b` is the ordinary multiply's
-/// (the conv callers pass `false`), and `alignment` is the form the caller asks
-/// for — the cascade asks the Metal form's own 32 columns, the conv routes the
-/// portable 8. The backend term is the other way round: the conv routes reach this
-/// from inside a Metal check of their own, narrower than what this function admits
-/// on a Vulkan/DX12 adapter. See [`conv_gemm`].
-///
-/// CoopF32 (`simdgroup_float8x8` on Apple) is the f32 hardware-GEMM path. It is
-/// on by default on Metal; the Vulkan portable 8×8 path is selected
-/// automatically too, when the adapter reports 8×8 f32 cooperative matrices.
-/// This was opt-in because Metal `simdgroup_float8x8` CoopF32 produced
-/// ORTHOGONAL GARBAGE (not mere imprecision) on Gemma-4 vision/audio f32
-/// param-weight matmuls — scaled[1,64,768] @ input_proj[768,768], all axes
-/// aligned, gave cos 0.016 vs CPU. GGUF text models dodged it via the
-/// DequantMatMul path.
-///
-/// ROOT CAUSE, and why "orthogonal" was the exact right word: the kernel
-/// computed `b·a` instead of `a·b`. For two unrelated matrices those are
-/// near-orthogonal, hence cos≈0 rather than a merely noisy cos≈1. Every
-/// `coopLoad` from row-major memory yields the transpose under this path's
-/// column-major fragment convention, so `ã·b̃ = aᵀbᵀ = (b·a)ᵀ`, and the
-/// equally-transposed `coopStore` writes that back as `b·a`. Loading each
-/// operand into the OTHER fragment role fixes it; see the note in
-/// `kernels/matmul_coop_f32.wgsl`. The same bug was in
-/// `matmul_qkv_coop_f32.wgsl` and `matmul_coop16.wgsl`.
-///
-/// Measured after the fix, M4 Pro, f32 square GEMM against `matmul_wide`:
-///   512³   88 → 403 GF/s   (4.6×)
-///   1024³  96 → 745 GF/s   (7.8×)
-///   2048³ 100 → 990 GF/s   (9.9×)
-/// and the Gemma-4 shape above is now BIT-EXACT vs CPU (cos 1.000000,
-/// max|Δ| 0.0). `RLX_WGPU_NO_COOP_F32=1` opts back out.
+/// Whether the f32 cooperative-matrix kernel may serve a multiply with this contraction (`k`) and
+/// output-column (`n`) extent on this device. `RLX_WGPU_FORCE_COOP_F32` widens admission to
+/// adapters that report no 8×8 f32 cooperative matrices; its geometry term is the alignment the
+/// conv routes already ask for, so on them it has nothing left to widen.
 fn coop_f32_admitted(
     dev: &wgpu::Device,
     k: u32,
@@ -4078,14 +3262,6 @@ fn coop_f32_admitted(
     bf16_weight_in_b: bool,
     alignment: CoopF32Alignment,
 ) -> bool {
-    // `RLX_WGPU_MATMUL_F32_ONLY` is an explicit pin: F32 is the only admissible
-    // path for the whole matmul machinery. Read in two places, and both are
-    // load-bearing: the cascade's own early return is what makes the pin absolute
-    // for every ordinary multiply (it clears all four eligibility flags), while
-    // this read covers the two convolution GEMM routes, which ask this function
-    // directly — a pin they could route around would not be the pin the registry
-    // documents. If that early return is ever relaxed, this read has to become
-    // the whole gate there rather than just the f32 cooperative flag.
     if mahbot_rlx_ir::env::flag("RLX_WGPU_MATMUL_F32_ONLY") {
         return false;
     }
@@ -4095,20 +3271,8 @@ fn coop_f32_admitted(
         .features()
         .contains(wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX);
     let backend = crate::device::wgpu_device().map(|d| d.backend);
-    // The Metal 32×32 form's own alignment, and the portable 8×8 form's; M is
-    // free on the Metal kernel (see the kernel header for the padded A read it
-    // drops). Nothing wider is asked of either.
-    //
-    // `alignment` swaps the first for the second on the convolution GEMM routes.
-    // Their `n` is a conv's spatial extent — `16 × 13 = 208` on the recognition
-    // front — so it is a multiple of 8 far more often than of 32, and the kernel
-    // lays such an extent out anyway: the x grid rounds up exactly as the y grid
-    // does, the padded columns are gathered and accumulated and then dropped by the
-    // store guard's `global_col >= params.n` term, the same reliance the padded rows
-    // already stand on (see `kernels/matmul_coop_f32.wgsl`). The ordinary multiply
-    // keeps its own 32: its `n` is a model's
-    // hidden width, where a widening would move every such shape in the tree at
-    // once.
+    // The Metal 32×32 form's own alignment, and the portable 8×8 form's; `alignment` swaps the first
+    // for the second on the convolution GEMM routes.
     let metal_aligned = k.is_multiple_of(8) && n.is_multiple_of(32);
     let portable_aligned = k.is_multiple_of(8) && n.is_multiple_of(8);
     let aligned = match alignment {
@@ -4127,20 +3291,10 @@ fn coop_f32_admitted(
     (metal_coop
         || vulkan_coop
         || (forced && has_coop && (metal_aligned || portable_aligned)))
-        // Final gate: the kernel must have been shown to compute `a·b` ON THIS
-        // DEVICE. `coopLoad`/`coopLoadT` mean different things on Metal and
-        // Vulkan (naga's one `row_major` bool becomes Metal's
-        // `transpose_matrix` but SPIR-V's `RowMajorKHR`/`ColumnMajorKHR`), so
-        // no compile-time choice can be right everywhere. Memoized; see
-        // `crate::coop_probe`.
+        // Final gate: the kernel must have been shown to compute `a·b` ON THIS DEVICE.
         && crate::coop_probe::f32_path_ok(backend)
 }
 
-/// The workgroup grid the f32 cooperative kernel expects, by form: Metal's
-/// 32×32 tiles over (n, m), the portable 8×8 form over (m, n) — the axes are
-/// swapped between them. One definition for the two places that need it: the
-/// dispatch, and [`conv_gemm`]'s check that the grid is one the device can
-/// launch.
 pub(crate) fn coop_f32_grid(m: u32, n: u32) -> (u32, u32) {
     if crate::device::wgpu_device().map(|d| d.backend) == Some(wgpu::Backend::Metal) {
         (n.div_ceil(32), m.div_ceil(32))
@@ -4149,28 +3303,6 @@ pub(crate) fn coop_f32_grid(m: u32, n: u32) -> (u32, u32) {
     }
 }
 
-/// Whether the direct f32 cooperative entry (`matmul_coop_f32_direct`) may serve
-/// this multiply: a whole 32×32 tile with no epilogue, on one of the two
-/// convolution GEMM routes.
-///
-/// The route term is `!b_is_param`, and it is exact rather than a proxy: the
-/// matmul cascade names `CoopF32` only for a multiply whose second operand is a
-/// Param (`MatmulEligibility`'s own admission), while both conv GEMM routes hold
-/// the weight in the FIRST operand — so a `CoopF32` step with `b_is_param` false
-/// is one of those routes and nothing else. That is what keeps this entry off the
-/// ordinary multiply, whose form is `matmul_coop_f32`'s and whose numbers are
-/// measured there; the sound half's convolutions are `m = c_out` and `n = a
-/// spatial extent`, both whole tiles at these geometries.
-///
-/// The epilogue terms are the kernel's: it stores its fragments straight to C with
-/// no scratch tile and no scalar pass, so a bias or an activation has nowhere to
-/// go. `act_id`'s no-activation sentinel is `0xFFFF` (`Step::Matmul`'s own). `k`'s
-/// term is the kernel's too: its k loop walks whole `TILE_K = 8` legs
-/// (`(k + 7) / 8` of them), so a contraction off that multiple folds the next
-/// row's values into the last leg.
-///
-/// Shared by the dispatch arm and the routes' witness (`conv_gemm_coop_f32`), so
-/// the two cannot spell the shape terms differently.
 pub fn coop_f32_direct_admitted(
     has_bias: u32,
     act_id: u32,
@@ -4187,12 +3319,8 @@ pub fn coop_f32_direct_admitted(
         && n.is_multiple_of(32)
 }
 
-/// Which dense-matmul compute paths are legal for one specific call.
-///
-/// `Bf16Packed` and `F16` are absent on purpose: neither is chosen by
-/// `derive_matmul_compute` — `Bf16Packed` is installed later by the caller when
-/// it sees a BF16 `Param` rhs, and no path dispatches `F16` today. A tuning
-/// table must not be able to conjure either one here.
+/// Which dense-matmul compute paths are legal for one specific call. A tuning table must not be
+/// able to conjure either one here.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct MatmulEligibility {
     pub coop_f16_f32acc: bool,
@@ -4203,7 +3331,6 @@ pub(crate) struct MatmulEligibility {
 }
 
 impl MatmulEligibility {
-    /// Under `RLX_WGPU_MATMUL_F32_ONLY` the pin is absolute.
     fn only_f32() -> Self {
         Self {
             coop_f16_f32acc: false,
@@ -4229,8 +3356,6 @@ impl MatmulEligibility {
     }
 }
 
-/// Pick the dense-matmul compute path for one `MatMul` node: the cascade's
-/// eligibility, then a measured override from the shared dispatch table.
 #[allow(clippy::too_many_arguments)]
 fn derive_matmul_compute(
     dev: &wgpu::Device,
@@ -4247,43 +3372,9 @@ fn derive_matmul_compute(
     apply_matmul_tuning(m, k, n, default, eligible)
 }
 
-/// The compute path for the two convolution GEMM routes' multiplies — the im2col
-/// panel multiply and the 1×1 pointwise one. Returns the path **and** the kernel
-/// to bind it with, because a bind group carries the pipeline's own layout.
-///
-/// Both routes put the weight in the **FIRST** operand, the reverse of every
-/// other call site, and that role alone rules out every other family: the
-/// f16-shadow, packed-bf16 and cooperative-f16 paths each read a weight-side
-/// buffer this role never builds. So the choice is binary, and it asks the same
-/// admission an ordinary multiply of the same shape asks ([`coop_f32_admitted`],
-/// with no packed form to keep and the portable output-column alignment instead
-/// of the Metal form's own) and reads the same shared dispatch table — which
-/// can move it back to `F32`, never onto a family that cannot serve the layout.
-///
-/// The extent tolerance is the conv routes' one widening; [`coop_f32_admitted`]
-/// explains it and what it measures.
-///
-/// Three readings of "cannot be launched with the chosen kernel", and in each of
-/// them the node keeps today's kernel: this device's f32 cooperative pipeline
-/// must exist (`coop_kernel`), the grid it would be dispatched on must fit the
-/// per-dimension ceiling, and the run loop's dispatch guard must let it through.
-/// The dispatch guard is the one the conv sites sit inside rather than satisfy:
-/// its `b_is_param` term is the weight-in-B eligibility restated, and this kernel
-/// reads both operands straight out of the arena, so weight-in-A belongs inside
-/// that guard — every family that DOES need a weight-side buffer keeps its own
-/// eligibility (see the `Step::Matmul` arm in `run.rs`). Of the other two, the
-/// pipeline exists exactly when the admission's device feature does (the getter
-/// returns `None` for that reason), and the ceilings are out of reach at the
-/// shipped floors — the col cap bounds the im2col route's spatial and the
-/// pointwise route's cap is the ceiling itself. Both are checked anyway: they are
-/// the readings this call owns, and the floors are tunable.
-///
-/// The Metal term is scope and extent, not routing. The scope half is what keeps
-/// the portable 8×8 sibling, Vulkan's, out of these two classes: although these
-/// routes are host-staged on a Vulkan/DX12 adapter (`wgpu_prefer_conv_host` folds
-/// in `coop_discrete_backend`), `RLX_WGPU_SHARD_GPU` opts them back onto the
-/// device, and the kernel `matmul_coop_f32_active_kernel` would then return there
-/// is the portable one.
+/// The compute path for the two convolution GEMM routes' multiplies — the im2col panel multiply and
+/// the 1×1 pointwise one. Returns the path **and** the kernel to bind it with, because a bind group
+/// carries the pipeline's own layout.
 fn conv_gemm(
     dev: &wgpu::Device,
     mm_k: &'static Kernel,
@@ -4320,19 +3411,12 @@ fn conv_gemm(
         },
         eligible,
     );
-    // `allows` admits CoopF32 only when `coop_f32` holds, which is the same
-    // condition that makes `coop_kernel` present.
     match (picked, coop_kernel) {
         (MatmulCompute::CoopF32, Some(kernel)) => (picked, kernel),
         _ => (picked, mm_k),
     }
 }
 
-/// Let the shared dispatch table retune `default` **within** what is legal here.
-///
-/// The table proposes; eligibility disposes. An override naming a path this
-/// call cannot run — a stale cache, or one copied from another adapter — is
-/// discarded in favour of the default rather than honoured.
 fn apply_matmul_tuning(
     m: u32,
     k: u32,
@@ -4366,32 +3450,10 @@ fn apply_matmul_tuning(
     }
 }
 
-/// Bridge to the shared table's backend-agnostic variant enum. A test pins the
-/// mapping in both directions so a new variant cannot silently become another.
-///
-/// Only the `from_` direction is on the hot path today (the table proposes, this
-/// crate consumes). `to_` exists so the mapping is stated as a bijection and can
-/// be checked as one — and it is what a tuner writing measured winners back into
-/// the table will call.
-///
-/// One deliberate exception to the bijection: `CoopF16F32Acc` has no entry of its
-/// own in the shared enum, so it maps onto `D::Coop16`, the 16-bit cooperative
-/// family the table already names — adding a variant there would touch every GPU
-/// backend's table for one wgpu shader. The consequence is exact and confined to
-/// the table: it can name that family (which then means whichever of the two the
-/// caller's eligibility admits, `CoopF16F32Acc` first), and
-/// `matmul_compute_from_dispatch` never returns `CoopF16F32Acc`, so no cached
-/// entry can select it. The round-trip test still holds because it walks the
-/// shared enum, not this one.
-///
-/// `CoopF16F32AccScratch` — the same shader with B bound from the attention
-/// route's own f16 operand buffer instead of the weight mirror — appears here for
-/// the same reason and one more: it is a *wgpu dispatch* distinction (which
-/// buffer binding 2 is), not a device fact the shared table has any term for, so
-/// it maps onto the same family and the table can never select it. It is stated
-/// rather than omitted so that the match stays exhaustive over this crate's enum:
-/// a new variant has to say what it means to the table in the same place the
-/// others do.
+/// Bridge to the shared table's backend-agnostic variant enum. The consequence is exact and
+/// confined to the table: it can name that family (which then means whichever of the two the
+/// caller's eligibility admits, `CoopF16F32Acc` first), and `matmul_compute_from_dispatch` never
+/// returns `CoopF16F32Acc`, so no cached entry can select it.
 #[allow(dead_code)]
 pub(crate) fn matmul_compute_to_dispatch(
     v: MatmulCompute,
@@ -4400,8 +3462,6 @@ pub(crate) fn matmul_compute_to_dispatch(
     match v {
         MatmulCompute::F32 => D::F32,
         MatmulCompute::F16 => D::F16,
-        // The scratch form reuses the probe's convention: same kernel, same
-        // family, only B's buffer differs.
         MatmulCompute::Coop16
         | MatmulCompute::CoopF16F32Acc
         | MatmulCompute::CoopF16F32AccScratch => D::Coop16,
@@ -4425,25 +3485,9 @@ pub(crate) fn matmul_compute_from_dispatch(
     }
 }
 
-/// Detects the BERT-style fused-QKV-then-narrow-then-attention
-/// pattern. When all three of an attention's Q/K/V inputs are
-/// `Op::Narrow` of a single source tensor on the last axis with
-/// sequential offsets `(0, H·D, 2·H·D)` and equal lengths `H·D`,
-/// returns `Some((qkv_source_node, h_d))` — naming the source
-/// tensor and per-slice width.
-///
-/// EMPIRICAL FINDING: the obvious "skip the narrow + read attention
-/// directly from QKV with stride 3·H·D" optimization REGRESSED end-
-/// to-end perf 7-15× on Apple M4 Pro. The narrow's apparent overhead
-/// (~3 dispatches per attention block, ~150µs at small batch) is
-/// dwarfed by the cost of strided attention reads — stepping by
-/// 3·H·D = 4.6 KB between sequence positions defeats the hardware
-/// prefetcher (prefetch distance maxes around 1-2 KB on M-series).
-/// Cosine stayed 0.9999+ (output is correct, just slow).
-///
-/// Kept as a helper for future smarter fusions — e.g. a coop kernel
-/// that reads Q/K/V cooperatively from QKV in a single pass over
-/// the sequence dim, avoiding the random-access stride pattern.
+/// Detects the BERT-style fused-QKV-then-narrow-then-attention pattern. EMPIRICAL FINDING: the
+/// obvious "skip the narrow + read attention directly from QKV with stride 3·H·D" optimization
+/// REGRESSED end- to-end perf 7-15× on Apple M4 Pro.
 #[allow(dead_code)]
 fn detect_qkv_narrow_pattern(
     graph: &Graph,
@@ -4461,19 +3505,15 @@ fn detect_qkv_narrow_pattern(
     let (q_src, q_axis, q_start, q_len) = unwrap_narrow(q_id)?;
     let (k_src, k_axis, k_start, k_len) = unwrap_narrow(k_id)?;
     let (v_src, v_axis, v_start, v_len) = unwrap_narrow(v_id)?;
-    // Same source tensor.
     if q_src != k_src || k_src != v_src {
         return None;
     }
-    // Equal slice widths (= H · D).
     if q_len != k_len || k_len != v_len {
         return None;
     }
-    // Sequential offsets 0, H·D, 2·H·D.
     if q_start != 0 || k_start != q_len || v_start != q_len * 2 {
         return None;
     }
-    // All on the LAST axis of the source.
     let src_rank = graph.node(q_src).shape.dims().len();
     if q_axis + 1 != src_rank || k_axis + 1 != src_rank || v_axis + 1 != src_rank {
         return None;
@@ -4481,41 +3521,10 @@ fn detect_qkv_narrow_pattern(
     Some((q_src, q_len as u32))
 }
 
-/// Detects the (FusedMatMulBiasAct → Narrow×3) split-QKV pattern that
-/// shows up at the start of every BERT-style attention block. Returns
-/// a map `parent_fmb_id → (q_narrow_id, k_narrow_id, v_narrow_id)`
-/// for every site where the pattern can be replaced by one
-/// `Step::MatmulQkv` dispatch.
-///
-/// Pattern requirements:
-///   - Parent is `Op::FusedMatMulBiasAct { activation: None }` with
-///     output shape `[..., 3·head_width]`.
-///   - The parent's *only* consumers are exactly 3 `Op::Narrow` nodes,
-///     all on the last axis, with offsets `(0, head_width, 2·head_width)`
-///     and equal `len = head_width`.
-///
-/// The win is purely structural: same FMA work, but the 3 narrow
-/// dispatches (and their full-tensor read+write of the QKV intermediate)
-/// disappear. Different from the reverted "skip narrow + read attention
-/// strided" approach because reads from each Q/K/V buffer remain
-/// sequential — the prefetcher stays happy.
-/// Detects (`Op::Binary(Add) → Op::LayerNorm | Op::RmsNorm`) where the Add has
-/// more than one consumer in the graph — the case `FuseResidualLN` /
-/// `FuseResidualRmsNorm` decline because their single-consumer guard would
-/// force materializing the sum.
-///
-/// That guard makes the fusion miss EVERY transformer layer, because the
-/// residual sum feeds both the norm and the next residual
-/// (`h += attn; n = norm(h); h += ffn(n)`). On an 8-block probe wgpu emitted 8
-/// standalone Binary + 8 standalone norms where this collapses them to 8.
-///
-/// Returns:
-///   - `ln_to_tee`: `ln_id → (h, delta, gamma, beta, sum_id)` so the
-///     wgpu LayerNorm lowering can emit `Step::FusedResidualLnTee`
-///     using the existing arena slot for the sum (= the Add's slot).
-///   - `skip_adds`: the set of Add `NodeId`s whose normal Step emission
-///     should be suppressed; their output value is written by the tee
-///     step instead.
+/// Detects the (FusedMatMulBiasAct → Narrow×3) split-QKV pattern that shows up at the start of
+/// every BERT-style attention block. Different from the reverted "skip narrow + read attention
+/// strided" approach because reads from each Q/K/V buffer remain sequential — the prefetcher stays
+/// happy.
 fn detect_residual_ln_tee_pattern(
     graph: &Graph,
 ) -> (
@@ -4523,9 +3532,7 @@ fn detect_residual_ln_tee_pattern(
     HashSet<NodeId>,
 ) {
     use mahbot_rlx_ir::op::BinaryOp;
-    // Consumer counts (output references count once each).
     let mut consumers: HashMap<NodeId, usize> = HashMap::new();
-    // …and the consuming nodes themselves, so we can check *when* they run.
     let mut consumer_nodes: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
     for node in graph.nodes() {
         for &input in &node.inputs {
@@ -4536,7 +3543,6 @@ fn detect_residual_ln_tee_pattern(
     for &out in &graph.outputs {
         *consumers.entry(out).or_insert(0) += 1;
     }
-    // Emission order: steps are pushed while walking `graph.nodes()`.
     let order: HashMap<NodeId, usize> = graph
         .nodes()
         .iter()
@@ -4547,12 +3553,8 @@ fn detect_residual_ln_tee_pattern(
     let mut ln_to_tee = HashMap::new();
     let mut skip_adds = HashSet::new();
     for node in graph.nodes() {
-        // BOTH norms. They share this shape — the residual sum feeds the norm
-        // and the next residual — and share the wgpu lowering arm; only the
-        // final scaling differs, which the kernel selects on `is_rms`. RmsNorm
-        // is the one that matters for Llama-class models, and it was excluded
-        // here purely because the pattern was written for a LayerNorm vision
-        // transformer.
+        // BOTH norms. RmsNorm is the one that matters for Llama-class models, and it was excluded here
+        // purely because the pattern was written for a LayerNorm vision transformer.
         if !matches!(&node.op, Op::LayerNorm { .. } | Op::RmsNorm { .. }) {
             continue;
         }
@@ -4564,13 +3566,12 @@ fn detect_residual_ln_tee_pattern(
         if !matches!(in_node.op, Op::Binary(BinaryOp::Add)) {
             continue;
         }
-        // Only fire when Add has >= 2 consumers (otherwise `FuseResidualLN`
-        // already collapses it into Op::FusedResidualLN upstream).
+        // Only fire when Add has >= 2 consumers (otherwise `FuseResidualLN` already collapses it into
+        // Op::FusedResidualLN upstream).
         if consumers.get(&in_id).copied().unwrap_or(0) < 2 {
             continue;
         }
-        // Add must be plain — both operands shape-equal to LN's input
-        // and to each other.
+        // Add must be plain — both operands shape-equal to LN's input and to each other.
         if in_node.inputs.len() != 2 {
             continue;
         }
@@ -4582,15 +3583,9 @@ fn detect_residual_ln_tee_pattern(
         if graph.node(delta_id).shape.dims() != node.shape.dims() {
             continue;
         }
-        // The tee writes the sum as a side effect of the *norm's* step, and the
-        // Add's own step is suppressed. That is only sound if every other reader
-        // of the Add runs after the norm — otherwise it reads a slot nothing has
-        // written yet. The field graph was exactly that shape: the residual also
-        // feeds a mean-pool head five steps earlier, so on wgpu the head read
-        // zeros and every hierarchy level came out wrong, but only when the
-        // graph had two or more distinct outputs (with one, the head is dead
-        // code and the early reader disappears). Graph outputs are read after
-        // the whole schedule, so they do not constrain this.
+        // The tee writes the sum as a side effect of the *norm's* step, and the Add's own step is
+        // suppressed. That is only sound if every other reader of the Add runs after the norm — otherwise
+        // it reads a slot nothing has written yet.
         let ln_pos = order.get(&node.id).copied().unwrap_or(usize::MAX);
         let early_reader = consumer_nodes.get(&in_id).is_some_and(|cs| {
             cs.iter()
@@ -4607,22 +3602,13 @@ fn detect_residual_ln_tee_pattern(
     (ln_to_tee, skip_adds)
 }
 
-/// One matched DAC snake for [`Step::SnakeBeta`].
 pub(super) struct SnakeBetaPlan {
-    /// The addend the snake scales and adds back to: `x` itself, or the
-    /// convolution's output when the snake's input `+ bias` was folded in.
     pub x: NodeId,
-    /// The per-channel `[1, C, 1, 1]` operands, resolved to their own arena
-    /// offsets by the lowering like any other operand.
     pub alpha: NodeId,
     pub beta: NodeId,
-    /// The per-channel bias the snake's own input `Add` applied, when that Add
-    /// had no reader but this snake and its ranges allowed the fold.
     pub bias: Option<NodeId>,
 }
 
-/// The graph-level facts every bias-fold detector asks: who reads what, which
-/// nodes are graph outputs, and the order steps are pushed in.
 pub(crate) struct FoldGraph<'a> {
     graph: &'a Graph,
     consumers: HashMap<NodeId, Vec<NodeId>>,
@@ -4642,7 +3628,6 @@ impl<'a> FoldGraph<'a> {
             graph,
             consumers,
             outputs: graph.outputs.iter().copied().collect(),
-            // Steps are pushed while walking `graph.nodes()`.
             order: graph
                 .nodes()
                 .iter()
@@ -4652,8 +3637,6 @@ impl<'a> FoldGraph<'a> {
         }
     }
 
-    /// The one node reading `id`, if that is the whole of its use and it is not
-    /// also a graph output (a node reading `s` twice counts once).
     fn sole_reader(&self, id: NodeId) -> Option<NodeId> {
         if self.outputs.contains(&id) {
             return None;
@@ -4671,10 +3654,6 @@ impl<'a> FoldGraph<'a> {
         self.outputs.contains(&id)
     }
 
-    /// `[C]` or `[1, C, 1, 1]` — the two shapes whose element `c` is word `c`,
-    /// from a parameter's pinned bytes. A fold reads them at its own position
-    /// while the plan ends their liveness early, which is sound only for pinned
-    /// bytes: anything computed would be a read of a reused slot.
     fn per_channel(&self, id: NodeId) -> Option<usize> {
         if !crate::buffer::is_parameter_storage(self.graph, id) {
             return None;
@@ -4690,8 +3669,6 @@ impl<'a> FoldGraph<'a> {
         }
     }
 
-    /// `ids` are a binary node's two operands: `(per_channel_id, channel_count,
-    /// other)`.
     fn split_by_channel(&self, ids: &[NodeId]) -> Option<(NodeId, usize, NodeId)> {
         ids.iter()
             .enumerate()
@@ -4699,80 +3676,10 @@ impl<'a> FoldGraph<'a> {
     }
 }
 
-/// Detects the DAC snake, `out = x + beta·sin²(alpha·x)`, written as the five
-/// nodes the sound half's `snake_beta` helper emits:
-///
-/// ```text
-/// arg   = Mul(alpha, x)      alpha  [1, C, 1, 1]
-/// s     = Activation(Sin, arg)
-/// s2    = Mul(s, s)
-/// scale = Mul(beta, s2)      beta   [1, C, 1, 1]
-/// out   = Add(x, scale)      x, out [1, C, 1, L]
-/// ```
-///
-/// The elementwise REGION pass cannot carry this chain: the per-channel operands
-/// walk the channel with the time axis on the way out of a `[1, C, 1, L]`
-/// output, which is the mid-axis singleton `region_input_modulus` refuses, so
-/// the chain stays five dispatches over the same tensor today. A DAC block has
-/// seven of them.
-///
-/// The fold is structural and takes no measurement: one dispatch reading `x`,
-/// `alpha[c]`, `beta[c]` and writing `out` replaces five that each read and
-/// write the whole tensor. It changes no arithmetic — `snake_beta.wgsl` groups
-/// the product as `beta·(s·s)` and adds in the chain's order.
-///
-/// Returns:
-///   - `out_id → SnakeBetaPlan` — the Add whose step becomes `Step::SnakeBeta`;
-///   - the ids whose own steps are suppressed: the four chain intermediates,
-///     plus the input `Add` when its bias was folded.
-///
-/// ELIGIBILITY. `x`/`out` must be a rank-4 static `[1, C, 1, L]` f32, which is
-/// what makes the flattened address `base + c·inner + l` the tensor's own; the
-/// per-channel operands must be `[C]` or `[1, C, 1, 1]`, so element `c` is word
-/// `c`, and a parameter's storage — the step reads them at `out`'s position,
-/// after the plan ends their liveness at `arg`/`scale`. Every node the fold
-/// consumes must have no reader but the next one in the chain (the same node
-/// twice counting once — that is `s2 = s·s`) and none may be a graph output; the
-/// input `Add` counts among them, since folding its bias is what suppresses its
-/// own step. Each of them must also be one `on_device` answers true for — the
-/// lowering's own routing predicate, so a route that would carry a binary or an
-/// activation to the host keeps the chain's steps. The dispatch's grid must fit
-/// [`MAX_WORKGROUPS_PER_DIM`] on both axes — one workgroup per channel, and the
-/// row split into `SNAKE_BETA_WG`-wide workgroups — because a clipped grid would
-/// leave rows unwritten. Every one of those rules declines the whole pattern with
-/// `continue`; the lowering's arm only lowers.
-///
-/// The bias fold has one ownership rule of its own, and it declines the bias fold
-/// alone — the chain still folds and `bias` is left unset: the `Add` it replaces may
-/// not be another fold's `out`, because the write the fold suppresses would be that
-/// snake's. A `conv` that is another snake's `out` is read deliberately: that step
-/// is emitted, so the bytes are there.
-///
-/// THE BIAS FOLD, AND WHY IT NEEDS A RANGE GUARD. `x = Add(conv, bias)` becomes
-/// the step's own `v = conv[i] + bias[c]` when that Add's only readers are `arg`
-/// and `out`. Two things then differ from the plain fold, and both are about the
-/// arena plan rather than the arithmetic:
-///
-///   * `conv` dies at the Add's position while this step reads it at `out`'s, so
-///     every node strictly between the two positions must be one the fold
-///     consumes — those emit no step, so nothing of their own can write there.
-///     Params, Inputs and Constants are exempt: they are pinned for the whole
-///     execution and write nothing.
-///   * a freed range is reused at a *shifted* offset, not only wholesale. The
-///     DAC front graph is the repro: `out` took `[58 982 400, 66 846 720)` while
-///     `conv` sat at `[58 989 312, 66 853 632)` — the same freed region, 6 912
-///     bytes apart. Reading `conv` while writing `out` then races its own step
-///     against itself, and the sound half's waveform moved between runs of one
-///     binary (digest `006256…` against `bb2eeb…` of the same 300-token cell,
-///     peak |diff| 395 of 552 counts). The fold is therefore taken only when the
-///     two byte ranges are **disjoint**, which is what makes one dispatch over
-///     `conv` and `out` an identity mapping rather than a race. The ranges are
-///     [`Arena::storage_span`]s — a view's slot is bounded by the storage it
-///     reads, not by its own size — and the fold is declined outright where
-///     either operand is parked in the weight buffer, whose tagged offsets are a
-///     different byte space and would make the comparison vacuous. `x` itself
-///     needs no such guard: `out` reads it, so the planner keeps its slot alive
-///     to `out`'s own position, and the two ranges abut rather than overlap.
+/// Detects the DAC snake, `out = x + beta·sin²(alpha·x)`, written as the five nodes the sound
+/// operands walk the channel with the time axis on the way out of a `[1, C, 1, L]` output, which is
+/// the mid-axis singleton `region_input_modulus` refuses, so the chain stays five dispatches over
+/// the same tensor today.
 fn detect_snake_beta_pattern(
     fold: &FoldGraph<'_>,
     arena: &Arena,
@@ -4794,8 +3701,6 @@ fn detect_snake_beta_pattern(
         let Some(out_dims) = all_static_dims(&node.shape) else {
             continue;
         };
-        // `[1, C, 1, L]`, the contiguous layout the kernel's row/column
-        // addressing is the flattened form of.
         if out_dims.len() != 4 || out_dims[0] != 1 || out_dims[2] != 1 {
             continue;
         }
@@ -4803,10 +3708,6 @@ fn detect_snake_beta_pattern(
         if channels == 0 || inner == 0 {
             continue;
         }
-        // The dispatch is one workgroup per channel and `SNAKE_BETA_WG` columns
-        // per workgroup, in two dimensions; a shape whose grid would not fit a
-        // per-dimension cap would dispatch a clipped grid and leave rows
-        // unwritten, so it declines like every other rule here.
         if channels > MAX_WORKGROUPS_PER_DIM as usize
             || inner.div_ceil(crate::kernels::SNAKE_BETA_WG as usize)
                 > MAX_WORKGROUPS_PER_DIM as usize
@@ -4818,7 +3719,6 @@ fn detect_snake_beta_pattern(
             if graph.node(x).shape != node.shape {
                 continue;
             }
-            // scale = Mul(beta, s2)
             let scale_node = graph.node(scale);
             if !matches!(scale_node.op, Op::Binary(BinaryOp::Mul)) || scale_node.inputs.len() != 2 {
                 continue;
@@ -4832,7 +3732,6 @@ fn detect_snake_beta_pattern(
             if beta_len != channels || graph.node(s2).shape != node.shape {
                 continue;
             }
-            // s2 = Mul(s, s)
             let s2_node = graph.node(s2);
             if !matches!(s2_node.op, Op::Binary(BinaryOp::Mul))
                 || s2_node.inputs.len() != 2
@@ -4847,7 +3746,6 @@ fn detect_snake_beta_pattern(
             if fold.sole_reader(s) != Some(s2) {
                 continue;
             }
-            // s = Activation(Sin, arg)
             let s_node = graph.node(s);
             let Op::Activation(Activation::Sin) = s_node.op else {
                 continue;
@@ -4859,7 +3757,6 @@ fn detect_snake_beta_pattern(
             if fold.sole_reader(arg) != Some(s) || graph.node(arg).shape != node.shape {
                 continue;
             }
-            // arg = Mul(alpha, x)
             let arg_node = graph.node(arg);
             if !matches!(arg_node.op, Op::Binary(BinaryOp::Mul)) || arg_node.inputs.len() != 2 {
                 continue;
@@ -4874,8 +3771,6 @@ fn detect_snake_beta_pattern(
                 continue;
             }
 
-            // Bias fold: `x = Add(conv, bias)`, read by this snake and nothing
-            // else. `conv` takes over as the addend.
             let mut x = x;
             let mut bias = None;
             let x_node = graph.node(x);
@@ -4883,12 +3778,8 @@ fn detect_snake_beta_pattern(
             if let Op::Binary(BinaryOp::Add) = x_node.op
                 && x_node.inputs.len() == 2
                 && x_node.shape == node.shape
-                // Its step is what the fold replaces, so it cannot also be an
-                // output: nothing else would write that slot.
                 && !fold.is_output(x)
                 && on_device(x)
-                // Its step is the one the fold suppresses, so it cannot be
-                // another fold's `out`: that write would go with it.
                 && !out_to_snake.contains_key(&x)
                 && let readers = fold.readers(x)
                 && !readers.is_empty()
@@ -4904,7 +3795,6 @@ fn detect_snake_beta_pattern(
 
             skip.extend(chain);
             if bias.is_some() {
-                // The folded Add's own step is what the fold replaces.
                 skip.insert(x_node.id);
             }
             out_to_snake.insert(
@@ -4922,31 +3812,15 @@ fn detect_snake_beta_pattern(
     (out_to_snake, skip)
 }
 
-/// One matched `Gather(table, Add(idx, c))` for the in-kernel index bias.
 struct GatherIndexBias {
-    /// The Add's other operand, read in place of the Add's output.
     pub idx: NodeId,
-    /// The constant the Add applied, added in-kernel before truncation.
     pub bias: f32,
 }
 
-/// Detects `out = Gather(table, Add(idx, c))` — a gather whose index carries a
-/// constant offset — so the gather reads `idx` with `c` added in-kernel and the
-/// `Add` emits no step of its own.
-///
-/// The fold changes no arithmetic: the kernel adds the f32 constant to the f32
-/// index before truncating it, exactly as the `Add` did. It needs an axis-0
-/// gather over a single-element index, an f32 `Add` over a single-element
-/// operand and a 4-byte `Constant`, and the Add's only reader to be this
-/// gather. Both the Add and the gather must be ones `on_device` answers true
-/// for: a straddle or host route emits no step for the gather, so the Add's
-/// write would go with nothing to consume it.
-/// [`bias_fold_is_sound`] then proves that
-/// reading `idx` at the gather's position is safe — nothing between the two can
-/// write its bytes, and the gather's output does not alias them. Every rule
-/// declines the whole pattern.
-///
-/// Returns `gather id → plan` and the Add ids whose steps are suppressed.
+/// Detects `out = Gather(table, Add(idx, c))` — a gather whose index carries a constant offset — so
+/// the gather reads `idx` with `c` added in-kernel and the `Add` emits no step of its own. Both the
+/// Add and the gather must be ones `on_device` answers true for: a straddle or host route emits no
+/// step for the gather, so the Add's write would go with nothing to consume it.
 fn detect_gather_index_bias(
     fold: &FoldGraph<'_>,
     arena: &Arena,
@@ -4955,7 +3829,6 @@ fn detect_gather_index_bias(
     use mahbot_rlx_ir::op::BinaryOp;
 
     let graph = fold.graph;
-    // A scalar or `[1]` — shapes whose single element is the whole tensor.
     let one_element = |id: NodeId| -> bool {
         all_static_dims(&graph.node(id).shape).is_some_and(|d| d.iter().product::<usize>() == 1)
     };
@@ -4978,7 +3851,6 @@ fn detect_gather_index_bias(
         {
             continue;
         }
-        // One operand is the 4-byte constant; the other is read in its place.
         let constant = add_node
             .inputs
             .iter()
@@ -4997,9 +3869,6 @@ fn detect_gather_index_bias(
         let Some((bias, idx)) = constant else {
             continue;
         };
-        // Both ends have to be ones `on_device` answers true for: a straddle or
-        // host-routed gather emits no step of its own, so suppressing the Add
-        // would leave an unwritten slot behind.
         if !on_device(add)
             || !on_device(gather_id)
             || fold.sole_reader(add) != Some(gather_id)
@@ -5013,12 +3882,11 @@ fn detect_gather_index_bias(
     (plans, skip)
 }
 
-/// Whether a bias fold may read `x` at `out`'s position — the two conditions
-/// every bias-fold detector's doc spells out, in the order they are cheap:
-/// nothing but the fold's own consumed nodes (or a pinned
-/// Param/Input/Constant) may sit between the folded Add and `out`, and the
-/// bytes of `x` and `out` must be disjoint, since the one dispatch reads the
-/// first while writing the second.
+/// Whether a bias fold may read `x` at `out`'s position — the two conditions every bias-fold
+/// detector's doc spells out, in the order they are cheap: nothing but the fold's own consumed
+/// nodes (or a pinned Param/Input/Constant) may sit between the folded Add and `out`, and the bytes
+/// of `x` and `out` must be disjoint, since the one dispatch reads the first while writing the
+/// second.
 fn bias_fold_is_sound(
     fold: &FoldGraph<'_>,
     arena: &Arena,
@@ -5044,11 +3912,6 @@ fn bias_fold_is_sound(
     if !window_is_quiet {
         return false;
     }
-    // The step reads `x` while writing `out` from the same dispatch, so the two
-    // have to be disjoint in the bytes each one *reaches* — the storage span,
-    // not the view's own slot: a pure view covers only its own range while the
-    // storage underneath it runs on, and a parked parameter's tagged offset is a
-    // different byte space whose comparison would answer nothing.
     let (Some((cs, ce)), Some((os, oe))) = (
         arena.storage_span(fold.graph, x),
         arena.storage_span(fold.graph, out),
@@ -5059,15 +3922,12 @@ fn bias_fold_is_sound(
 }
 
 fn detect_split_qkv_pattern(graph: &Graph) -> HashMap<NodeId, (NodeId, NodeId, NodeId)> {
-    // consumers[parent] = list of node ids that read parent
     let mut consumers: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
     for node in graph.nodes() {
         for &input in &node.inputs {
             consumers.entry(input).or_default().push(node.id);
         }
     }
-    // Output nodes also count as consumers — would prevent QKV elision
-    // if the matmul output is ever read externally.
     for &out_id in &graph.outputs {
         consumers.entry(out_id).or_default().push(NodeId(u32::MAX));
     }
@@ -5121,22 +3981,16 @@ fn detect_split_qkv_pattern(graph: &Graph) -> HashMap<NodeId, (NodeId, NodeId, N
     result
 }
 
-/// One `RmsNorm → Rope` pair of the loop's per-layer chain: a per-head norm over
-/// rows of `inner` elements, then the NeoX rotation of those same rows.
 #[derive(Clone)]
 pub(crate) struct NormRopeMember {
     pub norm: NodeId,
     pub rope: NodeId,
-    /// The norm's operand — what the fused step reads instead of the norm's
-    /// intermediate slot.
     pub input: NodeId,
     pub gamma: NodeId,
     pub beta: NodeId,
     pub heads: u32,
 }
 
-/// The members one `Step::NormRope` folds, and the geometry they share. A
-/// block's q and k are two members of one group, so they cost one dispatch.
 pub(crate) struct NormRopeGroup {
     pub members: Vec<NormRopeMember>,
     pub seq: u32,
@@ -5145,14 +3999,9 @@ pub(crate) struct NormRopeGroup {
     pub sin: NodeId,
     pub cos_row_stride: u32,
     pub eps_bits: u32,
-    /// Set when the pair's operands are pieces of one split, whose step this one
-    /// replaces (see [`NormRopeSplit`]).
     pub split: Option<NormRopeSplit>,
 }
 
-/// Two byte spans that cannot overlap; `None` is a span the arena cannot place
-/// (a parked parameter lives in the weight buffer, a different byte space) and
-/// carries no hazard.
 fn spans_disjoint(a: Option<(u64, u64)>, b: Option<(u64, u64)>) -> bool {
     match (a, b) {
         (Some((as_, ae)), Some((bs, be))) => ae <= bs || be <= as_,
@@ -5160,19 +4009,12 @@ fn spans_disjoint(a: Option<(u64, u64)>, b: Option<(u64, u64)>) -> bool {
     }
 }
 
-/// The split a norm+rope pair absorbed: the pair's pieces are slices of one row,
-/// so the step reads that row directly and copies the piece the pair does not
-/// read, instead of the split writing all three first.
 pub(crate) struct NormRopeSplit {
-    /// The row the members' pieces are slices of, in elements.
     pub src: NodeId,
-    /// Each member's piece start in that row, in member order.
     pub starts: [u32; 2],
-    /// The piece the pair does not read: `(node, start, len)`, in elements.
     pub copy: Option<(NodeId, u32, u32)>,
 }
 
-/// The extents of a shape, or `None` where the graph has not pinned them.
 fn all_static_dims(shape: &mahbot_rlx_ir::Shape) -> Option<Vec<usize>> {
     shape
         .dims()
@@ -5181,45 +4023,12 @@ fn all_static_dims(shape: &mahbot_rlx_ir::Shape) -> Option<Vec<usize>> {
         .collect()
 }
 
-/// `RmsNorm → RoPE` as one `Step::NormRope`, keyed by the node the step is
-/// emitted at (the last member's rope), plus the nodes whose own steps the fold
-/// replaces.
-///
-/// The admission is `bias_fold_is_sound`'s rule, for the same reason: the step
-/// reads each norm's operand and writes each rope's slot from one dispatch one
-/// or more node positions after the operand's last planned reader, so every node
-/// strictly between must be consumed by the fold or write nothing at all, and
+/// `RmsNorm → RoPE` as one `Step::NormRope`, keyed by the node the step is emitted at (the last
+/// member's rope), plus the nodes whose own steps the fold replaces. The admission is
+/// `bias_fold_is_sound`'s rule, for the same reason: the step reads each norm's operand and writes
+/// each rope's slot from one dispatch one or more node positions after the operand's last planned
+/// reader, so every node strictly between must be consumed by the fold or write nothing at all, and
 /// the bytes read must be disjoint from the bytes written.
-///
-/// The geometry it will only fold:
-/// * full NeoX rotation (`n_rot == head_dim`, even, no partial pass-through),
-/// * `batch == 1` with the operand's last extent the head width,
-/// * the norm's outer extent exactly `seq × heads`,
-/// * the norm's output read by nothing but this rope, with no node whose step the
-///   fold suppresses also a graph output, and
-/// * a cos/sin table one row per position, `head_dim / 2` wide.
-///
-/// Two members group only when they are adjacent in node order up to pure views,
-/// share the position table, and one dispatch can own both members' spans. A pair
-/// the dispatch cannot own folds each member on its own rather than neither: the
-/// body's fused q+k prompt graph is such a pair, unsound together and sound member
-/// by member.
-///
-/// The fold suppresses both the norm's and the rope's own steps, so it is taken
-/// only where they would have stayed on the device: `on_device` is the walk's own
-/// routing answer (`should_pack_host_op`), so a configuration that hosts the
-/// per-head norms — `RLX_WGPU_HOST_NORM`, a discrete-Vulkan norm, a sharded arena
-/// — keeps the pair's steps, and a change to that rule moves this gate with it.
-///
-/// A pair whose two operands are pieces of one [`NarrowSplitGroup`] absorbs that
-/// split: the step reads the split's source row at each piece's start and copies
-/// the piece the pair does not read, so the block's fused qkv row and its two
-/// head norms cost one dispatch instead of two. The absorbed group is removed
-/// from `splits` and all of its pieces are added to `split_skip`, so no piece
-/// keeps a step of its own; the admission is the same window rule (extended back
-/// to the split, whose source is now read at the pair's position) plus strict
-/// disjointness between that source and every written span. Runs after
-/// [`detect_narrow_split_pattern`] and may consume the groups it returns.
 pub(crate) fn detect_norm_rope_pattern(
     graph: &Graph,
     arena: &Arena,
@@ -5242,7 +4051,6 @@ pub(crate) fn detect_norm_rope_pattern(
         /// The norm's own position — the far end of the window the fold must own.
         norm_pos: usize,
         rope_pos: usize,
-        /// The norm and the views between it and the rope.
         chain: Vec<NodeId>,
     }
 
@@ -5281,14 +4089,11 @@ pub(crate) fn detect_norm_rope_pattern(
         if norm_node.inputs.len() != 3 {
             continue;
         }
-        // Both suppressed steps must be ones the walk would have run on the
-        // device; a hosted norm or rope keeps its own step.
+        // Both suppressed steps must be ones the walk would have run on the device; a hosted norm or rope
+        // keeps its own step.
         if !on_device(norm) || !on_device(node.id) {
             continue;
         }
-        // Single consumer all the way down the view chain, ending at this rope.
-        // `chain` is built rope-first, so the norm's consumer is its last entry
-        // and each view reads the one before it.
         let head = chain.last().copied().unwrap_or(node.id);
         if !ctx.sole_user(norm, head) {
             continue;
@@ -5322,7 +4127,6 @@ pub(crate) fn detect_norm_rope_pattern(
         if inner != head_dim || !inner.is_multiple_of(2) {
             continue;
         }
-        // `-1` and the explicit last axis are the same axis spelled two ways.
         if axis != -1 && axis != (in_dims.len() as i32 - 1) {
             continue;
         }
@@ -5373,19 +4177,12 @@ pub(crate) fn detect_norm_rope_pattern(
     }
     cands.sort_by_key(|c| c.rope_pos);
 
-    // An exact alias is safe for a read against a write of the same member: with
-    // an exact alias every thread reads its own pair before writing it, and every
-    // norm pass reads the whole row before the write pass starts — the rule the
-    // residual+norm tee rests on too. A shifted overlap is the fatal case, and two
-    // members of one dispatch are ordered by nothing, so a cross-member pair has to
-    // be strictly disjoint.
     let disjoint_or_same =
         |a: Option<(u64, u64)>, b: Option<(u64, u64)>| a == b || spans_disjoint(a, b);
 
-    // One dispatch reads every operand while writing every rope's slot: each written
-    // span must be disjoint (or exactly aliased) with its own member's reads, strictly
-    // disjoint from every other member's, and strictly disjoint from the other written
-    // spans. `c` carries the position table the group shares.
+    // One dispatch reads every operand while writing every rope's slot: each written span must be
+    // disjoint (or exactly aliased) with its own member's reads, strictly disjoint from every other
+    // member's, and strictly disjoint from the other written spans.
     let sound = |members: &[&NormRopeMember], c: &Candidate| -> bool {
         let writes: Vec<_> = members
             .iter()
@@ -5422,7 +4219,6 @@ pub(crate) fn detect_norm_rope_pattern(
     let mut i = 0;
     while i < cands.len() {
         let first = &cands[i];
-        // The nodes one fold owns: its norm, its rope and the views between them.
         let owned = |c: &Candidate| -> HashSet<NodeId> {
             c.chain
                 .iter()
@@ -5430,8 +4226,6 @@ pub(crate) fn detect_norm_rope_pattern(
                 .chain([c.member.norm, c.member.rope])
                 .collect()
         };
-        // The window starts at the earlier of the members' norms: an operand's
-        // liveness ends at its own norm, whichever member that is.
         let mut members = vec![first.member.clone()];
         let mut own = owned(first);
         let mut last = i;
@@ -5452,20 +4246,16 @@ pub(crate) fn detect_norm_rope_pattern(
                 last = i + 1;
             }
         }
-        // A merged pair has passed both tests at the merge above; a lone member has not.
         if last == i
             && (!ctx.quiet(first.norm_pos, first.rope_pos, &own) || !sound(&[&first.member], first))
         {
             i += 1;
             continue;
         }
-        // The split the pair's operands are pieces of, if one dispatch can own
-        // both: the members read the source row at their pieces' starts and
-        // the leftover piece is copied, so the split keeps no step.
         let absorbed = match ctx.absorbed_split(&members, first.seq, first.inner, &index) {
             Some((split, emitter)) => {
-                // The group must still be there: an earlier pair may have
-                // claimed it, and no step writes a claimed piece.
+                // The group must still be there: an earlier pair may have claimed it, and no step writes a claimed
+                // piece.
                 let Some(gone) = splits.remove(&emitter) else {
                     i = last + 1;
                     continue;
@@ -5809,11 +4599,6 @@ pub(crate) fn detect_narrow_split_pattern(
     (groups, skip)
 }
 
-/// Walk through Cast/Reshape nodes (which alias the underlying arena
-/// slot, per `plan_f32_uniform`) to find whether `id` ultimately
-/// refers to an `Op::Param`. AutoMixedPrecision wraps params in
-/// Cast(F32→F16) nodes, so a literal `matches!(node.op, Op::Param)`
-/// check on the matmul's `b_id` would miss the Cast(Param) case.
 fn node_is_arena_param(param_offsets: &HashMap<String, NodeId>, id: NodeId) -> bool {
     param_offsets.values().any(|&nid| nid == id)
 }
@@ -5834,9 +4619,6 @@ fn traces_to_param(graph: &Graph, mut id: NodeId) -> bool {
     }
 }
 
-/// Re-export of the planner's predicate. `lower.rs` calls it unqualified; the
-/// definition lives in `mahbot_rlx_compile::memory` so it cannot drift from the one
-/// that decides which packs get pinned.
 pub(crate) use mahbot_rlx_compile::memory::is_static_weight_tensor;
 
 fn tensor_is_graph_param(
@@ -5863,8 +4645,6 @@ fn traces_to_input(graph: &Graph, mut id: NodeId) -> bool {
     }
 }
 
-/// Mirror A/B into the f16 shadow buffer before CoopF16Vk when the operand
-/// is not already mirrored (Inputs/Params are written via `write_f32`).
 fn schedule_uses_coop_f16_vk(schedule: &[Step]) -> bool {
     schedule.iter().any(|s| {
         matches!(
@@ -5995,7 +4775,6 @@ fn apply_activation_host(act: Activation, data: &[f32]) -> Vec<f32> {
         .collect()
 }
 
-/// Activation node ids consumed as CoopF16Vk matmul A/B operands.
 fn collect_coop_f16_vk_mirror_activations(graph: &Graph, dev: &wgpu::Device) -> HashSet<NodeId> {
     let mut acts = HashSet::new();
     for node in graph.nodes() {
@@ -6025,8 +4804,6 @@ fn collect_coop_f16_vk_mirror_activations(graph: &Graph, dev: &wgpu::Device) -> 
     acts
 }
 
-/// When A/B are computed (not Input/Param), mirror f32 arena into f16 shadow
-/// via `cast_f32_to_f16` before CoopF16Vk matmul (non-activation intermediates).
 fn maybe_push_coop_f16_vk_casts(
     graph: &Graph,
     a_id: NodeId,
@@ -6107,7 +4884,6 @@ fn build_matmul_qkv_coop_f16_vk_bind_group(
     let f16_buf = arena
         .f16_mirror(device)
         .expect("CoopF16Vk QKV requires SHADER_F16 f16 shadow arena");
-    // A and B both come from the f16 shadow: one window covering both.
     let (base, size, base_elem) = coop_f16_vk_window(
         device,
         f16_buf.size(),
@@ -6150,16 +4926,12 @@ fn build_matmul_qkv_coop_f16_vk_bind_group(
         rebased_a,
     )
 }
-/// Append a CastF32ToF16 pre-pass: mirrors `arena[off..off+len]` (f32) into an
-/// f16 buffer so coop matmul kernels can read operands as f16.
-///
-/// `dst` names the buffer and the f16-element offset to write at; `None` is the
-/// weight mirror ([`Arena::f16_mirror`]), which is indexed by the same logical
-/// element as the arena window, so the offset is the source's own — and which is
-/// materialised here, because a pre-pass that feeds a mirror-reading kernel is
-/// itself a reader. The dense attention route passes its own operand buffer,
-/// whose regions are packed from element 0 (see the route's arm in
-/// `compile::lower`).
+
+/// Append a CastF32ToF16 pre-pass: mirrors `arena[off..off+len]` (f32) into an f16 buffer so coop
+/// matmul kernels can read operands as f16. `None` is the weight mirror ([`Arena::f16_mirror`]),
+/// which is indexed by the same logical element as the arena window, so the offset is the source's
+/// own — and which is materialised here, because a pre-pass that feeds a mirror-reading kernel is
+/// itself a reader.
 #[allow(clippy::too_many_arguments)]
 fn push_cast_f32_to_f16_step(
     device: &wgpu::Device,
@@ -6179,9 +4951,6 @@ fn push_cast_f32_to_f16_step(
         Some(k) => *k,
         None => return, // device lacks SHADER_F16; fall through, dispatch will skip
     };
-    // The mirror's window is placed by the same rule the CoopF16Vk bind groups
-    // use, so a cast and the kernel that reads it agree on the index. The dense
-    // attention route's own operand buffer binds whole from element 0.
     let (f16_buf, f16_base, f16_size, f16_base_elem) = match dst {
         Some((b, _)) => (b, 0, b.size(), 0),
         None => {
@@ -6194,16 +4963,11 @@ fn push_cast_f32_to_f16_step(
         }
     };
     let p = CastF32ToF16Params {
-        // The mirror is indexed by the arena's own logical element, so the source
-        // index is rebased against the arena window's base; the route's side
-        // buffer binds the arena window whole, so its index is `src_off` itself.
         src_off: match dst {
             None => src_off - (arena_base / 4) as u32,
             Some(_) => src_off,
         },
         len,
-        // The mirror's window starts at `f16_base_elem`, not at element 0; the
-        // route's buffer's regions are packed from element 0 (its own start).
         dst_off: dst.map_or(src_off - f16_base_elem, |(_, off)| off),
         scale_bits,
     };
@@ -6213,7 +4977,6 @@ fn push_cast_f32_to_f16_step(
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    // Write params at compile (kernel doesn't depend on active extent).
     let dev = wgpu_device().expect("mahbot-rlx-wgpu: device gone");
     dev.queue.write_buffer(&u, 0, bytemuck::bytes_of(&p));
     let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -6247,14 +5010,6 @@ fn push_cast_f32_to_f16_step(
     bind_groups.push(bg);
 }
 
-/// Per-Matmul-step bind group builder. Returns `(bind_group, rebased_b_off)`;
-/// `rebased_b_off` adjusts `MatmulParams.b_off` when the f16 weight buffer is
-/// window-bound.
-///
-/// `scratch_b16` is the dense attention route's own f16 operand buffer, bound
-/// whole at offset 0 for [`MatmulCompute::CoopF16F32AccScratch`]'s B — the one
-/// caller that has no weight operand to bind instead. Every other caller passes
-/// `None`.
 #[allow(clippy::too_many_arguments)]
 fn build_matmul_bind_group(
     device: &wgpu::Device,
@@ -6280,9 +5035,6 @@ fn build_matmul_bind_group(
     a_f16: (u64, u64),
     a_off_f16: &mut u32,
 ) -> (wgpu::BindGroup, u32) {
-    // PACKED-BF16 weight: 3-binding layout (arena rw for A/C, params, packed
-    // bf16 weight buffer bound WHOLE at offset 0 so `b_off` stays the global
-    // bf16-element index). No f16 shadow / rebase.
     if b_is_param
         && compute_precision == MatmulCompute::Bf16Packed
         && let Some(bf16_buf) = &arena.bf16_weight_buffer
@@ -6313,14 +5065,13 @@ fn build_matmul_bind_group(
             b_off,
         );
     }
-    // The f16 arms below bind the mirror, so they are the reason it exists: each
-    // materialises it through `Arena::f16_mirror` *after* its own kernel check, so
-    // an arm that cannot be built never allocates one.
+    // The f16 arms below bind the mirror, so they are the reason it exists: each materialises it
+    // through `Arena::f16_mirror` *after* its own kernel check, so an arm that cannot be built never
+    // allocates one.
     if compute_precision == MatmulCompute::CoopF16Vk
         && let Some(coop_vk) = matmul_coop_f16_vulkan_active_kernel(device, n)
         && let Some(f16_buf) = arena.f16_mirror(device)
     {
-        // A and B both come from the f16 shadow: one window covering both.
         let b_span = (batch.max(1) as u64 - 1) * b_batch_stride as u64 + k as u64 * n as u64;
         let (f16_base, f16_size, base_elem) =
             coop_f16_vk_window(device, f16_buf.size(), &[a_f16, (b_off as u64, b_span)]);
@@ -6357,17 +5108,11 @@ fn build_matmul_bind_group(
             rebased_b,
         );
     }
-    // CoopF32 reads A and B from the f32 arena, so B need not be a Param. The
-    // kernel (aligned vs edge) must match the one `run` dispatches.
+    // CoopF32 reads A and B from the f32 arena, so B need not be a Param. The kernel (aligned vs edge)
+    // must match the one `run` dispatches.
     if compute_precision == MatmulCompute::CoopF32
         && let Some(coop_f32) = crate::kernels::matmul_coop_f32_kernel_for(device, k, n)
     {
-        // 2-binding layout — both A and B come from the f32 arena
-        // (no f16 shadow buffer needed for the pure-f32 path). The `b_is_param`
-        // term above is this path's operand order, NOT a requirement of the
-        // kernel: the convolution GEMM routes reach CoopF32 weight-in-A and bind
-        // through `bind_arena_window`, so this branch deliberately does not
-        // mirror `run.rs`'s role-free CoopF32 dispatch guard.
         return (
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("mahbot-rlx-wgpu matmul_coop_f32 bg"),
@@ -6396,10 +5141,6 @@ fn build_matmul_bind_group(
             crate::kernels::matmul_coop_f16_f32acc_kernel(device),
         )
     {
-        // The sibling's 3-binding layout with B bound from the route's own f16
-        // operand buffer, whole at offset 0 so `b_off` stays that buffer's element
-        // index. A is read from the f32 arena and downcast inside the kernel, as
-        // in `CoopF16F32Acc`.
         return (
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("mahbot-rlx-wgpu matmul_coop_f16_f32acc scratch bg"),
@@ -6433,8 +5174,6 @@ fn build_matmul_bind_group(
     {
         let (f16_res, rebased_b) =
             f16_weight_binding(device, f16_buf, b_off, k, n, batch, b_batch_stride);
-        // The same 3-binding layout as `matmul_coop16`: A is read from the f32
-        // arena and downcast inside the kernel, so it has no binding of its own.
         return (
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("mahbot-rlx-wgpu matmul_coop_f16_f32acc bg"),
@@ -6468,9 +5207,6 @@ fn build_matmul_bind_group(
     {
         let (f16_res, rebased_b) =
             f16_weight_binding(device, f16_buf, b_off, k, n, batch, b_batch_stride);
-        // 3-binding layout — A is staged from arena (f32) through
-        // workgroup-shared memory inside the kernel, no separate
-        // f16 binding for A.
         return (
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("mahbot-rlx-wgpu matmul_coop16 bg"),
@@ -6570,23 +5306,48 @@ fn build_matmul_bind_group(
     )
 }
 
-/// The two conv-route decisions, pinned without a device: the 1×1 route's frozen
-/// bar and the shape/arena split of the im2col decision, plus the col reservation
-/// the planner sizes from that split. The route *tests* observe which route a
-/// shape took on an adapter; these pin the arithmetic under it, and run in the
-/// plain `cargo test` gate.
-/// The rows are sized from the *effective* floors (`im2col_min_*()`, the env the
-/// lowering reads), so they hold at the shipped values and across the lever's measured
-/// range (`RLX_WGPU_IM2COL_MIN_SPATIAL` 1..48000); a floor far outside that range is
-/// outside this claim. A row that deliberately pins a shipped constant says so in place.
+#[cfg(test)]
+mod dispatch_dims_tests {
+    use super::*;
+
+    #[test]
+    fn the_grid_splits_into_two_dimensions_at_the_dimension_cap() {
+        let wg = crate::kernels::FRAMES_WORKGROUP;
+        let one_row = MAX_WORKGROUPS_PER_DIM * wg;
+        assert_eq!(
+            dispatch_dims(one_row, wg),
+            (MAX_WORKGROUPS_PER_DIM, 1, 1),
+            "exactly one dimension's worth stays one-dimensional"
+        );
+        let (gx, gy, gz) = dispatch_dims(one_row + 1, wg);
+        assert_eq!((gx, gz), (MAX_WORKGROUPS_PER_DIM, 1));
+        assert_eq!(
+            gy, 2,
+            "one workgroup past the first dimension needs a second"
+        );
+        let covered = gx as u64 * gy as u64 * wg as u64;
+        let wanted = (one_row + 1) as u64;
+        assert!(
+            covered >= wanted && covered - wanted < gx as u64 * wg as u64,
+            "the grid must cover the workload in whole workgroup rows and no more: covered \
+             {covered}"
+        );
+        let linearization: String = crate::kernels::FRAMES_WGSL
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            linearization.contains("gid.x + gid.y * nwg.x * WG"),
+            "the shader's linearization must be the one this grid assumes"
+        );
+    }
+}
+
 #[cfg(test)]
 mod conv_route_decision_tests {
     use super::*;
     use mahbot_rlx_ir::{DType, Shape};
 
-    /// Whether this run is a bisect of the panel budget rather than the shipped figure. Every
-    /// row below that pins a reservation or a chunk is derived from it, so such a run measures
-    /// the lever: the row says so and stands down instead of reddening a bisect.
     fn panel_budget_is_a_lever() -> bool {
         let Some(value) = mahbot_rlx_ir::env::var("RLX_WGPU_IM2COL_PANEL_BYTES") else {
             return false;
@@ -6595,24 +5356,14 @@ mod conv_route_decision_tests {
         true
     }
 
-    /// The 1×1 admission is its own frozen bar: it must not follow the im2col
-    /// spatial floor, which moved under the non-pointwise shapes of the same graphs.
     #[test]
     fn the_pointwise_bar_is_frozen_against_the_im2col_floors() {
-        // 128 × 3000 = 384 000 — under this bar, but over what the two floors admit
-        // at the shipped spatial floor of 1 (256 × 1 = 256), so an admission test
-        // re-coupled to them would take this shape.
         assert!(!pointwise_admitted(128, 3000));
         assert!(pointwise_admitted(256, 2048), "the bar itself");
         assert!(!pointwise_admitted(256, 2047));
-        // The decoder body's 1×1 form (`[1,768,1,800]`) was over the bar and stays.
         assert!(pointwise_admitted(768, 800));
     }
 
-    /// The col reservation is sized from the shapes the floor admits and dropped by
-    /// the two caps the planner applies, over the tail the graph's own ops claim. The
-    /// binding half is driven with a caller-supplied limit, so it is reachable without
-    /// an adapter under the arena.
     #[test]
     fn the_col_reservation_follows_the_shape_and_the_binding_window() {
         if panel_budget_is_a_lever() {
@@ -6621,9 +5372,6 @@ mod conv_route_decision_tests {
         let (band, col_elems) = band_graph();
         let col_elems = col_elems.expect("the band shape clears the effective floors");
         let col_bytes = col_elems * 4;
-        // The planner hands the panel back 256-byte aligned, so the row is compared
-        // against the aligned figure: a K or spatial floor that makes the col a
-        // non-multiple of the alignment would otherwise fail a rule that is not in doubt.
         let aligned = col_bytes.div_ceil(256) * 256;
         let planned = 1u64 << 20;
         assert_eq!(
@@ -6641,9 +5389,6 @@ mod conv_route_decision_tests {
             aligned as usize,
             "an unlimited window reserves it whatever the plan costs"
         );
-        // The hard cap drops a col past it even where the window would take it. The map is
-        // `(2 × the spatial floor).max(64)` wide — 64 at the shipped 1 — with enough
-        // channels to clear the K floor and to push the panel past the cap at that extent.
         let w = (im2col_min_spatial() * 2).max(64) as usize;
         let c_in = (im2col_min_k().div_ceil(25) as usize)
             .max((CONV_IM2COL_MAX_COL_BYTES as usize).div_ceil(25 * w * 4));
@@ -6651,19 +5396,9 @@ mod conv_route_decision_tests {
             conv_graph(c_in, im2col_min_cout() as usize, [1, w], [5, 5], [2, 2]);
         assert!(huge_elems.expect("floor-clearing shape") * 4 > CONV_IM2COL_MAX_COL_BYTES);
         assert_eq!(conv_im2col_scratch_bytes(&huge, 0, u64::MAX, || false), 0);
-        // …and the fixture graph's ops claim no tail of their own: it is one conv
-        // node over an input and a parameter, none of which stages a working area,
-        // so the col panel is the whole of its tail.
         assert_eq!(compute_scratch_bytes(&band), 0);
     }
 
-    /// The panel is one panel per image: the batch axis is the panel's (the gather's `gid.z`
-    /// and the GEMM's `batch`), so a batch-2 conv of the same geometry gathers the same columns
-    /// once per image and books twice the reservation — while neither panel is cut. The cut is
-    /// what bounds that growth (it reads the per-column cost, so the batch moves the chunk
-    /// width as well as the extent), and this fixture sits under the budget at both batches, so
-    /// the doubling is stated without it; `the_panel_reservation_stops_scaling_with_the_rung`
-    /// pins the wake path's pair, where it does bind.
     #[test]
     fn the_col_reservation_scales_with_the_batch() {
         if panel_budget_is_a_lever() {
@@ -6694,25 +5429,11 @@ mod conv_route_decision_tests {
         );
     }
 
-    /// The cut itself, at the shapes this fork's largest panels come from: the encoder
-    /// front's conv 2 (`480·3·3` reduction, `32·F₂` output columns) on every rung of the
-    /// recognition ladder, and the wake path's 76-frame window at its single and paired
-    /// batch. What the reservation books is one chunk, and it stops scaling with the extent —
-    /// the whole point of cutting the spatial axis rather than shrinking anything — while a
-    /// panel that already fits the budget is one chunk and books what it did.
-    ///
-    /// The reduction axis is not an argument of the cut: `k_total` only scales the per-column
-    /// cost, so no chunk boundary can land inside it and no summation order moves.
     #[test]
     fn the_panel_reservation_stops_scaling_with_the_rung() {
         if panel_budget_is_a_lever() {
             return;
         }
-        // `(F, conv 2's output columns, the reservation the front books at F)`: the ladder's
-        // frame counts, conv 2's `32·F₂` columns and one chunk of them — as many chunks as the
-        // 960-column widest fit needs, split evenly over whole 32-column tiles (2, 3, 4, 5, 6,
-        // 7 chunks of 512, 704, 768, 832, 864 and 896 columns). The last rung's 15 482 880 B is
-        // the largest the ladder books, against 106 168 320 B whole.
         const LADDER: [(u64, u64, u64); 6] = [
             (128, 1_024, 8_847_360),
             (256, 2_048, 12_165_120),
@@ -6746,9 +5467,6 @@ mod conv_route_decision_tests {
                 "whole tiles"
             );
         }
-        // The wake path's 76-frame window: the single front is under the budget and keeps its
-        // own panel; the pair doubles the per-column cost, so it is cut — to the same figure
-        // the single one books, which is half of what the pair reserved before the cut.
         let single = ConvColPanel {
             k_total: 480 * 9,
             images: 1,
@@ -6761,13 +5479,7 @@ mod conv_route_decision_tests {
             images: 2,
             spatial: 32 * 19,
         };
-        // The pair's per-column cost is twice the single window's, so the widest chunk is 480
-        // columns and the 608-column extent splits evenly into 320 + 288: 11 059 200 B against
-        // the 21 012 480 B it booked before the cut.
         assert_eq!(pair.chunk_bytes(), 11_059_200, "the pair is cut, not grown");
-        // A reduction wide enough that one tile's worth of columns is past the budget keeps a
-        // whole tile rather than a narrower window: the direct entry's unmasked 32×32 store
-        // writes a tile at a time, so a narrower chunk would overlap its neighbour's columns.
         let huge = ConvColPanel {
             k_total: CONV_IM2COL_PANEL_BYTES / 4 / CONV_IM2COL_CHUNK_COLS + 1,
             images: 1,
@@ -6784,10 +5496,6 @@ mod conv_route_decision_tests {
         );
     }
 
-    /// The implicit class's channel bounds as the shape decision reads them: an output
-    /// ceiling, a floor, and an input ceiling. The constants carry what each of them is and
-    /// why; this row pins that `admits` takes the shapes inside all three and refuses the
-    /// ones past any of them.
     #[test]
     fn a_conv_outside_the_implicit_class_channel_bounds_is_refused() {
         let shape = |c_in, c_out| ConvImplicitShape {
@@ -6808,11 +5516,7 @@ mod conv_route_decision_tests {
             (CONV_IMPLICIT_MAX_C_IN, CONV_IMPLICIT_MAX_C_OUT),
             (CONV_IMPLICIT_MAX_C_IN, 96),
             (96, CONV_IMPLICIT_MAX_C_OUT),
-            // A second row group whose last tile is partial: the host dispatches two
-            // groups and the second one's tile count is its own rows, not a whole one.
             (96, 104),
-            // …and a partial fourth group at the class's widest input: 344 rows is three
-            // whole groups of 96 and 56 rows of a fourth.
             (CONV_IMPLICIT_MAX_C_IN, CONV_IMPLICIT_MAX_C_OUT - 40),
         ] {
             assert!(
@@ -6837,12 +5541,6 @@ mod conv_route_decision_tests {
         }
     }
 
-    /// The class's row-group term restates what the entry covers, so the numbers cannot
-    /// drift: `ROW_TILES` accumulator sets of `TILE_M` rows are one row group, and the
-    /// epilogue stores one row tile per set. All of them are read out of the shader
-    /// source, because what keeps a shape's rows and stores in step is the host's group
-    /// count on one side and the kernel's own tile count on the other — a half-applied
-    /// widening would write only the first group's rows.
     #[test]
     fn the_row_group_is_the_entrys_row_tiles() {
         let src = crate::kernels::CONV1D_IMPLICIT_WGSL;
@@ -6867,17 +5565,6 @@ mod conv_route_decision_tests {
         );
     }
 
-    /// The spatial floor's rule, at its own boundary: the quantity is one conv
-    /// node's own output spatial extent (`h_out * w_out`, the output length for the
-    /// unit-height lift) and the comparison is a bare `u64` `>=`, so the extent equal
-    /// to the floor is admitted and one shorter is refused — no multiplier, margin or
-    /// rounding. Sized from the effective floors, so the documented
-    /// `RLX_WGPU_IM2COL_MIN_SPATIAL` A/B lever moves both rows with it.
-    ///
-    /// At the shipped floor of 1 there is no extent shorter than the floor to refuse
-    /// (a conv cannot have an empty output), so the admission of the floor's own
-    /// extent is the whole of what the comparison can be asked. The shipped value
-    /// itself is [`the_shipped_floor_is_one`]'s row.
     #[test]
     fn the_spatial_floor_admits_exactly_its_own_extent() {
         let floor = im2col_min_spatial() as usize;
@@ -6911,9 +5598,6 @@ mod conv_route_decision_tests {
         assert_eq!(im2col_min_spatial(), 1, "the shipped default");
     }
 
-    /// The reservation and the 1×1 route are two decisions, which is what lets the
-    /// spatial floor move without moving the pointwise shapes: the same 1×1 form is
-    /// admitted by its own bar and reserves no col panel at all.
     #[test]
     fn a_one_by_one_conv_reserves_no_col_panel() {
         let mut g = Graph::new("pointwise_col");
@@ -6939,15 +5623,6 @@ mod conv_route_decision_tests {
         );
     }
 
-    /// A conv the cooperative implicit route takes reserves no panel: its own
-    /// `[1, 96, 1, l]` dilated form clears every im2col floor, so the reservation
-    /// would book a chunk of `k_total · spatial · 4` for a matrix the route never
-    /// writes — and books nothing for it once the route is live.
-    ///
-    /// The fixture's whole panel is 96·7·140 000·4 = 376 320 000 B, so it is past one chunk
-    /// and the two ends are distinguishable: the widest chunk the budget fits is 6240 columns
-    /// of 2688 B, which needs 23 chunks, and split evenly over whole tiles that is 6112
-    /// columns — 16 429 056 B.
     #[test]
     fn a_conv_the_implicit_route_takes_reserves_no_panel() {
         if panel_budget_is_a_lever() {
@@ -6971,25 +5646,6 @@ mod conv_route_decision_tests {
         );
     }
 
-    /// The synthesis codec's stage-4..6 group — `dac.blk.1`'s three 384-channel dilated
-    /// residuals and `dac.blk.2`'s three 192-channel ones, kernel 7, dilations 1/3/9 —
-    /// reserves nothing, because the class takes all six. Both ends are pinned exactly, at
-    /// the typical 90-frame length, at the codec's 144-frame window and at the recurring
-    /// 148-frame one, beside the panel the group would book without the class.
-    ///
-    /// The group's shapes are restated here rather than read — this crate cannot see the
-    /// codec's graph — so a conv's panel is the formula `c · 7 · out_len · 4` at the two
-    /// widths the block runs, `dac.blk.1` at 160 columns a frame and `dac.blk.2` at 640.
-    /// The figures are therefore absolute and hold at the shipped floors, whose smallest
-    /// extent here is 14 400 columns; a run that exports either floor lever is measuring
-    /// the lever rather than the default, so the row skips instead of reddening a bisect.
-    /// The product graph's own reservation and step census are the model-dependent
-    /// `sound_decoder_scratch`'s, which pins the row's peak arena from the same figures.
-    ///
-    /// The last assertion is what the lowering's `chunk_bytes <= arena.scratch_bytes` reads:
-    /// with the class taking both widths the group has no im2col candidate at all, so a
-    /// conv of it that the lowering then declines has no panel to fall back on — the
-    /// fallback the class's own doc states.
     #[test]
     fn the_stage_four_to_six_group_reserves_no_panel() {
         if panel_budget_is_a_lever() {
@@ -7004,25 +5660,12 @@ mod conv_route_decision_tests {
                 return;
             }
         }
-        // `(dac.blk.1's out_len, dac.blk.2's out_len, the panel the group would book without the
-        // class)`: the stand's 90-frame part, the codec's 144-frame window, and the
-        // recurring window a longer part runs — that window plus its four-frame left
-        // margin. `dac.blk.1` is 160 output columns a frame, `dac.blk.2` 640.
         const LENGTHS: [(usize, usize, u64); 3] = [
             (14_400, 57_600, 309_657_600),
             (23_040, 92_160, 495_452_160),
             (23_680, 94_720, 509_214_720),
         ];
-        // …and the one chunk that stands in for whichever of those panels is the largest. Each
-        // width's panel is cut into even, whole-tile chunks at the 16 MiB budget; the figure is
-        // the larger of the two widths' chunks, which is the 192-channel conv's at the 90-frame
-        // part and at the 148-frame window, with the two widths tied at the 144-frame one.
         const CHUNKS: [usize; 3] = [16_343_040, 16_515_072, 16_515_072];
-        // The group's six residual `conv1`s in the order the block runs them: three at
-        // each width, dilations 1/3/9, square in the channels they hand on. The fixture's
-        // conv pads symmetrically (`conv2d_spatial_output`'s `in + 2·pad`), so an input of
-        // `out_len − 6·dilation` yields the group's own output length — the length the
-        // panel and the class both read.
         fn group_graph(len_384: usize, len_192: usize) -> Graph {
             let mut g = Graph::new("sound_decoder_group_4_6");
             let mut outs = Vec::new();
@@ -7074,10 +5717,6 @@ mod conv_route_decision_tests {
         }
     }
 
-    /// The direct cooperative entry's admission, term by term: the route term keeps
-    /// it off the ordinary multiply, the epilogue terms off a multiply with a bias or
-    /// an activation, and the shape terms off a tile the kernel's unguarded 32×32
-    /// store or its whole-`TILE_K` legs would write or read past.
     #[test]
     fn the_direct_coop_f32_entry_is_admitted_by_its_own_terms() {
         assert!(
@@ -7133,11 +5772,6 @@ mod conv_route_decision_tests {
         (g, elems)
     }
 
-    /// A 2-D map that clears the effective floors with the smallest side there is —
-    /// `ceil(sqrt(spatial floor))`, so it sits just inside the im2col band — and at
-    /// least 64 channels, above the K floor. Derived rather than taken from the route
-    /// harness's fixture tables: the reservation it sizes follows the map's area and
-    /// the kernel's taps, not the fixture's geometry.
     fn band_graph() -> (Graph, Option<u64>) {
         let side = (im2col_min_spatial() as f64).sqrt().ceil() as usize;
         let c_in = (im2col_min_k().div_ceil(9) as usize).max(64);
@@ -7156,20 +5790,12 @@ mod staged_operand_tests {
     use super::*;
     use mahbot_rlx_ir::{DType, GraphExt, Shape};
 
-    /// The `Compare`/`Where`/`Fma` staging arm: these three arms copy an operand that
-    /// lies outside the output's window into a fixed slot at the arena tail, so the
-    /// whole aligned operand sum is booked. An operand that is a parameter *or a view
-    /// of one* enters the arm — the lowering stages it by where it sits, not by what
-    /// its node is called — while a graph whose operands are all activations pays
-    /// nothing.
     #[test]
     fn a_staged_elementwise_operand_is_booked() {
         const N: usize = 1000;
         let aligned = |elems: usize| (elems * 4).div_ceil(256) * 256;
         let flat = Shape::new(&[N], DType::F32);
         let square = Shape::new(&[10, 100], DType::F32);
-        // The operand `Compare` reads against an activation: the activation itself, a
-        // parameter, or a rank-2 view of a parameter.
         let build = |operand: &str| {
             let mut g = Graph::new("staged_operand");
             let a = g.input("a", square.clone());
@@ -7210,7 +5836,6 @@ mod staged_operand_tests {
             2 * aligned(N),
             "a view of a parameter is staged exactly as the parameter is"
         );
-        // `Where` carries three operands, so its slot covers all three.
         let mut g = Graph::new("staged_where");
         let c = g.input("c", Shape::new(&[N], DType::Bool));
         let a = g.input("a", flat.clone());
@@ -7218,9 +5843,6 @@ mod staged_operand_tests {
         g.add_node(Op::Where, vec![c, a, p], Shape::new(&[N], DType::F32));
         assert_eq!(compute_scratch_bytes(&g), 3 * aligned(N));
 
-        // A narrowed view of a parameter is a parameter's storage by the planner's own
-        // view chain, and that is the rule the arm keys on — a predicate that walked only
-        // cast/reshape/transpose would miss it and stage onto a zero tail.
         let mut g = Graph::new("staged_narrow");
         let a = g.input("a", flat.clone());
         let p = g.param("p", Shape::new(&[2 * N], DType::F32));

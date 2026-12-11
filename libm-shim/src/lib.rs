@@ -25,50 +25,62 @@ pub use mahbot_rlx_libm::{
 pub fn fma(a: f64, b: f64, c: f64) -> f64 {
     mahbot_rlx_libm::fma_emulated(a, b, c)
 }
+
 /// `sinf(x)`.
 pub fn sinf(x: f32) -> f32 {
     mahbot_rlx_libm::sincosf(x).0
 }
+
 /// `cosf(x)`.
 pub fn cosf(x: f32) -> f32 {
     mahbot_rlx_libm::sincosf(x).1
 }
+
 /// `(sinf(x), cosf(x))`.
 pub fn sincosf(x: f32) -> (f32, f32) {
     mahbot_rlx_libm::sincosf(x)
 }
+
 /// `(sin(x), cos(x))`.
 pub fn sincos(x: f64) -> (f64, f64) {
     (mahbot_rlx_libm::sin(x), mahbot_rlx_libm::cos(x))
 }
+
 /// `|x|`.
 pub fn fabs(x: f64) -> f64 {
     x.abs()
 }
+
 /// `|x|`.
 pub fn fabsf(x: f32) -> f32 {
     x.abs()
 }
+
 /// The magnitude of `x` with the sign of `y`.
 pub fn copysign(x: f64, y: f64) -> f64 {
     x.copysign(y)
 }
+
 /// The magnitude of `x` with the sign of `y`.
 pub fn copysignf(x: f32, y: f32) -> f32 {
     x.copysign(y)
 }
+
 /// C's `fmax` (a NaN operand yields the other).
 pub fn fmax(x: f64, y: f64) -> f64 {
     x.max(y)
 }
+
 /// C's `fmaxf`.
 pub fn fmaxf(x: f32, y: f32) -> f32 {
     x.max(y)
 }
+
 /// C's `fmin`.
 pub fn fmin(x: f64, y: f64) -> f64 {
     x.min(y)
 }
+
 /// C's `fminf`.
 pub fn fminf(x: f32, y: f32) -> f32 {
     x.min(y)

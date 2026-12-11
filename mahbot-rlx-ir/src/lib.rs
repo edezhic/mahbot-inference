@@ -3,31 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! RLX Tensor IR — the intermediate representation for the RLX ML compiler.
-//!
-//! This IR is:
-//! - **Standalone**: no runtime, no backend, no framework coupling
-//! - **Serializable**: graphs can be saved/loaded for AOT compilation
-//! - **Optimizable**: designed for pattern-matching fusion and buffer planning
-//!
-//! The compiler pipeline has three named levels:
-//!
-//! - **HIR** ([`hir`]) — block-oriented IR for model builders (`Linear`,
-//!   `SwiGLU`, `ResidualRmsNorm`, …).
-//! - **MIR** ([`mir`]) — fused tensor DAG; input to `mahbot_rlx_compile`.
-//! - **LIR** ([`lir`]) — optimized MIR + arena buffer plan for backends.
-//!
-//! [`Graph`] is the primary DX surface. Use [`Graph::define`] for
-//! fusion-first HIR builders, or [`Graph::new`] / [`GraphModule::mir`]
-//! for primitive MIR. [`GraphModule`] tracks pipeline stage (HIR/MIR/LIR).
-//!
-//! - [`Graph`]: a DAG of tensor operations (like XLA's HloModule)
-//! - [`Node`]: a single operation with typed inputs/outputs
-//! - [`Op`]: the operation kind with parameters
-//!
-//! # Verifying a graph on demand
-//!
-//! The compiler's own check is compiled into debug builds only, so a release build carries
-//! none. [`verify`](mod@verify) names the command that exercises it.
 
 pub mod arena_range;
 pub mod async_copy;
@@ -172,6 +147,7 @@ pub use verify::{VerifyError, verify, verify_all, verify_shapes, verify_unique_l
 pub fn hir_to_graph(hir: HirModule) -> Result<Graph, hir::LowerError> {
     Ok(hir.lower_to_mir()?.into_graph())
 }
+
 pub use binding_manifest::{BindingManifest, IoBindingEntry, WeightBlock};
 pub use component::{CompilationMode, ModelComponent};
 pub use hir_extension::{

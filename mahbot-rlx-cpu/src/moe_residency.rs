@@ -3,10 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Per-forward MoE expert residency mask (TIDE placement) for CPU dispatch.
-//!
-//! Set by `mahbot_rlx_runtime::CompiledGraph::set_moe_resident_experts` before
-//! `run`. `crate::thunk::GroupedMatMul` reads the mask for accounting;
-//! numerics still use the full expert stack in the arena (lossless on CPU).
 
 use std::cell::{Cell, RefCell};
 use std::sync::{Arc, RwLock};
@@ -26,8 +22,8 @@ pub struct MoeHostBind {
     pub layers: Vec<LayerHostBind>,
 }
 
-// Host weight pointers are installed on the calling thread; safe to share
-// across the RwLock used for TIDE residency bookkeeping.
+// Host weight pointers are installed on the calling thread; safe to share across the RwLock used for
+// TIDE residency bookkeeping.
 unsafe impl Send for LayerHostBind {}
 unsafe impl Sync for LayerHostBind {}
 unsafe impl Send for MoeHostBind {}
@@ -37,12 +33,7 @@ static HOST_BIND: RwLock<Option<MoeHostBind>> = RwLock::new(None);
 static LAST_STATS: RwLock<Option<MoeResidencyStats>> = RwLock::new(None);
 
 thread_local! {
-    /// Monotonic GroupedMatMul ordinal within one forward (layer = ord/3,
-    /// matrix = ord%3). **Thread-local** to match the residency [`CTX`]: forwards
-    /// run per-thread, so a process-global counter would let one thread's
-    /// `reset_gmm_counters` / `next_gmm_ord` clobber another's in-flight ordinal
-    /// sequence — corrupting the layer/matrix decode (wrong TIDE host-expert
-    /// weights + residency accounting).
+    /// Monotonic GroupedMatMul ordinal within one forward (layer = ord/3, matrix = ord%3).
     static GMM_ORD: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -199,9 +190,6 @@ mod tests {
     #[test]
     fn gmm_ordinal_is_thread_local() {
         use std::sync::Barrier;
-        // Each forward runs on its own thread and expects its own ordinal
-        // sequence. Two threads resetting + advancing concurrently must not
-        // clobber each other (the old process-global atomic did).
         let barrier = Arc::new(Barrier::new(2));
         let handles: Vec<_> = (0..2)
             .map(|_| {

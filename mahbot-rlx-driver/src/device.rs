@@ -5,22 +5,14 @@
 //! Device selection — which backend to use.
 
 /// Target device for graph execution.
-///
-/// Each variant maps to a backend crate gated by a Cargo feature.
-/// Use `Device::is_available()` to check if the feature is enabled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Device {
-    /// CPU with SIMD (NEON/AVX) + optional BLAS.
     Cpu,
-    /// Portable GPU via wgpu (Metal/Vulkan/DX12).
     Gpu,
 }
 
 impl Device {
     /// Human-readable name (no engine-layer info).
-    /// `is_available` / `available` live in mahbot-rlx-runtime since they
-    /// consult the engine's backend registry — keeping them out of
-    /// the driver layer preserves the one-way dep direction.
     pub fn name(self) -> &'static str {
         match self {
             Device::Cpu => "CPU",
@@ -28,10 +20,8 @@ impl Device {
         }
     }
 
-    /// Canonical lowercase token that round-trips through `FromStr`.
-    /// Use this when forwarding a device across a CLI / `--device`
-    /// boundary; [`name`](Self::name) is human-facing and does not always
-    /// round-trip (e.g. `"GPU (wgpu)"`).
+    /// Canonical lowercase token that round-trips through `FromStr`; unlike
+    /// [`name`](Self::name), safe to forward across a CLI boundary.
     pub fn as_arg(self) -> &'static str {
         match self {
             Device::Cpu => "cpu",
@@ -39,9 +29,7 @@ impl Device {
         }
     }
 
-    /// All variant labels — convenience for callers that want to
-    /// enumerate without listing every variant manually. Pair
-    /// with `mahbot_rlx_runtime::available_devices()` to filter.
+    /// All variants; pair with `mahbot_rlx_runtime::available_devices()` to filter.
     pub fn all() -> &'static [Device] {
         &[Device::Cpu, Device::Gpu]
     }
@@ -53,8 +41,7 @@ impl std::fmt::Display for Device {
     }
 }
 
-/// Error returned by `Device::from_str` when the input doesn't match
-/// any known device alias.
+/// Error returned by `Device::from_str` for an unknown device alias.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceFromStrError(pub String);
 

@@ -2,11 +2,9 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! glibc's double `sin` / `cos` (IBM Accurate Mathematical Library,
-//! `sysdeps/ieee754/dbl-64/s_sin.c`) as x86-64 runs it on an FMA CPU —
-//! `__sin_fma` / `__cos_fma`, gcc contracting every product whose uses are all
-//! adds/subtracts (a product with several such uses is fused into each) — with the
-//! huge-argument reduction `__branred` (`branred.c`, built without FMA).
+//! glibc's double `sin` / `cos` (`__sin_fma` / `__cos_fma`: every product whose
+//! uses are all adds is fused into each) and the huge-argument reduction
+//! `__branred`, built without FMA.
 
 use crate::fma;
 
@@ -43,8 +41,7 @@ const TOVERP: [f64; 75] = [
     14528324.0, 13719321.0, 343717.0,
 ];
 
-/// glibc `__sincostab` (`sysdeps/ieee754/dbl-64/sincostab.c`): per table point
-/// `sn, ssn, cs, ccs` as IEEE bits.
+/// `sn, ssn, cs, ccs` per table point, as IEEE bits.
 const SINCOSTAB: [u64; 440] = [
     0x0000000000000000,
     0x0000000000000000,
@@ -493,13 +490,12 @@ fn tab(k: usize) -> f64 {
     f64::from_bits(SINCOSTAB[k])
 }
 
-/// `u.i[LOW_HALF] << 2` of `u = big + |x|`: the table row.
+/// `u.i[LOW_HALF] << 2` of `u = big + |x|`.
 #[inline]
 fn row(u: f64) -> usize {
     ((u.to_bits() as u32 as i32) << 2) as usize
 }
 
-/// `do_cos(x, dx)`.
 fn do_cos(x: f64, dx: f64) -> f64 {
     let dx = if x < 0.0 { -dx } else { dx };
     let u = BIG + x.abs();
@@ -513,14 +509,12 @@ fn do_cos(x: f64, dx: f64) -> f64 {
     cs + cor
 }
 
-/// `TAYLOR_SIN(xx, x, dx)`.
 fn taylor_sin(xx: f64, x: f64, dx: f64) -> f64 {
     let poly = fma(fma(fma(fma(S5, xx, S4), xx, S3), xx, S2), xx, S1);
     let t = fma(fma(poly, x, -(0.5 * dx)), xx, dx);
     x + t
 }
 
-/// `do_sin(x, dx)`.
 fn do_sin(x: f64, dx: f64) -> f64 {
     let xold = x;
     if x.abs() < 0.126 {
@@ -538,7 +532,7 @@ fn do_sin(x: f64, dx: f64) -> f64 {
     (sn + cor).copysign(xold)
 }
 
-/// `reduce_sincos(x)` → `(n, a, da)`.
+/// `reduce_sincos(x)`: `(n, a, da)`.
 fn reduce_sincos(x: f64) -> (i32, f64, f64) {
     let t = fma(x, HPINV, TOINT);
     let xn = t - TOINT;
@@ -560,7 +554,7 @@ fn do_sincos(a: f64, da: f64, n: i32) -> f64 {
     if n & 2 != 0 { -r } else { r }
 }
 
-/// `__branred(x)` → `(n, a, aa)` (no FMA).
+/// `__branred(x)`: `(n, a, aa)`, no FMA.
 fn branred(x: f64) -> (i32, f64, f64) {
     const T576: f64 = f64::from_bits(0x63f0000000000000);
     const TM600: f64 = f64::from_bits(0x1a70000000000000);
@@ -636,7 +630,6 @@ fn branred(x: f64) -> (i32, f64, f64) {
     ((sum as i32) & 3, s, t)
 }
 
-/// glibc `sin(x)`.
 pub fn sin(x: f64) -> f64 {
     let k = ((x.to_bits() >> 32) as u32) & 0x7fff_ffff;
     if k < 0x3e50_0000 {
@@ -657,7 +650,6 @@ pub fn sin(x: f64) -> f64 {
     }
 }
 
-/// glibc `cos(x)`.
 pub fn cos(x: f64) -> f64 {
     let k = ((x.to_bits() >> 32) as u32) & 0x7fff_ffff;
     if k < 0x3e40_0000 {
@@ -704,7 +696,7 @@ const T_PP4: f64 = f64::from_bits(0xbacd747f23e32ed7);
 const T_HPINV: f64 = f64::from_bits(0x3fe45f306dc9c883);
 const T_TOINT: f64 = f64::from_bits(0x4338000000000000);
 
-/// `xfg[i] = (xi, Fi, Gi, FFi)`, `i = 16..=201`.
+/// `xfg[i] = (xi, Fi, Gi, FFi)`.
 const XFG: [[f64; 4]; 186] = [
     [
         f64::from_bits(0x3fb000001e519d60),
@@ -1823,7 +1815,6 @@ const XFG: [[f64; 4]; 186] = [
         f64::from_bits(0xbb5a12e731032e0a),
     ],
 ];
-/// `EADD(x, y)` → `(z, zz)`.
 #[inline]
 fn eadd(x: f64, y: f64) -> (f64, f64) {
     let z = x + y;
@@ -1835,9 +1826,8 @@ fn eadd(x: f64, y: f64) -> (f64, f64) {
     (z, zz)
 }
 
-/// `1 / (b + db)` as `DIV2(1.0, 0.0, b, db, …)` with the FMA `MUL12`, → `c + dc`.
-/// (Whether `c·db` is fused is inert here — measured on 25M inputs; the rest of
-/// `DIV2` is not.)
+/// `1 / (b + db)` as `DIV2(1.0, 0.0, b, db, …)`; whether `c·db` is fused is inert
+/// here, the rest of `DIV2` is not.
 #[inline]
 fn div2_one(b: f64, db: f64) -> f64 {
     let c = 1.0 / b;
@@ -1883,7 +1873,7 @@ fn tan_table(ya: f64, yya: f64, sy: f64, n: i32) -> f64 {
     }
 }
 
-/// The reduced `a + da` split by sign → `tan` of it (or `−cot` for odd `n`).
+/// The reduced `a + da` split by sign.
 fn tan_reduced(a: f64, da: f64, n: i32) -> f64 {
     let (ya, yya, sy) = if a < 0.0 {
         (-a, -da, -1.0)
@@ -1896,7 +1886,6 @@ fn tan_reduced(a: f64, da: f64, n: i32) -> f64 {
     tan_table(ya, yya, sy, n)
 }
 
-/// glibc `tan(x)` (`s_tan.c` as `__tan_fma`).
 pub fn tan(x: f64) -> f64 {
     let ux = (x.to_bits() >> 32) as u32;
     if (ux & 0x7ff0_0000) == 0x7ff0_0000 {
@@ -1930,7 +1919,6 @@ pub fn tan(x: f64) -> f64 {
         let xn = t - T_TOINT;
         let t1 = fma(-xn, T_MP2, fma(-xn, T_MP1, x));
         let n = (t.to_bits() as u32 & 1) as i32;
-        // `da = xn·mp3` has two subtract uses: fused into each
         let a = fma(-xn, T_MP3, t1);
         let da = fma(-xn, T_MP3, t1 - a);
         return tan_reduced(a, da, n);

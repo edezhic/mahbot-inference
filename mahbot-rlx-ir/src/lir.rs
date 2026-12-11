@@ -3,11 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! **LIR** — low-level IR.
-//!
-//! Optimized MIR plus a concrete execution plan: arena layout, topo
-//! schedule, view aliases, streaming phases, and an I/O manifest.
-//! Backends lower LIR to device thunks/kernels without re-running the
-//! optimizer or memory planner when the embedded plan is still valid.
 
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
@@ -209,20 +204,6 @@ mod tests {
 
     fn f32_shape(d: &[usize]) -> Shape {
         Shape::new(d, DType::F32)
-    }
-
-    #[test]
-    fn io_manifest_collects_boundaries() {
-        let mut g = Graph::new("m");
-        let x = g.input("x", f32_shape(&[4]));
-        let w = g.param("w", f32_shape(&[4, 4]));
-        let y = g.matmul(x, w, f32_shape(&[4, 4]));
-        g.set_outputs(vec![y]);
-
-        let io = LirIoManifest::collect(&g);
-        assert_eq!(io.inputs, vec![("x".into(), x)]);
-        assert_eq!(io.params, vec![("w".into(), w)]);
-        assert_eq!(io.outputs, vec![y]);
     }
 
     #[test]

@@ -2,10 +2,8 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Long-sequence attention (a score matrix past 4M, 2100 keys): batch 2, a
-//! key-padding mask, a spread of query rows, checked against an f64 reference
-//! that skips masked keys. A wrong row offset, batch offset or head offset
-//! shows up as a wrong number.
+//! Long-sequence attention (a score matrix past 4M, 2100 keys): batch 2, a key-padding mask, a spread
+//! of query rows, checked against an f64 reference that skips masked keys.
 
 use mahbot_rlx_cpu::arena::Arena;
 use mahbot_rlx_cpu::thunk::{compile_thunks, execute_thunks};

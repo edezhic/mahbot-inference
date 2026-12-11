@@ -12,27 +12,9 @@ use mahbot_rlx_ir::op::*;
 use mahbot_rlx_ir::*;
 use std::collections::HashMap;
 
-/// Fuses affine-free LayerNorm/RmsNorm + scale/shift modulation into
-/// [`Op::AdaLayerNorm`].
-///
-/// Matches either imported DiT form:
-/// ```text
-///   n = norm(x)                         # gamma=1, beta=0 constants
-///   out = n * (1 + expand(scale)) + expand(shift)
-/// ```
-/// or the unfuse identity form:
-/// ```text
-///   out = n + n * expand(scale) + expand(shift)
-/// ```
 pub struct FuseAdaLayerNorm;
 
 impl FuseAdaLayerNorm {
-    /// The pass body, parameterised over where its use-counts come from.
-    ///
-    /// `shared` carries the pipeline-wide relation when one is cached, so a
-    /// run of ~20 fusion passes builds it once rather than once per pass.
-    /// `None` falls back to a deferred per-pass build, which is what a direct
-    /// `pass.run(graph)` call gets.
     fn fuse_with(&self, graph: Graph, shared: Option<&UseCounts>) -> PassResult {
         let uses = LazyUseCounts::from_shared(shared, &graph);
 
@@ -41,7 +23,6 @@ impl FuseAdaLayerNorm {
             is_output.insert(oid, ());
         }
 
-        // Collect match sites keyed by the final Add node id.
         let mut matches: HashMap<NodeId, Match> = HashMap::new();
         let mut fused_away: HashMap<NodeId, ()> = HashMap::new();
 
@@ -54,10 +35,6 @@ impl FuseAdaLayerNorm {
             }
         }
 
-        // Nothing matched: hand back the original graph instead of rebuilding
-        // it node-for-node into an identical copy. On a graph that merely
-        // *contains* this pass's anchor op without the full pattern, that
-        // rebuild was the pass's entire cost.
         if matches.is_empty() {
             return PassResult::unchanged(graph);
         }
@@ -89,7 +66,6 @@ impl FuseAdaLayerNorm {
 }
 
 impl Pass for FuseAdaLayerNorm {
-    // Required by construction: `affine_free_norm` only accepts a LayerNorm or RmsNorm at the centre of the pattern.
     fn trigger_kinds(&self) -> &[OpKind] {
         &[OpKind::LayerNorm, OpKind::RmsNorm]
     }
@@ -128,7 +104,6 @@ struct Match {
     shift: NodeId,
     norm_kind: AdaNormKind,
     eps: f32,
-    /// Intermediate nodes absorbed into the fused op (not the final Add).
     interior: Vec<NodeId>,
 }
 
@@ -141,8 +116,6 @@ fn try_match_ada(
     if !matches!(out.op, Op::Binary(BinaryOp::Add)) || out.inputs.len() != 2 {
         return None;
     }
-    // Prefer form: Add(scaled, shift) where scaled = Mul(n, (1+scale))
-    // or Add(m, shift) where m = Add(n, Mul(n, scale)).
     let (scaled_or_m, shift_side) = (out.inputs[0], out.inputs[1]);
     if let Some(m) = match_shift_add(graph, uses, out.id, scaled_or_m, shift_side, is_output) {
         return Some(m);
@@ -163,7 +136,6 @@ fn match_shift_add(
     }
     let (shift, shift_expand) = peel_expand(graph, shift_id);
 
-    // Form A: Mul(n, one_plus_scale)
     if let Some(m) = match_mul_one_plus(
         graph,
         uses,
@@ -175,7 +147,6 @@ fn match_shift_add(
     ) {
         return Some(m);
     }
-    // Form B: Add(n, Mul(n, scale))
     match_identity_form(
         graph,
         uses,
@@ -360,7 +331,6 @@ fn match_n_plus_n_scale(
     };
     let (scale, scale_expand) = peel_expand(graph, scale_side);
     if let Some(e) = scale_expand {
-        // A Mul consumer still reads the forward expanded scale.
         if is_output.contains_key(&e) || uses.use_count(e) != 1 {
             return None;
         }
@@ -397,7 +367,6 @@ fn peel_expand(graph: &Graph, id: NodeId) -> (NodeId, Option<NodeId>) {
     if matches!(n.op, Op::Expand { .. }) && n.inputs.len() == 1 {
         return (n.inputs[0], Some(id));
     }
-    // Broadcast reshape: same element count, rank increased (e.g. [1,D]→[1,1,D]).
     if matches!(n.op, Op::Reshape { .. }) && n.inputs.len() == 1 {
         let inner = graph.node(n.inputs[0]);
         let ok = matches!(
@@ -411,8 +380,6 @@ fn peel_expand(graph: &Graph, id: NodeId) -> (NodeId, Option<NodeId>) {
     (id, None)
 }
 
-/// Match `Add(1, scale)` / `Add(scale, 1)` with optional Expand on scale.
-/// Returns `(scale, scale_expand, Some(one_plus_add_id))`.
 fn peel_one_plus_scale(
     graph: &Graph,
     uses: &LazyUseCounts,
@@ -434,8 +401,6 @@ fn peel_one_plus_scale(
             return Some((scale, exp, Some(id)));
         }
     }
-    // Already `1+scale` materialized as a single tensor — treat as scale'
-    // (cannot recover raw scale; skip — would change AdaLayerNorm semantics).
     None
 }
 
@@ -456,7 +421,6 @@ fn affine_free_norm(graph: &Graph, id: NodeId) -> Option<(NodeId, AdaNormKind, f
     }
 }
 
-/// Peel a single `Reshape` on LayerNorm/RmsNorm scale/bias operands.
 fn peel_norm_affine_inputs(graph: &Graph, id: NodeId) -> Option<(NodeId, NodeId, NodeId)> {
     let n = graph.node(id);
     match &n.op {
@@ -469,7 +433,6 @@ fn peel_norm_affine_inputs(graph: &Graph, id: NodeId) -> Option<(NodeId, NodeId,
     }
 }
 
-/// Peel `Reshape` wrapper; returns `(inner, Some(reshape_id))` or `(id, None)`.
 fn peel_reshape(graph: &Graph, id: NodeId) -> (NodeId, Option<NodeId>) {
     let n = graph.node(id);
     if matches!(n.op, Op::Reshape { .. }) && n.inputs.len() == 1 {
@@ -484,15 +447,12 @@ fn is_constant_filled(graph: &Graph, id: NodeId, value: f32) -> bool {
     let Op::Constant { data } = &n.op else {
         return false;
     };
-    // Param specialization always bakes f32. ONNX may still carry f16
-    // Constants for affine-free γ=1 / β=0 / scalar 1 before promote.
     match n.shape.dtype() {
         DType::F32 => {
             let want = value.to_le_bytes();
             !data.is_empty() && data.as_chunks::<4>().0.iter().all(|c| *c == want)
         }
         DType::F16 => {
-            // IEEE f16: +0.0 = 0x0000, +1.0 = 0x3C00 (only values we need).
             let want: [u8; 2] = if value == 0.0 {
                 [0x00, 0x00]
             } else if value == 1.0 {

@@ -162,9 +162,7 @@ impl ModelFlow {
         })
     }
 
-    /// Like `repeat_dinov2_layers` but with exact (erf) GELU in the FFN —
-    /// use for parity with checkpoints trained against `torch.nn.GELU()`
-    /// (e.g. LaBraM, EEGPT); the default uses the faster tanh approximation.
+    /// Like `repeat_dinov2_layers` but with exact (erf) GELU in the FFN, for parity with `torch.nn.GELU()` checkpoints.
     pub fn repeat_dinov2_layers_exact(
         self,
         count: usize,
@@ -177,10 +175,7 @@ impl ModelFlow {
         })
     }
 
-    /// Repeat configurable `nn.TransformerEncoderLayer` blocks (pre- or post-norm,
-    /// GELU or ReLU FFN) with `layers.{i}.*` weight keys. `norm_first = false`
-    /// gives the default post-norm topology; `act = FfnActivation::Relu` matches
-    /// PyTorch's default activation. Requires a prior [`Self::attn_mask_ones`].
+    /// Repeat configurable `nn.TransformerEncoderLayer` blocks (pre- or post-norm, GELU or ReLU FFN) with `layers.{i}.*` weight keys.
     pub fn repeat_transformer_encoder_layers(
         self,
         count: usize,
@@ -249,9 +244,7 @@ impl ModelFlow {
         self
     }
 
-    /// Like [`Self::embed`] but gathers the embedding rows on the host and
-    /// feeds them as an `inputs_embeds` input, so a large-vocab F32 table
-    /// never becomes a resident device param. See [`EmbedStage::host_hidden`].
+    /// Like [`Self::embed`] but gathers the embedding rows on the host and feeds them as an `inputs_embeds` input, so a large-vocab F32 table never becomes a resident device param.
     pub fn embed_host(mut self, weight_key: impl Into<String>, hidden: usize) -> Self {
         self.stages
             .push(FlowStage::Embed(EmbedStage::token_host(weight_key, hidden)));
@@ -309,15 +302,6 @@ impl ModelFlow {
     }
 
     /// [`Self::bind_decode_inputs`] for caches declared with SPARE CAPACITY.
-    ///
-    /// `past_k_*`/`past_v_*` are `[batch, cap, kv_dim]` holding `past_len` rows
-    /// of real history, `cap > past_len`. A decode layer can then write the new
-    /// token's row in place (`Op::KvAppend`) instead of copying the whole cache.
-    ///
-    /// A separate entry point rather than an argument on
-    /// [`Self::bind_decode_inputs`] because it is a different contract about
-    /// tensors the caller allocates, and defaulting it wrong is silent: with a
-    /// history-shaped cache the in-place write lands on the last real row.
     pub fn bind_decode_inputs_with_capacity(
         mut self,
         num_layers: usize,
@@ -334,16 +318,7 @@ impl ModelFlow {
         self
     }
 
-    /// [`Self::bind_decode_inputs`] or [`Self::bind_decode_inputs_with_capacity`],
-    /// chosen by `kv_spare`.
-    ///
-    /// `kv_spare` MUST be the same value used to size the declared `past_k_*` /
-    /// `past_v_*` inputs — i.e. `blocks::kv_spare_rows(..)` evaluated once and
-    /// threaded to both places. Every family was writing this conditional by
-    /// hand, and getting it wrong is silent rather than loud: a spare row
-    /// WITHOUT the contract leaves the decode layer on `concat`, which then
-    /// writes the new token one index past where every reader looks, so the
-    /// cache stops growing and decode repeats the previous token.
+    /// [`Self::bind_decode_inputs`] or [`Self::bind_decode_inputs_with_capacity`], chosen by `kv_spare`.
     pub fn bind_decode_inputs_for_kv_spare(
         self,
         num_layers: usize,
@@ -455,8 +430,6 @@ impl ModelFlow {
     }
 
     /// Bind declared graph inputs into named streams (multi-input models).
-    ///
-    /// Example: FLUX `.bind_inputs_to_streams(&[("hidden", "img"), ("encoder", "txt")])`.
     pub fn bind_inputs_to_streams(
         mut self,
         pairs: impl IntoIterator<Item = (impl Into<String>, impl Into<String>)>,
@@ -570,8 +543,7 @@ impl ModelFlow {
                 head_dim,
                 eps,
                 sink.inner(),
-                // NeoX preserves pre-refactor behavior; callers needing GptJ
-                // (GGUF Llama) should thread the style through this DSL method.
+                // NeoX preserves pre-refactor behavior; callers needing GptJ (GGUF Llama) should thread the style through this DSL method.
                 mahbot_rlx_ir::RopeStyle::NeoX,
             )));
         self
@@ -640,7 +612,7 @@ impl ModelFlow {
         self
     }
 
-    /// Conditionally transform the builder (e.g. optional vision tower).
+    /// Conditionally transform the builder.
     pub fn when(self, cond: bool, f: impl FnOnce(Self) -> Self) -> Self {
         if cond { f(self) } else { self }
     }

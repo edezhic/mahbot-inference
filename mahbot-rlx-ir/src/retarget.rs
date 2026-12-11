@@ -2,16 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Rewrites that specialize a portable graph for one backend, keeping what
-//! a package function carries (variables, symbolic attributes, derived
-//! symbols).
-//!
-//! A package stores a function once, for every backend. What is fastest
-//! differs: f16 matmul weights halve the bytes a GPU decode reads but are
-//! widened every step on the CPU; attention that indexes the shared K/V
-//! heads itself saves the `repeat_kv` broadcast where its kernel does that.
-//! A build for a target adds the rewritten function beside the portable one
-//! (`step@gpu`), and the runtime runs the one for its device.
+//! Rewrites that specialize a portable graph for one backend, keeping what a package function carries.
 
 use std::collections::{HashMap, HashSet};
 
@@ -19,10 +10,6 @@ use crate::dynamic::SymAttr;
 use crate::shape::Dim;
 use crate::{DType, Graph, NodeId, Op, Shape};
 
-/// Declare `graph`'s matmul weights `dtype` (F16 / BF16): each 2-D f32
-/// param whose every use is a `MatMul`'s right operand. Norms, biases and an
-/// embedding table (a `Gather`) stay f32. The runtime binds a weight in the
-/// dtype its param declares. The count changed.
 pub fn matmul_weights_as(graph: &mut Graph, dtype: DType) -> usize {
     let mut only_matmul_rhs: HashMap<NodeId, bool> = HashMap::new();
     for n in graph.nodes() {
@@ -52,11 +39,6 @@ pub fn matmul_weights_as(graph: &mut Graph, dtype: DType) -> usize {
     targets.len()
 }
 
-/// Store `graph`'s embedding tables as `dtype` (F16 / BF16): each 2-D f32
-/// param whose every use is the table of an axis-0 `Gather` becomes `dtype`,
-/// and each of those gathers yields `dtype` rows cast back to f32 — the graph
-/// computes as before, from half the table bytes (a backend that keeps the
-/// table half gathers packed rows and widens only them). The count changed.
 pub fn embedding_tables_as(graph: &mut Graph, dtype: DType) -> usize {
     let mut only_table: HashMap<NodeId, bool> = HashMap::new();
     for n in graph.nodes() {
@@ -115,9 +97,6 @@ pub fn embedding_tables_as(graph: &mut Graph, dtype: DType) -> usize {
     }
 }
 
-/// The K / V an `Attention` reads before `repeat_kv`'s broadcast:
-/// `reshape([…, nkv*g*dh]) ← expand([…, nkv, g, dh]) ← reshape([…, nkv, 1,
-/// dh]) ← x[…, nkv*dh]`, so `x`.
 fn before_repeat_kv(g: &Graph, id: NodeId) -> Option<NodeId> {
     let flat = g.node(id);
     let Op::Reshape { .. } = flat.op else {
@@ -155,10 +134,6 @@ fn before_repeat_kv(g: &Graph, id: NodeId) -> Option<NodeId> {
     (same_lead && broadcast && width).then_some(x)
 }
 
-/// Attention reading the shared K / V heads itself: each `Attention` whose
-/// K and V come through `repeat_kv`'s broadcast reads them from before it,
-/// and the broadcasts go. For backends whose attention indexes a query
-/// head's K/V head (CPU and wgpu); the count rewired.
 pub fn gqa_native_attention(graph: &Graph) -> Result<(Graph, usize), String> {
     let mut rewired = 0;
     let g = crate::stateful::rebuild(graph, |out, _, node, inputs| {
@@ -171,9 +146,6 @@ pub fn gqa_native_attention(graph: &Graph) -> Result<(Graph, usize), String> {
         ) else {
             return Ok(None);
         };
-        // `inputs` are the rebuilt ids; the K / V sources come before the
-        // attention, so the map has them: find them by walking the new graph
-        // the same way.
         let (Some(k_new), Some(v_new)) = (
             before_repeat_kv(out, inputs[1]),
             before_repeat_kv(out, inputs[2]),
@@ -240,7 +212,6 @@ pub fn prune(graph: &Graph) -> Graph {
 mod tests {
     use super::*;
 
-    /// `q[1, 1, 4*2]` against K / V of 2 heads broadcast to 4.
     fn gqa_graph() -> Graph {
         let f = |d: &[usize]| Shape::new(d, DType::F32);
         let mut g = Graph::new("attn");

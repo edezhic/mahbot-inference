@@ -24,14 +24,12 @@ pub fn im2col_rows_layout(
     dh: usize,
     dw_dil: usize,
 ) {
-    // Wide kernels (temporal convs) copy each kernel row's in-bounds taps as
-    // one slice; narrow ones (EEGNet's spatial conv, 1×1) are fastest element
-    // by element, a bounds test per value. See `gather_timing`.
+    // Wide kernels (temporal convs) copy each kernel row's in-bounds taps as one slice; narrow ones
+    // (EEGNet's spatial conv, 1×1) are fastest element by element, a bounds test per value.
     let k = c_in * kh * kw;
     if kw == 1 {
-        // 1-wide kernels (EEGNet's spatial conv, 1×1): one input column per
-        // output position, so check it once and read the kernel rows' offsets
-        // worked out per output row
+        // 1-wide kernels (EEGNet's spatial conv, 1×1): one input column per output position, so check it once
+        // and read the kernel rows' offsets worked out per output row
         let mut rows = vec![None; kh];
         for ni in 0..n {
             let x_n = &x[ni * c_in * h * w..(ni + 1) * c_in * h * w];
@@ -114,8 +112,8 @@ pub fn im2col_rows_layout(
     }
 }
 
-/// The taps `kj` in `0..kw` whose input column `w0 + kj` lies in `0..w`, as
-/// `lo..hi` (empty when none does).
+/// The taps `kj` in `0..kw` whose input column `w0 + kj` lies in `0..w`, as `lo..hi` (empty when none
+/// does).
 fn tap_range(w0: isize, kw: usize, w: usize) -> (usize, usize) {
     let lo = (-w0).clamp(0, kw as isize) as usize;
     let hi = (w as isize - w0).clamp(lo as isize, kw as isize) as usize;
@@ -188,7 +186,6 @@ pub unsafe fn execute_im2col_rows_layout(
 mod tests {
     use super::*;
 
-    /// The original per-element loop, kept verbatim as the definition.
     #[allow(clippy::too_many_arguments)]
     fn naive(
         x: &[f32],
@@ -235,8 +232,6 @@ mod tests {
         }
     }
 
-    /// Bit for bit against the original loop over strides, padding (wider
-    /// than the kernel's reach too), dilation and kernels wider than the input.
     #[test]
     fn rows_layout_matches_the_original_loop() {
         let mut cases = 0;
@@ -280,53 +275,5 @@ mod tests {
             }
         }
         assert!(cases > 500, "{cases} cases");
-    }
-
-    /// Timing, not correctness: against the original loop on EEG decoder conv
-    /// shapes, alternating which runs first.
-    /// `cargo test --release -p mahbot-rlx-cpu --lib -- --ignored gather_timing --nocapture`
-    #[test]
-    #[ignore]
-    fn gather_timing() {
-        let shapes = [
-            ("eegnet temporal", 1, 8, 256, 1, 64, 32),
-            ("eegnet spatial", 16, 8, 256, 8, 1, 0),
-            ("shallow temporal", 1, 22, 512, 1, 25, 0),
-            ("pointwise", 16, 1, 256, 1, 1, 0),
-        ];
-        for (name, c_in, h, w, kh, kw, pw) in shapes {
-            let h_out = h - kh + 1;
-            let w_out = w + 2 * pw - kw + 1;
-            let x: Vec<f32> = (0..c_in * h * w).map(|i| i as f32).collect();
-            let mut col = vec![0f32; h_out * w_out * c_in * kh * kw];
-            let reps = (2_000_000 / col.len()).max(3);
-            let mut t = [0f64; 2];
-            for round in 0..6 {
-                for which in [round % 2, 1 - round % 2] {
-                    let t0 = std::time::Instant::now();
-                    for _ in 0..reps {
-                        if which == 0 {
-                            naive(
-                                &x, &mut col, 1, c_in, h, w, h_out, w_out, kh, kw, 1, 1, 0, pw, 1,
-                                1,
-                            );
-                        } else {
-                            im2col_rows_layout(
-                                &x, &mut col, 1, c_in, h, w, h_out, w_out, kh, kw, 1, 1, 0, pw, 1,
-                                1,
-                            );
-                        }
-                        std::hint::black_box(&col);
-                    }
-                    t[which] += t0.elapsed().as_secs_f64();
-                }
-            }
-            println!(
-                "rows_layout {name:18}: old {:.3}s  new {:.3}s  new/old {:.2}",
-                t[0],
-                t[1],
-                t[1] / t[0]
-            );
-        }
     }
 }

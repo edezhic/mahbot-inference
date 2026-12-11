@@ -2,8 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! glibc 2.43's `acosh`: CORE-MATH's correctly rounded binary64 `acosh`
-//! (`sysdeps/ieee754/dbl-64/e_acosh.c`, MIT), statement for statement.
+//! glibc 2.43's `acosh`: CORE-MATH's, statement for statement.
 
 #[path = "acosh_local.rs"]
 mod local;
@@ -23,7 +22,6 @@ fn acosh_one(x: f64, sh: f64, sl: f64) -> f64 {
     y0 + y1
 }
 
-/// glibc `acosh`.
 pub fn acosh(x: f64) -> f64 {
     let ix = x.to_bits();
     if ix >= 0x7ff0_0000_0000_0000 {

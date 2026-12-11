@@ -23,16 +23,6 @@ pub fn fusion_target_for(device: Device) -> FusionTarget {
     }
 }
 
-/// The activation codes the region kernel that runs on `device` implements, or `None`
-/// when this tree does not declare that device's kernel.
-///
-/// Keyed to the *kernel*, not to the fusion bucket. What the set means is documented at
-/// [`mahbot_rlx_ir::region_encode::WGSL_REGION_KERNEL_ACTIVATION_SUBS`]; the judgement the
-/// fusion passes apply is `mahbot_rlx_fusion::region_kernel`.
-///
-/// The device is the only thing that knows which kernel will execute a region, so
-/// [`pipeline_for`] takes this function's answer unconditionally: a set a caller put in
-/// `CompileOptions::fusion_opts` cannot narrow another device's fusion.
 pub fn region_kernel_activation_subs_for(device: Device) -> Option<&'static [u32]> {
     match device {
         Device::Gpu => Some(mahbot_rlx_ir::region_encode::WGSL_REGION_KERNEL_ACTIVATION_SUBS),
@@ -50,26 +40,17 @@ pub fn pipeline_for(device: Device, options: &CompileOptions) -> CompilePipeline
         if matches!(target, FusionTarget::Cpu | FusionTarget::Wgpu)
             && !opts.unfuse_elementwise_regions
         {
-            // An ElementwiseRegion tiles a broadcast channel-wise, but the
-            // unfused `Binary` + `Expand` pair broadcasts the same operand
-            // correctly, and several of this tree's models depend on that
-            // (AdaIN / Conv bias). Unfuse on both devices.
             opts.unfuse_elementwise_regions = true;
         }
     }
     let mut pipe = CompilePipeline::new(target);
     pipe.opts = opts;
     pipe.opts = pipe.opts.apply_native_fk_defaults(target);
-    // The device decides, not a caller-supplied set: only the device says which kernel
-    // will execute a region (see `region_kernel_activation_subs_for`).
     pipe.opts.region_kernel_activation_subs = region_kernel_activation_subs_for(device);
-    // One shared resolver: this used to be its own copy of the target-default
-    // line, and a clamp added to the other copy simply never ran here.
     pipe.opts.fusion_limits =
         mahbot_rlx_compile::fusion_pipeline::resolve_fusion_limits(target, &pipe.opts);
     pipe.arena_alignment = options.arena_alignment;
     pipe.assert_fusion_clean = options.assert_fusion_clean;
-    // Device token for legalize errors.
     pipe.backend_label = Some(device.as_arg());
     if let Some(ops) = options.supported_ops {
         pipe.supported_ops = Some(ops);
@@ -98,8 +79,6 @@ pub fn options_with_supported_ops(
     opts
 }
 
-/// Run the MIR fusion pipeline on a graph and return optimized LIR +
-/// fusion diagnostics.
 pub fn compile_graph_stages(
     device: Device,
     graph: Graph,
@@ -138,9 +117,6 @@ pub fn compile_hir_stages(
     options: &CompileOptions,
 ) -> Result<CompileResult, mahbot_rlx_ir::hir::LowerError> {
     let pipe = pipeline_for(device, options);
-    // Mirror backend `compile(Graph)`: bake `param_bindings` + DCE/fold
-    // *before* fusion so FuseAdaLayerNorm sees Constants (ONNX affine-free
-    // LN γ/β and scalar 1) instead of Params.
     let mir = CompilePipeline::lower_hir(hir)?;
     let graph = crate::precompile::precompile_cleanup(mir.into_graph(), options);
     Ok(maybe_specialize(pipe.compile_graph(graph), &pipe, options))
@@ -172,12 +148,8 @@ pub fn maybe_log_fusion(report: &FusionReport) {
     if mahbot_rlx_ir::env::flag("RLX_FUSION_REPORT") {
         eprintln!("{report}");
     }
-    // Structured mirror for the observability/audit spine (no-op unless the
-    // `tracing` feature is on). Metadata only — fusion stats, never tensor data.
 }
 
-/// Extract the optimized graph from LIR (convenience for backends that
-/// replan memory after precision rewrites).
 pub fn graph_from_lir(lir: LirModule) -> Graph {
     lir.into_graph()
 }
@@ -187,11 +159,6 @@ mod tests {
     use super::*;
     use mahbot_rlx_compile::FusionOptions;
 
-    /// The device→kernel keying, pinned: this is the glue that decides which labels narrow
-    /// their fusion, so deleting it must not leave the suite green. `None` where the kernel
-    /// is not the wgsl one is the "no other device's fusion decisions change" half, and the
-    /// third assertion is the other half of `region_kernel_activation_subs_for`'s claim —
-    /// the device outranks a set a caller put in `CompileOptions::fusion_opts`.
     #[test]
     fn only_the_labels_that_run_the_wgsl_region_kernel_get_its_activation_set() {
         use mahbot_rlx_ir::region_encode::WGSL_REGION_KERNEL_ACTIVATION_SUBS;

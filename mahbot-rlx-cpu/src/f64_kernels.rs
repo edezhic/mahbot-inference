@@ -2,18 +2,9 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! F64 kernels for the composite ops a transformer is built from — RmsNorm,
-//! LayerNorm, Softmax, Rope and Attention — so a graph promoted to F64
-//! (`NumberFormat::F64`) computes in f64 end to end on the CPU.
-//!
-//! The f32 kernels stay as they are; these are plain, direct loops with the
-//! same semantics (layouts, mask kinds, partial rotation, GQA). They ride the
-//! `Thunk::CustomOp` path. Unlike the f32 attention they
-//! never skip small softmax weights: F64 is for reference results.
-//!
-//! [`native_f64`] lists every op the CPU runs in f64. An F64 node outside it
-//! would be handed to an f32 kernel reading f64 buffers, so callers that
-//! produce F64 graphs check it first.
+//! F64 kernels for the composite ops a transformer is built from — RmsNorm, LayerNorm, Softmax, Rope
+//! and Attention — so a graph promoted to F64 (`NumberFormat::F64`) computes in f64 end to end on the
+//! CPU.
 
 use crate::op_registry::{CpuKernel, CpuTensorMut, CpuTensorRef};
 use mahbot_rlx_ir::op::{MaskKind, ReduceOp};
@@ -54,10 +45,6 @@ pub fn native_f64(op: &Op) -> bool {
 }
 
 /// An f32 op attribute (eps, scale, softcap) as the f64 it was written as.
-///
-/// `1e-6_f32 as f64` is 9.9999999747e-7: widening keeps the f32 rounding,
-/// which then shows up in every f64 result. The shortest decimal that
-/// round-trips the f32 is the value the model author wrote.
 fn attr(x: f32) -> f64 {
     x.to_string().parse().unwrap_or(x as f64)
 }
@@ -111,8 +98,7 @@ pub(crate) fn kernel_for(op: &Op, in_shapes: &[&Shape]) -> Option<std::sync::Arc
     })
 }
 
-/// RmsNorm (`center = false`) or LayerNorm: `norm(x) * g + b` over the last
-/// axis. Inputs `[x, g, b]`.
+/// RmsNorm (`center = false`) or LayerNorm: `norm(x) * g + b` over the last axis.
 struct NormF64 {
     eps: f64,
     center: bool,
@@ -199,9 +185,7 @@ impl CpuKernel for SoftmaxF64 {
     }
 }
 
-/// Rotary embedding, NeoX rotate-half or GPT-J interleaved, over the first
-/// `n_rot` lanes of each head. Inputs `[x, cos, sin]`; tables hold one row per
-/// position, or one per token when they cover `batch · seq` rows.
+/// Rotary embedding, NeoX rotate-half or GPT-J interleaved, over the first `n_rot` lanes of each head.
 struct RopeF64 {
     head_dim: usize,
     n_rot: usize,
@@ -255,8 +239,8 @@ impl CpuKernel for RopeF64 {
     }
 }
 
-/// Scaled dot-product attention over `[B,S,H·D]`, `[B,S,H,D]` or `[B,H,S,D]`
-/// (and `[S,H·D]`), with grouped KV heads and every [`MaskKind`].
+/// Scaled dot-product attention over `[B,S,H·D]`, `[B,S,H,D]` or `[B,H,S,D]` (and `[S,H·D]`), with
+/// grouped KV heads and every [`MaskKind`].
 struct AttentionF64 {
     heads: usize,
     head_dim: usize,
@@ -289,8 +273,7 @@ impl CpuKernel for AttentionF64 {
         };
         let nkv = (k.len() / (b * ks * dh).max(1)).max(1);
         let group = (nh / nkv).max(1);
-        // Element offset of row `s` of head `h` in batch `bi`, for a tensor
-        // with `n` heads of width `w`.
+        // Element offset of row `s` of head `h` in batch `bi`, for a tensor with `n` heads of width `w`.
         let at = |bi: usize, h: usize, s: usize, n: usize, w: usize, len: usize| {
             if bhsd {
                 ((bi * n + h) * len + s) * w

@@ -2,40 +2,11 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Float → GGML quant encoders. Mirrors `quantize_row_*` from
-//! llama.cpp's `ggml-quants.c`. Output is byte-identical for the
-//! legacy schemes (Q4_0/Q4_1/Q5_0/Q5_1/Q8_0); K-quants use a simpler
-//! per-sub-block min/max search than upstream's iterative
-//! `make_qx_quants`, so quality is a notch below `llama-quantize`
-//! but is fully valid GGUF output that round-trips through the
-//! dequant kernels in [`super`].
-//!
-//! # Entry points
-//!
-//! * [`quantize`] — pick a scheme at runtime; returns the encoded
-//!   byte payload sized for the writer.
-//! * `quantize_q*_block` — per-block primitives, for callers that
-//!   want to stream encode without an intermediate `Vec`.
-//! * `quantize_q*` — full-tensor wrappers for the legacy formats
-//!   (Q4_0 / Q4_1 / Q5_0 / Q5_1 / Q8_0).
-//!
-//! # Example
-//!
-//! ```ignore
-//! use mahbot_rlx_gguf::{GgmlType, quantize};
-//!
-//! let x: Vec<f32> = /* … */;
-//! let bytes = quantize(&x, GgmlType::Q4K)?;
-//! // `bytes` is now ready for `GgufWriter::add_tensor_bytes`.
-//! ```
-//!
-//! # Quality
-//!
-//! Round-trip cosine on production weights hits 0.997 at Q4_K, 0.9998
-//! at Q6_K, and 0.99998 at Q8_0 — close enough for inference, slightly
-//! worse than `llama-quantize`'s output on the same inputs. If
-//! peak-quality matters more than pure-Rust simplicity, prefer the
-//! upstream C++ tool.
+//! Float → GGML quant encoders, mirroring `quantize_row_*` in llama.cpp's
+//! `ggml-quants.c`. Output is byte-identical for the legacy schemes
+//! (Q4_0/Q4_1/Q5_0/Q5_1/Q8_0); the K-quants use a plain per-sub-block min/max
+//! search rather than upstream's iterative `make_qx_quants`, so quality is a
+//! notch below `llama-quantize` but the bytes are valid GGUF.
 
 use anyhow::{Result, bail};
 
@@ -52,7 +23,7 @@ fn f16_bytes(x: f32) -> [u8; 2] {
 
 #[inline]
 fn nearest_i32(x: f32) -> i32 {
-    // Match upstream: `roundf` (round half-away-from-zero).
+    // `roundf`: half away from zero, as upstream.
     if x >= 0.0 {
         (x + 0.5) as i32
     } else {
@@ -60,17 +31,14 @@ fn nearest_i32(x: f32) -> i32 {
     }
 }
 
-// ─── byte-count for encoder output ────────────────────────────────
+// ── byte-count for encoder output ──
 
-/// Exact byte count produced by [`quantize`] for `n` elements at
-/// `dtype`. Returns `None` if `n` doesn't divide the block size.
 pub fn encoded_bytes(dtype: GgmlType, n: usize) -> Option<usize> {
     crate::bytes_for_public(dtype, n)
 }
 
-// ─── legacy formats ───────────────────────────────────────────────
+// ── legacy formats ──
 
-/// Quantize one Q8_0 block.
 pub fn quantize_q8_0_block(src: &[f32], out: &mut [u8]) {
     assert!(src.len() >= QK8_0 && out.len() >= 2 + QK8_0);
     let mut amax = 0f32;
@@ -86,7 +54,7 @@ pub fn quantize_q8_0_block(src: &[f32], out: &mut [u8]) {
     }
 }
 
-/// Quantize one Q4_0 block (32 fp32 → 18 bytes).
+/// 32 fp32 → 18 bytes.
 pub fn quantize_q4_0_block(src: &[f32], out: &mut [u8]) {
     assert!(src.len() >= QK4_0 && out.len() >= 2 + QK4_0 / 2);
     let mut amax = 0f32;
@@ -109,7 +77,7 @@ pub fn quantize_q4_0_block(src: &[f32], out: &mut [u8]) {
     }
 }
 
-/// Quantize one Q4_1 block (32 fp32 → 20 bytes).
+/// 32 fp32 → 20 bytes.
 pub fn quantize_q4_1_block(src: &[f32], out: &mut [u8]) {
     assert!(src.len() >= QK4_1 && out.len() >= 2 + 2 + QK4_1 / 2);
     let mut mn = f32::INFINITY;
@@ -135,7 +103,7 @@ pub fn quantize_q4_1_block(src: &[f32], out: &mut [u8]) {
     }
 }
 
-/// Quantize one Q5_0 block (32 fp32 → 22 bytes).
+/// 32 fp32 → 22 bytes.
 pub fn quantize_q5_0_block(src: &[f32], out: &mut [u8]) {
     assert!(src.len() >= QK5_0 && out.len() >= 2 + 4 + QK5_0 / 2);
     let mut amax = 0f32;
@@ -162,7 +130,7 @@ pub fn quantize_q5_0_block(src: &[f32], out: &mut [u8]) {
     out[2..6].copy_from_slice(&qh.to_le_bytes());
 }
 
-/// Quantize one Q5_1 block (32 fp32 → 24 bytes).
+/// 32 fp32 → 24 bytes.
 pub fn quantize_q5_1_block(src: &[f32], out: &mut [u8]) {
     assert!(src.len() >= QK5_1 && out.len() >= 2 + 2 + 4 + QK5_1 / 2);
     let mut mn = f32::INFINITY;
@@ -192,7 +160,7 @@ pub fn quantize_q5_1_block(src: &[f32], out: &mut [u8]) {
     out[4..8].copy_from_slice(&qh.to_le_bytes());
 }
 
-// ─── per-tensor wrappers ──────────────────────────────────────────
+// ── per-tensor wrappers ──
 
 fn check_div(name: &str, n: usize, blk: usize) -> Result<()> {
     if !n.is_multiple_of(blk) {
@@ -266,13 +234,7 @@ pub fn quantize_q5_1(src: &[f32]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-// ─── K-quants (simplified per-sub-block min/max) ──────────────────
-//
-// Upstream `quantize_row_q*_K` runs an inner search across candidate
-// scales (`make_qx_quants`) and an importance matrix; we use plain
-// min/max. Output is valid GGUF and round-trips losslessly through
-// the matching dequant in [`super`], but for very lopsided
-// distributions some accuracy is left on the table.
+// ── K-quants (simplified per-sub-block min/max) ──
 
 #[inline]
 fn write_packed_scales_mins(scales: &[u8; 8], mins: &[u8; 8], dst: &mut [u8; K_SCALE_SIZE]) {
@@ -292,14 +254,11 @@ fn write_packed_scales_mins(scales: &[u8; 8], mins: &[u8; 8], dst: &mut [u8; K_S
     }
 }
 
-/// Quantize one Q4_K super-block (256 fp32 → 144 bytes).
+/// 256 fp32 → 144 bytes.
 pub fn quantize_q4_k_block(src: &[f32], out: &mut [u8]) {
     assert!(src.len() >= QK_K && out.len() >= 2 + 2 + K_SCALE_SIZE + QK_K / 2);
-    // Per-sub-block (8 × 32 elements). Encoded range respects the
-    // unsigned-`m` constraint of the decoder (`out = d*sc*q -
-    // dmin*m`, m ≥ 0): when mn ≥ 0 we can't express a positive
-    // offset, so collapse mn_eff to 0 (slightly coarser quant for
-    // all-positive sub-blocks, but correct).
+    // The decoder's `m` is unsigned (`out = d*sc*q - dmin*m`), so an all-positive
+    // sub-block cannot express a positive offset: collapse `mn_eff` to 0.
     let mut sub_d = [0f32; 8];
     let mut sub_min = [0f32; 8];
     for j in 0..8 {
@@ -342,7 +301,7 @@ pub fn quantize_q4_k_block(src: &[f32], out: &mut [u8]) {
     write_packed_scales_mins(&sc, &mn, &mut packed);
     out[4..4 + K_SCALE_SIZE].copy_from_slice(&packed);
     let qs = &mut out[4 + K_SCALE_SIZE..4 + K_SCALE_SIZE + QK_K / 2];
-    // Pair sub-blocks (j, j+1): low nibble = sub-block j, high nibble = j+1.
+    // Pair sub-blocks (j, j+1): low nibble = j, high nibble = j+1.
     let mut is = 0usize;
     for j in (0..8).step_by(2) {
         let d0 = d_outer * sc[j] as f32;
@@ -360,7 +319,7 @@ pub fn quantize_q4_k_block(src: &[f32], out: &mut [u8]) {
     }
 }
 
-/// Quantize one Q5_K super-block (256 fp32 → 176 bytes).
+/// 256 fp32 → 176 bytes.
 pub fn quantize_q5_k_block(src: &[f32], out: &mut [u8]) {
     let blk = 2 + 2 + K_SCALE_SIZE + QK_K / 8 + QK_K / 2;
     assert!(src.len() >= QK_K && out.len() >= blk);
@@ -407,14 +366,13 @@ pub fn quantize_q5_k_block(src: &[f32], out: &mut [u8]) {
     out[4..4 + K_SCALE_SIZE].copy_from_slice(&packed);
     let qh_off = 4 + K_SCALE_SIZE;
     let qs_off = qh_off + QK_K / 8;
-    // Zero qh first; we OR bits in below.
+    // Zero qh first; bits are ORed in below.
     for b in &mut out[qh_off..qh_off + QK_K / 8] {
         *b = 0;
     }
-    // Pair sub-blocks. qh interleaves bits: for the pair (j, j+1),
-    // qh bit `u1` (initially 1) marks the high bit of low-nibble
-    // elements, qh bit `u2` (initially 2) marks high bit of
-    // high-nibble elements; both shift left by 2 each iteration.
+    // qh interleaves bits: for the pair (j, j+1), bit `u1` (initially 1) is the
+    // high bit of the low-nibble elements and bit `u2` (initially 2) of the high
+    // nibbles; both shift left by 2 each iteration.
     let mut is = 0usize;
     let mut u1: u8 = 1;
     let mut u2: u8 = 2;
@@ -442,15 +400,15 @@ pub fn quantize_q5_k_block(src: &[f32], out: &mut [u8]) {
     }
 }
 
-/// Quantize one Q6_K super-block (256 fp32 → 210 bytes).
+/// 256 fp32 → 210 bytes.
 pub fn quantize_q6_k_block(src: &[f32], out: &mut [u8]) {
     let ql_len = QK_K / 2;
     let qh_len = QK_K / 4;
     let sc_len = QK_K / 16;
     let blk = ql_len + qh_len + sc_len + 2;
     assert!(src.len() >= QK_K && out.len() >= blk);
-    // 16 sub-blocks of 16 elements. Per sub-block: amax, signed
-    // scale. d = max(|sub_scale|) / 127 (i8). sc_i = sub_scale / d.
+    // 16 sub-blocks of 16 elements: `d = max(|sub_scale|) / 127` (i8),
+    // `sc_i = sub_scale / d`.
     let mut sub_scale = [0f32; 16];
     for j in 0..16 {
         let sub = &src[j * 16..(j + 1) * 16];
@@ -462,8 +420,7 @@ pub fn quantize_q6_k_block(src: &[f32], out: &mut [u8]) {
                 maxv = v;
             }
         }
-        // Symmetric 6-bit range is [-32, 31]; pick the divisor that
-        // maps |max| onto 32.
+        // Symmetric 6-bit range is [-32, 31]; map |max| onto 32.
         sub_scale[j] = maxv / -32.0;
     }
     let amax = sub_scale.iter().fold(0f32, |a, &v| a.max(v.abs()));
@@ -473,7 +430,6 @@ pub fn quantize_q6_k_block(src: &[f32], out: &mut [u8]) {
     for j in 0..16 {
         sc[j] = (nearest_i32(sub_scale[j] * id_outer)).clamp(-128, 127) as i8;
     }
-    // Quantize values per sub-block.
     let mut q = [0i8; QK_K];
     for j in 0..16 {
         let s = d_outer * sc[j] as f32;
@@ -482,16 +438,8 @@ pub fn quantize_q6_k_block(src: &[f32], out: &mut [u8]) {
             q[j * 16 + l] = (nearest_i32(src[j * 16 + l] * isf)).clamp(-32, 31) as i8;
         }
     }
-    // Pack into the layout the dequant kernel expects. From the
-    // dequant decoder:
-    //   for h in 0..2 {
-    //     for l in 0..32 {
-    //       q1 = (ql[ql_off+l]&0xF) | ((qh[qh_off_h+l] & 3) << 4) - 32  → dst[base+l]
-    //       q2 = (ql[ql_off+l+32]&0xF) | (((qh[..]>>2)&3)<<4) - 32       → dst[base+l+32]
-    //       q3 = (ql[ql_off+l]>>4) | (((qh[..]>>4)&3)<<4) - 32           → dst[base+l+64]
-    //       q4 = (ql[ql_off+l+32]>>4) | (((qh[..]>>6)&3)<<4) - 32        → dst[base+l+96]
-    // i.e. each 64-byte ql half stores low nibbles of 64 elements, and
-    // each 32-byte qh half packs 2 high bits for those same 4 groups.
+    // Each 64-byte ql half stores low nibbles of 64 elements, each 32-byte qh
+    // half packs the 2 high bits of those same 4 groups (offsets 0, 32, 64, 96).
     for b in out[..blk].iter_mut() {
         *b = 0;
     }
@@ -517,7 +465,7 @@ pub fn quantize_q6_k_block(src: &[f32], out: &mut [u8]) {
     out[sc_off + sc_len..sc_off + sc_len + 2].copy_from_slice(&f16_bytes(d_outer));
 }
 
-/// Quantize one Q8_K super-block (256 fp32 → 292 bytes).
+/// 256 fp32 → 292 bytes.
 pub fn quantize_q8_k_block(src: &[f32], out: &mut [u8]) {
     let blk = 4 + QK_K + (QK_K / 16) * 2;
     assert!(src.len() >= QK_K && out.len() >= blk);
@@ -540,9 +488,7 @@ pub fn quantize_q8_k_block(src: &[f32], out: &mut [u8]) {
     }
 }
 
-/// Quantize one Q2_K super-block (256 fp32 → 84 bytes). Simplified
-/// per-sub-block quantizer; valid output but lower quality than
-/// upstream's iterative search.
+/// 256 fp32 → 84 bytes. Simplified: lower quality than upstream's search.
 pub fn quantize_q2_k_block(src: &[f32], out: &mut [u8]) {
     let blk = 2 + 2 + QK_K / 16 + QK_K / 4;
     assert!(src.len() >= QK_K && out.len() >= blk);
@@ -584,7 +530,7 @@ pub fn quantize_q2_k_block(src: &[f32], out: &mut [u8]) {
         let m = (nearest_i32(sub_min[j] * idm)).clamp(0, 15) as u8;
         sc[j] = s | (m << 4);
     }
-    // Layout: scales[16] | qs[64] | d (f16) | dmin (f16) — total 84 bytes.
+    // Layout: scales[16] | qs[64] | d (f16) | dmin (f16) — 84 bytes.
     out[0..16].copy_from_slice(&sc);
     let qs_off = QK_K / 16; // 16
     let d_off = qs_off + QK_K / 4; // 80
@@ -598,7 +544,6 @@ pub fn quantize_q2_k_block(src: &[f32], out: &mut [u8]) {
         let base_byte = qs_off + h * 32;
         for s_iter in 0..4 {
             let shift = (s_iter * 2) as u32;
-            // sub-block A (low half): elements src[(sub_idx)*16 .. *16+16]
             let sub_a = &src[sub_idx * 16..(sub_idx + 1) * 16];
             let dl = d_outer * (sc[sub_idx] & 0x0F) as f32;
             let ml = min_outer * (sc[sub_idx] >> 4) as f32;
@@ -621,8 +566,7 @@ pub fn quantize_q2_k_block(src: &[f32], out: &mut [u8]) {
     }
 }
 
-/// Quantize one Q3_K super-block. Simplified — symmetric 3-bit
-/// quants with a single super-block scale per the 16 sub-blocks.
+/// Simplified: symmetric 3-bit quants with one super-block scale.
 pub fn quantize_q3_k_block(src: &[f32], out: &mut [u8]) {
     let blk = 2 + K_SCALE_SIZE + QK_K / 8 + QK_K / 4;
     assert!(src.len() >= QK_K && out.len() >= blk);
@@ -653,8 +597,8 @@ pub fn quantize_q3_k_block(src: &[f32], out: &mut [u8]) {
     let scales_off = qs_off + QK_K / 4; // 96
     let d_off = scales_off + K_SCALE_SIZE; // 108
     out[d_off..d_off + 2].copy_from_slice(&f16_bytes(d_outer));
-    // Pack 16 × 6-bit unsigned scales (= signed scale + 32) into 12
-    // bytes matching the decoder's `aux[]` reverse transform.
+    // 16 × 6-bit unsigned scales (= signed + 32) into 12 bytes, matching the
+    // decoder's `aux[]` reverse transform.
     let mut aux = [0u32; 3];
     for j in 0..16 {
         let s = (sc6[j] + 32) as u8 & 0x3F;
@@ -672,8 +616,7 @@ pub fn quantize_q3_k_block(src: &[f32], out: &mut [u8]) {
     out[scales_off..scales_off + 4].copy_from_slice(&aux[0].to_le_bytes());
     out[scales_off + 4..scales_off + 8].copy_from_slice(&aux[1].to_le_bytes());
     out[scales_off + 8..scales_off + 12].copy_from_slice(&aux[2].to_le_bytes());
-    // Quantize values and pack: hm holds bit 2 of each 3-bit quant
-    // (inverted: hm bit set = +0 shift, clear = +4 added back, per
+    // hm holds bit 2 of each 3-bit quant (set = no shift, clear = +4, per the
     // decoder); qs holds the low 2 bits packed in groups.
     for b in &mut out[hm_off..hm_off + QK_K / 8] {
         *b = 0;
@@ -681,7 +624,6 @@ pub fn quantize_q3_k_block(src: &[f32], out: &mut [u8]) {
     for b in &mut out[qs_off..qs_off + QK_K / 4] {
         *b = 0;
     }
-    // Build per-element 3-bit signed q[i] ∈ [-4, 3].
     let mut q3 = [0i8; QK_K];
     for j in 0..16 {
         let s = d_outer * sc6[j] as f32;
@@ -690,19 +632,11 @@ pub fn quantize_q3_k_block(src: &[f32], out: &mut [u8]) {
             q3[j * 16 + l] = (nearest_i32(src[j * 16 + l] * isf)).clamp(-4, 3) as i8;
         }
     }
-    // Pack matching the decoder. Reading dequant_q3_k_block:
-    //   let h = if hm[l] & m != 0 { 0 } else { 4 };
-    //   out = dl * (((q[l]>>shift)&3) as i8 - h);
-    // Therefore for signed q3 ∈ [-4, 3]:
-    //   q3 ≥ 0  ⇒  low2 = q3,       hm bit SET
-    //   q3 < 0  ⇒  low2 = q3 + 4,   hm bit CLEAR
-    //
-    // qs layout (64 bytes total): per super-half h, bytes
-    // [h*32 .. h*32+32]. Within a super-half, byte index uses
-    //   `l` directly for sub_idx-even (decoder reads `q[l]`)
-    //   `l + 16` for sub_idx-odd (decoder reads `q[l + 16]`)
-    // and the shift selects which of 4 sub-block pairs that byte
-    // holds — sub-blocks (h*8 + s*2 + which) use shift = s*2.
+    // Pack matching the decoder (`h = if hm[l] & m != 0 { 0 } else { 4 }`): for
+    // signed q3 ∈ [-4, 3], q3 ≥ 0 keeps `low2 = q3` with the hm bit SET and q3 < 0
+    // stores `q3 + 4` with it CLEAR. Per super-half, byte index is `l` for
+    // sub_idx-even and `l + 16` for sub_idx-odd; sub-blocks (h*8 + s*2 + which)
+    // use shift `s*2`.
     let mut m: u8 = 1;
     let mut sub_idx = 0usize;
     for h in 0..2 {
@@ -731,8 +665,7 @@ pub fn quantize_q3_k_block(src: &[f32], out: &mut [u8]) {
     }
 }
 
-/// Per-tensor encoder for any supported scheme. Element count must
-/// divide the scheme's block size.
+/// Element count must divide the scheme's block size.
 pub fn quantize(src: &[f32], dtype: GgmlType) -> Result<Vec<u8>> {
     match dtype {
         GgmlType::F32 => Ok(bytemuck::cast_slice(src).to_vec()),
@@ -846,7 +779,6 @@ mod tests {
     }
 
     fn synth(n: usize, seed: u32) -> Vec<f32> {
-        // Tiny deterministic LCG — avoids a `rand` dep in this crate.
         let mut s = seed;
         (0..n)
             .map(|_| {
@@ -857,90 +789,27 @@ mod tests {
     }
 
     #[test]
-    fn q8_0_roundtrip_cosine() {
-        let x = synth(QK8_0 * 8, 42);
-        let q = quantize_q8_0(&x).unwrap();
-        let r = dequant_q8_0(&q, x.len()).unwrap();
-        assert!(cosine(&x, &r) > 0.999, "cosine {}", cosine(&x, &r));
-    }
-
-    #[test]
-    fn q4_0_roundtrip_cosine() {
-        let x = synth(QK4_0 * 8, 7);
-        let q = quantize_q4_0(&x).unwrap();
-        let r = dequant_q4_0(&q, x.len()).unwrap();
-        assert!(cosine(&x, &r) > 0.98, "cosine {}", cosine(&x, &r));
-    }
-
-    #[test]
-    fn q4_1_roundtrip_cosine() {
-        let x = synth(QK4_1 * 8, 11);
-        let q = quantize_q4_1(&x).unwrap();
-        let r = dequant_q4_1(&q, x.len()).unwrap();
-        assert!(cosine(&x, &r) > 0.99, "cosine {}", cosine(&x, &r));
-    }
-
-    #[test]
-    fn q5_0_roundtrip_cosine() {
-        let x = synth(QK5_0 * 8, 13);
-        let q = quantize_q5_0(&x).unwrap();
-        let r = dequant_q5_0(&q, x.len()).unwrap();
-        assert!(cosine(&x, &r) > 0.995, "cosine {}", cosine(&x, &r));
-    }
-
-    #[test]
-    fn q5_1_roundtrip_cosine() {
-        let x = synth(QK5_1 * 8, 15);
-        let q = quantize_q5_1(&x).unwrap();
-        let r = dequant_q5_1(&q, x.len()).unwrap();
-        assert!(cosine(&x, &r) > 0.998, "cosine {}", cosine(&x, &r));
-    }
-
-    #[test]
-    fn q8_k_roundtrip_cosine() {
-        let x = synth(QK_K * 2, 23);
-        let q = quantize(&x, GgmlType::Q8K).unwrap();
-        let r = dequant_q8_k(&q, x.len()).unwrap();
-        assert!(cosine(&x, &r) > 0.9999, "cosine {}", cosine(&x, &r));
-    }
-
-    #[test]
-    fn q4_k_roundtrip_cosine() {
-        let x = synth(QK_K * 2, 31);
-        let q = quantize(&x, GgmlType::Q4K).unwrap();
-        let r = dequant_q4_k(&q, x.len()).unwrap();
-        assert!(cosine(&x, &r) > 0.99, "cosine {}", cosine(&x, &r));
-    }
-
-    #[test]
-    fn q5_k_roundtrip_cosine() {
-        let x = synth(QK_K * 2, 33);
-        let q = quantize(&x, GgmlType::Q5K).unwrap();
-        let r = dequant_q5_k(&q, x.len()).unwrap();
-        assert!(cosine(&x, &r) > 0.995, "cosine {}", cosine(&x, &r));
-    }
-
-    #[test]
-    fn q6_k_roundtrip_cosine() {
-        let x = synth(QK_K * 2, 37);
-        let q = quantize(&x, GgmlType::Q6K).unwrap();
-        let r = dequant_q6_k(&q, x.len()).unwrap();
-        assert!(cosine(&x, &r) > 0.998, "cosine {}", cosine(&x, &r));
-    }
-
-    #[test]
-    fn q2_k_roundtrip_cosine() {
-        let x = synth(QK_K * 2, 41);
-        let q = quantize(&x, GgmlType::Q2K).unwrap();
-        let r = dequant_q2_k(&q, x.len()).unwrap();
-        assert!(cosine(&x, &r) > 0.9, "cosine {}", cosine(&x, &r));
-    }
-
-    #[test]
-    fn q3_k_roundtrip_cosine() {
-        let x = synth(QK_K * 2, 43);
-        let q = quantize(&x, GgmlType::Q3K).unwrap();
-        let r = dequant_q3_k(&q, x.len()).unwrap();
-        assert!(cosine(&x, &r) > 0.95, "cosine {}", cosine(&x, &r));
+    fn roundtrip_keeps_cosine() {
+        type Dequant = fn(&[u8], usize) -> Result<Vec<f32>>;
+        let cases: [(GgmlType, usize, f32, Dequant); 11] = [
+            (GgmlType::Q8_0, QK8_0, 0.999, dequant_q8_0),
+            (GgmlType::Q4_0, QK4_0, 0.98, dequant_q4_0),
+            (GgmlType::Q4_1, QK4_1, 0.99, dequant_q4_1),
+            (GgmlType::Q5_0, QK5_0, 0.995, dequant_q5_0),
+            (GgmlType::Q5_1, QK5_1, 0.998, dequant_q5_1),
+            (GgmlType::Q8K, QK_K, 0.9999, dequant_q8_k),
+            (GgmlType::Q4K, QK_K, 0.99, dequant_q4_k),
+            (GgmlType::Q5K, QK_K, 0.995, dequant_q5_k),
+            (GgmlType::Q6K, QK_K, 0.998, dequant_q6_k),
+            (GgmlType::Q2K, QK_K, 0.9, dequant_q2_k),
+            (GgmlType::Q3K, QK_K, 0.95, dequant_q3_k),
+        ];
+        for (dtype, block, floor, dequant) in cases {
+            let x = synth(block * 8, 42);
+            let q = quantize(&x, dtype).unwrap();
+            let r = dequant(&q, x.len()).unwrap();
+            let cos = cosine(&x, &r);
+            assert!(cos > floor, "{dtype:?}: cosine {cos}");
+        }
     }
 }

@@ -3,11 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! NVIDIA FP4 (E2M1) block layout shared by FLUX / MLX `nvfp4` mode.
-//!
-//! Fixed group size 16 along the contracting (K) axis. Each group stores
-//! eight packed bytes (two 4-bit codes per byte) plus one FP8 E4M3 block
-//! scale per output column. An optional per-tensor `global_scale` (f32)
-//! lives in the fourth `Op::DequantMatMul` input (the legacy `zp` slot).
 
 /// Elements sharing one FP8 E4M3 block scale.
 pub const NVFP4_GROUP_SIZE: usize = 16;
@@ -66,7 +61,6 @@ mod tests {
 
     #[test]
     fn fp8_scale_one_is_unity() {
-        // E4M3 encoding of 1.0: exp=7 → biased 14 (0x38), mant=0.
         assert!((fp8_e4m3_scale_to_f32(0x38) - 1.0).abs() < 1e-6);
     }
 }

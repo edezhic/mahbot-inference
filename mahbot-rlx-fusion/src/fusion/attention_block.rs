@@ -12,11 +12,7 @@ use mahbot_rlx_ir::op::*;
 use mahbot_rlx_ir::*;
 use std::collections::HashMap;
 
-// ── Helper: graph rewriter ──────────────────────────────────────────────
-
 use crate::graph_rewrite::Rewriter;
-
-// ── Pass 1: MatMul + Bias + Activation → FusedMatMulBiasAct ─────────────
 
 use super::*;
 use mahbot_rlx_ir::OpKind;
@@ -63,12 +59,6 @@ impl FuseAttentionBlock {
 }
 
 impl FuseAttentionBlock {
-    /// The pass body, parameterised over where its use-counts come from.
-    ///
-    /// `shared` carries the pipeline-wide relation when one is cached, so a
-    /// run of ~20 fusion passes builds it once rather than once per pass.
-    /// `None` falls back to a deferred per-pass build, which is what a direct
-    /// `pass.run(graph)` call gets.
     fn fuse_with(&self, graph: Graph, shared: Option<&UseCounts>) -> PassResult {
         let uses = LazyUseCounts::from_shared(shared, &graph);
 
@@ -78,28 +68,11 @@ impl FuseAttentionBlock {
             return PassResult::unchanged(graph);
         }
 
-        // We rewrite the chain
-        //   hidden ─ FusedMatMulBiasAct(qkv_w, qkv_b) ─ narrow×3 ─ Attention(mask) ─ FusedMatMulBiasAct(out_w, out_b)
-        // into a single `Op::FusedAttentionBlock { has_bias: true, has_rope: false }`.
-        //
-        // Pattern preconditions:
-        //   * QKV producer's only consumers are the three narrows (and not a graph
-        //     output) — otherwise we'd duplicate compute on un-fuse.
-        //   * Each narrow has exactly one consumer (the attention).
-        //   * The attention has `MaskKind::Custom` (caller-supplied mask tensor).
-        //   * The attention's only consumer is the OutProj `FusedMatMulBiasAct`.
-        //   * The OutProj is not a graph output of an *intermediate* block (i.e.
-        //     fusing it is safe — its result is the layer's actual output).
-        //
-        // When any precondition fails we fall back to copying the chain through.
-
         let mut is_output: HashMap<NodeId, ()> = HashMap::new();
         for &oid in &graph.outputs {
             is_output.insert(oid, ());
         }
 
-        // Pre-scan: for each Attention with Custom mask, decide whether the
-        // surrounding chain matches. If yes, record the IDs that get folded away.
         struct Match {
             attn_id: NodeId,
             qkv_mm_id: NodeId,
@@ -130,9 +103,6 @@ impl FuseAttentionBlock {
             else {
                 continue;
             };
-            // Only the BERT-style mask form (caller-supplied [B, S] tensor),
-            // no score scale tweaks, no soft-cap, and symmetric V (the fused
-            // block assumes output width == num_heads*head_dim).
             if !matches!(mask_kind, MaskKind::Custom)
                 || score_scale.is_some()
                 || attn_logit_softcap.is_some()
@@ -203,7 +173,6 @@ impl FuseAttentionBlock {
                 continue;
             }
 
-            // Find the OutProj consumer of the Attention.
             if uses.use_count(node.id) != 1 || is_output.contains_key(&node.id) {
                 continue;
             }
@@ -223,7 +192,6 @@ impl FuseAttentionBlock {
             };
             let _ = out_in;
 
-            // All checks passed — record the match.
             matches.push(Match {
                 attn_id: node.id,
                 qkv_mm_id: qp,
@@ -251,7 +219,6 @@ impl FuseAttentionBlock {
             return PassResult::unchanged(graph);
         }
 
-        // Index matches by the out-projection node id so we can swap it in-place.
         let mut by_out: HashMap<NodeId, &Match> = HashMap::new();
         for m in &matches {
             by_out.insert(m.out_mm_id, m);
@@ -261,7 +228,6 @@ impl FuseAttentionBlock {
         for node in graph.nodes() {
             if fused_away.contains_key(&node.id) {
                 if let Some(m) = by_out.get(&node.id) {
-                    // Make sure all referenced inputs are already in the new graph.
                     rw.ensure_mapped(
                         &graph,
                         &[m.hidden_id, m.qkv_w, m.out_w, m.mask, m.qkv_b, m.out_b],
@@ -276,8 +242,6 @@ impl FuseAttentionBlock {
                         &[m.hidden_id, m.qkv_w, m.out_w, m.mask, m.qkv_b, m.out_b],
                         m.out_shape.clone(),
                     );
-                    // Wire every old chain node to the new fused id so any
-                    // downstream consumer (residual add, LN, etc.) picks it up.
                     rw.replace(m.qkv_mm_id, fused_id);
                     rw.replace(m.narrows[0], fused_id);
                     rw.replace(m.narrows[1], fused_id);
@@ -294,7 +258,6 @@ impl FuseAttentionBlock {
 }
 
 impl Pass for FuseAttentionBlock {
-    // Required by construction: the scan matches `Op::Attention` and nothing else.
     fn trigger_kinds(&self) -> &[OpKind] {
         &[OpKind::Attention]
     }
@@ -325,5 +288,3 @@ impl Pass for FuseAttentionBlock {
         self.fuse_with(graph, Some(shared))
     }
 }
-
-// ── Pass 5b: Full BERT layer → FusedTransformerLayer ────────────────────

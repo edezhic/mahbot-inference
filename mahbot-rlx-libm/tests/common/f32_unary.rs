@@ -2,17 +2,14 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Every one-argument `f32` function mahbot-rlx-libm exports, by its glibc name, and
-//! the exhaustive hash `tests/f32_exhaustive.rs` computes over all 2^32 inputs,
-//! compared against the pinned hashes of glibc's outputs.
+//! Every one-argument `f32` port by its glibc name, and the exhaustive hash over
+//! all 2^32 inputs.
 
 use mahbot_rlx_libm as l;
 
-/// One f32 port, by glibc name.
 pub type F32Fn = (&'static str, fn(f32) -> f32);
 
-/// The functions of the glibc build named: `aarch64` swaps in
-/// `mahbot_rlx_libm::aarch64::expf`, the one f32 function whose builds differ.
+/// `aarch64`: `expf`, the one f32 function whose builds differ.
 pub fn f32_unary(aarch64: bool) -> Vec<F32Fn> {
     let mut v = F32_UNARY.to_vec();
     if aarch64 {
@@ -60,7 +57,7 @@ const F32_UNARY: &[F32Fn] = &[
     ("roundevenf", l::rintf),
 ];
 
-/// Output bits for hashing, any NaN as the canonical quiet NaN.
+/// Any NaN as the canonical quiet NaN.
 pub fn canon(v: f32) -> u32 {
     if v.is_nan() { 0x7fc0_0000 } else { v.to_bits() }
 }
@@ -73,9 +70,9 @@ pub fn fnv(h: u64, bytes: &[u8]) -> u64 {
         .iter()
         .fold(h, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
 }
+
 pub const FNV0: u64 = 0xcbf2_9ce4_8422_2325;
 
-/// FNV-1a over the outputs of one chunk.
 pub fn chunk_hash(c: u32, f: &dyn Fn(f32) -> f32) -> u64 {
     let mut h = FNV0;
     for i in (c << 24)..=((c << 24) | 0x00ff_ffff) {
@@ -84,8 +81,7 @@ pub fn chunk_hash(c: u32, f: &dyn Fn(f32) -> f32) -> u64 {
     h
 }
 
-/// The exhaustive hash: FNV-1a over the chunk hashes in order, the chunks
-/// computed on every core.
+/// FNV-1a over the chunk hashes in order, the chunks on every core.
 pub fn exhaustive_hash(f: &(dyn Fn(f32) -> f32 + Sync)) -> u64 {
     use std::sync::atomic::{AtomicU32, Ordering};
     let next = AtomicU32::new(0);

@@ -43,13 +43,7 @@ impl BlockStage for GatherLastTokenStage {
             let mut gb = HirMut::new(ctx.hir());
             gb.narrow_(input.id, 1, seq - 1, 1)
         } else {
-            // Token-position indices — must be integer; the gather kernel
-            // treats the index tensor as I32.
-            // Declaring this F32 produced garbage logits (stable wrong
-            // token streams like "< as as as…").
-            // A flow that declared the input itself (its tail reads it too)
-            // keeps that one node: a second input under the same name is
-            // never bound and reads zeros, i.e. position 0.
+            // Token-position indices — must be integer; the gather kernel treats the index tensor as I32.
             let declared = ctx.state.inputs.get(&self.input_name).cloned();
             let mut gb = HirMut::new(ctx.hir());
             let idx = match declared {
@@ -75,17 +69,7 @@ impl BlockStage for GatherLastTokenStage {
     }
 }
 
-/// Row `b` of `x` (`[batch, seq, c]`) at positions `idx[b]` (`[batch, k]`),
-/// as `[batch, k, c]` — `take_along_axis` on axis 1.
-///
-/// ONNX `Gather` splices the whole index shape into its output, so
-/// `gather(x, idx, 1)` is `[batch, batch, k, c]`: every row at every row's
-/// positions. The answer is its `[b, b]` diagonal. At batch 1 that is a
-/// reshape; above it a plain reshape does not even keep the element count.
-/// The result is truly rank 3 because downstream nodes declare it so, and a
-/// backend that sizes its write from the declared rank fills only part of a
-/// rank-4 buffer — silently zero logits whenever the gathered position was
-/// not 0.
+/// Row `b` of `x` (`[batch, seq, c]`) at positions `idx[b]` (`[batch, k]`), as `[batch, k, c]` — `take_along_axis` on axis 1.
 pub fn gather_rows_axis1(
     gb: &mut HirMut,
     x: mahbot_rlx_ir::HirNodeId,

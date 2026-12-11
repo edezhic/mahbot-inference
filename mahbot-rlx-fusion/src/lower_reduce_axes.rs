@@ -36,7 +36,6 @@ fn needs_lower(axes: &[usize], rank: usize) -> bool {
     axes.len() > 1 || axes[0] != rank - 1
 }
 
-/// One reduce step at `axis` on the current tensor (wgpu: last axis only).
 fn reduce_one_axis(
     g: &mut Graph,
     input: NodeId,
@@ -51,7 +50,6 @@ fn reduce_one_axis(
     if axis == rank - 1 {
         return g.reduce(input, op, vec![axis], keep_dim, expected);
     }
-    // Move reduced axis to the end, reduce there, then restore layout if needed.
     let mut perm: Vec<usize> = (0..rank).filter(|i| *i != axis).collect();
     perm.push(axis);
     let t = g.transpose_(input, perm);
@@ -90,7 +88,6 @@ fn lower_reduce(
     if !needs_lower(&axes, rank) {
         return g.reduce(input, op, axes, keep_dim, out_shape);
     }
-    // Collapse from highest axis index first so indices stay valid.
     axes.sort_unstable_by(|a, b| b.cmp(a));
     let mut h = input;
     for (step, &ax) in axes.iter().enumerate() {
@@ -109,12 +106,9 @@ fn lower_reduce(
     h
 }
 
-/// Rewrite reduces that are not last-axis-only into transpose + last-axis reduce.
 pub struct LowerNonLastAxisReduce;
 
 impl Pass for LowerNonLastAxisReduce {
-    // Lifted from the scan `run` already performs: without these kinds
-    // the pass rebuilds the graph node-for-node and returns it unchanged.
     fn trigger_kinds(&self) -> &[OpKind] {
         &[OpKind::Reduce]
     }

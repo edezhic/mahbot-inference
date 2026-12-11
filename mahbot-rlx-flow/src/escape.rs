@@ -3,9 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Tier-2 escape hatch — custom HIR emission when blocks are not enough yet.
-//!
-//! Prefer adding a reusable block under `blocks/` over long-lived custom closures.
-//! Custom stages are for one-off arch experiments and novel subgraphs.
 
 use std::collections::HashMap;
 
@@ -48,8 +45,7 @@ impl<'a> Emit<'a> {
         self.load_param_typed(key, transpose, mahbot_rlx_ir::DType::F32)
     }
 
-    /// A matmul weight under the flow's [`crate::WeightStorage`]; see
-    /// [`FlowCtx::load_matrix`].
+    /// A matmul weight under the flow's [`crate::WeightStorage`]; see [`FlowCtx::load_matrix`].
     pub fn load_matrix(&mut self, key: &str, transpose: bool) -> Result<HirNodeId> {
         let hir = self
             .module
@@ -58,10 +54,7 @@ impl<'a> Emit<'a> {
         crate::context::load_matrix_into(hir, self.params, self.weights, self.state, key, transpose)
     }
 
-    /// [`Self::load_param`] with an explicit graph dtype, as
-    /// [`crate::FlowCtx::load_param_typed`]: the values travel as f32 and the
-    /// backend narrows them to `dtype` (F16 / BF16) at bind time, so the weight
-    /// is resident at 2 B/elem.
+    /// [`Self::load_param`] with an explicit graph dtype, as [`crate::FlowCtx::load_param_typed`]: the values travel as f32 and the backend narrows them to `dtype` (F16 / BF16) at bind time, so the weight is resident at 2 B/elem.
     pub fn load_param_typed(
         &mut self,
         key: &str,

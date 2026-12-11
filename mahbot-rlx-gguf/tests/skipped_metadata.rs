@@ -1,10 +1,9 @@
 // RLX — versatile ML compiler + runtime.
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! A deferring open leaves a metadata array's bytes in the file: what
-//! [`GgufFile::skipped`] hands back must equal what a materialising open would
-//! have parsed, and a declared length the file cannot back must still be
-//! refused rather than trusted.
+//! A deferring open leaves a metadata array's bytes in the file: [`GgufFile::skipped`]
+//! must hand back what a materialising open would have parsed, and a declared length
+//! the file cannot back must still be refused rather than trusted.
 use mahbot_rlx_gguf::{GGUF_MAGIC, GgufFile, GgufWriter, MetaValue};
 
 const TOKENS: [&str; 4] = ["a", "bc", "d\u{00e9}", "long token"];
@@ -31,7 +30,7 @@ fn sample() -> Vec<u8> {
         ]),
     );
     // Written after the arrays: a skipped payload must leave the stream where a
-    // materialised one does, or the next key is read out of the wrong bytes.
+    // materialised one does, or the next key is read from the wrong bytes.
     w.set_meta("general.name", MetaValue::String("after".into()));
     let mut out = std::io::Cursor::new(Vec::new());
     w.write(&mut out).unwrap();
@@ -39,8 +38,7 @@ fn sample() -> Vec<u8> {
 }
 
 /// A header this crate's own writer would not produce: one array named `x`, of
-/// element type `inner`, with a declared count and a payload of the test's
-/// choosing. Padded to the default alignment so the data segment is in the file.
+/// element type `inner`, with a declared count and an arbitrary payload.
 fn hostile(inner: u32, count: u64, payload: &[u8]) -> Vec<u8> {
     let mut b = Vec::new();
     b.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
@@ -67,7 +65,6 @@ fn open_skipping(bytes: &[u8], skip: &[&str]) -> (tempfile::TempPath, GgufFile) 
     (path, file)
 }
 
-/// Why a deferring open of `bytes` refuses the file.
 fn refusal(bytes: &[u8]) -> String {
     let mut f = tempfile::NamedTempFile::new().unwrap();
     std::io::Write::write_all(&mut f, bytes).unwrap();
@@ -104,8 +101,8 @@ fn a_skipped_array_reads_what_a_materialised_one_holds() {
     let read: Vec<u32> = kinds.u32s().unwrap().map(Result::unwrap).collect();
     assert_eq!(read, vec![1, 3, 1, 5]);
 
-    // The rest of the header still parses, the key after the arrays included: a
-    // deferred value is not a lost one and does not shift the ones beside it.
+    // The rest of the header still parses: a deferred value does not shift the keys
+    // beside it.
     for key in ["general.architecture", "general.name"] {
         assert_eq!(
             materialised.metadata.get(key).and_then(MetaValue::as_str),
@@ -115,10 +112,8 @@ fn a_skipped_array_reads_what_a_materialised_one_holds() {
     }
 }
 
-/// The element type is still checked: a table written as one thing cannot be read
-/// as another, exactly as `MetaValue::as_str` / `as_u32` refuse it. The check is
-/// the reader's, not an element's, so an empty array of the wrong type is refused
-/// too rather than read as an empty one.
+/// A table written as one element type cannot be read as another, and the check is
+/// the reader's — so an empty array of the wrong type is refused too.
 #[test]
 fn a_mistyped_element_is_refused() {
     let (_path, file) = open_skipping(&hostile(4, 1, &4u32.to_le_bytes()), &["x"]);
@@ -148,14 +143,12 @@ fn a_mistyped_element_is_refused() {
 
 #[test]
 fn a_skipped_array_the_file_cannot_back_is_refused() {
-    // A string array: the payload is walked string by string, so a count past
-    // the end is caught by the walk.
+    // A string array: the payload is walked string by string.
     let err = refusal(&hostile(8, 4, &1_000u64.to_le_bytes()));
     assert!(err.contains("truncated") || err.contains("ends"), "{err}");
 
-    // A fixed-width array: the walk reads its elements one at a time, so a count
-    // past the end is an EOF once the file's bytes — here the alignment padding,
-    // which covers three of the four bytes of the fourth element — run out.
+    // A fixed-width array: a count past the end is an EOF once the file's bytes —
+    // here the alignment padding — run out.
     let err = refusal(&hostile(4, u64::MAX, &[]));
     assert!(err.contains("-element array of type 4"), "{err}");
 }

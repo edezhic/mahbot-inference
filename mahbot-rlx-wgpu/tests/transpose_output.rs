@@ -2,11 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! A `Transpose` read back as a graph output must come back materialized —
-//! the permuted values in row-major order — also when a `MatMul` reads the
-//! same transpose (where the backend may fold it into the matmul's strides
-//! and never write it out).
-
+mod common;
 use mahbot_rlx_ir::{DType, Graph, Op, Shape};
 use mahbot_rlx_wgpu::backend::WgpuExecutable;
 
@@ -32,11 +28,9 @@ fn permute(x: &[f32], dims: &[usize], perm: &[usize]) -> Vec<f32> {
 
 #[test]
 fn transpose_output_is_materialized() {
-    if mahbot_rlx_ir::env::skip_unless_device("wgpu", true, mahbot_rlx_wgpu::is_available()) {
-        eprintln!("no wgpu adapter — skipping");
+    if common::no_device() {
         return;
     }
-    // (input dims, perm): a matrix transpose, a batched one, a head split.
     let cases: [(&[usize], &[usize]); 3] = [
         (&[33, 17], &[1, 0]),
         (&[3, 9, 7], &[0, 2, 1]),
@@ -60,7 +54,6 @@ fn transpose_output_is_materialized() {
             );
             let mut outs = vec![t];
             if with_matmul {
-                // t · W, W = identity-ish [last, 3]: reads the transpose.
                 let w: Vec<f32> = (0..last * 3)
                     .map(|i| ((i % 3) as f32 + 1.0) * 0.5)
                     .collect();

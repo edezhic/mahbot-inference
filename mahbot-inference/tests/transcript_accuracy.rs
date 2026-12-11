@@ -3,102 +3,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! The one measurement of transcription accuracy: word-level edit distance between a
-//! recording's reading and a reference span of its text, per source and per piece aim.
-//!
-//! Every other pin in this crate holds the model's output to itself, or to a reading the tree
-//! pins as the recogniser said it (`product_checks::LONG_READINGS`). This one compares a
-//! reading with what was said, at word level, across a set of sources. Its number is what
-//! chooses [`transcribe::CUT_SECONDS`], the cut's window shape and the level the recogniser
-//! reads at (`transcribe::RECOGNISER_GAIN`), and its cut-quality count is what the rule that
-//! places a cut rests on; it is a measurement, not a gate.
-//!
-//! # The count
-//!
-//! Word-level edit distance over the normalised text, as [`accuracy`]'s own module doc states
-//! it: substitutions plus deletions plus insertions, per source and never pooled. Digits and
-//! abbreviations are not expanded — the reading speaks numbers as words while a published text
-//! writes them as digits — so the absolute counts carry that much; the comparison across aims
-//! does not.
-//!
-//! # The material
-//!
-//! Audio and reference texts live beside this crate's models, never in the repository, and
-//! are pinned by byte size and SHA-256 in `<models>/asr-samples/accuracy/manifest.json`.
-//! The manifest is pinned by its own size and hash (`accuracy::manifest`), and it pins the
-//! recognition model as well: a wrong-word count taken on an unpinned model is not
-//! reproducible. The normalisation, the alignment and the pins are the accuracy record's own
-//! reader, so this check and the record cannot drift apart. Each source states its terms in
-//! the manifest. The sources:
-//!
-//! * `common-voice` — Mozilla Common Voice Russian validated clips (CC0), recorded by many
-//!   speakers on their own devices. The "voice message" reality: short, noisy, varied.
-//! * `farfield` — SberDevices Golos, farfield domain (CC BY 4.0): spontaneous speech
-//!   recorded 3–5 m from a smart speaker in a real room, human-annotated.
-//! * `podcast` — the monologue in `asr-samples/ru-a3.wav`, one voice reading a modern
-//!   Russian essay aloud. It has no published text, and a reference made from the
-//!   product's own readings would measure the product against itself, so it is pinned and
-//!   printed as not measured.
-//! * `tedx` — multilingual TEDx Russian talks with human sentence-level transcripts. Its
-//!   licence forbids redistribution and derivatives, so audio and text would be pinned by
-//!   hash and measured, never shipped; the corpus is not installed on this machine, so the
-//!   manifest lists it as unavailable.
-//!
-//! A source that cannot be measured prints why and is left out; the others still run. The
-//! count is reported per source and never pooled: a change that helps one kind of clip and
-//! hurts another is the answer, and it is visible only this way. Every measured recording is a
-//! short utterance — the longest is under fifteen seconds — so the count speaks for
-//! short-utterance recognition and says nothing about a long reading.
-//!
-//! # The sweep
-//!
-//! Every arm runs with the filler guard already scaled to its own aim
-//! ([`transcribe::FILLER_WORDS`] over a piece as long as that arm's aim), so a refused short
-//! reading cannot penalise a short arm.
-//! `MAHBOT_ACCURACY_AIMS` (`7,6,5,4,3,2,1`) and `MAHBOT_ACCURACY_SHAPES` (`back,both`) select
-//! the arms and `MAHBOT_ACCURACY_SOURCES` the sources; the shipped cut is always the first
-//! arm, and [`arms`] says which aims it leaves out and why. Run with
-//! `cargo test --release -p mahbot-inference --features hand-run --test
-//! transcript_accuracy -- --ignored --test-threads=1`.
-//!
-//! # The account
-//!
-//! The far field's wrong words, one clip at a time: each clip's reference, what the product
-//! heard, the alignment between them, the clip's own peak, gain, spans and pieces, and every
-//! wrong word's bucket — ours, material or reference — from the listening judgement [`NOT_OURS`]
-//! records. The same audio is read once more with no detector spans, so a word the span path
-//! dropped can be shown to be in it. It transcribes and re-reads all 63 clips, so it is taken only
-//! when `MAHBOT_ACCOUNT` is set; `MAHBOT_ACCURACY_SOURCES` filters it like the sweep, and
-//! `MAHBOT_ACCOUNT_CLIPS` limits it to named clips.
-//!
-//! # The cut
-//!
-//! Every arm also reports the cut-quality count beside its words: how many pieces its division
-//! makes and how many of those cuts land on speech, under the definition
-//! [`transcribe::Plan::quality`] states. The `previous` arm — the rule the tree
-//! shipped before a cut looked for a pause, the quietest hop in the half second
-//! ([`Cut::quietest_at`]) — runs beside the shipped one, so both are counted on one tree and
-//! the same audio. The seam column below counts a different defect: a word duplicated across a
-//! boundary, which the material barely shows, not a word torn in half by one.
-//!
-//! # The seam
-//!
-//! A region can open with the word the region before it ended on, which a de-duplication at
-//! the seam would remove. The `seams` column counts them, and at the shipped aim it is zero on
-//! every source. A helper that would remove those, and could also delete a repetition the
-//! speaker made, does not earn its place; the one the crate carried was removed. What the cut
-//! does about seams is place them where the speech pauses — `transcribe::nearest_pause`'s
-//! business, reached either side of a share by [`transcribe::CUT_TWO_SIDED`] and priced in
-//! [`transcribe::CUT_SECONDS`].
-//!
-//! # The untouched path
-//!
-//! [`the_wrong_word_count_with_the_audio_untouched`] is the third arrangement: every scored
-//! recording read once, whole, with the audio handed to the recogniser as it arrives and the
-//! encoder reading it at its own frame count. Its lines say `path untouched`, and it writes no
-//! record — the accuracy record states the shipped arrangement only. What it can say is bounded:
-//! it is our encoder at a recording's natural length, not the reference implementation's chunked
-//! front end, and it holds no language over a recording's pieces because one piece is one
-//! recording.
+//! recording's reading and a reference span of its text, per source and per piece aim. It is a
+//! measurement, not a gate: its number is what chooses `transcribe::CUT_SECONDS`, the cut's
+//! window shape and the level the recogniser reads at.
 
 use std::path::Path;
 
@@ -404,34 +311,9 @@ fn the_wrong_word_count_per_source_and_aim() {
     }
 }
 
-/// **What the audio alone is worth.** Every scored recording of the installed sources read once,
-/// whole, with the audio handed to the recogniser as it arrives: no peak conditioning, no
-/// recogniser level, no detector, no cut, and the encoder reading each recording at its own frame
-/// count instead of at a rung of [`transcribe::FRAME_RUNGS`].
-///
-/// `path untouched` on every line is the provenance: these figures are this arrangement's and
-/// never the shipped path's, whose count is the `shipped` arm of
-/// [`the_wrong_word_count_per_source_and_aim`] over the same material, model and device. Nothing
-/// here writes a record — the accuracy record states the shipped arrangement only, and a take on
-/// another must never overwrite it.
-///
-/// It is not the reference implementation's own path: that chunks its front end and windows its
-/// attention differently, and this reads the recording at its natural length through the encoder
-/// the product ships. It does not hold a recording's language over its pieces either, because one
-/// piece is one recording here. This material is quiet — the far field's median peak is 0.0075 and
-/// no clip's peak is past full scale — so the untouched path feeds far quieter audio than the
-/// shipped one, and that level is the dominant thing the take changes.
-///
-/// A refusal is a whole recording here rather than a piece, so every recording's own line states
-/// its reading, its silence or the rule that refused it, and the source's line counts them beside
-/// the words. Reading 143 recordings at their own lengths compiles one graph set per recording, so
-/// the take is slow by construction.
-///
-/// Taken on this machine — the pinned material, the recognition model, the graphics device — it
-/// reads 231 wrong of 726 on the voice messages and 206 of 424 on the far field, against the
-/// shipped arm's 113 and 139: handing the audio over untouched does not close the gap. One
-/// far-field clip's reading was refused (the filler rule) and one came back silent; both count as
-/// deletions.
+/// What the audio alone is worth: every scored recording read whole, with the audio handed to
+/// the recogniser untouched — no conditioning, level, detector or cut. These figures are this
+/// arrangement's, never the shipped path's, and nothing here writes a record.
 #[test]
 #[ignore = "measures the installed accuracy material; run by hand"]
 fn the_wrong_word_count_with_the_audio_untouched() {

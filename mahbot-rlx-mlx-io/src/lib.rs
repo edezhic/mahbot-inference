@@ -4,17 +4,8 @@
 
 //! MLX affine / mxfp quant math.
 //!
-//! This is a leaf crate: it may depend on [`mahbot_rlx_ir`] and host crates
-//! (`anyhow`, …) but **must not** depend on runtime or backend crates
-//! (`mahbot-rlx-runtime`, `mahbot-rlx-cpu`, …). Backend crates may depend on
-//! this one for shared host dequant (same posture as `mahbot-rlx-gguf`).
-//!
-//! What it provides:
-//! - The affine / mxfp4 / mxfp8 dequant kernels used by
-//!   [`mahbot_rlx_ir::Op::DequantMatMul`] with
-//!   [`mahbot_rlx_ir::QuantScheme::MlxAffine`] / `MlxMxfp4` / `MlxMxfp8`.
-//!   mlx-lm `nvfp4` maps to `MlxMxfp4` (same pack layout; typical
-//!   `group_size=16` with FP8 E4M3 scales) — not GGUF/NVIDIA `Nvfp4Block`.
+//! Leaf crate: it must not depend on runtime or backend crates, only on
+//! [`mahbot_rlx_ir`] and host crates.
 
 mod dequant;
 

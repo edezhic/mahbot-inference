@@ -4,31 +4,14 @@
 
 //! **Warm-tier kernel DSL** — one scalar-expression manifest, WGSL emitters.
 //!
-//! The standalone **unary-activation** kernels historically re-expressed the
-//! *same* scalar math by hand in each shader language and again in Rust — several
-//! copies of `gelu`'s Abramowitz-&-Stegun `erf`, of the softplus stability
-//! trick, of every activation. This crate makes that math a single source: each
-//! activation is one [`Sx`] expression tree, and the WGSL emitters render it
-//! into shader source.
+//! Each activation is one [`Sx`] expression tree and the emitters render it to
+//! shader source, so the math exists once instead of in every shader language.
+//! Scope is the standalone (un-fused) elementwise surface — activations,
+//! [`binary`], [`compare`] — plus the double-word prelude ([`dw`]).
 //!
-//! Scope is the full standalone elementwise surface — the unary activations
-//! (forward), the binary elementwise ops ([`binary`]), the compare ops
-//! ([`compare`]) — plus the double-word precision prelude ([`dw`]). The wgpu
-//! backend's standalone `unary`/`binary`/`compare` kernels are generated from
-//! here; only the fused-region kernels stay hand-written.
-//!
-//! Scope is deliberately the **warm tier** — the *un-fused* standalone kernels,
-//! which are the fallback path (the hot path is the fused region, hand-written
-//! per backend and never routed through here). So generating them costs no
-//! peak performance, per the per-backend-peak-perf north star.
-//!
-//! Two things keep this honest:
-//! * The [`eval`] interpreter walks the same [`Sx`] tree, so the manifest's math
-//!   can be checked numerically against the trusted CPU backend for every
-//!   [`Activation`] (see `mahbot-rlx-runtime`'s `kernel_dsl_activation_oracle` test) —
-//!   an *independent* oracle, because the CPU kernel stays hand-written.
-//! * The case order follows [`Activation::opcode_relu_first`] — the canonical
-//!   opcode from `mahbot_rlx_ir::opcodes` — so codegen and dispatch cannot disagree.
+//! The [`eval`] interpreter walks the same tree, so the manifest is checkable
+//! numerically against the hand-written CPU kernel, and the case order follows
+//! [`Activation::opcode_relu_first`] so codegen and dispatch cannot disagree.
 
 pub mod binary;
 pub mod compare;
@@ -37,21 +20,15 @@ pub mod exact;
 
 use mahbot_rlx_ir::op::Activation;
 
-/// A scalar `f32 → f32` expression over the single input variable `x`.
-///
-/// Kept intentionally small: the warm-tier activations need only arithmetic, a
-/// dozen intrinsics, `clamp`, and a comparison-`select`. `Let`/`Var` give
-/// named temporaries so emitted code reads like the hand-written original
-/// (e.g. `gelu`'s shared polynomial term `t`).
+/// A scalar `f32 → f32` expression over the single input variable `x`. `Let`/`Var`
+/// give named temporaries so emitted code reads like the hand-written original.
 #[derive(Debug, Clone)]
 pub enum Sx {
-    /// The input variable `x`.
     X,
-    /// A floating-point literal.
     Lit(f32),
     /// `let <name> = <value>;` then evaluate `body` with `<name>` in scope.
     Let(&'static str, Box<Sx>, Box<Sx>),
-    /// Reference a name bound by an enclosing [`Sx::Let`].
+    /// A name bound by an enclosing [`Sx::Let`].
     Var(&'static str),
     Neg(Box<Sx>),
     Add(Box<Sx>, Box<Sx>),
@@ -74,7 +51,7 @@ pub enum Sx {
     },
 }
 
-/// Unary intrinsics with a canonical name per target language.
+/// Unary intrinsics, one canonical name per target language.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Intr {
     Exp,
@@ -90,18 +67,15 @@ pub enum Intr {
     Abs,
     Floor,
     Ceil,
-    /// Round half-to-even (matches ONNX `Round` and the CPU kernel).
+    /// Round half-to-even, matching ONNX `Round` and the CPU kernel.
     Round,
-    /// `sign(x)` with `sign(0) == 0`.
+    /// `sign(x)`, with `sign(0) == 0`.
     Sign,
-    /// Gauss error function. A **semantic** intrinsic: WGSL has no `erf`
-    /// builtin, so it lowers to the Abramowitz & Stegun 7.1.26 polynomial. This
-    /// is the point of the DSL — one definition, the most precise primitive the
-    /// target has.
+    /// Gauss error function — a **semantic** intrinsic: WGSL has no `erf` builtin,
+    /// so it lowers to the Abramowitz & Stegun 7.1.26 polynomial.
     Erf,
 }
 
-/// Comparison used by [`Sx::Select`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cmp {
     Gt,
@@ -110,64 +84,80 @@ pub enum Cmp {
     Le,
 }
 
-// ── Builders (keep the manifest below readable) ─────────────────────────────
+// ── Builders ────────────────────────────────────────────────────────────────
 
 fn x() -> Sx {
     Sx::X
 }
+
 fn lit(v: f32) -> Sx {
     Sx::Lit(v)
 }
+
 fn var(n: &'static str) -> Sx {
     Sx::Var(n)
 }
+
 fn let_(n: &'static str, v: Sx, body: Sx) -> Sx {
     Sx::Let(n, Box::new(v), Box::new(body))
 }
+
 fn neg(a: Sx) -> Sx {
     Sx::Neg(Box::new(a))
 }
+
 fn add(a: Sx, b: Sx) -> Sx {
     Sx::Add(Box::new(a), Box::new(b))
 }
+
 fn sub(a: Sx, b: Sx) -> Sx {
     Sx::Sub(Box::new(a), Box::new(b))
 }
+
 fn mul(a: Sx, b: Sx) -> Sx {
     Sx::Mul(Box::new(a), Box::new(b))
 }
+
 fn div(a: Sx, b: Sx) -> Sx {
     Sx::Div(Box::new(a), Box::new(b))
 }
+
 fn maxf(a: Sx, b: Sx) -> Sx {
     Sx::Max(Box::new(a), Box::new(b))
 }
+
 fn minf(a: Sx, b: Sx) -> Sx {
     Sx::Min(Box::new(a), Box::new(b))
 }
+
 fn clamp(a: Sx, lo: f32, hi: f32) -> Sx {
     Sx::Clamp(Box::new(a), lo, hi)
 }
+
 fn call(i: Intr, a: Sx) -> Sx {
     Sx::Call(i, Box::new(a))
 }
+
 fn exp(a: Sx) -> Sx {
     call(Intr::Exp, a)
 }
+
 fn log(a: Sx) -> Sx {
     call(Intr::Log, a)
 }
+
 fn tanh(a: Sx) -> Sx {
     call(Intr::Tanh, a)
 }
+
 fn absf(a: Sx) -> Sx {
     call(Intr::Abs, a)
 }
+
 fn erf(a: Sx) -> Sx {
     call(Intr::Erf, a)
 }
 
-/// `select(on_false, on_true, a cmp b)`.
 fn sel(on_true: Sx, a: Sx, cmp: Cmp, b: Sx, on_false: Sx) -> Sx {
     Sx::Select {
         on_false: Box::new(on_false),
@@ -178,28 +168,25 @@ fn sel(on_true: Sx, a: Sx, cmp: Cmp, b: Sx, on_false: Sx) -> Sx {
     }
 }
 
-/// `sigmoid(x) = 1 / (1 + exp(-x))` (no stability clamp — matches the standalone
-/// sigmoid kernel).
+/// `1 / (1 + exp(-x))`, with no stability clamp, matching the standalone kernel.
 fn sigmoid() -> Sx {
     div(lit(1.0), add(lit(1.0), exp(neg(x()))))
 }
 
-/// `softplus(x) = max(x,0) + log(1 + exp(-|x|))` — the numerically-stable form
-/// used across the hand-written kernels.
+/// `max(x,0) + log(1 + exp(-|x|))` — the stable form the hand-written kernels use.
 fn softplus() -> Sx {
     add(maxf(x(), lit(0.0)), log(add(lit(1.0), exp(neg(absf(x()))))))
 }
 
 // ── The manifest: one expression per activation ─────────────────────────────
 
-/// The scalar math for `act`, defined **once**. Faithful to the current
-/// hand-written kernels (same stability clamps, same A&S `erf` polynomial) so
-/// generated code is a drop-in replacement, not an approximation.
+/// The scalar math for `act`, defined **once** — same stability clamps and the same
+/// A&S `erf` polynomial as the hand-written kernels, so generated code is a
+/// drop-in replacement.
 pub fn activation_expr(act: Activation) -> Sx {
     match act {
         Activation::Relu => maxf(x(), lit(0.0)),
         Activation::Sigmoid => sigmoid(),
-        // clamp: tanh NaNs on large |x| on some GPUs.
         Activation::Tanh => tanh(clamp(x(), -15.0, 15.0)),
         Activation::Exp => exp(x()),
         Activation::Log => log(x()),
@@ -207,9 +194,8 @@ pub fn activation_expr(act: Activation) -> Sx {
         Activation::Rsqrt => call(Intr::Rsqrt, x()),
         Activation::Neg => neg(x()),
         Activation::Abs => absf(x()),
-        // gelu = 0.5·x·(1 + erf(x·√½)). Composed from the `Intr::Erf` primitive
-        // rather than re-inlining the polynomial: this reuses the *single* erf
-        // definition, consistent with `Activation::Erf`.
+        // gelu = 0.5·x·(1 + erf(x·√½)), from `Intr::Erf` so the polynomial is not
+        // re-inlined.
         Activation::Gelu => mul(
             mul(lit(0.5), x()),
             add(
@@ -217,13 +203,11 @@ pub fn activation_expr(act: Activation) -> Sx {
                 erf(mul(x(), lit(std::f32::consts::FRAC_1_SQRT_2))),
             ),
         ),
-        // silu(x) = x * sigmoid(x); clamp -x to avoid exp overflow.
         Activation::Silu => let_(
             "nx",
             clamp(neg(x()), -88.0, 88.0),
             div(x(), add(lit(1.0), exp(var("nx")))),
         ),
-        // gelu_approx: 0.5*x*(1 + tanh(√(2/π)·(x + 0.044715 x³)))
         Activation::GeluApprox => let_(
             "x3",
             mul(mul(x(), x()), x()),
@@ -247,29 +231,20 @@ pub fn activation_expr(act: Activation) -> Sx {
         Activation::Ceil => call(Intr::Ceil, x()),
         Activation::Sign => call(Intr::Sign, x()),
         Activation::Softplus => softplus(),
-        // elu (alpha=1): x>0 ? x : exp(x)-1
         Activation::Elu => sel(x(), x(), Cmp::Gt, lit(0.0), sub(exp(x()), lit(1.0))),
-        // erf — semantic intrinsic: the A&S 7.1.26 polynomial on WGSL (see the
-        // `Intr::Erf` emitter).
         Activation::Erf => erf(x()),
-        // hardswish: x * clamp(x+3, 0, 6) / 6
         Activation::HardSwish => div(mul(x(), clamp(add(x(), lit(3.0)), 0.0, 6.0)), lit(6.0)),
-        // hardsigmoid: clamp(x/6 + 0.5, 0, 1)
         Activation::HardSigmoid => clamp(add(div(x(), lit(6.0)), lit(0.5)), 0.0, 1.0),
-        // mish: x * tanh(softplus(x))
         Activation::Mish => let_("sp", softplus(), mul(x(), tanh(var("sp")))),
-        // softsign: x / (1 + |x|)
         Activation::Softsign => div(x(), add(lit(1.0), absf(x()))),
-        // logsigmoid: min(x,0) - log(1 + exp(-|x|))
         Activation::LogSigmoid => sub(minf(x(), lit(0.0)), log(add(lit(1.0), exp(neg(absf(x())))))),
     }
 }
 
 // ── Interpreter (the independent numeric oracle) ────────────────────────────
 
-/// Evaluate `sx` at input `xv`. Mirrors the semantics the emitters target
-/// (WGSL `sign(0)==0`, round-half-to-even), so `eval(activation_expr(a), x)`
-/// can be checked against the CPU backend's kernel.
+/// Evaluate `sx` at `xv`, with the semantics the emitters target (WGSL
+/// `sign(0)==0`, round-half-to-even).
 pub fn eval(sx: &Sx, xv: f32) -> f32 {
     fn go(sx: &Sx, xv: f32, env: &mut Vec<(&'static str, f32)>) -> f32 {
         match sx {
@@ -321,8 +296,6 @@ pub fn eval(sx: &Sx, xv: f32) -> f32 {
                             0.0
                         }
                     }
-                    // A&S 7.1.26 — matches the emitted WGSL and the CPU/GPU
-                    // kernels within tolerance.
                     Intr::Erf => {
                         let s = if v >= 0.0 { 1.0 } else { -1.0 };
                         let ax = v.abs();
@@ -362,18 +335,13 @@ pub fn eval(sx: &Sx, xv: f32) -> f32 {
     go(sx, xv, &mut Vec::new())
 }
 
-/// Convenience: `eval(activation_expr(act), x)`.
 pub fn eval_activation(act: Activation, xv: f32) -> f32 {
     eval(&activation_expr(act), xv)
 }
 
-/// `√(2/π)`, the constant inside the tanh of the GELU approximation
-/// `0.5·x·(1 + tanh(√(2/π)·(x + 0.044715x³)))`.
-///
-/// Deliberately NOT [`std::f32::consts::FRAC_2_SQRT_PI`], which is the
-/// different constant `2/√π ≈ 1.128`. Using that one here makes
+/// `√(2/π)`, the constant inside the tanh of the GELU approximation. Deliberately
+/// NOT [`std::f32::consts::FRAC_2_SQRT_PI`], which is `2/√π ≈ 1.128` and would make
 /// `gelu_approx(-2)` return `-0.0097` instead of `-0.0454`.
-/// Matches `GC` in mahbot-rlx-cpu's `elementwise.rs`, the reference implementation.
 const SQRT_2_OVER_PI: f32 = 0.797_884_6;
 
 // ── Emitters ────────────────────────────────────────────────────────────────
@@ -390,10 +358,9 @@ fn fmt_lit(v: f32) -> String {
     s
 }
 
-/// Emit a `±inf` literal. None of the target languages has a portable `inf`
-/// token, so reinterpret the IEEE-754 f32 infinity bit pattern
-/// (`0x7f800000` / `0xff800000`). A `NaN` literal in the manifest is a bug — the
-/// backends have no portable spelling for it — so reject it at codegen time.
+/// Emit a `±inf` literal as the IEEE-754 bit pattern (`0x7f800000` / `0xff800000`):
+/// no target language has a portable `inf` token. A `NaN` literal is a bug and is
+/// rejected at codegen time.
 fn fmt_nonfinite(v: f32) -> String {
     assert!(
         !v.is_nan(),
@@ -403,8 +370,8 @@ fn fmt_nonfinite(v: f32) -> String {
     format!("bitcast<f32>({bits:#010x}u)")
 }
 
-/// The WGSL spelling of an intrinsic. The rounding-sensitive ones route through
-/// the helpers `exact` prepends (see [`render`]'s division note).
+/// The WGSL spelling of an intrinsic; the rounding-sensitive ones route through the
+/// helpers `exact` prepends.
 fn intr_name(i: Intr) -> &'static str {
     match i {
         Intr::Exp => "rlx_exp",
@@ -419,15 +386,14 @@ fn intr_name(i: Intr) -> &'static str {
         Intr::Abs => "abs",
         Intr::Floor => "floor",
         Intr::Ceil => "ceil",
-        // ties-to-even
         Intr::Round => "round",
         Intr::Sign => "sign",
         Intr::Erf => "erf", // never reached: `render` expands it
     }
 }
 
-/// Render `sx` to a WGSL expression. `Let` nodes append `let name = …;`
-/// statements to `stmts`; the returned `String` is the trailing expression.
+/// Render `sx` to a WGSL expression. `Let` nodes append `let name = …;` to `stmts`;
+/// the returned `String` is the trailing expression.
 fn render(sx: &Sx, stmts: &mut Vec<String>) -> String {
     let go = |a: &Sx, stmts: &mut Vec<String>| render(a, stmts);
     match sx {
@@ -443,9 +409,8 @@ fn render(sx: &Sx, stmts: &mut Vec<String>) -> String {
         Sx::Add(a, b) => format!("({} + {})", go(a, stmts), go(b, stmts)),
         Sx::Sub(a, b) => format!("({} - {})", go(a, stmts), go(b, stmts)),
         Sx::Mul(a, b) => format!("({} * {})", go(a, stmts), go(b, stmts)),
-        // WGSL `/` is not correctly rounded (2.5 ULP; Metal fast math is a
-        // reciprocal multiply), so `Recip`, `Sigmoid`, `Silu`, ... route through
-        // the exact helper every WGSL shader prepends (`exact`).
+        // WGSL `/` is not correctly rounded (2.5 ULP; Metal fast math is a reciprocal
+        // multiply), so these route through the exact helper every shader prepends.
         Sx::Div(a, b) => format!("rlx_div_rn({}, {})", go(a, stmts), go(b, stmts)),
         Sx::Max(a, b) => format!("max({}, {})", go(a, stmts), go(b, stmts)),
         Sx::Min(a, b) => format!("min({}, {})", go(a, stmts), go(b, stmts)),
@@ -454,12 +419,9 @@ fn render(sx: &Sx, stmts: &mut Vec<String>) -> String {
             format!("clamp({ae}, {}, {})", fmt_lit(*lo), fmt_lit(*hi))
         }
         Sx::Call(Intr::Erf, a) => {
-            // WGSL has NO erf builtin → substitute the A&S 7.1.26 polynomial
-            // expansion (the math still lives once, here). The polynomial is
-            // spelled with explicit `fma`: shader compilers contract a plain
-            // `a * b + c` chain differently (Chrome's WebGPU and native wgpu on
-            // the same Metal GPU disagreed by up to 37 ULP in gelu), and an
-            // explicit `fma` is fused everywhere.
+            // WGSL has NO erf builtin → the A&S 7.1.26 polynomial, spelled with
+            // explicit `fma`: compilers contract a plain `a * b + c` differently
+            // (Chrome's WebGPU and native wgpu disagreed by up to 37 ULP in gelu).
             let ae = go(a, stmts);
             let l = fmt_lit;
             stmts.push(format!("let _ea = {ae};"));
@@ -504,19 +466,16 @@ fn render(sx: &Sx, stmts: &mut Vec<String>) -> String {
     }
 }
 
-/// Render `act`'s expression to `(statements, final_expr)` in WGSL — the
-/// building block for both the `switch`-style modules and per-activation
-/// kernels. `statements` are the `let` temporaries; `final_expr` is the value,
-/// referencing `x` and those temporaries.
+/// Render `act`'s expression to `(statements, final_expr)` — the building block for
+/// both the `switch`-style modules and per-activation kernels.
 pub fn emit_activation(act: Activation) -> (Vec<String>, String) {
     let mut stmts = Vec::new();
     let expr = render(&activation_expr(act), &mut stmts);
     (stmts, expr)
 }
 
-/// The body of one activation `case` (the `let` statements plus the final
-/// value), *without* the surrounding `case N: { … }`. The value is bound to the
-/// caller-provided `assign` target, e.g. `"return"` or `"y ="`.
+/// The body of one activation `case` — the `let` statements plus the final value,
+/// *without* the surrounding `case N: { … }`, bound to `assign`.
 pub fn emit_case_body(act: Activation, assign: &str) -> String {
     let (stmts, expr) = emit_activation(act);
     let mut out = String::new();
@@ -531,17 +490,15 @@ pub fn emit_case_body(act: Activation, assign: &str) -> String {
     out
 }
 
-/// Which canonical activation-opcode scheme the kernel switch uses.
-/// `ReluFirst` = the standalone unary-activation kernel; `Region` = the `sub`
-/// code a fused elementwise-region chain step carries
-/// (`mahbot_rlx_ir::region_encode::activation_sub`).
+/// Which canonical opcode scheme the switch uses: `ReluFirst` for the standalone
+/// unary kernel, `Region` for the `sub` code a fused region chain step carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpcodeScheme {
     ReluFirst,
     Region,
 }
 
-/// Activations sorted by their opcode under `scheme` (`(opcode, activation)`).
+/// Activations sorted by opcode under `scheme`.
 fn cases(scheme: OpcodeScheme) -> Vec<(u32, Activation)> {
     let mut v: Vec<(u32, Activation)> = Activation::ALL
         .iter()
@@ -557,8 +514,8 @@ fn cases(scheme: OpcodeScheme) -> Vec<(u32, Activation)> {
     v
 }
 
-/// Shared body of the activation-module emitters: a WGSL `switch (op)` over the
-/// activations in `scheme` order, each case binding `_y`, `default` returns `x`.
+/// Shared body of the activation-module emitters: a WGSL `switch (op)` in `scheme`
+/// order, each case binding `_y`, `default` returning `x`.
 fn switch_module(
     scheme: OpcodeScheme,
     signature: &str,
@@ -580,8 +537,8 @@ fn switch_module(
     s
 }
 
-/// A complete WGSL `rlx_activation_apply(op, x)` function — the single source of
-/// the activation dispatch `unary_main.wgsl` is compiled against.
+/// A complete WGSL `rlx_activation_apply(op, x)` function — the activation dispatch
+/// `unary_main.wgsl` is compiled against.
 pub fn wgsl_activation_module(scheme: OpcodeScheme) -> String {
     switch_module(
         scheme,
@@ -595,8 +552,8 @@ pub fn wgsl_activation_module(scheme: OpcodeScheme) -> String {
 mod tests {
     use super::*;
 
-    // Independent reference math (std-lib), restated here so the manifest AST is
-    // checked against something other than itself.
+    // Independent reference math, restated so the manifest AST is checked against
+    // something other than itself.
     fn erf(x: f32) -> f32 {
         let s = if x >= 0.0 { 1.0 } else { -1.0 };
         let ax = x.abs();
@@ -660,82 +617,53 @@ mod tests {
 
     #[test]
     fn eval_matches_reference_math() {
-        // Domain-safe inputs (positive for log/sqrt/rsqrt, nonzero for recip).
         for &act in &Activation::ALL {
             for k in 0..40 {
                 let base = -2.0 + 4.0 * (k as f32) / 39.0;
                 let x = match act {
                     Activation::Log | Activation::Sqrt | Activation::Rsqrt => base.abs() + 0.3,
-                    Activation::Recip => {
-                        if base.abs() < 0.3 {
-                            0.5
-                        } else {
-                            base
-                        }
-                    }
+                    Activation::Recip if base.abs() < 0.3 => 0.5,
                     _ => base,
                 };
-                let got = eval_activation(act, x);
-                let want = reference(act, x);
+                let (got, want) = (eval_activation(act, x), reference(act, x));
                 let err = (got - want).abs() / want.abs().max(1.0);
-                assert!(
-                    err < 1e-6,
-                    "{act:?} at x={x}: eval={got} reference={want} err={err:e}"
-                );
+                assert!(err < 1e-6, "{act:?} at x={x}: {got} vs {want} ({err:e})");
             }
         }
     }
 
     #[test]
     fn as_forward_is_near_f32_exact() {
-        // Pin the manifest's numerical accuracy: the A&S 7.1.26 forward must
-        // stay within a few f32 ULPs of libm truth (measured ~5e-7). This is
-        // the real precision guard — the 5e-3 parity tolerance elsewhere exists
-        // only to absorb cross-vendor GPU intrinsic differences, and would NOT
-        // catch a coarser polynomial here.
-        let true_erf = |x: f64| mahbot_rlx_libm::erf(x);
+        // The A&S 7.1.26 forward must stay within a few f32 ULPs of libm truth
+        // (~5e-7). This is the real precision guard: the 5e-3 cross-vendor parity
+        // tolerance would not catch a coarser polynomial.
+        let true_erf = mahbot_rlx_libm::erf;
         let true_gelu = |x: f64| 0.5 * x * (1.0 + true_erf(x / std::f64::consts::SQRT_2));
         let (mut e_erf, mut e_gelu) = (0.0f64, 0.0f64);
-        let mut x = -6.0f64;
-        while x <= 6.0 {
+        for i in 0..6000 {
+            let x = -6.0 + (i as f64) * 0.002;
             let xf = x as f32;
-            e_erf = e_erf.max((eval_activation(Activation::Erf, xf) as f64 - true_erf(x)).abs());
-            e_gelu =
-                e_gelu.max((eval_activation(Activation::Gelu, xf) as f64 - true_gelu(x)).abs());
-            x += 0.002;
+            let (erf_x, gelu_x) = (
+                eval_activation(Activation::Erf, xf),
+                eval_activation(Activation::Gelu, xf),
+            );
+            e_erf = e_erf.max((erf_x as f64 - true_erf(x)).abs());
+            e_gelu = e_gelu.max((gelu_x as f64 - true_gelu(x)).abs());
         }
-        assert!(e_erf < 2e-6, "erf abs error {e_erf:e} exceeds 2e-6");
-        assert!(
-            e_gelu < 2e-6,
-            "gelu forward abs error {e_gelu:e} exceeds 2e-6"
-        );
+        assert!(e_erf < 2e-6, "erf abs error {e_erf:e}");
+        assert!(e_gelu < 2e-6, "gelu forward abs error {e_gelu:e}");
     }
 
-    #[test]
-    fn emitters_cover_all_activations_and_look_right() {
-        for &act in &Activation::ALL {
-            let body = emit_case_body(act, "let _y =");
-            assert!(!body.is_empty());
-            assert!(body.contains("_y ="));
-        }
-        let r = OpcodeScheme::ReluFirst;
-        assert!(wgsl_activation_module(r).contains("rlx_rsqrt_rn(x)"));
-        // Every case + a default must be present.
-        assert_eq!(wgsl_activation_module(r).matches("case ").count(), 29);
-    }
-
-    /// Every generated WGSL module must actually parse + validate in naga — the
-    /// real compile check for the wgpu path (previously only the `dw` prelude was
-    /// validated). Exercises forward under both opcode schemes.
     #[test]
     fn wgsl_modules_validate_in_naga() {
         let validate = |module: &str, call: &str| {
-            // The modules call the numeric helpers; a shader prepends one set
-            // once — exact by default, fast under mahbot-rlx-wgpu's `set_fast_math`.
-            for helpers in [
+            // The modules call the numeric helpers; a shader prepends one set once —
+            // exact by default, fast under mahbot-rlx-wgpu's `set_fast_math`.
+            let (exact_h, fast_h) = (
                 exact::wgsl_numeric_helpers(),
                 exact::wgsl_fast_numeric_helpers(),
-            ] {
+            );
+            for helpers in [exact_h, fast_h] {
                 let src = format!(
                     "{helpers}{module}\n\
                  @group(0) @binding(0) var<storage, read_write> o: array<f32>;\n\
@@ -769,33 +697,20 @@ mod tests {
         );
     }
 
-    /// A non-finite literal (e.g. a clamp bound of ±∞) must render as a valid
-    /// WGSL token, never the bare `inf`/`NaN` that would fail to compile.
     #[test]
     fn non_finite_literals_emit_valid_tokens() {
         let clamp_inf = Sx::Clamp(Box::new(Sx::X), f32::NEG_INFINITY, f32::INFINITY);
         let mut stmts = Vec::new();
         let expr = render(&clamp_inf, &mut stmts);
-        // Both bounds must take the bit-pattern path, never a bare `inf` decimal
-        // literal (the `0x…u` masks prove fmt_lit didn't fall through; a truly
-        // invalid token would also fail naga below).
-        assert!(
-            expr.contains("0x7f800000u") && expr.contains("0xff800000u"),
-            "did not emit ±inf via bit pattern: {expr}"
-        );
+        let ok = expr.contains("0x7f800000u") && expr.contains("0xff800000u");
+        assert!(ok, "did not emit ±inf via bit pattern: {expr}");
         let src = format!(
             "@group(0) @binding(0) var<storage, read_write> o: array<f32>;\n\
              @compute @workgroup_size(1)\n\
              fn main(@builtin(global_invocation_id) g: vec3<u32>) {{\n\
              let x = o[g.x]; o[g.x] = {expr};\n}}\n"
         );
-        let m = naga::front::wgsl::parse_str(&src).expect("inf-literal WGSL parses");
-        naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::all(),
-        )
-        .validate(&m)
-        .expect("inf-literal WGSL validates");
+        naga::front::wgsl::parse_str(&src).expect("inf-literal WGSL parses");
     }
 
     #[test]

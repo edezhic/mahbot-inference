@@ -17,17 +17,11 @@ use mahbot_rlx_ir::hir::HirModule;
 pub struct Session {
     device: Device,
     precision: Precision,
-    /// Optional per-op precision policy. If set, runs AutoMixedPrecision
-    /// rewrite before backend compile. Works identically across all modes
-    /// (AOT compile, trace/JIT, proc-macro AOT) — it's just a graph pass.
     policy: Option<PrecisionPolicy>,
 }
 
 impl Session {
     /// Create a session for the given device at default (F32) precision.
-    ///
-    /// # Panics
-    /// Panics if the device is not available (missing feature flag).
     pub fn new(device: Device) -> Self {
         Self::new_with_precision(device, Precision::F32)
     }
@@ -35,9 +29,6 @@ impl Session {
     /// Create a session targeting a specific numeric precision.
     /// Backends fall back to F32 if the requested precision isn't supported.
     pub fn new_with_precision(device: Device, precision: Precision) -> Self {
-        // Availability has two halves — feature compiled in, and device present.
-        // Name the one that is actually missing: "enable the `gpu` feature" is
-        // wrong (and misleading) on a headless host where it already is enabled.
         assert!(
             crate::device_ext::is_available(device),
             "device {} is not available — {}",
@@ -58,9 +49,6 @@ impl Session {
         }
     }
 
-    /// Builder: set a per-op precision policy. Applied as a graph rewrite
-    /// before backend compile. Same mechanism works for AOT compile, JIT
-    /// tracing, and proc-macro AOT — it's a graph pass, not a runtime mode.
     pub fn with_policy(mut self, policy: PrecisionPolicy) -> Self {
         self.policy = Some(policy);
         self
@@ -77,12 +65,7 @@ impl Session {
     }
 
     /// Compile a MIR graph through the fusion-first pipeline (`GraphModule` → LIR).
-    ///
-    /// Prefer [`Self::compile_hir`] or [`Self::compile_module`] for new code.
-    /// This entry wraps the graph as a MIR-stage [`GraphModule`].
-    ///
     pub fn compile(&self, mut graph: Graph) -> CompiledGraph {
-        // `RLX_FFT` / `mahbot_rlx_ir::set_fft_policy`: the FFT a default `Op::Fft` runs
         mahbot_rlx_ir::apply_fft_policy(&mut graph);
         self.compile_untapped(graph)
     }
@@ -92,8 +75,6 @@ impl Session {
             return self.compile_deferred(graph, self.default_options());
         }
         let opts = self.default_options();
-        // A number format (`RLX_NUMBER_FORMAT`) or rounding half casts
-        // (`RLX_HALF_CASTS=round`) rewrites the graph first.
         if opts
             .number_format
             .is_some_and(|f| f != mahbot_rlx_ir::NumberFormat::F32)
@@ -114,10 +95,6 @@ impl Session {
         compiled
     }
 
-    /// If `graph` has a hoistable param-invariant closure, compile it as a
-    /// separate run-once `prepare` graph and attach it to the compiled main
-    /// graph. Returns `None` when there is nothing to hoist. Sub-compiles clear
-    /// the flag so this does not recurse.
     fn try_hoist_param_invariant(
         &self,
         graph: &Graph,
@@ -166,9 +143,6 @@ impl Session {
     }
 
     /// Compile with explicit options (full control over the pipeline).
-    /// Most callers use `compile()` and configure the session via
-    /// `new_with_precision` / `with_policy`. This escape hatch is for
-    /// callers that need finer control (e.g., disable DCE for debugging).
     pub fn compile_with(&self, mut graph: Graph, options: &crate::CompileOptions) -> CompiledGraph {
         mahbot_rlx_ir::apply_fft_policy(&mut graph);
         self.compile_with_untapped(graph, options)
@@ -179,10 +153,6 @@ impl Session {
         graph: Graph,
         options: &crate::CompileOptions,
     ) -> CompiledGraph {
-        // Opt-in native low-precision GEMM: rewrite every 2-D matmul into a
-        // dynamically-quantized `ScaledMatMul` in the requested format before
-        // the rest of the pipeline (must precede constant folding). Requires
-        // static matmul shapes.
         let graph = match options.scaled_quant {
             Some(cfg) => mahbot_rlx_compile::scaled_quant_insert::insert_scaled_matmul(graph, cfg),
             None => graph,
@@ -195,8 +165,6 @@ impl Session {
         let upload_rounding = upload_rounding(&graph, options);
         let (graph, widened) = apply_number_format(graph, options);
         self.check_native_f64(&graph, options);
-        // Fused kernels (SwiGLU, matmul+bias+act, residual norms, elementwise
-        // regions) compute in f32, so an f64 graph on the CPU runs unfused.
         let unfused;
         let options = if self.device == Device::Cpu && !widened.is_empty() {
             let mut o = options.clone();
@@ -214,10 +182,6 @@ impl Session {
         compiled
     }
 
-    /// `NumberFormat::F64` on the CPU runs every F64 value through an f64
-    /// kernel. An op without one would be handed to its f32 kernel over f64
-    /// buffers (or skipped), so refuse the graph instead.
-    // `graph` is only read by the `cpu` arm; without that feature it is unused.
     #[cfg_attr(not(feature = "cpu"), allow(unused_variables))]
     fn check_native_f64(&self, graph: &Graph, options: &crate::CompileOptions) {
         if self.device != Device::Cpu
@@ -243,18 +207,12 @@ impl Session {
         }
     }
 
-    /// Rewrite F64 compute into double-single pairs where the backend has no
-    /// f64 of its own (the graphics device), or everywhere under
-    /// `NumberFormat::F64x2`. Without it an F64 graph ran f32 kernels over f64
-    /// buffers on the graphics device — wrong results, no error.
     fn lower_f64(
         &self,
         graph: Graph,
         options: &crate::CompileOptions,
     ) -> (Graph, Option<crate::compiled::DfBoundary>) {
         use mahbot_rlx_compile::lower_f64;
-        // F64x2 always, and F64 off the CPU, are requests the caller made:
-        // failing to honour them is an error, never a silent f32 run.
         let forced = match options.number_format {
             Some(mahbot_rlx_ir::NumberFormat::F64x2) => true,
             Some(mahbot_rlx_ir::NumberFormat::F64) => self.device != Device::Cpu,
@@ -263,9 +221,6 @@ impl Session {
         if !lower_f64::has_f64(&graph) || (self.device == Device::Cpu && !forced) {
             return (graph, None);
         }
-        // Norms, softmax, activations, RoPE and attention become df
-        // primitives. Only on request: unrequested F64 graphs may rely on a
-        // backend's own F64 host paths (left as they were below).
         let decomposed = if forced {
             match mahbot_rlx_compile::decompose_f64::decompose_f64(&graph) {
                 Ok(d) => Some(d),
@@ -289,9 +244,6 @@ impl Session {
                     _ => "",
                 }
             ),
-            // Ops a backend already runs in F64 (host fallbacks) have no df
-            // lowering; leave such a graph as it compiled before rather than
-            // refuse it.
             Err(e) => {
                 if mahbot_rlx_ir::env::flag("RLX_LOG_F64_LOWERING") {
                     eprintln!("rlx: F64 graph left as is on {:?}: {e}", self.device);
@@ -299,8 +251,6 @@ impl Session {
                 return (graph, None);
             }
         };
-        // A backend without double-single kernels keeps running the graph as
-        // it did; asking for f64x2 there is an error, not a silent downgrade.
         if let Some((_, op)) =
             crate::device_ext::first_unsupported_op_with_options(self.device, &l.graph, options)
         {
@@ -347,8 +297,6 @@ impl Session {
         hir: HirModule,
         options: &crate::CompileOptions,
     ) -> Result<CompiledGraph, mahbot_rlx_ir::hir::LowerError> {
-        // The number-format rewrite works on MIR; take the MIR route so it
-        // is not silently skipped for HIR-built graphs.
         if options
             .number_format
             .is_some_and(|f| f != mahbot_rlx_ir::NumberFormat::F32)
@@ -375,9 +323,6 @@ impl Session {
         options: &crate::CompileOptions,
     ) -> Result<CompiledGraph, mahbot_rlx_ir::hir::LowerError> {
         let backend = self.create_backend();
-        // Read the declared boundary dtypes before `module` is consumed: the
-        // f32 entry points need them to convert rather than reinterpret an
-        // F16/BF16 boundary. Every `Session::compile*` path funnels here.
         let io_dtypes = module.io_dtypes();
         let io_spec = module.as_graph().map(|g| {
             let mut spec = crate::io_check::IoSpec::from_graph(g);
@@ -404,9 +349,6 @@ impl Session {
     }
 
     fn create_backend(&self) -> Box<dyn Backend> {
-        // Single dispatch point: consult the registry. Backends register
-        // themselves (builtins via cfg-gated `register_builtin`; external
-        // crates via `register_backend`). No hardcoded match here.
         crate::registry::backend_for(self.device).unwrap_or_else(|| {
             panic!(
                 "no backend registered for device {} — enable feature `{}` \
@@ -425,11 +367,6 @@ pub(crate) fn feature_name(device: Device) -> &'static str {
     }
 }
 
-/// Which weights to round on upload, and their row lengths: every float
-/// `Param` under a minifloat format, unless the graph rounds them itself
-/// (`params_in_graph`), the caller already did (`params_prerounded`), the
-/// param is kept (`keep_params`), it is a RoPE position table, or it is a
-/// vector under a format of 8 bits or fewer (`rounds_param_shape`).
 fn upload_rounding(
     graph: &Graph,
     options: &crate::CompileOptions,
@@ -467,9 +404,6 @@ fn upload_rounding(
 }
 
 /// Apply [`CompileOptions::number_format`](crate::CompileOptions::number_format).
-///
-/// Returns the rewritten graph and, for `F64` / `F64x2`, the params promoted
-/// from F32 to F64 (callers keep uploading f32; the compiled graph widens).
 fn apply_number_format(graph: Graph, options: &crate::CompileOptions) -> (Graph, Vec<String>) {
     use mahbot_rlx_ir::NumberFormat;
     match options.number_format {
@@ -483,7 +417,6 @@ fn apply_number_format(graph: Graph, options: &crate::CompileOptions) -> (Graph,
             ),
             Vec::new(),
         ),
-        // Already F64: `Session::lower_f64` decides how to run it.
         Some(NumberFormat::F64 | NumberFormat::F64x2)
             if mahbot_rlx_compile::lower_f64::has_f64(&graph) =>
         {

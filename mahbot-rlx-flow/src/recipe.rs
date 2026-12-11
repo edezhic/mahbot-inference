@@ -7,9 +7,6 @@
 use crate::flow::ModelFlow;
 
 /// Assemble a [`ModelFlow`] from config — use for arch-specific presets (LLaMA, Qwen, FLUX, …).
-///
-/// Recipes return an unbuilt flow so callers can still `.raw_stage()`, `.custom()`, or
-/// `.patch()` before `build()`.
 pub trait ModelRecipe {
     fn name(&self) -> &str;
     fn assemble(&self) -> ModelFlow;

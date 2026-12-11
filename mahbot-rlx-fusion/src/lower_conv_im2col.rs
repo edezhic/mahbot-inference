@@ -2,22 +2,6 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Lower 2-D `Op::Conv` to `Op::Im2Col` + matrix products, for a backend that
-//! has a matmul and an im2col but no convolution kernel (a GEMM engine: a
-//! convolution there *is* im2col → GEMM).
-//!
-//! With `x [N, C, H, W]`, weight `[O, C/g, kH, kW]`, `S = H_out·W_out` and
-//! `K = kH·kW`, the im2col matrix is `col [N·S, C·K]` (row `n·S + s`, column
-//! `c·K + k`):
-//!
-//! * `g = 1`: `col · reshape(w, [O, C·K])ᵀ` → `[N·S, O]`.
-//! * depthwise (`C/g = 1`, `O = C·m`): no matmul — `col` viewed as
-//!   `[N·S, C, 1, K]` times `w` as `[1, C, m, K]`, summed over `K`.
-//! * other groups: per-group batched matmul, `[g, N·S, (C/g)·K] ·
-//!   [g, (C/g)·K, O/g]`, channels regrouped group-major as `Conv` orders them.
-//!
-//! then `[N·S, O]` → `[N, O, H_out, W_out]`.
-
 use crate::pass::Pass;
 use mahbot_rlx_ir::infer::GraphExt;
 use mahbot_rlx_ir::*;
@@ -35,8 +19,6 @@ fn i64s(v: &[usize]) -> Vec<i64> {
     v.iter().map(|&d| d as i64).collect()
 }
 
-/// Decompose one 2-D `Conv` (inputs already remapped into `g`). `None` when
-/// the shapes are not static NCHW (left as `Conv`).
 pub fn lower_conv_im2col(
     g: &mut Graph,
     x: NodeId,
@@ -88,12 +70,10 @@ pub fn lower_conv_im2col(
     );
 
     let y = if groups == 1 {
-        // [rows, C·K] · [C·K, O]
         let wm = g.reshape_(w, i64s(&[o, c * k]));
         let wt = g.transpose_(wm, vec![1, 0]);
         g.mm(col, wt)
     } else if cg == 1 {
-        // Depthwise: [rows, C, 1, K] · [1, C, m, K] → Σ_K → [rows, C·m].
         let m = o / c;
         let c4 = g.reshape_(col, i64s(&[rows, c, 1, k]));
         let w4 = g.reshape_(w, i64s(&[1, c, m, k]));
@@ -114,7 +94,6 @@ pub fn lower_conv_im2col(
     Some(g.transpose_(y4, vec![0, 3, 1, 2]))
 }
 
-/// Rewrite every static 2-D `Op::Conv` into im2col + matrix products.
 pub struct LowerConvIm2col;
 
 impl Pass for LowerConvIm2col {

@@ -2,11 +2,8 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The platform's C libm, looked up by name in its own library (`dlsym` on
-//! `libSystem` / `libm.so.6`), for validation only: the tests against glibc. A
-//! plain `extern "C"` call or a std method would not do: in a Rust binary on
-//! Linux some symbols bind to compiler-builtins' weak musl copies instead of
-//! glibc's.
+//! The platform's C libm by `dlsym`, for validation only: a plain `extern "C"`
+//! call would bind to compiler-builtins' weak musl copies on Linux.
 #![allow(unsafe_code, dead_code)]
 
 use std::ffi::{CStr, c_char, c_int, c_void};
@@ -22,7 +19,7 @@ const LIB: &CStr = c"/usr/lib/libSystem.B.dylib";
 #[cfg(not(target_vendor = "apple"))]
 const LIB: &CStr = c"libm.so.6";
 
-/// The address of `name` in the platform libm (panics if it has none).
+/// The address of `name` in the platform libm.
 pub fn sym(name: &CStr) -> usize {
     static HANDLE: OnceLock<usize> = OnceLock::new();
     let h = *HANDLE.get_or_init(|| {
@@ -62,8 +59,7 @@ sys_fns! {
     sinf(x: f32) -> f32; cosf(x: f32) -> f32; asin(x: f64) -> f64;
 }
 
-/// `(sin(x), cos(x))` from the platform's merged call (`__sincos_stret` on
-/// Apple, `sincos` on glibc).
+/// The platform's merged `sincos`.
 pub fn sincos(x: f64) -> (f64, f64) {
     #[cfg(target_vendor = "apple")]
     {
@@ -90,7 +86,7 @@ pub fn sincos(x: f64) -> (f64, f64) {
     }
 }
 
-/// `(sinf(x), cosf(x))` from Apple's merged `__sincosf_stret`.
+/// Apple's merged `__sincosf_stret`.
 #[cfg(target_vendor = "apple")]
 pub fn sincosf_stret(x: f32) -> (f32, f32) {
     #[repr(C)]
@@ -104,7 +100,7 @@ pub fn sincosf_stret(x: f32) -> (f32, f32) {
     (r.0, r.1)
 }
 
-/// A complex double, as C passes `double complex`.
+/// A complex double.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Cplx {
@@ -112,7 +108,6 @@ pub struct Cplx {
     pub im: f64,
 }
 
-/// The platform's `cexp` / `csqrt`.
 pub fn cfn(name: &CStr, z: Cplx) -> Cplx {
     // SAFETY: `cexp` / `csqrt` take and return a `double complex`.
     let f: unsafe extern "C" fn(Cplx) -> Cplx = unsafe { core::mem::transmute(sym(name)) };

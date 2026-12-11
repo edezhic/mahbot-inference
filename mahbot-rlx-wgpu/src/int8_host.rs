@@ -3,14 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Host-side Int8 block `Op::DequantMatMul` for discrete wgpu (Vulkan/DX12).
-//!
-//! The SPIR-V `dequant_matmul` WGSL path is wrong on discrete NVIDIA (Kitten
-//! NSF → near-DC mush) while Metal wgpu is fine, so Int8Block{,Asym} is hosted
-//! here.
-//!
-//! Packed i8 weights live in the f32-uniform arena as raw bytes (4 elems per
-//! f32 slot), matching `set_param_bytes` / [`mahbot_rlx_gpu_host`] custom-op staging.
-//! wgpu `copy_buffer_to_buffer` requires 4-byte sizes — pad like custom_host.
 
 use crate::buffer::Arena;
 use crate::host_stage::WgpuArena;
@@ -40,7 +32,6 @@ fn dtoh_f32(a: &mut WgpuArena<'_>, byte_off: usize, n: usize) -> Vec<f32> {
     bytemuck::cast_slice(&raw).to_vec()
 }
 
-/// Host Int8Block{,Asym} `DequantMatMul`: D2H packed i8 + scales, CPU matmul, H2D.
 #[allow(clippy::too_many_arguments)]
 pub fn run_dequant_matmul_int8(
     arena: &Arena,

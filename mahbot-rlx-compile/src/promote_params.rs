@@ -2,35 +2,12 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Convert selected `Op::Param` nodes to `Op::Input` nodes.
-//!
-//! ## Why
-//!
-//! An `Op::Param` is shared across the batch — that matches the ML use
-//! case (model weights stay fixed across a mini-batch). For Monte Carlo
-//! over device parameters (Vth mismatch, resistor tolerance, mobility
-//! variation), the same scalar value that a forward graph treats as a
-//! Param needs to vary per draw. This pass swaps the Op variant from
-//! `Param` → `Input` for the listed names, leaving everything else
-//! identical, so each draw can bind its own value.
-//!
-//! ## Contract
-//!
-//! Same name, same shape, same NodeId topology — only the `Op` enum
-//! variant changes. Anything that referred to the param by NodeId
-//! still resolves to the same logical leaf. A graph that's been
-//! through this pass is structurally indistinguishable from one
-//! built directly with `Graph::input(name, shape)` at the promoted
-//! sites.
+//! Promote named `Op::Param` nodes to `Op::Input` nodes.
 
 use std::collections::{HashMap, HashSet};
 
 use mahbot_rlx_ir::*;
 
-/// Convert every `Op::Param { name }` whose `name` is in the list to
-/// `Op::Input { name }` of the same shape. All other ops are copied
-/// through unchanged. Returns a fresh `Graph`.
-///
 /// Names not present as Params in `graph` are silently ignored, so
 /// callers don't have to track which Params each device emits.
 pub fn promote_params_to_inputs(graph: &Graph, names: &[&str]) -> Graph {
@@ -62,7 +39,7 @@ mod tests {
     use mahbot_rlx_ir::op::BinaryOp;
 
     #[test]
-    fn promote_swaps_listed_param_only() {
+    fn promote_swaps_listed_params_only() {
         let s = Shape::new(&[1], DType::F32);
         let mut g = Graph::new("t");
         let x = g.input("x", s.clone());
@@ -72,9 +49,7 @@ mod tests {
         let y = g.binary(BinaryOp::Add, xw, b, s.clone());
         g.set_outputs(vec![y]);
 
-        // Promote only "w" — "b" stays a Param.
-        let g2 = promote_params_to_inputs(&g, &["w"]);
-
+        let g2 = promote_params_to_inputs(&g, &["w", "missing"]);
         let mut input_names: Vec<String> = Vec::new();
         let mut param_names: Vec<String> = Vec::new();
         for n in g2.nodes() {
@@ -88,27 +63,7 @@ mod tests {
         param_names.sort();
         assert_eq!(input_names, vec!["w".to_string(), "x".to_string()]);
         assert_eq!(param_names, vec!["b".to_string()]);
-
-        // Output count + topology preserved.
         assert_eq!(g2.outputs.len(), 1);
         assert_eq!(g2.nodes().len(), g.nodes().len());
-    }
-
-    #[test]
-    fn promote_silently_ignores_unknown_names() {
-        let s = Shape::new(&[1], DType::F32);
-        let mut g = Graph::new("t");
-        let _ = g.input("x", s.clone());
-        let p = g.param("p", s.clone());
-        g.set_outputs(vec![p]);
-
-        // "missing" doesn't exist — should be a no-op for that name.
-        let g2 = promote_params_to_inputs(&g, &["missing", "p"]);
-        let promoted = g2
-            .nodes()
-            .iter()
-            .filter(|n| matches!(&n.op, Op::Input { name } if name == "p"))
-            .count();
-        assert_eq!(promoted, 1);
     }
 }

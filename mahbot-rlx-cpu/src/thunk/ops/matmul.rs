@@ -32,9 +32,9 @@ pub(crate) fn compile_fused_mat_mul_bias_act(
             k: k as u32,
             n: n as u32,
             act: *activation,
-            // Every operand's layout, from the one rule that answers it: the epilogue reads
-            // f32 lanes, so a packed half operand is widened (or dequantised on the fly, for
-            // the weight) before the multiply and rounded back afterwards.
+            // Every operand's layout, from the one rule that answers it: the epilogue reads f32 lanes, so a packed
+            // half operand is widened (or dequantised on the fly, for the weight) before the multiply and rounded
+            // back afterwards.
             a_kind: super::elementwise::half_slot(graph, arena, node.inputs[0]),
             w_kind: super::elementwise::half_slot(graph, arena, node.inputs[1]),
             c_kind: super::elementwise::half_slot(graph, arena, node.id),
@@ -56,16 +56,15 @@ pub(crate) fn compile_mat_mul(
         let shape = &node.shape;
         let a_shape = &graph.node(node.inputs[0]).shape;
         let b_shape = &graph.node(node.inputs[1]).shape;
-        // Prefer inferred matmul shape from operands — ONNX bundle
-        // meta often over-ranks outputs (e.g. [seq, seq, H]).
+        // Prefer inferred matmul shape from operands — ONNX bundle meta often over-ranks outputs (e.g. [seq,
+        // seq, H]).
         let eff =
             mahbot_rlx_ir::shape::matmul_shape(a_shape, b_shape).unwrap_or_else(|_| shape.clone());
         let rank = eff.rank().max(2);
         let n = eff.dim(rank - 1).unwrap_static();
         let k_dim = a_shape.dim(a_shape.rank().max(2) - 1).unwrap_static();
         if shape.dtype() == mahbot_rlx_ir::DType::C64 {
-            // Complex GEMM (interleaved re/im). Handles 2D and
-            // 3D×2D (flatten M); both-operand batched C64 is not
+            // Complex GEMM (interleaved re/im). Handles 2D and 3D×2D (flatten M); both-operand batched C64 is not
             // yet wired.
             let both = a_shape.rank() >= 3 && b_shape.rank() >= 3;
             assert!(!both, "batched (both-operand) C64 matmul not yet supported");
@@ -86,22 +85,14 @@ pub(crate) fn compile_mat_mul(
             }
         } else {
             // Batched GEMM when both operands carry batch dimensions.
-            // 3D×2D (activations × shared weight) must flatten to one Sgemm.
             let both_batched = a_shape.rank() >= 3 && b_shape.rank() >= 3;
-            // ...and when only `b` is batched. `matmul_shape` broadcasts a rank-2
-            // lhs across the rhs's batch, so the output IS batched — but the
-            // 2-D flatten below cannot express that. It would emit a single
-            // Sgemm against `b`'s first matrix and leave every later output
-            // batch holding whatever was already in the arena: a silent wrong
-            // answer, not a crash. `BatchedSgemm` handles it via `a_bcast`.
-            //
-            // This is the mirror of the case the `BatchedSgemm` doc comment
-            // already warns about; only the `a`-side was ever wired up.
+            // ...and when only `b` is batched. `matmul_shape` broadcasts a rank-2 lhs across the rhs's batch, so
+            // the output IS batched — but the 2-D flatten below cannot express that.
             let lhs_bcast_batched = a_shape.rank() < 3 && b_shape.rank() >= 3;
             let batched_3d = rank >= 3
                 && (both_batched && a_shape.rank() + b_shape.rank() > 4 || lhs_bcast_batched);
-            // Per-operand batch counts: an operand whose batch product is 1
-            // (while the output batch is > 1) is BROADCAST across the batch.
+            // Per-operand batch counts: an operand whose batch product is 1 (while the output batch is > 1) is
+            // BROADCAST across the batch.
             let a_batch: usize = (0..a_shape.rank().saturating_sub(2))
                 .map(|d| a_shape.dim(d).unwrap_static())
                 .product();
@@ -154,17 +145,14 @@ pub(crate) fn compile_mat_mul(
                 } else {
                     eff.num_elements().unwrap_or(1) / n.max(1)
                 };
-                // The dequant-on-the-fly GEMM is correct for exactly one layout: `A` and `C`
-                // f32-wide, `B` packed half. Each operand's layout is `half_slot`'s one answer,
-                // never `Param`-ness or the declared dtype — reading a widened slot as packed
-                // halves (or the reverse) is silent garbage, and under bf16 autocast the RHS of
-                // a matmul is routinely a cast activation rather than a weight.
+                // The dequant-on-the-fly GEMM is correct for exactly one layout: `A` and `C` f32-wide, `B` packed
+                // half.
                 let a_kind = super::elementwise::half_slot(graph, arena, node.inputs[0]);
                 let b_kind = super::elementwise::half_slot(graph, arena, node.inputs[1]);
                 let c_kind = super::elementwise::half_slot(graph, arena, node.id);
                 let use_packed_rhs = b_kind.packed() && !a_kind.packed() && !c_kind.packed();
-                // BF16 weight (rhs) with f32 output → dequant-on-the-fly GEMM
-                // (bf16-resident LM head: half the weight memory traffic).
+                // BF16 weight (rhs) with f32 output → dequant-on-the-fly GEMM (bf16-resident LM head: half the weight
+                // memory traffic).
                 if use_packed_rhs && b_shape.dtype() == mahbot_rlx_ir::DType::BF16 {
                     return Thunk::SgemmBf16 {
                         a: node_offset(arena, node.inputs[0]),
@@ -175,9 +163,8 @@ pub(crate) fn compile_mat_mul(
                         n: n as u32,
                     };
                 }
-                // F16 weight (rhs) with f32 output → dequant-on-the-fly GEMM,
-                // IEEE-half twin of the BF16 path (else the F16 bytes are read as
-                // f32 garbage — the qwen35 vision F16-weight regression).
+                // F16 weight (rhs) with f32 output → dequant-on-the-fly GEMM, IEEE-half twin of the BF16 path (else
+                // the F16 bytes are read as f32 garbage — the qwen35 vision F16-weight regression).
                 if use_packed_rhs && b_shape.dtype() == mahbot_rlx_ir::DType::F16 {
                     return Thunk::SgemmF16 {
                         a: node_offset(arena, node.inputs[0]),
@@ -188,10 +175,8 @@ pub(crate) fn compile_mat_mul(
                         n: n as u32,
                     };
                 }
-                // Any remaining packed-half operand (a half ACTIVATION the
-                // planner left at 2 B, a packed LHS, or a packed destination)
-                // goes through the general widen→f32-GEMM→round path. The f32
-                // `Sgemm` below would read those 2-byte halves as f32.
+                // Any remaining packed-half operand (a half ACTIVATION the planner left at 2 B, a packed LHS, or a
+                // packed destination) goes through the general widen→f32-GEMM→round path.
                 if a_kind.packed() || b_kind.packed() || c_kind.packed() {
                     return Thunk::SgemmHalf {
                         a: node_offset(arena, node.inputs[0]),
@@ -216,8 +201,7 @@ pub(crate) fn compile_mat_mul(
                     },
                     _ => {
                         if let Some(&(asrc, ta, bsrc, tb)) = matmul_fold.get(&node.id) {
-                            // Folded Transpose→MatMul: read pre-transpose
-                            // operands, do the transpose via cblas flags.
+                            // Folded Transpose→MatMul: read pre-transpose operands, do the transpose via cblas flags.
                             Thunk::SgemmT {
                                 a: node_offset(arena, asrc),
                                 b: node_offset(arena, bsrc),
@@ -258,20 +242,14 @@ pub(crate) fn compile_grouped_mat_mul(
         unreachable!()
     };
     {
-        // Inputs: [input(M, K), weight(E, K, N), expert_idx(M)]. The dims are
-        // checked against the declared output rather than trusted: `n` comes
-        // off the bank, `dst` is sized from `node.shape`, and a bank still in
-        // `[E, N, K]` order makes those two disagree — under- or over-writing
-        // the output slot with no other symptom. See `grouped_matmul_dims`.
+        // Inputs: [input(M, K), weight(E, K, N), expert_idx(M)].
         let in_shape = &graph.node(node.inputs[0]).shape;
         let w_shape = &graph.node(node.inputs[1]).shape;
         let dims = mahbot_rlx_ir::shape::grouped_matmul_dims(in_shape, w_shape, Some(&node.shape))
             .unwrap_or_else(|e| panic!("mahbot-rlx-cpu: node {:?}: {e}", node.id));
         let (m, k_dim, n, num_experts) = (dims.m, dims.k, dims.n, dims.num_experts);
-        // A folded `Transpose(bank, [0, 2, 1])`: read the bank in its `[E, N, K]`
-        // form and let the GEMM transpose B, instead of copying the whole bank.
-        // `dims` still comes from the graph's declared (post-transpose) shapes,
-        // so only the buffer and the stride order change.
+        // A folded `Transpose(bank, [0, 2, 1])`: read the bank in its `[E, N, K]` form and let the GEMM
+        // transpose B, instead of copying the whole bank.
         let (weight, w_transposed) = match matmul_fold.get(&node.id) {
             Some(&(_, _, bsrc, true)) => (node_offset(arena, bsrc), true),
             _ => (node_offset(arena, node.inputs[1]), false),
@@ -290,11 +268,7 @@ pub(crate) fn compile_grouped_mat_mul(
     }
 }
 
-/// `c = act(a @ w + bias)` for any layout of the three operands. A packed half operand is
-/// widened before the multiply (or, for the weight, dequantised on the fly) and a packed
-/// destination is rounded after the epilogue, so no operand is ever read as lanes it does not
-/// hold — the rule `compile_mat_mul` applies to its own three, asked here through the same
-/// [`super::elementwise::half_slot`].
+/// `c = act(a @ w + bias)` for any layout of the three operands.
 #[inline(always)]
 pub(crate) fn exec_fused_mm_bias_act(t: &Thunk, base: *mut u8) {
     let Thunk::FusedMmBiasAct {
@@ -342,10 +316,8 @@ pub(crate) fn exec_fused_mm_bias_act(t: &Thunk, base: *mut u8) {
                 crate::blas::sgemm_accumulate_auto(a_sl, sl(*w, base, k * n), out, m, k, n);
             }
             kind => {
-                // A packed half weight: the dequant-on-the-fly GEMM writes `C` rather than
-                // accumulating into it, so the bias is added after. That is ~1 ULP from the
-                // f32 arm's association order, which is the price of reading 2 B/elem
-                // weights at all.
+                // A packed half weight: the dequant-on-the-fly GEMM writes `C` rather than accumulating into it, so
+                // the bias is added after.
                 let b16 = sl_typed::<u16>(*w, base, k * n);
                 if *kind == HalfKind::F16 {
                     crate::blas::sgemm_f16_rhs(a_sl, b16, out, m, k, n);
@@ -402,12 +374,6 @@ mod tests {
     use super::*;
     use mahbot_rlx_ir::bytes::AlignedBytes;
 
-    /// The fused multiply's operands as one arena: `a` f32, the weight's bytes,
-    /// `bias` f32 and the `c` slot, each at its own 8-byte-aligned offset.
-    ///
-    /// The backing store is [`AlignedBytes`] rather than `Vec<u8>` because the
-    /// kernels reinterpret these offsets as `&[f32]` and `&[u16]`: an unaligned base
-    /// would make those borrows unsound, not merely slow.
     fn exec(
         a: &[f32],
         w: &[u8],
@@ -434,8 +400,6 @@ mod tests {
         got
     }
 
-    /// [`exec`] with each operand's layout spelled out, handing back the destination's bytes as
-    /// they lie in the arena: a packed `a` or `c` is 2 B/element there.
     #[allow(clippy::too_many_arguments)]
     fn exec_layout(
         a: &[u8],
@@ -494,8 +458,6 @@ mod tests {
         (got, bytes)
     }
 
-    /// `a · w + bias`, in f32, with the activation the thunk applies — the
-    /// association order the f32 arm uses (bias first, then the accumulation).
     fn reference(
         a: &[f32],
         w: &[f32],
@@ -521,16 +483,12 @@ mod tests {
         c
     }
 
-    /// The weight as f16 bytes, which is how a packed half param lies in the arena.
     fn halves(w: &[f32]) -> Vec<u8> {
         w.iter()
             .flat_map(|&v| half::f16::from_f32(v).to_ne_bytes())
             .collect()
     }
 
-    /// The comparison, relative and absolute: both arms of the epilogue reach the
-    /// same product in a different association order, so the bound is the
-    /// reassociation's, not the kernel's.
     fn assert_close(got: &[f32], want: &[f32], what: &str) {
         for (i, (g, w)) in got.iter().zip(want).enumerate() {
             assert!(
@@ -540,54 +498,23 @@ mod tests {
         }
     }
 
-    /// **A packed half weight takes the dequant-on-the-fly GEMM, not an f32 read of
-    /// its bytes.** `w_kind` is `HalfKind::F16` and the slot holds 2 B/element, as a
-    /// half param does; reading those bytes as f32 lanes gives numbers unrelated to
-    /// the product, which is how the CED tagger's 527-way head saturated at exactly
-    /// 1.0 and withheld most of the speech from the recogniser. The f32 arm is the
-    /// same comparison against its own layout, so the two are held to one reference.
     #[test]
-    fn a_packed_half_weight_is_multiplied_as_the_halves_it_holds() {
-        // `m` at the widen threshold, `k` a whole number of 8-lane rows, `n` odd so
-        // the tail of the weight row is not a padded one.
+    fn the_packed_half_operands_are_read_and_written_as_halves() {
         let (m, k, n) = (4usize, 8usize, 5usize);
         let a: Vec<f32> = (0..m * k).map(|i| (i as f32) * 0.125 - 1.0).collect();
         let w: Vec<f32> = (0..k * n).map(|i| (i as f32) * 0.25 - 2.0).collect();
         let bias: Vec<f32> = (0..n).map(|j| 0.5 * j as f32 - 1.0).collect();
-
-        // The f16 weight is the rounded one both sides see: the reference reads the
-        // halves back, so the comparison is of the GEMM and not of a rounding.
         let w_half: Vec<f32> = w.iter().map(|&v| half::f16::from_f32(v).to_f32()).collect();
+        let a_half: Vec<f32> = a.iter().map(|&v| half::f16::from_f32(v).to_f32()).collect();
 
         for act in [None, Some(Activation::Gelu)] {
             let want = reference(&a, &w_half, &bias, m, k, n, act);
             let packed = exec(&a, &halves(&w), &bias, m, k, n, HalfKind::F16, act);
             assert_close(&packed, &want, &format!("the packed arm with {act:?}"));
-
             let f32_bytes: Vec<u8> = w.iter().flat_map(|v| v.to_ne_bytes()).collect();
             let full = exec(&a, &f32_bytes, &bias, m, k, n, HalfKind::F32, act);
             assert_close(&full, &want, &format!("the f32 arm with {act:?}"));
-        }
-    }
 
-    /// **A packed activation and a packed destination are read and written as the halves they
-    /// hold, too.** The slot rule is one question asked of all three operands, so a graph whose
-    /// lhs or output the planner left at 2 B/element — a half activation under autocast — is
-    /// multiplied rather than reinterpreted. Only the weight was ever guarded, and the other two
-    /// were the same defect waiting for a graph that produced one.
-    #[test]
-    fn a_packed_activation_and_destination_are_read_and_written_as_halves() {
-        let (m, k, n) = (3usize, 8usize, 5usize);
-        let a: Vec<f32> = (0..m * k).map(|i| (i as f32) * 0.125 - 1.0).collect();
-        let w: Vec<f32> = (0..k * n).map(|i| (i as f32) * 0.25 - 2.0).collect();
-        let bias: Vec<f32> = (0..n).map(|j| 0.5 * j as f32 - 1.0).collect();
-
-        // The rounded halves both sides see, so the comparison is of the multiply and not of a
-        // rounding: a packed operand holds `half::f16` bits, and the reference reads them back.
-        let a_half: Vec<f32> = a.iter().map(|&v| half::f16::from_f32(v).to_f32()).collect();
-        let w_half: Vec<f32> = w.iter().map(|&v| half::f16::from_f32(v).to_f32()).collect();
-
-        for act in [None, Some(Activation::Gelu)] {
             let want = reference(&a_half, &w_half, &bias, m, k, n, act);
             for (a_kind, c_kind) in [
                 (HalfKind::F16, HalfKind::F16),

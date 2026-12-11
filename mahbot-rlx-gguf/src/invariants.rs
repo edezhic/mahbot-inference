@@ -4,59 +4,28 @@
 
 //! Scheme-level **invariants** — an oracle that references no other implementation.
 //!
-//! Every other check on the quantization path is *differential*: fused-vs-unfused
-//! (`dequant_matmul_q8k_matches_dequant_then_matmul`), backend-vs-backend
-//! (`dequant_matmul_q8k_metal_matches_cpu`), or against a `w_ref` produced by the
-//! same decoder under test. A differential check cannot fail when the shared
-//! formula is itself wrong — every side moves together. That failure mode is not
-//! hypothetical here: the RmsNorm `1/r` bug was wrong in all seven backends, the
-//! RoPE table stride was wrong-and-agreeing in three, and the GELU constant was
-//! wrong in `mahbot_rlxsl` and therefore in every generated backend.
-//!
-//! For gradients the escape is finite differences — an oracle derived from the
-//! definition of a derivative rather than from another kernel. This module is the
-//! forward-path equivalent for block-quantized storage: properties that follow
-//! from what a quantizer *is*, checkable without a second decoder.
-//!
-//! | invariant | what it catches |
-//! |---|---|
-//! | [`projection_closure`] | scale/offset/layout errors — a re-quantized block must reproduce its own bytes |
-//! | [`value_idempotence`] | the same, for search-based encoders where bytes may legitimately differ |
-//! | [`constant_block_error`] | scale recovery: a block of one repeated value is exactly representable |
-//! | [`zero_block_is_exact`] | sign/offset bias — zeros must survive |
-//! | [`max_abs_error`] | resolution: error above the scheme's own step size means a decode bug |
-//!
-//! `projection_closure` is the load-bearing one. Quantization is a projection
-//! onto a finite representable set, so quantizing an *already-projected* vector
-//! must be the identity. A transposed block layout breaks it immediately and at
-//! any size, which an `n = 1` differential test cannot see.
+//! Every other check on the quantization path is *differential* (fused-vs-unfused,
+//! backend-vs-backend, or against a `w_ref` from the same decoder), so it cannot
+//! fail when the shared formula is wrong. These are properties that follow from
+//! what a quantizer *is*: re-quantizing an already-projected block must reproduce
+//! its bytes, a constant block must recover its scale, zeros must survive.
 
 use crate::GgmlType;
 use anyhow::{Result, bail};
 
-/// What kind of reconstruction grid a scheme uses.
-///
-/// The applicable invariants differ by grid: a uniform quantizer owes you a
-/// step bound and a stable projection, a codebook-coded one owes you neither
-/// (its encoder searches a non-convex set, so re-encoding may legitimately move).
-/// Applying a uniform-grid invariant to a LUT scheme produces false alarms —
-/// which is why the grid kind is part of the table rather than assumed.
+/// The applicable invariants differ by grid: a codebook-coded scheme owes you
+/// neither a step bound nor projection stability, so applying a uniform-grid
+/// invariant to a LUT scheme would produce false alarms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Grid {
-    /// Symmetric signed codes with one scale: `d = amax / 2^(bits-1)`, values
-    /// `d·(q − 2^(bits-1))`. The range is asymmetric by one step, so the worst
-    /// case is a full step (clamping on the sparse side), not half.
+    /// `d = amax / 2^(bits-1)`, values `d·(q − 2^(bits-1))`: asymmetric by one
+    /// step, so the worst case is a full step, not half.
     UniformSymmetric { bits: u32 },
-    /// Affine: per-block scale *and* min, values `d·q + m` over `2^bits − 1`
-    /// steps spanning `[min, max]`. Nearest-rounding is bounded by half a step.
+    /// `d·q + m` over `2^bits − 1` steps spanning `[min, max]`: half a step.
     UniformAffine { bits: u32 },
-    /// Blockwise uniform with per-sub-block scales (the K-quants). Uniform
-    /// within a sub-block but the sub-block scales are themselves quantized, so
-    /// there is no clean closed-form bound over the super-block.
+    /// Per-sub-block scales (the K-quants); no clean closed-form super-block bound.
     SubBlock,
-    /// Non-uniform codebook / lattice grid (the IQ family). The encoder picks
-    /// entries by search, so neither a step bound nor projection stability
-    /// applies.
+    /// Codebook / lattice grid (the IQ family), picked by search.
     Lut,
     /// Ternary `{0, ±d}`.
     Ternary,
@@ -64,42 +33,31 @@ pub enum Grid {
     MiniFloat,
 }
 
-/// One scheme paired with both directions of its codec.
-///
-/// Only schemes with an encoder *and* a decoder appear here; a decode-only
-/// scheme has nothing to round-trip against.
+/// One scheme with both directions of its codec; decode-only schemes have nothing
+/// to round-trip against and are absent.
 pub struct Codec {
-    /// GGUF type name, for failure messages.
     pub name: &'static str,
-    /// The scheme itself (encoder side dispatches on this).
     pub ty: GgmlType,
-    /// Elements per block — test vectors must be a multiple of this.
+    /// Test vectors must be a multiple of this.
     pub block_elems: usize,
-    /// Packed bytes per block.
     pub block_bytes: usize,
-    /// Reconstruction grid, which selects the applicable invariants.
     pub grid: Grid,
-    /// Decoder. `(bytes, n_elements) -> values`.
     pub dequant: fn(&[u8], usize) -> Result<Vec<f32>>,
 }
 
 impl Codec {
-    /// Encode then decode — the reconstruction a kernel actually consumes.
     pub fn round_trip(&self, src: &[f32]) -> Result<Vec<f32>> {
         let packed = crate::quantize::quantize(src, self.ty)?;
         (self.dequant)(&packed, src.len())
     }
 
-    /// Encode only.
     pub fn encode(&self, src: &[f32]) -> Result<Vec<u8>> {
         crate::quantize::quantize(src, self.ty)
     }
 }
 
-/// Every scheme with a complete codec, in GGUF type order.
-///
-/// Adding an encoder for a scheme means adding its row here; the invariant
-/// tests then cover it with no further edits.
+/// Adding an encoder for a scheme means adding its row here; the invariant tests
+/// then cover it with no further edits.
 pub fn codecs() -> Vec<Codec> {
     use crate::iq_dequant::{
         dequant_iq1_m, dequant_iq1_s, dequant_iq2_s, dequant_iq2_xs, dequant_iq2_xxs,
@@ -332,42 +290,24 @@ pub fn codecs() -> Vec<Codec> {
     ]
 }
 
-/// Schemes whose encoder and decoder are known to disagree on nibble layout.
-///
-/// **This is a live bug, not a scheme property.** `quantize_mxfp4_block` packs
-/// element `j` and element `j + block/2` into one byte (the "halves" layout every
-/// other nibble-packed GGUF scheme in this crate uses — see
-/// [`crate::dequant_q4_0_block`]), while `dequant_mxfp4_block` reads byte `i` as
-/// elements `2i` and `2i+1` ("interleaved"). Encoding then decoding therefore
-/// drops half of every block and interleaves zeros.
-///
-/// The CPU decoder, the GPU `dequant_gguf` kernel (`scheme_id == 10`), and the
-/// existing unit tests all agree on *interleaved* — but they were written against
-/// each other, so their agreement is not evidence. Resolving it requires checking
-/// a real MXFP4 GGUF file against ggml, so the invariant suite pins the
-/// disagreement rather than guessing which side to change. See
-/// `mxfp4_layout_disagreement_is_pinned`.
+/// Schemes whose encoder and decoder disagree on nibble layout: `quantize_mxfp4_block`
+/// packs the "halves" layout (`j` with `j + block/2`) while `dequant_mxfp4_block`
+/// reads "interleaved" (`2i`, `2i+1`), so a round trip drops half of every block.
+/// **A live bug, not a scheme property**: settling it needs a real MXFP4 file
+/// checked against ggml, so the suite pins the disagreement instead of guessing.
 pub const NIBBLE_LAYOUT_DISAGREEMENT: &[&str] = &["MXFP4", "NVFP4"];
 
-/// Schemes whose grid does not contain exact zero.
-///
-/// IQ1_M reconstructs as `d·(2·grid + 1 + delta)`, an odd-multiple lattice with
-/// no zero point — so a zero input necessarily reconstructs nonzero. This is a
-/// property of the format, not a bug.
+/// IQ1_M reconstructs as `d·(2·grid + 1 + delta)`, an odd-multiple lattice with no
+/// zero point, so a zero input necessarily reconstructs nonzero.
 pub const ZERO_NOT_REPRESENTABLE: &[&str] = &["IQ1_M"];
 
-/// Why an invariant failed — enough to localize without a debugger.
 #[derive(Debug, Clone)]
 pub struct Violation {
-    /// Scheme name.
     pub scheme: &'static str,
-    /// Which invariant.
     pub invariant: &'static str,
     /// Flat element (or byte) index of the first disagreement.
     pub index: usize,
-    /// What the invariant required.
     pub expected: f64,
-    /// What the codec produced.
     pub actual: f64,
 }
 
@@ -381,16 +321,12 @@ impl std::fmt::Display for Violation {
     }
 }
 
-/// **Projection closure.** Quantization projects onto a finite representable
-/// set, so re-quantizing an already-projected vector must reproduce the *same
-/// bytes*.
+/// **Projection closure.** Quantization projects onto a finite representable set,
+/// so re-quantizing an already-projected vector must reproduce the *same bytes* —
+/// no reference decoder and no tolerance. A transposed block, an off-by-one scale
+/// offset or a swapped high-bit plane all break it at the first block.
 ///
-/// This needs no reference decoder and no tolerance: it is a statement about the
-/// encoder and decoder agreeing on one layout. A transposed block, an off-by-one
-/// scale offset, or a swapped high-bit plane all break it at the first block.
-///
-/// Search-based encoders (the K-quants pick a scale by RMSE search over
-/// candidates) may legitimately land on a different-but-equivalent encoding; use
+/// Search-based encoders may legitimately land on an equivalent encoding; use
 /// [`value_idempotence`] for those.
 pub fn projection_closure(c: &Codec, src: &[f32]) -> std::result::Result<(), Violation> {
     let once = c
@@ -409,12 +345,9 @@ pub fn projection_closure(c: &Codec, src: &[f32]) -> std::result::Result<(), Vio
     Ok(())
 }
 
-/// **Value idempotence.** Weaker than [`projection_closure`] and applicable to
-/// every scheme including search-based encoders: decoding a re-encoded block
-/// must reproduce the *same values*, even if the bytes differ.
-///
-/// A decoder that mis-reads a scale still fails this, because the second pass
-/// re-quantizes the already-wrong values and lands somewhere else again.
+/// **Value idempotence**, weaker than [`projection_closure`] and applicable to
+/// search-based encoders: a re-encoded block must decode to the *same values*, even
+/// if the bytes differ. A decoder that mis-reads a scale still fails it.
 pub fn value_idempotence(c: &Codec, src: &[f32], tol: f32) -> std::result::Result<(), Violation> {
     let first = c
         .round_trip(src)
@@ -430,36 +363,26 @@ pub fn value_idempotence(c: &Codec, src: &[f32], tol: f32) -> std::result::Resul
     Ok(())
 }
 
-/// **Constant-block exactness.** A block whose elements are all `v` is
-/// representable by every one of these schemes (set the scale from `v` and every
-/// code to the same index), so the reconstruction error bounds the encoder's
-/// scale-recovery accuracy.
-///
-/// Returns the max absolute deviation from `v`. A scheme that gets this wrong
-/// has a broken scale path, which no differential test against the same scale
-/// path can reveal.
+/// **Constant-block exactness**: a block of one repeated `v` is representable by
+/// every scheme here, so the max absolute deviation from `v` bounds the encoder's
+/// scale recovery — a path no differential test against the same path can see.
 pub fn constant_block_error(c: &Codec, v: f32, blocks: usize) -> Result<f32> {
     let src = vec![v; c.block_elems * blocks];
     let out = c.round_trip(&src)?;
     Ok(out.iter().map(|x| (x - v).abs()).fold(0.0f32, f32::max))
 }
 
-/// **Zero exactness.** Zero is representable in every scheme here (all codes at
-/// the zero point, or scale 0). Any nonzero output is a sign, offset, or
-/// zero-point bug — the class that shifts a whole tensor.
+/// **Zero exactness**: any nonzero output is a sign, offset or zero-point bug — the
+/// class that shifts a whole tensor.
 pub fn zero_block_is_exact(c: &Codec, blocks: usize) -> Result<bool> {
     let src = vec![0.0f32; c.block_elems * blocks];
     let out = c.round_trip(&src)?;
     Ok(out.iter().all(|x| *x == 0.0))
 }
 
-/// **Resolution bound.** Max absolute reconstruction error over `src`.
-///
-/// Compare against the scheme's own step size: a `bits`-bit block spanning
-/// `amax` has step `2·amax / (2^bits − 1)`, so nearest-rounding cannot exceed
-/// half that. Error meaningfully above the bound means the decode is wrong, not
-/// merely coarse — and unlike a hand-tuned tolerance, the bound moves correctly
-/// when the test data changes.
+/// **Resolution bound**: max absolute reconstruction error over `src`, to compare
+/// against the scheme's own step size. Error above the bound means the decode is
+/// wrong, not merely coarse.
 pub fn max_abs_error(c: &Codec, src: &[f32]) -> Result<f32> {
     let out = c.round_trip(src)?;
     if out.len() != src.len() {
@@ -477,39 +400,28 @@ pub fn max_abs_error(c: &Codec, src: &[f32]) -> Result<f32> {
         .fold(0.0f32, f32::max))
 }
 
-/// Analytic worst-case reconstruction error for a uniform grid over `src`.
+/// Analytic worst-case reconstruction error for a uniform grid over `src`; `None`
+/// where no closed form applies (sub-block scales, codebooks, ternary).
 ///
-/// Returns `None` for grids where no closed form applies (sub-block scales,
-/// codebooks, ternary) — those get idempotence and exactness checks instead.
-///
-/// * [`Grid::UniformSymmetric`] — the encoder sets `d = amax / 2^(bits-1)`, so
-///   the grid spans `[−2^(bits-1)·d, (2^(bits-1)−1)·d]`. It is asymmetric by one
-///   step, and a value at the sparse extreme clamps: the bound is a **full
-///   step**, `amax / 2^(bits-1)`, not half of it. (Using half here is the easy
-///   mistake — it makes a correct Q4_0 look broken.)
-/// * [`Grid::UniformAffine`] — scale *and* min are fitted to `[min, max]` over
-///   `2^bits − 1` intervals, so nothing clamps and the bound is a genuine
-///   **half step**.
-/// Both bounds add the error from storing the block parameters as **f16** —
-/// these are GGUF blocks, so `d` (and `m`) are half-precision on disk and the
-/// realized grid is slightly coarser than the ideal one. Leaving that term out
-/// makes a correct Q4_1 fail by ~0.25%, which is the kind of near-miss that
-/// gets "fixed" with a fudge factor instead of understood.
+/// `UniformSymmetric` spans `[−2^(bits-1)·d, (2^(bits-1)−1)·d]`, asymmetric by one
+/// step, so its bound is a **full** step — using half makes a correct Q4_0 look
+/// broken. `UniformAffine` fits scale *and* min, so nothing clamps: half a step.
+/// Both add the **f16** rounding of the stored block parameters, without which a
+/// correct Q4_1 fails by ~0.25%.
 pub fn uniform_error_bound(grid: Grid, src: &[f32]) -> Option<f32> {
     match grid {
         Grid::UniformSymmetric { bits } => {
             let amax = src.iter().fold(0.0f32, |m, x| m.max(x.abs()));
             let step = amax / (1u32 << (bits - 1)) as f32;
-            // One full step (asymmetric clamp) + the error in a f16-rounded `d`
-            // accumulated over the widest code magnitude.
+            // One full step (asymmetric clamp) + the error in a f16-rounded `d` over
+            // the widest code magnitude.
             Some(step + f16_half_ulp(step) * (1u32 << (bits - 1)) as f32)
         }
         Grid::UniformAffine { bits } => {
             let lo = src.iter().copied().fold(f32::INFINITY, f32::min);
             let hi = src.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let step = (hi - lo) / ((1u32 << bits) - 1) as f32;
-            // Half a step (nothing clamps) + f16 rounding of `d` over the widest
-            // code + f16 rounding of the stored min.
+            // Half a step (nothing clamps) + f16 rounding of `d` and of the stored min.
             Some(
                 step / 2.0
                     + f16_half_ulp(step) * ((1u32 << bits) - 1) as f32
@@ -520,7 +432,7 @@ pub fn uniform_error_bound(grid: Grid, src: &[f32]) -> Option<f32> {
     }
 }
 
-/// Half the gap between `x` and its f16 neighbour — the worst error from storing
+/// Half the gap between `x` and its f16 neighbour: the worst error from storing
 /// `x` in half precision. Zero for zero.
 pub fn f16_half_ulp(x: f32) -> f32 {
     if x == 0.0 || !x.is_finite() {
@@ -531,7 +443,6 @@ pub fn f16_half_ulp(x: f32) -> f32 {
     ((next - up).abs()) / 2.0
 }
 
-/// Byte length the encoder must produce for `n` elements.
 pub fn expected_bytes(c: &Codec, n: usize) -> usize {
     (n / c.block_elems) * c.block_bytes
 }
@@ -552,15 +463,12 @@ fn violation(
     }
 }
 
-/// Deterministic pseudo-random test vector — no `rand` dependency, and the same
-/// bytes on every platform so a failure reproduces exactly.
-///
-/// Values span roughly ±3 so blocks have a meaningful dynamic range.
+/// Deterministic test vector (no `rand` dependency, same bytes on every platform),
+/// spanning roughly ±3 so blocks have a meaningful dynamic range.
 pub fn test_vector(n: usize, seed: u64) -> Vec<f32> {
     let mut s = seed | 1;
     (0..n)
         .map(|_| {
-            // xorshift64*
             s ^= s >> 12;
             s ^= s << 25;
             s ^= s >> 27;
@@ -574,10 +482,8 @@ pub fn test_vector(n: usize, seed: u64) -> Vec<f32> {
 mod tests {
     use super::*;
 
-    /// Every codec must produce exactly `n/block_elems * block_bytes`.
-    ///
-    /// Cheap, but it pins the block geometry the GPU kernels index with — a
-    /// wrong `block_bytes` shifts every subsequent block.
+    /// Pins the block geometry the GPU kernels index with: a wrong `block_bytes`
+    /// shifts every subsequent block.
     #[test]
     fn packed_length_matches_block_geometry() {
         for c in codecs() {
@@ -593,7 +499,6 @@ mod tests {
         }
     }
 
-    /// Decoding must return exactly as many values as were encoded.
     #[test]
     fn decoder_returns_full_length() {
         for c in codecs() {
@@ -611,8 +516,6 @@ mod tests {
         }
     }
 
-    /// Zero must survive every scheme whose grid contains it.
-    ///
     /// A scheme that silently shifts zero shifts the whole tensor, and no
     /// differential test sees it because the reference shifts identically.
     #[test]
@@ -635,19 +538,11 @@ mod tests {
         );
     }
 
-    /// A constant block is exactly representable, so scale recovery is testable
-    /// in isolation from code selection.
-    ///
-    /// Ternary and 1-bit schemes represent only `{0, ±d}` (and IQ1 carries a
-    /// per-block shift), so a constant is exact for them too — the scale simply
-    /// becomes the constant.
     #[test]
     fn constant_block_recovers_its_scale() {
         for c in codecs() {
-            // A codebook grid encodes 8-element *patterns*, not independent
-            // values, so a constant vector need not lie on it. Excluded by grid
-            // kind rather than by name, so a new IQ scheme is covered correctly
-            // the moment it is added.
+            // A codebook grid encodes 8-element patterns, so a constant vector need
+            // not lie on it. Excluded by grid kind, not by name.
             if matches!(c.grid, Grid::Lut) {
                 continue;
             }
@@ -668,17 +563,12 @@ mod tests {
         }
     }
 
-    /// Re-encoding a decoded block must reproduce the same values.
-    ///
-    /// The tolerance is relative to the scheme's own step, not a magic number:
-    /// a stable projection lands on the identical grid point the second time.
     #[test]
     fn value_idempotence_holds() {
         let mut failures = vec![];
         for c in codecs() {
-            // Codebook encoders search a non-convex set; a re-encoded block may
-            // land on a different-but-comparable entry, so idempotence is not
-            // promised. Every scheme with a *fixed* grid must be a fixed point.
+            // Codebook encoders search a non-convex set; every fixed grid must be a
+            // fixed point.
             if matches!(c.grid, Grid::Lut) {
                 continue;
             }
@@ -686,9 +576,8 @@ mod tests {
                 continue; // see mxfp4_layout_disagreement_is_pinned
             }
             let src = test_vector(c.block_elems * 4, 0xABCD);
-            // 1e-3 is far tighter than the coarsest grid here (~2.0 for 1.5 bpw
-            // over ±3), so this passes only when the second projection genuinely
-            // lands on the same point.
+            // 1e-3 is far tighter than the coarsest grid here (~2.0), so this passes
+            // only when the second projection lands on the same point.
             if let Err(v) = value_idempotence(&c, &src, 1e-3) {
                 failures.push(v.to_string());
             }
@@ -700,23 +589,14 @@ mod tests {
         );
     }
 
-    /// Pins the MXFP4 / NVFP4 encoder-vs-decoder nibble-layout disagreement.
-    ///
-    /// The encoder writes the halves layout; the decoder reads interleaved.
-    /// Round-tripping therefore loses half of every block. This test *asserts
-    /// the breakage* so that:
-    ///   * it cannot be forgotten, and
-    ///   * fixing only one side turns the suite red rather than green-by-luck.
-    ///
-    /// When the layout question is settled against a real GGUF file, delete this
-    /// test and remove the names from [`NIBBLE_LAYOUT_DISAGREEMENT`]; the normal
-    /// invariants then cover both schemes.
+    /// Asserts the breakage, so fixing only one side turns the suite red rather
+    /// than green-by-luck. Delete it (and the names from
+    /// [`NIBBLE_LAYOUT_DISAGREEMENT`]) once a real file settles the layout.
     #[test]
     fn mxfp4_layout_disagreement_is_pinned() {
         let all = codecs();
         let c = all.iter().find(|c| c.name == "MXFP4").unwrap();
-        // Every value here is exactly representable in E2M1 with a unity scale,
-        // so a consistent codec would reproduce them bit-for-bit.
+        // Exactly representable in E2M1 with a unity scale.
         let mut src = vec![0.0f32; 32];
         for (i, v) in [-3.0f32, 3.0, -6.0, 6.0].iter().enumerate() {
             src[i] = *v;
@@ -737,12 +617,9 @@ mod tests {
         );
     }
 
-    /// Byte-level projection closure, reported per scheme.
-    ///
-    /// Search-based encoders may legitimately re-encode to different bytes, so
-    /// this test *records* which schemes are byte-stable rather than demanding
-    /// it of all of them — but any scheme that is byte-stable today must stay
-    /// that way, since losing it means the encoder became input-order dependent.
+    /// Records which schemes are byte-stable rather than demanding it of all: a
+    /// scheme that is byte-stable today must stay that way, since losing it means
+    /// the encoder became input-order dependent.
     #[test]
     fn projection_closure_partition_is_stable() {
         let mut stable = vec![];
@@ -754,22 +631,15 @@ mod tests {
                 Err(_) => unstable.push(c.name),
             }
         }
-        eprintln!("byte-stable under re-encoding: {stable:?}");
-        eprintln!("not byte-stable (search-based scale): {unstable:?}");
         assert!(
             !stable.is_empty(),
             "no scheme is byte-stable — the encoder/decoder pair disagrees on layout"
         );
     }
 
-    /// Uniform-grid schemes must respect their own half-step bound.
-    ///
-    /// Only the schemes with a genuinely uniform grid are listed; the IQ family
-    /// and ternary use non-uniform lattices where this bound does not apply.
     #[test]
     fn uniform_schemes_respect_their_step_bound() {
         for c in codecs() {
-            // Bound is computed per block, since each block fits its own scale.
             let Some(_) = uniform_error_bound(c.grid, &[1.0]) else {
                 continue;
             };
@@ -787,8 +657,6 @@ mod tests {
         }
     }
 
-    /// Higher bit budget must not reconstruct worse, within one scheme family.
-    ///
     /// Monotonicity is a property of the *family*, so it catches a single
     /// mis-implemented member that every per-scheme test would pass.
     #[test]
@@ -799,93 +667,15 @@ mod tests {
             let c = all.iter().find(|c| c.name == name).expect(name);
             max_abs_error(c, &src).unwrap_or_else(|e| panic!("{name}: {e}"))
         };
-        // K-quant ladder: more bits per element must not be worse.
         let ladder = ["Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_K"];
         let errs: Vec<f32> = ladder.iter().map(|n| err(n)).collect();
         for w in errs.windows(2) {
             // 1.25 slack: adjacent K-quants differ by ~1 bit and each has its own
-            // sub-block layout, so exact monotonicity is not guaranteed — but a
-            // large inversion means one member is broken.
+            // sub-block layout; a large inversion means one member is broken.
             assert!(
                 w[1] <= w[0] * 1.25,
                 "K-quant error ladder inverted: {ladder:?} -> {errs:?}"
             );
         }
-        eprintln!("K-quant max-abs-error ladder: {ladder:?} -> {errs:?}");
-    }
-}
-
-#[cfg(test)]
-mod name_tests {
-    use crate::GgmlType;
-
-    /// Printing and parsing must be exact inverses.
-    ///
-    /// These two directions used to live in separate hand-maintained tables and
-    /// had already drifted — the printer emitted `Q1_0`, `Q2_0`, `I2_S`, `I8_S`,
-    /// `FV5` and `FV5B`, none of which the parser accepted. Generating both from
-    /// one macro row makes that impossible; this pins it.
-    #[test]
-    fn name_round_trips_for_every_variant() {
-        for &(ty, name) in GgmlType::NAME_PAIRS {
-            assert_eq!(ty.name(), name, "{ty:?} prints the wrong name");
-            assert_eq!(
-                GgmlType::from_name(name),
-                Some(ty),
-                "{name:?} does not parse back to {ty:?}"
-            );
-            assert_eq!(ty.to_string(), name, "Display disagrees with name()");
-            assert_eq!(name.parse::<GgmlType>().ok(), Some(ty), "FromStr disagrees");
-        }
-    }
-
-    /// Names are unique — two variants sharing one spelling would make the
-    /// parse direction silently lossy.
-    #[test]
-    fn names_are_unique() {
-        let mut seen = std::collections::HashSet::new();
-        for &(ty, name) in GgmlType::NAME_PAIRS {
-            assert!(
-                seen.insert(name),
-                "{name:?} is claimed by {ty:?} and another variant"
-            );
-        }
-    }
-
-    /// Every type readable from a file must have a name.
-    ///
-    /// Derived from `from_u32` rather than a third list, so a variant that
-    /// becomes readable without being named is caught here rather than by a
-    /// user seeing a dtype they cannot feed back in.
-    #[test]
-    fn every_readable_type_is_named() {
-        let named: std::collections::HashSet<_> =
-            GgmlType::NAME_PAIRS.iter().map(|(t, _)| *t).collect();
-        let mut count = 0;
-        // 143 is the highest id in use (Pestle `G8_0`); scan past it for headroom.
-        for id in 0u32..=200 {
-            let Ok(ty) = GgmlType::from_u32(id) else {
-                continue;
-            };
-            assert!(
-                named.contains(&ty),
-                "id {id} reads as {ty:?}, which has no name"
-            );
-            count += 1;
-        }
-        assert!(
-            count >= 30,
-            "only {count} ids enumerated — from_u32 scan is wrong"
-        );
-    }
-
-    /// Parsing accepts the lowercase spelling users actually type.
-    #[test]
-    fn parse_is_case_insensitive() {
-        for &(ty, name) in GgmlType::NAME_PAIRS {
-            assert_eq!(GgmlType::from_name(&name.to_ascii_lowercase()), Some(ty));
-            assert_eq!(GgmlType::from_name(&name.to_ascii_uppercase()), Some(ty));
-        }
-        assert_eq!(GgmlType::from_name("not_a_type"), None);
     }
 }

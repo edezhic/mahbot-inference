@@ -3,36 +3,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::thunk::*;
-#[cfg(test)]
-use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Head-major attention calls per arm, `[pooled, one_thread]` × `[lane, scalar]`, indexed
-/// by the two flags themselves. Every combination computes the same bits by design, so a
-/// test that has to tell a live switch from one the kernel ignores reads them here. Test
-/// builds only: the increment is one relaxed atomic per call.
-#[cfg(test)]
-static HEAD_MAJOR_CALLS: [[AtomicU64; 2]; 2] = [
-    [AtomicU64::new(0), AtomicU64::new(0)],
-    [AtomicU64::new(0), AtomicU64::new(0)],
-];
-
-#[cfg(test)]
-#[inline]
-pub(crate) fn note_head_major_call(pooled: bool, lane: bool) {
-    HEAD_MAJOR_CALLS[usize::from(pooled)][usize::from(lane)].fetch_add(1, Ordering::Relaxed);
-}
-
-/// `[pooled, one_thread]` × `[lane, scalar]` head-major attention calls so far.
-#[cfg(test)]
-pub(crate) fn head_major_call_counts() -> [[u64; 2]; 2] {
-    HEAD_MAJOR_CALLS
-        .each_ref()
-        .map(|arm| arm.each_ref().map(|n| n.load(Ordering::Relaxed)))
-}
-
-/// Apply a synthetic (kernel-generated) attention mask to a `[q_seq, k_seq]`
-/// scores matrix. Custom masks are read from a tensor and not handled here.
-/// `None` is a no-op so callers don't need to special-case it.
+/// Apply a synthetic (kernel-generated) attention mask to a `[q_seq, k_seq]` scores matrix.
 #[inline]
 pub(crate) fn apply_synthetic_mask(
     scores: &mut [f32],
@@ -47,12 +19,8 @@ pub(crate) fn apply_synthetic_mask(
     }
 }
 
-/// [`apply_synthetic_mask`] for one row whose query position is `abs_q`: the key
-/// the row sits at, from which each mask kind derives its own window. The matrix
-/// form derives that position from `k_seq - q_seq`, which a route holding one row
-/// at a time cannot use, so the mask itself lives here and both callers share it.
-/// `neg` is the caller's because the thunk schedule carries its own copy of the
-/// fill value, resolved at compile time, where the matrix form reads the config.
+/// [`apply_synthetic_mask`] for one row whose query position is `abs_q`: the key the row sits at, from
+/// which each mask kind derives its own window.
 #[inline]
 pub(crate) fn apply_synthetic_mask_row(
     row: &mut [f32],
@@ -154,11 +122,8 @@ pub(crate) fn compile_attention(
     // V/output per-head width; == head_dim unless asymmetric (MLA).
     let v_head_dim = v_head_dim.unwrap_or(*head_dim);
     {
-        // Layout dispatch: rank-4 input could be either
-        // `[B, S, H, D]` (CPU's historical convention) or
-        // `[B, H, S, D]` (the convention the GPU backend
-        // shares). Disambiguate by which axis matches
-        // `num_heads`. Rank-3 is always `[B, S, H*D]`.
+        // Layout dispatch: rank-4 input could be either `[B, S, H, D]` (CPU's historical convention) or `[B,
+        // H, S, D]` (the convention the GPU backend shares).
         let q_shape = &graph.node(node.inputs[0]).shape;
         let k_shape = &graph.node(node.inputs[1]).shape;
         let rank = q_shape.rank();
@@ -206,9 +171,7 @@ pub(crate) fn compile_attention(
             0
         };
         let hs = (*num_heads * *head_dim) as u32;
-        // GQA/MQA: KV-head count from K's element count over B·S_k·D (layout-
-        // independent). == num_heads for MHA; < num_heads only on the raw
-        // standalone path (real models fuse or replicate K/V to num_heads).
+        // GQA/MQA: KV-head count from K's element count over B·S_k·D (layout- independent).
         let k_numel = k_shape
             .num_elements()
             .unwrap_or(batch * kv_seq * *num_heads * *head_dim);
@@ -231,9 +194,7 @@ pub(crate) fn compile_attention(
             mask_kind: *mask_kind,
             scale: score_scale.unwrap_or((*head_dim as f32).powf(-0.5)),
             softcap: attn_logit_softcap.unwrap_or(0.0),
-            // Defaults: each input is its own contiguous buffer
-            // with row stride = hidden. Rewritten by the
-            // Narrow→Attention fusion when applicable.
+            // Defaults: each input is its own contiguous buffer with row stride = hidden.
             q_row_stride: hs,
             k_row_stride: kv_hs,
             v_row_stride: kv_hs_v,
@@ -297,9 +258,8 @@ pub(crate) fn compile_fused_attention_block(
             qkv_w: node_offset(arena, node.inputs[1]),
             out_w: node_offset(arena, node.inputs[2]),
             mask: node_offset(arena, node.inputs[3]),
-            // The MIR `Op::FusedAttentionBlock` is emitted only for the
-            // BERT-style per-key padding mask (the MIR fusion pass is
-            // `Custom`-only), so the buffer mask is authoritative here.
+            // The MIR `Op::FusedAttentionBlock` is emitted only for the BERT-style per-key padding mask (the MIR
+            // fusion pass is `Custom`-only), so the buffer mask is authoritative here.
             mask_kind: mahbot_rlx_ir::op::MaskKind::Custom,
             out: node_offset(arena, node.id),
             qkv_b: qkv_b_off,
@@ -343,21 +303,8 @@ pub(crate) fn compile_rope(
     {
         let x_shape = &graph.node(node.inputs[0]).shape;
         let (batch, seq, hidden) = if x_shape.rank() >= 3 {
-            // `exec_rope` walks `[batch, seq, hidden]`: positions index the
-            // second-to-last axis and each row holds `hidden / head_dim` heads.
-            // So fold every leading axis into `batch` rather than reading dims
-            // 0/1/2 positionally.
-            //
-            // Rank 3 `[B, S, H*D]` is unchanged. Rank 4 `[B, H, S, D]` — the
-            // BHSD multi-head packing that `rope` is fed after a
-            // `transpose(0,2,1,3)` — used to read `seq = H` and `hidden = S`,
-            // mistaking the head count for the sequence length. It then sized
-            // the output as `B*H*S` instead of `B*H*S*D` and wrote only that
-            // prefix, leaving the rest of the destination buffer zero: with
-            // `n_rot == head_dim` nothing copied the tail back either, so the
-            // rotated tensor came out almost entirely zeros. Attention over a
-            // near-zero K is uniform, which reads as a plausible-but-wrong
-            // model rather than a crash.
+            // `exec_rope` walks `[batch, seq, hidden]`: positions index the second-to-last axis and each row holds
+            // `hidden / head_dim` heads.
             let rank = x_shape.rank();
             let hidden = x_shape.dim(rank - 1).unwrap_static();
             let seq = x_shape.dim(rank - 2).unwrap_static();
@@ -390,8 +337,7 @@ pub(crate) fn compile_rope(
             n_rot: *n_rot as u32,
             cos_len: cos_len as u32,
             cos_row_stride,
-            // Default: source rows are tightly packed (rewritten
-            // by the Narrow→Rope fusion pass below if Rope ends
+            // Default: source rows are tightly packed (rewritten by the Narrow→Rope fusion pass below if Rope ends
             // up reading from a wider parent like QKV).
             src_row_stride: hidden as u32,
             interleaved: matches!(style, mahbot_rlx_ir::op::RopeStyle::GptJ),
@@ -452,9 +398,7 @@ pub(crate) fn exec_axial_rope2d(t: &Thunk, base: *mut u8) {
         let hdim = *head_dim as usize;
         let nh = *num_heads as usize;
         let plane = s * (*hidden as usize);
-        // `base` is a byte pointer; advance per-batch by element-stride
-        // bytes. (Was `base.add(bi * plane)` — 4× under-advance for
-        // batch>1; matches the corrected `execute_axial_rope2d_f32`.)
+        // `base` is a byte pointer; advance per-batch by element-stride bytes.
         let plane_bytes = plane * std::mem::size_of::<f32>();
         unsafe {
             for bi in 0..b {
@@ -509,13 +453,7 @@ pub(crate) fn exec_rope(t: &Thunk, base: *mut u8) {
         let nh = hs / dh;
         let cl = *cos_len as usize;
         let src_rs = *src_row_stride as usize;
-        // Row stride comes from the table's own last dimension. It used to be
-        // assumed equal to `rot_half`, which is right for a tightly packed
-        // table (DeepSeek-V4 MLA) and wrong for one allocated at `head_dim/2`
-        // and only partly used (Qwen3.5) — there it read the wrong row for
-        // every position past the first. The GPU kernel assumed
-        // the opposite, `head_dim/2`, so the two agreed only when
-        // `n_rot == head_dim` and silently disagreed under partial rotation.
+        // Row stride comes from the table's own last dimension.
         let tab_stride = (*cos_row_stride as usize).max(1);
         let cos_rows = cl / tab_stride;
         let per_token = cos_rows == b * s && cos_rows != s;
@@ -546,8 +484,7 @@ pub(crate) fn exec_rope(t: &Thunk, base: *mut u8) {
                         let sp = (s_ptr as *const f32).add(tab_off);
 
                         if interleaved {
-                            // GPT-J / llama.cpp-NORM: rotate adjacent
-                            // pairs (2i, 2i+1) by angle i.
+                            // GPT-J / llama.cpp-NORM: rotate adjacent pairs (2i, 2i+1) by angle i.
                             for i in 0..rot_half {
                                 let x1 = *xp.add(2 * i);
                                 let x2 = *xp.add(2 * i + 1);

@@ -24,9 +24,7 @@ fn check(file: &str, text: &str, aarch64: bool) {
         let w = want
             .get(name)
             .unwrap_or_else(|| panic!("{file}: no line for {name}"));
-        let h = format!("{:016x}", exhaustive_hash(&port));
-        eprintln!("{name:12} {}", if h == *w { "ok" } else { "DIFFERS" });
-        if h != *w {
+        if format!("{:016x}", exhaustive_hash(&port)) != *w {
             bad.push(name);
         }
     }
@@ -38,20 +36,19 @@ fn check(file: &str, text: &str, aarch64: bool) {
 
 #[test]
 #[ignore = "all 2^32 inputs of every f32 function"]
-fn every_f32_port_matches_glibc_on_every_input_x86_64() {
-    check(
-        "glibc_x86_64_2_43_f32_exhaustive.txt",
-        include_str!("vectors/glibc_x86_64_2_43_f32_exhaustive.txt"),
-        false,
-    );
-}
-
-#[test]
-#[ignore = "all 2^32 inputs of every f32 function"]
-fn every_f32_port_matches_glibc_on_every_input_aarch64() {
-    check(
-        "glibc_aarch64_2_43_f32_exhaustive.txt",
-        include_str!("vectors/glibc_aarch64_2_43_f32_exhaustive.txt"),
-        true,
-    );
+fn every_f32_port_matches_glibc_on_every_input() {
+    for (file, text, aarch64) in [
+        (
+            "glibc_x86_64_2_43_f32_exhaustive.txt",
+            include_str!("vectors/glibc_x86_64_2_43_f32_exhaustive.txt"),
+            false,
+        ),
+        (
+            "glibc_aarch64_2_43_f32_exhaustive.txt",
+            include_str!("vectors/glibc_aarch64_2_43_f32_exhaustive.txt"),
+            true,
+        ),
+    ] {
+        check(file, text, aarch64);
+    }
 }

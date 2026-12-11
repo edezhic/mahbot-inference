@@ -1,16 +1,8 @@
 // RLX — versatile ML compiler + runtime.
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! `x · W + b` with `W`, `b` graph PARAMETERS — the pattern the compiler fuses
-//! into `FusedMatMulBiasAct` — against CPU, at a transformer trunk's shapes,
-//! including a second run of the same compiled graph.
-//!
-//! Found through a transformer trunk on Linux/Vulkan (RTX 3080 Ti): the fused
-//! kernel drifted ~6e-5 per transformer block while the unfused matmul was
-//! exact, and with the fusion disabled a second run was clobbered.
-//!
-//!     cargo test -p mahbot-rlx-wgpu --features hand-run --test fused_matmul_bias_parity -- --nocapture
 
+mod common;
 use mahbot_rlx_ir::{DType, Graph, GraphExt, Shape};
 use mahbot_rlx_runtime::{Device, Session};
 
@@ -22,9 +14,6 @@ fn rel_max(a: &[f32], b: &[f32]) -> f64 {
         / scale
 }
 
-/// `(rel_max run 1, rel_max run 2)` of wgpu against CPU. `amp` scales the
-/// activations: GELU's tanh approximation departs from the exact erf form by
-/// ~3e-4 only at |x| ≈ 2–3, so small inputs cannot tell the two apart.
 fn case(lead: &[usize], k: usize, n: usize, gelu: bool) -> Option<(f64, f64)> {
     case_amp(lead, k, n, gelu, 1.0)
 }
@@ -35,7 +24,6 @@ fn case_amp(lead: &[usize], k: usize, n: usize, gelu: bool, amp: f32) -> Option<
         true,
         mahbot_rlx_runtime::is_available(Device::Gpu),
     ) {
-        eprintln!("skip: wgpu unavailable");
         return None;
     }
     let m: usize = lead.iter().product();
@@ -51,7 +39,6 @@ fn case_amp(lead: &[usize], k: usize, n: usize, gelu: bool, amp: f32) -> Option<
         y = g.gelu(y);
     }
     g.set_outputs(vec![y]);
-    // zero-mean, LayerNorm-scale activations; xavier-scale weights
     let xv: Vec<f32> = (0..m * k)
         .map(|i| amp * ((i as f32) * 0.017).sin())
         .collect();
@@ -73,8 +60,6 @@ fn case_amp(lead: &[usize], k: usize, n: usize, gelu: bool, amp: f32) -> Option<
 
 #[test]
 fn fused_matmul_bias_matches_cpu_at_trunk_shapes() {
-    // Pin f32 matmul: the f16 opt-in (`RLX_WGPU_COOP_F16_VK_ENABLE`) gives up
-    // the 1e-5 agreement with CPU this file checks.
     mahbot_rlx_ir::env::remove("RLX_WGPU_COOP_F16_VK_ENABLE");
     let mut bad = Vec::new();
     for (lead, k, n, gelu) in [
@@ -88,10 +73,6 @@ fn fused_matmul_bias_matches_cpu_at_trunk_shapes() {
         let Some((r1, r2)) = case(&lead, k, n, gelu) else {
             return;
         };
-        eprintln!(
-            "x{lead:?}x{k} · [{k}x{n}] + b{} : run1 {r1:.3e}  run2 {r2:.3e}",
-            if gelu { " → gelu" } else { "" }
-        );
         if !(r1 < 1e-5 && r2 < 1e-5) {
             bad.push(format!(
                 "{lead:?} k={k} n={n} gelu={gelu}: {r1:.3e}/{r2:.3e}"
@@ -101,30 +82,12 @@ fn fused_matmul_bias_matches_cpu_at_trunk_shapes() {
     assert!(bad.is_empty(), "fused matmul+bias off CPU: {bad:?}");
 }
 
-/// The fused epilogue's GELU must be the EXACT (erf) form for `Activation::Gelu`.
-/// Eight kernels — `matmul_wide`, `matmul_wide_vec4`, `matmul_wide_nv`,
-/// `matmul_f16w` and the four f16 Vulkan coop kernels — mapped opcode 9 to the
-/// tanh approximation. On Linux/Vulkan the rank-3 `[B, S, K]` activations of a
-/// transformer route to `matmul_wide_vec4`: 2.9e-4 on real trunk
-/// activations, 2.7e-4 on its full trunk (Metal's coop-f32 kernel was exact).
-/// Mutation-checked: reverting `matmul_wide_vec4` alone fails this test. Here `W = [I | I | I | I]` makes the
-/// pre-activation exactly the input, swept over [-4, 4] where the two forms
-/// differ most, at the transformer shape that selects the wide kernels.
 #[test]
 fn fused_gelu_epilogue_is_exact_at_large_preactivations() {
-    // Pin f32 matmul: the f16 opt-in (`RLX_WGPU_COOP_F16_VK_ENABLE`) gives up
-    // the 1e-5 agreement with CPU this file checks.
     mahbot_rlx_ir::env::remove("RLX_WGPU_COOP_F16_VK_ENABLE");
-    if mahbot_rlx_ir::env::skip_unless_device(
-        "wgpu",
-        true,
-        mahbot_rlx_runtime::is_available(Device::Gpu),
-    ) {
-        eprintln!("skip: wgpu unavailable");
+    if common::no_gpu_device() {
         return;
     }
-    // rank-3 activations, as a transformer has them: the rank-2 form picks a
-    // different (exact) kernel and would not exercise the wide tiles
     for (bsz, s_len, k, reps) in [(2usize, 320usize, 768usize, 4usize), (2, 32, 64, 4)] {
         let (m, n) = (bsz * s_len, k * reps);
         let mut g = Graph::new("fused_gelu_exact");
@@ -153,7 +116,6 @@ fn fused_gelu_epilogue_is_exact_at_large_preactivations() {
         };
         let (cpu, gpu) = (run(Device::Cpu), run(Device::Gpu));
         let r = rel_max(&gpu, &cpu);
-        eprintln!("[{bsz}x{s_len}x{k}]·[I×{reps}] + 0 → gelu, pre-act in [-4, 4]: rel_max {r:.3e}");
         assert!(
             r < 1e-5,
             "fused GELU epilogue is not the exact form: rel_max {r:.3e}"

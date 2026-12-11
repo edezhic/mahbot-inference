@@ -4,13 +4,9 @@
 use super::*;
 use mahbot_rlx_compile::memory::{self, MemoryPlan};
 use mahbot_rlx_cpu::{arena::Arena, thunk};
-use mahbot_rlx_ir::{DType, NodeId, Op};
-// Arena typed read/write helpers live in `mahbot_rlx_driver::arena` so both
-// backends share one implementation.
 use mahbot_rlx_driver::arena::{read_typed_to_f32, write_typed_from_f32};
+use mahbot_rlx_ir::{DType, NodeId, Op};
 
-// `madvise(2)` — used by `release_scratch_pages` to return idle scratch pages to
-// the OS without pulling in the whole `libc` crate.
 #[cfg(unix)]
 unsafe extern "C" {
     fn madvise(
@@ -31,13 +27,7 @@ impl Backend for CpuBackend {
         use mahbot_rlx_fusion::Pass as _;
         static ONNX_KERNELS: std::sync::Once = std::sync::Once::new();
         ONNX_KERNELS.call_once(mahbot_rlx_cpu::onnx_ref::register_onnx_reference_kernels);
-        // Claimed `Op::If` → primitives before legalize; `Op::While` stays, a
-        // loop at run time (`Thunk::While`). Also runs again in the fusion
-        // pipeline; no-op when no `If` is present.
         let graph = mahbot_rlx_fusion::LowerIf.run(graph);
-        // PLAN L4: legalize against the backend's claimed op set
-        // BEFORE running fusion (so the diagnostic points at the
-        // user's IR, not at a fused-away node).
         if let Err(errors) =
             mahbot_rlx_compile::legalize_for_backend(&graph, mahbot_rlx_cpu::SUPPORTED_OPS)
         {
@@ -52,7 +42,6 @@ impl Backend for CpuBackend {
 
         let graph = crate::precompile::precompile_cleanup(graph, options);
 
-        // Run fusion pipeline (HIR/MIR/LIR ideology — fusion is first-class).
         let mut compile_opts = options.clone();
         compile_opts.arena_alignment = cfg.arena_alignment;
         let compile_result = crate::stages::compile_graph_stages_for_backend(
@@ -63,13 +52,8 @@ impl Backend for CpuBackend {
         );
         crate::stages::maybe_log_fusion(&compile_result.fusion);
         let fused = compile_result.lir.into_graph();
-        // FusedConvBiasAct / FusedTransformerLayer / TransformRegion /
-        // BatchElementwiseRegion may survive fusion now
-        // that they are claimed — expand to primitives the thunk path runs.
         let fused = mahbot_rlx_cpu::prepare_graph_for_thunks(fused);
 
-        // Apply precision policy AFTER fusion — Cast nodes don't disrupt
-        // the now-flattened fused ops.
         let fused = match policy {
             Some(p) => mahbot_rlx_compile::AutoMixedPrecision::new(p).run(fused),
             None => fused,
@@ -82,22 +66,6 @@ impl Backend for CpuBackend {
             fused
         };
 
-        // Re-plan after precision rewrites (may change dtypes / sizes).
-        // CPU runs the schedule strictly in-order, so it does NOT need the
-        // conservative `pin_output_ancestors` guard (which pins the whole output
-        // ancestor DAG to the last step and destroys slot reuse on deep
-        // feed-forward graphs — the supertonic vector_estimator/vocoder arenas
-        // ballooned to 1.36 GB / 1.17 GB from it). `plan_memory_native` keeps the
-        // same Native dtype widths but only pins when the graph has host indexing
-        // (Scatter/Gather), so ordinary graphs get full liveness-based reuse.
-        //
-        // `_in_order` additionally drops the `dequant_host_fallback` pin for the
-        // same in-order reason: that guard protects GPU backends whose dequant
-        // matmuls flush on a DEFERRED host path, which CPU never takes (it runs
-        // `Thunk::DequantMatMulGguf` inline). Left on, its chain-walk pins nearly
-        // every activation of a packed K-quant prefill to the graph end — the
-        // difference between a ~4 GB reused arena and a 60 GB pinned one on a
-        // 30B-class GGUF.
         let plan = memory::plan_memory_native_in_order(&exec_graph, cfg.arena_alignment);
         if mahbot_rlx_ir::env::flag("RLX_CPU_ARENA_REPORT") {
             eprint!("[rlx-arena-report]\n{}", plan.report());
@@ -128,8 +96,6 @@ impl Backend for CpuBackend {
         };
         let alignment = lir.buffers.alignment.max(options.arena_alignment);
         let mut graph = lir.into_graph();
-        // Session path: fusion may leave claimed fused/region ops in LIR;
-        // expand before broadcast legalize + arena plan + thunks.
         graph = mahbot_rlx_cpu::prepare_graph_for_thunks(graph);
         {
             use mahbot_rlx_fusion::Pass as _;
@@ -152,11 +118,6 @@ impl Backend for CpuBackend {
         } else {
             None
         };
-        // LegalizeBroadcast may insert Expand nodes — must replan; the
-        // embedded LIR buffer map is from before legalization. In-order CPU
-        // executor → `plan_memory_native_in_order` (unpinned unless host
-        // indexing, and no deferred-host dequant pin) for full liveness slot
-        // reuse; see the note at the other plan site above.
         let plan = memory::plan_memory_native_in_order(&exec_graph, alignment);
         let t_plan = t1.map(|t| t.elapsed());
         if prof {
@@ -196,13 +157,7 @@ fn build_cpu_executable(
     rng: mahbot_rlx_ir::RngOptions,
     alignment: usize,
 ) -> CpuExecutable {
-    // Claim the process-wide Rayon pool at RLX's width before any other Rayon
-    // user in the process (weight widening, third-party tokenizers, …) can size
-    // it first — the width is fixed for the process at that point and a CPU
-    // graph is the earliest proof that RLX work is coming.
     crate::backend::claim_cpu_pool();
-    // Under a param-sharing scope, large weights live on pages shared with the
-    // scope's other executables; otherwise the plan's own arena.
     let mut shared_present = std::collections::HashSet::new();
     let mut shared_to_write = std::collections::HashMap::new();
     let shared = mahbot_rlx_cpu::shared_params::scope()
@@ -216,17 +171,12 @@ fn build_cpu_executable(
             let (arena, present) = Arena::from_plan_shared(plan, &scope, &keys)?;
             for ((name, _, offset), here) in slots.iter().zip(present) {
                 match here {
-                    // Another executable of the scope placed and wrote it.
                     Some(true) => {
                         shared_present.insert(name.to_string());
                     }
-                    // This one placed it: its bytes are ours to write, and only then is it
-                    // resident for the scope's next executable. The offset is the slot we
-                    // mapped, which is what residency is recorded against.
                     Some(false) => {
                         shared_to_write.insert(name.clone(), *offset);
                     }
-                    // Private: the mapping failed, so nothing may be recorded about it.
                     None => {}
                 }
             }
@@ -286,15 +236,6 @@ fn build_cpu_executable(
             && !data.is_empty()
         {
             match node.shape.dtype() {
-                // True-width dtypes (their arena slot is sized to the real
-                // element width, not f32): copy the raw bytes. I64/I32/U32
-                // constants were previously caught by the f32-reinterpret
-                // branch below, which read them in 4-byte chunks as f32 —
-                // corrupting e.g. the VITS sequence-mask `arange` constant
-                // (i64 [0..T-1]) so the downstream i64 `Compare` read garbage.
-                // Bool/U8/I8 must also raw-copy: a 1-byte `ConstantOfShape(true)`
-                // has `data.len()/4 == 0` in the f32 branch, so the slot stayed
-                // zero and Soprano's causal `And(ones, mask)` collapsed → Softmax NaN.
                 DType::F64
                 | DType::F16
                 | DType::BF16
@@ -351,8 +292,6 @@ fn build_cpu_executable(
     }
 }
 
-/// Ops that only read their weight operand, so a weight they share across
-/// executables is never written through another's arena.
 fn reads_weight_only(op: &Op) -> bool {
     matches!(
         op,
@@ -363,8 +302,6 @@ fn reads_weight_only(op: &Op) -> bool {
             | Op::DequantGroupedMatMul { .. }
             | Op::GroupedMatMul
             | Op::Transpose { .. }
-            // A convolution reads its kernel and writes only its output; the encoder
-            // front's are the f32 weights a processor graph would otherwise re-read.
             | Op::Conv { .. }
             | Op::ConvTranspose2d { .. }
             | Op::Conv3d { .. }
@@ -377,19 +314,12 @@ fn reads_weight_only(op: &Op) -> bool {
     )
 }
 
-/// Re-lay `full` (a plan with params) for a shared-weight arena: activations
-/// planned without params, then each read-only weight on its own page-aligned
-/// slot, then whatever is left. Returns the plan and the shared slots as
-/// `(key, bytes, offset)`, or `None` when there is nothing to share.
 fn shared_weight_plan(
     graph: &Graph,
     full: &MemoryPlan,
     alignment: usize,
 ) -> Option<(MemoryPlan, Vec<(String, usize, usize)>)> {
     let views = memory::collect_view_aliases(graph);
-    // Every reader of a param, looking through views of it.
-    // A view that writes its root's slot in place (`KvAppend`,
-    // `DynamicUpdateSlice`) disqualifies the root like any other writer.
     let mut readers_ok: HashMap<NodeId, bool> = HashMap::new();
     for node in graph.nodes() {
         if let Some(&(root, _)) = views.get(&node.id) {
@@ -415,20 +345,11 @@ fn shared_weight_plan(
         .nodes()
         .iter()
         .filter(|n| matches!(n.op, Op::Param { .. }))
-        // Every read-only weight, however small. A graph that shares its large weights and
-        // reads its small ones off the file is still a graph that reads the file: measured on
-        // the stand's `recognition.short` row, the warm arm re-read 171 pages of the body
-        // file — the norms and the small heads — with the large weights already in the pool.
         .filter(|n| readers_ok.get(&n.id).copied().unwrap_or(false) && !is_output(n.id))
         .collect();
     if shared.is_empty() {
         return None;
     }
-    // The shared weights go first, in name order, so every executable of the
-    // scope holding the same weights holds them at the same offsets. Kernels
-    // that key per-weight state on the arena offset (the dequant cache's f32
-    // copies of packed weights) then share it too, instead of keeping one per
-    // executable.
     let mut shared = shared;
     shared.sort_by(|a, b| match (&a.op, &b.op) {
         (Op::Param { name: x }, Op::Param { name: y }) => x.cmp(y),
@@ -454,7 +375,6 @@ fn shared_weight_plan(
         );
         weights_end += size.next_multiple_of(page);
     }
-    // Activations after them (a whole number of pages, so alignment holds).
     for slot in plan.assignments.values_mut() {
         slot.offset += weights_end;
     }
@@ -478,7 +398,6 @@ fn shared_weight_plan(
             tail += slot.size;
         }
     }
-    // Views of a param borrow its (moved) slot.
     for (&view, &(root, off)) in &views {
         if matches!(graph.node(root).op, Op::Param { .. })
             && let (Some(r), Some(v)) = (plan.assignments.get(&root), full.assignments.get(&view))
@@ -500,69 +419,30 @@ struct CpuExecutable {
     arena: Arena,
     input_ids: HashMap<String, NodeId>,
     param_ids: HashMap<String, NodeId>,
-    /// Per-node arena dtype. Lets set_param/run cast f32 ↔ F16/BF16
-    /// when AutoMixedPrecision has rewritten the graph.
     node_dtypes: HashMap<NodeId, DType>,
     /// User-facing boundary dtypes (before f32 promotion for CPU exec).
     io_manifest: cpu_low_precision::IoDtypeManifest,
     schedule: thunk::ThunkSchedule,
-    // Pre-resolved: ordered list of (input_name, arena_byte_offset, max_elems, dtype)
     input_slots: Vec<(String, usize, usize, DType)>,
     /// Output (byte_offset, num_elements). dtype is in node_dtypes.
     output_slots: Vec<(usize, usize)>,
     /// Persistent buffer handles (KV-cache, optimizer state, etc.).
-    /// Lives outside the arena and survives across run() calls.
-    /// On run(): if a handle's name matches a graph input, the
-    /// handle's data is used as the input.
     handles: HashMap<String, Vec<f32>>,
-    /// Resident handles (`bind_gpu_handle`) whose graph-input slot in the
-    /// arena is kept up to date in place: written once at bind, one row per
-    /// `feed_kv_row`, and left alone by the per-run zeroing. Rewriting a
-    /// padded KV cache into the arena every run cost O(bucket) per decoded
-    /// token. The planner keeps Input slots live for the whole run, so nothing
-    /// else writes them.
     arena_handles: std::collections::HashSet<String>,
-    /// Resident KV row feeds: `(handle, output index)`. After a run,
-    /// [`ExecutableGraph::feed_kv_row`] copies one row of each output into its
-    /// handle, so a decode step moves the new token's K/V row instead of
-    /// round-tripping the whole cache through the host.
     kv_row_feeds: Vec<(String, usize)>,
-    /// Active-extent hint (`Some((actual, upper))`) for L1 bucketed
-    /// dispatch. When set AND every thunk in the schedule is in
-    /// `Thunk::safe_for_active_extent`, the executor processes only
-    /// `actual / upper` of each kernel's work. Otherwise (or when
-    /// `None`) runs at the full compiled extent. See PLAN L1.
     active_extent: Option<(usize, usize)>,
     moe_resident: Option<std::sync::Arc<[bool]>>,
     moe_resident_layers: Option<std::sync::Arc<Vec<std::sync::Arc<[bool]>>>>,
     moe_topk_capture: Option<std::sync::Arc<mahbot_rlx_cpu::moe_topk_capture::MoeTopkCapture>>,
-    /// Whether params + constants are already resident in the arena. While
-    /// `true`, `restore_arena_baseline` zeros only the scratch buffers instead
-    /// of re-zeroing + rewriting every param each run (which is O(params) and
-    /// allocates a full params clone — catastrophic for multi-GB models).
-    /// `set_param`/`set_param_typed` reset it to `false`.
     baseline_written: bool,
-    /// The persistent byte ranges `restore_arena_baseline` keeps, sorted. They
-    /// follow from the compiled layout and the persistent set alone, so they
-    /// are computed on the first run instead of every run (a scan of every
-    /// graph node plus a sort, per training step); cleared whenever
-    /// `arena_handles` changes, which is the only part of the set that can.
     keep_ranges: Option<Vec<(usize, usize)>>,
-    /// Params whose shared pages another executable had already filled
-    /// ([`mahbot_rlx_cpu::shared_params`]), so binding them again is redundant.
     shared_present: std::collections::HashSet<String>,
-    /// The slots this executable is the first to place, by the offset each was mapped at — the
-    /// object it writes is the object it mapped, so residency is recorded against that and
-    /// never looked up again by key.
     shared_to_write: std::collections::HashMap<String, usize>,
 }
 
 unsafe impl Send for CpuExecutable {}
 
 impl CpuExecutable {
-    /// Tell the shared-weight pool that `name`'s pages hold their bytes now. Only the
-    /// executable that created the object writes them; a later one is told to skip its write
-    /// because of this call, so it is made after the bytes are in and never before.
     fn mark_shared_written(&mut self, name: &str) {
         let Some(offset) = self.shared_to_write.get(name) else {
             return;
@@ -570,9 +450,6 @@ impl CpuExecutable {
         self.arena.mark_shared_written(*offset);
     }
 
-    /// `RLX_CPU_ARENA_REPORT=1`: attribute the arena's resident bytes to nodes,
-    /// split persistent (Param/Input/Constant — live the whole run) vs scratch,
-    /// so a bloated footprint can be traced to specific buffers.
     fn arena_report_if_requested(&self) {
         if !mahbot_rlx_ir::env::flag("RLX_CPU_ARENA_REPORT") {
             return;
@@ -608,10 +485,6 @@ impl CpuExecutable {
         }
     }
 
-    /// Per-node dump (mirror of mahbot-rlx-wgpu's `RLX_WGPU_DUMP_NODES`) for
-    /// cross-backend divergence bisection: each F32 node's max|x| + nonzero
-    /// count in topo order. Diff against the wgpu dump to find the first
-    /// diverging node. `RLX_CPU_DUMP_FLAT=<i>` also prints that flat element.
     fn dump_nodes_if_requested(&self) {
         self.arena_report_if_requested();
         if !mahbot_rlx_ir::env::flag("RLX_CPU_DUMP_NODES") {
@@ -621,11 +494,6 @@ impl CpuExecutable {
         let flat_probe = mahbot_rlx_ir::env::parse_or::<usize>("RLX_CPU_DUMP_FLAT", usize::MAX);
         eprintln!("[mahbot-rlx-cpu] per-node max |x| (topo order, limit={limit})");
         let buf = self.arena.raw_buf();
-        // `RLX_CPU_DUMP_NODE_DATA=<id>[,<id>...]` writes each node's raw f32
-        // buffer to `$RLX_CPU_DUMP_DIR/node_<id>.f32`. Unlike the summary loop
-        // below this does not skip Param/Reshape, so a matmul's weights can be
-        // pulled out and the op recomputed in f64 to decide which backend is
-        // right when two disagree.
         if let Some(spec) = mahbot_rlx_ir::env::var("RLX_CPU_DUMP_NODE_DATA") {
             let dir = mahbot_rlx_ir::env::var("RLX_CPU_DUMP_DIR").unwrap_or_else(|| "/tmp".into());
             for want in spec.split(',').filter_map(|t| t.trim().parse::<u32>().ok()) {
@@ -684,13 +552,7 @@ impl CpuExecutable {
                 unsafe { std::slice::from_raw_parts(buf.as_ptr().add(off) as *const f32, n) };
             let max = data.iter().fold(0f32, |m, &v| m.max(v.abs()));
             let nz = data.iter().filter(|&&v| v != 0.0).count();
-            // f64 sum: max/tail are single-element summaries and two tensors can
-            // share both while differing elsewhere, which hides the real first
-            // divergence. A whole-tensor sum does not.
             let sum: f64 = data.iter().map(|&v| v as f64).sum();
-            // Max over the LAST row (final index of the second-to-last axis).
-            // Cross-backend divergences often sit in the tail token only, where
-            // the whole-tensor max is dominated by other rows and matches.
             let row = node
                 .shape
                 .dims()
@@ -706,8 +568,6 @@ impl CpuExecutable {
                 .checked_sub(row)
                 .map(|o| data[o..].iter().fold(0f32, |m, &v| m.max(v.abs())))
                 .unwrap_or(max);
-            // Sum of |v| over the tail row. A LayerNorm row sums to ~0, so a
-            // plain sum cancels and hides real differences; this does not.
             let tabs: f64 = data
                 .len()
                 .checked_sub(row)
@@ -727,10 +587,6 @@ impl CpuExecutable {
                 node.shape.dims(),
                 data.len()
             );
-            // `RLX_CPU_ROW_TABS=<node_id>`: per-row sum of |v| for one node.
-            // Lets a GPU tail row be searched for among ALL the reference rows —
-            // if it matches a different row exactly, the kernel is indexing
-            // wrong rather than computing wrong.
             if mahbot_rlx_ir::env::parse_or::<u32>("RLX_CPU_ROW_TABS", u32::MAX) == node.id.0 {
                 for (r, chunk) in data.chunks(row).enumerate() {
                     let t: f64 = chunk.iter().map(|&v| v.abs() as f64).sum();
@@ -749,21 +605,6 @@ impl CpuExecutable {
     }
 
     /// Write a f32 input slice into the arena, casting to the node's dtype.
-    /// How a node is actually *stored*, which is not always its declared dtype.
-    ///
-    /// The lane rule the fused regions already follow
-    /// (`thunk::types::LaneKind::resolve`): a slot's width is what the memory
-    /// plan assigned, and a 4-byte slot holding an `F16`/`BF16`-typed node
-    /// contains a widened `f32`. `plan_memory_native_in_order` widens half
-    /// *activations* to f32 (`ArenaWidthPolicy::NativeHalfWidened`) because the
-    /// thunks compute in f32; half *params* stay packed at 2 B.
-    ///
-    /// Reading the declared dtype instead — which these two used to do — writes
-    /// 2 B/elem into a 4 B/elem slot and reads it back as pairs of halves:
-    ///
-    /// ```text
-    /// [1,2,3,4] into a BF16 input, + 0  ->  [2.0038757, 4.007843, 0.0, 0.0]
-    /// ```
     fn storage_dtype(&self, id: NodeId) -> DType {
         let declared = self.node_dtypes.get(&id).copied().unwrap_or(DType::F32);
         if !matches!(declared, DType::F16 | DType::BF16) {
@@ -790,8 +631,6 @@ impl CpuExecutable {
         }
     }
 
-    /// Write `data` into a node's arena buffer starting at element `start`
-    /// (cast to its storage dtype). Ignored past the end of the tensor.
     fn write_input_elems(&mut self, id: NodeId, start: usize, data: &[f32]) {
         let n_elems = self.graph.node(id).shape.num_elements().unwrap_or(0);
         if start + data.len() > n_elems {
@@ -805,8 +644,6 @@ impl CpuExecutable {
         }
     }
 
-    /// Read a node's arena bytes back as Vec<f32>, casting from how it is
-    /// *stored* (see [`Self::storage_dtype`]), not from what it is declared.
     fn read_output(&self, id: NodeId) -> Vec<f32> {
         let dtype = self.storage_dtype(id);
         let off = self.arena.byte_offset(id);
@@ -815,8 +652,6 @@ impl CpuExecutable {
         unsafe { read_as_f32(buf.as_ptr().add(off), dtype, n_elems) }
     }
 
-    /// `len` elements of a node's arena buffer starting at element `start`,
-    /// cast from their storage dtype. `None` past the end of the tensor.
     fn read_node_elems(&self, id: NodeId, start: usize, len: usize) -> Option<Vec<f32>> {
         let n_elems = self.graph.node(id).shape.num_elements().unwrap_or(0);
         if start.checked_add(len)? > n_elems {
@@ -828,13 +663,8 @@ impl CpuExecutable {
         Some(unsafe { read_as_f32(buf.as_ptr().add(off), dtype, len) })
     }
 
-    /// Write inputs and execute: persistent handles first (they act as default
-    /// inputs), then the explicit `inputs`, which override handles of the same
-    /// name. Then sync any handle named after an output (`out{idx}`).
     fn execute(&mut self, inputs: &[(&str, &[f32])]) {
         self.restore_arena_baseline();
-        // 1. Handles. Taken out of the map while written so a resident KV
-        //    cache is copied into the arena once per run, not cloned first.
         let handle_names: Vec<String> = self
             .handles
             .keys()
@@ -850,8 +680,6 @@ impl CpuExecutable {
                 self.handles.insert(name, data);
             }
         }
-        // 2. Explicit per-call inputs override handles. An in-place handle
-        //    whose slot this overwrites goes back to being rewritten per run.
         for &(name, data) in inputs {
             if let Some(&id) = self.input_ids.get(name)
                 && self.arena.has_buffer(id)
@@ -863,25 +691,17 @@ impl CpuExecutable {
             }
         }
 
-        // Active-extent fast-path (PLAN L1): if hinted AND every thunk
-        // in the schedule supports it, run scaled. Otherwise fall back
-        // to full-extent dispatch — preserves correctness when the
-        // schedule contains a thunk that hasn't yet been wired in.
         let active_used = if let Some((actual, upper)) = self.active_extent {
             thunk::execute_thunks_active(&self.schedule, self.arena.raw_buf_mut(), actual, upper)
         } else {
             false
         };
         if !active_used {
-            // Execute via pre-compiled thunks (zero per-node dispatch overhead)
             thunk::execute_thunks(&self.schedule, self.arena.raw_buf_mut());
         }
 
         self.dump_nodes_if_requested();
 
-        // 3. Sync any handle whose name matches a graph OUTPUT —
-        //    KV-cache pattern: outputs flow back into the same-named
-        //    handle for the next iteration.
         for (idx, &out_id) in self.graph.outputs.iter().enumerate() {
             let name = format!("out{idx}");
             if self.handles.contains_key(&name) {
@@ -897,8 +717,6 @@ impl ExecutableGraph for CpuExecutable {
         self.shared_present.contains(name)
     }
 
-    /// The scope's shared pages hold this parameter's bytes: the slot is the scope's own
-    /// extent, so the length adds nothing to the question [`Self::param_already_set`] answers.
     fn param_resident(&self, name: &str, _len: usize) -> bool {
         self.param_already_set(name)
     }
@@ -911,11 +729,7 @@ impl ExecutableGraph for CpuExecutable {
         crate::ExecutableCapabilities {
             clone: true,
             moe: true,
-            // `bind_handle` / `read_handle` are implemented below and return
-            // real data; the flag said otherwise.
             persistent_handles: true,
-            // Resident KV: handles live in the executable and the row feed
-            // folds one output row into them per step (see below).
             gpu_handles: true,
             kv_resident: true,
             typed_io: true,
@@ -928,10 +742,6 @@ impl ExecutableGraph for CpuExecutable {
         Box::new(self.clone())
     }
     fn set_param(&mut self, name: &str, data: &[f32]) {
-        // Params live solely in the arena (dedicated, never-aliased slots, see
-        // the memory planner) — no redundant CPU-side copy is kept, which would
-        // double the weight footprint for multi-GB models.
-        // Cast f32 → arena dtype when the param has been rewritten to F16/BF16.
         if let Some(&id) = self.param_ids.get(name)
             && self.arena.has_buffer(id)
         {
@@ -948,33 +758,18 @@ impl ExecutableGraph for CpuExecutable {
     }
 
     fn set_param_range(&mut self, name: &str, byte_offset: usize, data: &[u8]) -> bool {
-        // Paged-MoE residency: rewrite ONE expert slot of a large bank instead
-        // of re-uploading the bank. Without this the caller has to assemble the
-        // whole gathered bank in a Vec and hand it over, copying every active
-        // byte twice — at GLM-5.3-Flash scale ~2 GB of redundant memcpy per
-        // token, and CPU is the backend the cluster planner assigns paged
-        // stages to most often.
         let Some(&id) = self.param_ids.get(name) else {
             return false;
         };
         if !self.arena.has_buffer(id) {
             return false;
         }
-        // The bytes go in verbatim, and the signature carries no dtype to check
-        // them against. A param that AMP rewrote to F16/BF16 would be silently
-        // corrupted by F32 bytes, so refuse anything but F32 storage and let
-        // the caller take the whole-buffer path, which does convert. U8 is the
-        // exception: a packed quant blob is stored byte for byte, so a slot
-        // write of packed expert bytes (paged GGUF MoE) is exact.
         if !matches!(
             self.node_dtypes.get(&id).copied().unwrap_or(DType::F32),
             DType::F32 | DType::U8
         ) {
             return false;
         }
-        // Bound to the PARAM, not to the arena: params sit in a shared buffer,
-        // so an over-long write does not fault — it lands in whichever tensor
-        // is next and corrupts it silently.
         let size = self.arena.byte_size(id);
         let Some(end) = byte_offset.checked_add(data.len()) else {
             return false;
@@ -996,9 +791,6 @@ impl ExecutableGraph for CpuExecutable {
             .collect()
     }
 
-    /// Read back only `read_indices` (compacted, like the default): a resident
-    /// decode step reads the logits and leaves the K/V outputs in the arena
-    /// for `feed_kv_row` / `read_output_row`.
     fn run_read_outputs(
         &mut self,
         inputs: &[(&str, &[f32])],
@@ -1015,7 +807,6 @@ impl ExecutableGraph for CpuExecutable {
 
     fn run_raw(&mut self, inputs: &[(&str, &[f32])]) -> Vec<(*const f32, usize)> {
         self.restore_arena_baseline();
-        // Copy inputs by name (HashMap lookup), casting to arena dtype.
         for &(name, data) in inputs {
             if let Some(&id) = self.input_ids.get(name)
                 && self.arena.has_buffer(id)
@@ -1024,9 +815,6 @@ impl ExecutableGraph for CpuExecutable {
             }
         }
         thunk::execute_thunks(&self.schedule, self.arena.raw_buf_mut());
-        // Note: pointers are raw arena bytes — for F16 outputs, callers
-        // must read 2 bytes/elem, not 4. run() is the safe path for
-        // mixed precision; run_raw() is only meaningful for F32.
         self.graph
             .outputs
             .iter()
@@ -1038,8 +826,6 @@ impl ExecutableGraph for CpuExecutable {
     }
 
     /// Fastest path: inputs by index (matching input_slots order), zero-copy output.
-    /// No HashMap, no name matching, no Vec allocation. Casts f32 input
-    /// to F16/BF16 if the input slot's dtype was rewritten.
     fn run_slots(&mut self, inputs: &[&[f32]]) -> &[(usize, usize)] {
         self.restore_arena_baseline();
         let buf = self.arena.raw_buf_mut();
@@ -1060,10 +846,6 @@ impl ExecutableGraph for CpuExecutable {
     }
 
     fn bind_handle(&mut self, name: &str, data: &[f32]) -> bool {
-        // Persistent buffer: stored separately from arena, survives run().
-        // If the name matches a graph input, run() will use this data
-        // as the input. If the graph also writes back to this name (via
-        // an output binding pattern), read_handle returns the latest.
         self.handles.insert(name.to_string(), data.to_vec());
         if self.arena_handles.remove(name) {
             self.keep_ranges = None;
@@ -1076,9 +858,6 @@ impl ExecutableGraph for CpuExecutable {
     }
 
     // ── Resident KV ─────────────────────────────────────────────────────
-    // On the CPU the arena IS host memory, so "resident" means the cache
-    // lives in the executable (a persistent handle) instead of being padded,
-    // passed in and read back whole by the caller every step.
 
     fn bind_gpu_handle(&mut self, name: &str, data: &[f32]) -> bool {
         self.bind_handle(name, data);
@@ -1108,39 +887,6 @@ impl ExecutableGraph for CpuExecutable {
             .map(<[f32]>::to_vec)
     }
 
-    /// Write `rows` into the resident input `name` at row `row`, `row_elems`
-    /// floats wide — the write counterpart of [`Self::read_gpu_handle_row`], and
-    /// the way a caller seeds a cache whose rows are another graph's output.
-    ///
-    /// Two callers rely on it: the resident K/V plane a recognition decode seeds
-    /// from its prefill (the prefill answers `[layers, prompt_rows, hkv]` and each
-    /// layer's span goes into the plane slot the step reads), and the grouped
-    /// encoder-tail pass's `flat` slot, which gathers its pieces' rows one piece
-    /// at a time.
-    ///
-    /// The processor's copy of this differs from the graphics one in what it costs
-    /// rather than in what it promises: both the mirror and the arena are host
-    /// memory here, so a write is one `memcpy` into each and the padded slot does
-    /// exist on the host. What the incremental form still buys is the caller's
-    /// side — the prefill's output never has to be gathered into one
-    /// `[layers, rows, hkv]` buffer before it is written.
-    ///
-    /// The host mirror is *grown* to the slot's own extent here rather than
-    /// assumed to be there: a caller binds a resident input with
-    /// [`Self::bind_gpu_handle`] and an empty slice — the rows arrive later, one
-    /// write at a time — and the resident-plane path never binds at all, so on the
-    /// first write of either the mirror is empty and the slot's width is the only
-    /// thing that says how long it has to be. Growing it zero-filled keeps the
-    /// untouched rows what the contract says they are: zero in a fresh arena, and
-    /// the previous write's values in one that has been written before.
-    ///
-    /// `false`, with nothing written, when the name is no bound graph input, when
-    /// the slot's extent is not static, when the rows would run past it — a
-    /// truncated write would leave a plane no mask can describe — or when the
-    /// arena holds no slot for the input: the bytes would reach the host mirror
-    /// and nothing else, since `execute`'s handle pass copies only names the
-    /// arena took, so answering `true` would report a write the graph can never
-    /// see.
     fn write_gpu_handle_rows(
         &mut self,
         name: &str,
@@ -1172,8 +918,6 @@ impl ExecutableGraph for CpuExecutable {
         }
         mirror[start..end].copy_from_slice(rows);
         self.write_input_elems(id, start, rows);
-        // The keep-ranges are recomputed for the same reason `bind_gpu_handle` does it: a
-        // range the run's baseline restore must keep has just changed.
         if self.arena_handles.insert(name.to_string()) {
             self.keep_ranges = None;
         }
@@ -1187,9 +931,6 @@ impl ExecutableGraph for CpuExecutable {
         true
     }
 
-    /// Copy row `src_row` of each fed output into its handle at `dst_row`. A
-    /// `dst_row` past the handle (the step that fills a bucket) is skipped:
-    /// the caller rebinds from its host mirror on the bucket change.
     fn feed_kv_row(&mut self, src_row: usize, dst_row: usize, row_elems: usize) -> bool {
         let feeds = std::mem::take(&mut self.kv_row_feeds);
         for (handle, out_idx) in &feeds {
@@ -1235,19 +976,6 @@ impl ExecutableGraph for CpuExecutable {
         *self.schedule.rng.read().unwrap()
     }
 
-    /// Rewrite the draw seeds of this executable's `Sample` steps, in schedule
-    /// order — the one per-run knob a sampling graph needs, since `Op::Sample`'s
-    /// seed is a field of the step and not a compile-time constant.
-    ///
-    /// Answers `false` (writing nothing) when the schedule's `Sample` count is not
-    /// `seeds.len()`, so a graph whose sampler lowered to `Argmax` — greedy draws,
-    /// `temperature <= 0` or `top_k == 1` — is asked with an empty slice rather
-    /// than silently keeping a stale seed it has nowhere to put.
-    ///
-    /// Rewriting the thunk is enough: the executor matches on each `&Thunk` at
-    /// execution time and `exec_sample` takes the `seed` out of the one it is
-    /// handed, and the pre-compiled closure vector beside the thunks — the only
-    /// thing that would capture it by value — has no caller.
     fn set_sample_seeds(&mut self, seeds: &[u64]) -> bool {
         let count = self
             .schedule
@@ -1305,19 +1033,11 @@ impl ExecutableGraph for CpuExecutable {
         mahbot_rlx_cpu::moe_residency::take_last_forward_stats()
     }
 
-    /// Typed param upload. F32 / F16 / BF16 go through the existing
-    /// widen-to-f32 path (the CPU arena is historically f32 with
-    /// optional half-precision rewrite). F64 (and any future
-    /// non-widenable dtype) lands directly in the arena as bytes —
-    /// the f32 path would lose precision.
     fn set_param_typed(&mut self, name: &str, data: &[u8], dtype: mahbot_rlx_ir::DType) {
         if matches!(dtype, DType::F64 | DType::I64 | DType::I32 | DType::U32) {
             self.set_param_bytes(name, data, dtype);
             return;
         }
-        // U8 / I8 raw byte tensors: opaque storage for the GGUF
-        // K-quant `Op::DequantMatMul` path (weights stay packed
-        // in the arena). One arena byte = one element.
         if matches!(dtype, DType::U8 | DType::I8) {
             self.set_param_bytes(name, data, dtype);
             return;
@@ -1332,24 +1052,10 @@ impl ExecutableGraph for CpuExecutable {
     }
 
     /// Typed run with mixed-dtype inputs/outputs.
-    ///
-    /// For each input: if its declared graph dtype matches the
-    /// caller's bytes, we write directly into the arena (zero
-    /// precision loss — F64 stays F64). For F32 with a half-precision
-    /// arena rewrite, we widen as before. F16/BF16 callers go
-    /// through the existing widen path.
-    ///
-    /// Outputs are read straight from the arena in the graph node's
-    /// declared dtype — F64 outputs come back as 8 bytes/element,
-    /// F32 as 4, etc.
     fn run_typed(
         &mut self,
         inputs: &[(&str, &[u8], mahbot_rlx_ir::DType)],
     ) -> Vec<(Vec<u8>, mahbot_rlx_ir::DType)> {
-        // Decide: are *all* inputs F64? If so, use the direct-byte
-        // path for everything and skip the f32 widening machinery
-        // entirely. Mixed dtype graphs (F32 + F64) take the
-        // per-input dispatch route below.
         let all_f64 = !inputs.is_empty() && inputs.iter().all(|(_, _, dt)| *dt == DType::F64);
 
         if all_f64 {
@@ -1370,9 +1076,6 @@ impl ExecutableGraph for CpuExecutable {
             }
             thunk::execute_thunks(&self.schedule, self.arena.raw_buf_mut());
         } else {
-            // Mixed-dtype path: dtypes that survive untouched
-            // through the f32-aliased arena (F64, I32, I64, U32)
-            // go in as bytes; F32 routes through widen-to-f32 + run.
             let mut f32_owned: Vec<(String, Vec<f32>)> = Vec::new();
             for (name, data, dt) in inputs {
                 let direct = matches!(
@@ -1417,7 +1120,6 @@ impl ExecutableGraph for CpuExecutable {
 
         self.dump_nodes_if_requested();
 
-        // Read outputs in declared boundary dtypes.
         self.graph
             .outputs
             .iter()
@@ -1425,13 +1127,6 @@ impl ExecutableGraph for CpuExecutable {
             .map(|(idx, &id)| {
                 let exec_dtype = self.graph.node(id).shape.dtype();
                 let declared = self.io_manifest.output_dtype(idx, exec_dtype);
-                // F16/BF16 are deliberately absent: under
-                // `ArenaWidthPolicy::NativeHalfWidened` a half *activation*
-                // occupies f32 width and holds f32 bits, because that is what
-                // the thunks compute in. Reading `n_elems * 2` raw bytes here
-                // would take half the buffer and call it the answer. They fall
-                // through to the f32 read + `narrow_f32_to_bytes` below, which
-                // emits the declared boundary dtype.
                 if matches!(
                     exec_dtype,
                     DType::F64 | DType::I32 | DType::I64 | DType::U32 | DType::C64 | DType::C128
@@ -1454,17 +1149,6 @@ impl ExecutableGraph for CpuExecutable {
 }
 
 impl CpuExecutable {
-    /// Clear ephemeral (scratch) arena slots before each `run()`. Params are
-    /// written into their dedicated, never-aliased arena slots by `set_param`
-    /// and live for the whole execution, so they are NOT re-zeroed/rewritten
-    /// here — only the intermediate buffers (which carry stale data from the
-    /// previous pass) are zeroed. Compile-time constants are written once.
-    ///
-    /// This keeps the per-run cost O(scratch) instead of O(params): a previous
-    /// version cloned + rewrote the entire (multi-GB) weight region every run,
-    /// which made large models swap-thrash.
-    /// Nodes whose arena bytes survive between runs: params, constants, and
-    /// the inputs of resident handles kept in place (see `arena_handles`).
     fn persistent_ids(&self) -> std::collections::HashSet<NodeId> {
         let mut s: std::collections::HashSet<NodeId> = self.param_ids.values().copied().collect();
         for node in self.graph.nodes() {
@@ -1481,9 +1165,6 @@ impl CpuExecutable {
     }
 
     /// Sorted, merged persistent (param + constant) byte ranges in the arena.
-    /// These live for the whole execution; everything else is ephemeral scratch.
-    /// Used by `release_scratch_pages` (returns the complement's pages to the
-    /// OS), which is `cfg(unix)` — hence the same gate here.
     #[cfg(unix)]
     fn persistent_keep_ranges(&self) -> Vec<(usize, usize)> {
         let persistent = self.persistent_ids();
@@ -1506,27 +1187,14 @@ impl CpuExecutable {
         keep
     }
 
-    /// Return the ephemeral (scratch) pages of the arena to the OS via
-    /// `madvise(MADV_FREE)`, dropping resident RSS while this cached graph sits
-    /// idle between pipeline stages. The arena's virtual allocation and its param
-    /// bytes stay intact; only whole pages that fall ENTIRELY inside the scratch
-    /// complement of the param ranges are advised, so weight bytes are never
-    /// touched. The next run's `restore_arena_baseline` re-zeros scratch, so this
-    /// is purely advisory and cannot affect correctness. Call it only when the
-    /// graph won't run again immediately (e.g. a TTS pipeline finished with a
-    /// subgraph) — never between the steps of a hot loop, or the pages just fault
-    /// back in. No-op on non-unix.
     #[allow(unused_variables)]
     fn release_scratch_pages(&self) {
         #[cfg(unix)]
         {
-            // 16 KiB covers Apple-silicon pages and is a multiple of 4 KiB, so
-            // rounding to it yields valid page-aligned spans on 4 KiB hosts too.
             const PAGE: usize = 16 * 1024;
             let keep = self.persistent_keep_ranges();
             let base = self.arena.raw_buf_mut_ptr() as usize;
             let total = self.arena.size();
-            // Walk the complement of `keep` = the scratch spans.
             let mut cursor = 0usize;
             let mut spans: Vec<(usize, usize)> = Vec::new();
             for &(s, e) in &keep {
@@ -1543,13 +1211,6 @@ impl CpuExecutable {
                 let a = (base + s).div_ceil(PAGE) * PAGE;
                 let b = (base + e) / PAGE * PAGE;
                 if b > a {
-                    // macOS MADV_FREE (5) is lazy — it flags pages freeable but does
-                    // NOT drop them from the physical footprint until memory
-                    // pressure. MADV_FREE_REUSABLE (7) returns them to the OS now and
-                    // decrements phys_footprint (the next access refaults). Linux
-                    // MADV_DONTNEED (4) drops anonymous pages immediately and
-                    // zero-fills on refault. Override with RLX_MADV to trade footprint
-                    // for refault latency (e.g. RLX_MADV=5 for lazy/pressure-only).
                     #[cfg(target_os = "macos")]
                     const ADVICE: i32 = 7;
                     #[cfg(not(target_os = "macos"))]
@@ -1564,8 +1225,6 @@ impl CpuExecutable {
     }
 
     fn restore_arena_baseline(&mut self) {
-        // Write compile-time constants into the arena once (a fresh arena is
-        // zero-initialized; params are already resident via set_param).
         if !self.baseline_written {
             let constants: Vec<(NodeId, DType, Vec<u8>)> = self
                 .graph
@@ -1588,18 +1247,7 @@ impl CpuExecutable {
             self.baseline_written = true;
         }
 
-        // Zero everything EXCEPT the persistent (param + constant) byte ranges.
-        //
-        // We zero the *complement* of the persistent ranges rather than each
-        // scratch node's exact byte span. That covers inter-slot padding and
-        // arena gaps too — a kernel that over-reads its input into adjacent
-        // alignment padding (common in SIMD reductions) would otherwise pick up
-        // stale bytes from a previous run, since per-node zeroing only clears
-        // `num_elements` and leaves the padding dirty. The cost stays O(arena −
-        // params): for a 7B the params dominate the arena and are skipped, so
-        // the swept region is tiny.
         if self.keep_ranges.is_none() {
-            // Persistent slots (params + constants) — never zeroed.
             let persistent = self.persistent_ids();
             let mut keep: Vec<(usize, usize)> = self
                 .graph
@@ -1621,8 +1269,6 @@ impl CpuExecutable {
         }
         let keep = self.keep_ranges.as_deref().unwrap_or_default();
 
-        // `RLX_POISON_ARENA=1`: scratch starts as 0xFF (NaN) instead of zero,
-        // so an output nothing wrote — a host-fallback no-op, say — reads NaN.
         let fill = if mahbot_rlx_ir::env::flag("RLX_POISON_ARENA") {
             0xFF
         } else {
@@ -1676,13 +1322,7 @@ impl CpuExecutable {
         }
     }
 
-    /// Direct-byte param upload — copies caller's bytes into the
-    /// arena slot for the named param without any dtype conversion.
-    /// Used by `set_param_typed` for dtypes that f32-widening would
-    /// corrupt (F64). Caller is responsible for matching the param's
-    /// declared graph dtype.
     fn set_param_bytes(&mut self, name: &str, data: &[u8], _dtype: mahbot_rlx_ir::DType) {
-        // Byte-backed params also live solely in the arena (no CPU-side copy).
         self.write_param_bytes_to_arena(name, data);
     }
 
@@ -1702,11 +1342,6 @@ impl CpuExecutable {
     }
 }
 
-/// `src` written into a slot of `dtype`. On this backend an I32 / U32 / I64
-/// tensor holds its integers as integers (`mahbot_rlx_cpu::int_storage`), so f32
-/// values for one are converted, not written as f32 bits; every other dtype
-/// is as `write_typed_from_f32`.
-///
 /// # Safety
 /// `dst` must have room for `max_elems` elements of `dtype`.
 unsafe fn write_f32_as(dst: *mut u8, dtype: DType, src: &[f32], max_elems: usize) {
@@ -1724,7 +1359,6 @@ unsafe fn write_f32_as(dst: *mut u8, dtype: DType, src: &[f32], max_elems: usize
                 unsafe { d.add(i).write_unaligned(*v as u32) };
             }
         }
-        // An I64 slot is 8 bytes: an f32 there was half a value.
         DType::I64 => {
             let d = dst as *mut i64;
             for (i, v) in src[..n].iter().enumerate() {
@@ -1760,9 +1394,6 @@ mod tests {
     use crate::{Device, Session};
     use mahbot_rlx_ir::{Graph, Shape};
 
-    /// A compiled sampling graph: `batch` rows of `vocab` logits, one genuine draw
-    /// per row at temperature 1.0 with neither truncation, so the seed is the only
-    /// thing that decides the answer.
     fn sampling(batch: usize, vocab: usize, seed: u64) -> crate::CompiledGraph {
         let mut g = Graph::new("sample");
         let logits = g.input("logits", Shape::new(&[batch, vocab], DType::F32));
@@ -1778,12 +1409,6 @@ mod tests {
             .collect()
     }
 
-    /// **A seed rewrite reaches the `Sample` step, and a count that does not match
-    /// writes nothing.** The seed is a field of the step rather than a pipeline
-    /// constant, so this is the only way a caller changes what a compiled sampling
-    /// graph draws; a rewrite that missed the thunk would keep drawing the seed the
-    /// graph was compiled with, and a refused one that wrote part of its list would
-    /// leave the step on a seed nobody asked for.
     #[test]
     fn a_seed_rewrite_reaches_the_sample_step_and_a_wrong_count_writes_nothing() {
         let (batch, vocab) = (4usize, 64usize);
@@ -1797,8 +1422,6 @@ mod tests {
             "a second seed for the same step"
         );
         let second = exe.run(&[("logits", &logits)]).pop().unwrap();
-        // 4 rows over 64 tokens: a collision here is 64^-4, so equal draws are a
-        // rewrite that did not land rather than a coincidence.
         assert_ne!(
             first, second,
             "the seed did not reach the draw: {first:?} both times"
@@ -1815,8 +1438,6 @@ mod tests {
         );
     }
 
-    /// A compiled graph whose only node is the resident input `kv`, declared as the
-    /// output so a run answers the arena's own contents: `[rows, width]`.
     fn resident(rows: usize, width: usize) -> crate::CompiledGraph {
         let mut g = Graph::new("resident");
         let kv = g.input("kv", Shape::new(&[rows, width], DType::F32));
@@ -1824,13 +1445,6 @@ mod tests {
         Session::new(Device::Cpu).compile(g)
     }
 
-    /// **A row write grows the mirror to the slot's own extent, and the arena says
-    /// the same thing.** The resident plane a decode seeds from its prefill is
-    /// written one row at a time, and the path never binds, so the mirror is empty on
-    /// the first write and the slot's width is the only thing that says how long it
-    /// has to be — the untouched rows have to read as the zeros it was grown with, and
-    /// a write that would run past the slot has to be refused rather than truncate a
-    /// plane no mask can describe.
     #[test]
     fn a_row_write_fills_its_slot_and_a_write_past_the_extent_is_refused() {
         let (rows, width) = (2usize, 4usize);
@@ -1858,8 +1472,6 @@ mod tests {
             "the arena the step reads holds the written row and zeros elsewhere"
         );
 
-        // Past the declared extent, by one element and by one row; and a name that
-        // is no bound graph input at all.
         for (row, data) in [
             (1usize, vec![1.0f32; width + 1]),
             (rows, vec![1.0f32; width]),
@@ -1881,16 +1493,11 @@ mod tests {
         );
     }
 
-    /// **A bound input the plan gave no arena slot is refused, not reported.** The
-    /// handle pass copies only the names the arena took, so a write that reached the
-    /// host mirror alone would answer `true` and change nothing the graph reads — the
-    /// shape of the zeros bug, one layer down.
     #[test]
     fn a_row_write_to_an_input_with_no_arena_slot_is_refused() {
         let (rows, width) = (2usize, 4usize);
         let mut g = Graph::new("dead");
         let kv = g.input("kv", Shape::new(&[rows, width], DType::F32));
-        // Bound, named, and read by nothing: the plan assigns it no slot.
         let _dead = g.input("dead", Shape::new(&[rows, width], DType::F32));
         g.set_outputs(vec![kv]);
         let mut exe = Session::new(Device::Cpu).compile(g);

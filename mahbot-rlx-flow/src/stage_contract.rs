@@ -35,13 +35,6 @@ impl StageArtifacts {
 }
 
 /// Layer block with an explicit artifact contract (for new blocks and plugins).
-///
-/// This is the **downstream extension seam**: a crate outside `mahbot-rlx-flow` (e.g. a
-/// model crate) implements `LayerStage`, then drops it into any
-/// flow with [`ModelFlow::layer`](crate::ModelFlow::layer) — no new
-/// [`FlowStage`](crate::FlowStage) enum variant and no core edit required. The
-/// block composes ordinary primitives through [`FlowCtx`], so it still fuses and
-/// hits the fast path on every backend, unlike an opaque `Op::Custom`.
 pub trait LayerStage: Send + Sync {
     fn name(&self) -> &str;
 
@@ -53,11 +46,6 @@ pub trait LayerStage: Send + Sync {
 }
 
 /// Type-erased [`LayerStage`] handle embedded in `FlowStage::Dynamic`.
-///
-/// Wraps `Arc<dyn LayerStage>` so [`FlowStage`](crate::FlowStage) can stay
-/// `Debug + Clone` (the wrapper prints the stage's `name()` and clones the
-/// `Arc`). Construct via [`FlowStage::dynamic`](crate::FlowStage::dynamic) or the
-/// `.layer(..)` builder methods rather than reaching for this directly.
 #[derive(Clone)]
 pub struct DynStage(pub Arc<dyn LayerStage>);
 

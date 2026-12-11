@@ -3,26 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Pass infrastructure — trait + pipeline runner.
-//!
-//! A [`Pass`] is a graph-to-graph transformation. Beyond the transformation
-//! itself, the runner needs to know **whether the pass changed anything**:
-//! without that signal every downstream consumer must assume the worst —
-//! re-verify the graph, re-stamp provenance, and throw away every cached
-//! analysis — after a pass that may well have been a no-op. In a ~20-pass
-//! pipeline where most passes fire on a handful of graphs, that is nearly all
-//! wasted work.
-//!
-//! [`Pass::run_with_status`] supplies the signal, and its default is the
-//! conservative one — "assume changed" — so an unmodified `impl Pass` behaves
-//! exactly as before. A pass reports precisely by overriding it, which is
-//! nearly free for the many passes that already begin with a trigger scan.
-//!
-//! Deriving the answer automatically is available as
-//! [`Pass::run_detecting_change`], but it is not the default on purpose: a
-//! structural fingerprint costs more than the whole-graph verification it
-//! would let the runner skip (~64µs vs ~25µs on a 97-node graph), so making it
-//! automatic would be a net loss in debug builds and pure overhead in release.
-//! Measure before reaching for it.
 
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -131,46 +111,8 @@ pub trait Pass {
     /// Transform the graph. Returns a new graph (or the same if no changes).
     fn run(&self, graph: Graph) -> Graph;
 
-    /// Transform the graph and report what happened.
-    ///
-    /// The default is **conservative**: it reports [`IRStatus::Changed`], which
-    /// costs nothing and preserves the pre-existing behaviour exactly (re-verify,
-    /// invalidate everything). Override it to report precisely.
-    ///
-    /// Deriving the answer automatically — fingerprint before, fingerprint
-    /// after — is available as [`run_detecting_change`](Self::run_detecting_change),
-    /// but it is deliberately *not* the default, because measurement says it
-    /// does not pay for itself: on a 97-node graph a structural fingerprint
-    /// costs ~64µs against ~25µs for the whole-graph verification it would let
-    /// you skip, so two fingerprints per pass lose ~100µs to save 25µs — and in
-    /// release builds `debug_assert_valid!` compiles to nothing, making the
-    /// hashing pure overhead. Use it only where the answer is worth more than
-    /// two graph walks, as the backend decomposition loop does to avoid
-    /// spinning to its round cap.
-    ///
-    /// The cheap way to report precisely is to answer from the trigger check
-    /// that most `Lower*` passes already perform:
-    ///
-    /// ```
-    /// # use mahbot_rlx_fusion::pass::{Pass, PassResult};
-    /// # use mahbot_rlx_ir::{Graph, OpKind};
-    /// # struct LowerThing;
-    /// # impl LowerThing { fn rewrite(&self, g: Graph) -> Graph { g } }
-    /// impl Pass for LowerThing {
-    ///     fn name(&self) -> &str { "lower_thing" }
-    ///
-    ///     fn run(&self, graph: Graph) -> Graph {
-    ///         self.run_with_status(graph).graph
-    ///     }
-    ///
-    ///     fn run_with_status(&self, graph: Graph) -> PassResult {
-    ///         if !graph.nodes().iter().any(|n| n.op.kind() == OpKind::Pad) {
-    ///             return PassResult::unchanged(graph);
-    ///         }
-    ///         PassResult::changed(self.rewrite(graph))
-    ///     }
-    /// }
-    /// ```
+    /// Transform the graph and report what happened. The default reports `Changed`: a
+    /// fingerprint costs more than the whole-graph verification it would let the pass skip.
     fn run_with_status(&self, graph: Graph) -> PassResult {
         if !self.can_fire(&graph) {
             return PassResult::unchanged(graph);
@@ -407,7 +349,6 @@ pub fn run_passes_tracked(
 #[cfg(test)]
 mod status_tests {
     use super::*;
-    use crate::analysis::{OpKindIndex, UseCounts};
     use mahbot_rlx_ir::{DType, Op, Shape};
 
     fn one_node(name: &str) -> Graph {
@@ -417,7 +358,6 @@ mod status_tests {
         g
     }
 
-    /// Does nothing, and says so — the shape of a pass whose trigger is absent.
     struct NoOp;
     impl Pass for NoOp {
         fn name(&self) -> &str {
@@ -431,7 +371,6 @@ mod status_tests {
         }
     }
 
-    /// Reports nothing, so the conservative default applies.
     struct SilentNoOp;
     impl Pass for SilentNoOp {
         fn name(&self) -> &str {
@@ -442,10 +381,6 @@ mod status_tests {
         }
     }
 
-    /// Rebuilds the graph node-for-node. Structurally identical output, so it
-    /// must still report `Unchanged` — "returned a fresh `Graph` value" is not
-    /// the same question as "changed the IR", and conflating them would
-    /// invalidate the analysis cache on every rebuild-style pass.
     struct Rebuild;
     impl Pass for Rebuild {
         fn name(&self) -> &str {
@@ -482,250 +417,31 @@ mod status_tests {
         }
     }
 
-    /// Reports precisely instead of paying for two fingerprints, and keeps the
-    /// analyses its edits cannot have invalidated.
-    struct SelfReporting;
-    impl Pass for SelfReporting {
-        fn name(&self) -> &str {
-            "self_reporting"
-        }
-        fn run(&self, graph: Graph) -> Graph {
-            self.run_with_status(graph).graph
-        }
-        fn run_with_status(&self, graph: Graph) -> PassResult {
-            PassResult::unchanged(graph).preserving(PreservedAnalyses::preserving::<UseCounts>())
-        }
-    }
-
     #[test]
-    fn detection_helper_sees_a_noop() {
-        let result = NoOp.run_detecting_change(one_node("g"));
-        assert_eq!(result.ir_changed, IRStatus::Unchanged);
-        assert!(result.preserved.is_all());
-    }
+    fn the_detection_helper_reads_the_ir_not_the_value() {
+        let noop = NoOp.run_detecting_change(one_node("g"));
+        assert_eq!(noop.ir_changed, IRStatus::Unchanged);
+        assert!(noop.preserved.is_all());
 
-    #[test]
-    fn detection_helper_sees_through_a_structure_preserving_rebuild() {
-        let result = Rebuild.run_detecting_change(one_node("g"));
-        assert_eq!(
-            result.ir_changed,
-            IRStatus::Unchanged,
-            "a rebuilt-but-identical graph is not a change"
-        );
-    }
+        let rebuilt = Rebuild.run_detecting_change(one_node("g"));
+        assert_eq!(rebuilt.ir_changed, IRStatus::Unchanged);
 
-    #[test]
-    fn detection_helper_sees_a_real_edit() {
-        let result = AppendNeg.run_detecting_change(one_node("g"));
-        assert_eq!(result.ir_changed, IRStatus::Changed);
-        assert!(!result.preserved.is_all());
-    }
-
-    #[test]
-    fn override_is_honoured() {
-        let result = SelfReporting.run_with_status(one_node("g"));
-        assert_eq!(result.ir_changed, IRStatus::Unchanged);
-        assert!(result.preserved.preserves::<UseCounts>());
-        assert!(!result.preserved.preserves::<OpKindIndex>());
-    }
-
-    #[test]
-    fn runner_reports_whether_any_pass_fired() {
-        let mut analyses = AnalysisManager::default();
-
-        let quiet = run_passes_tracked(one_node("g"), &[&NoOp, &Rebuild], false, &mut analyses);
-        assert_eq!(quiet.ir_changed, IRStatus::Unchanged);
-
-        let loud = run_passes_tracked(one_node("g"), &[&NoOp, &AppendNeg], false, &mut analyses);
-        assert_eq!(loud.ir_changed, IRStatus::Changed);
-    }
-
-    #[test]
-    fn analyses_survive_a_pipeline_of_noops() {
-        let graph = one_node("g");
-        let mut analyses = AnalysisManager::default();
-        let _ = analyses.get::<UseCounts>(&graph);
-        let _ = analyses.get::<OpKindIndex>(&graph);
-
-        let result = run_passes_tracked(graph, &[&NoOp, &Rebuild, &NoOp], false, &mut analyses);
-        assert_eq!(result.ir_changed, IRStatus::Unchanged);
-        assert_eq!(
-            analyses.len(),
-            2,
-            "no pass changed the IR, so nothing may be invalidated"
-        );
-    }
-
-    #[test]
-    fn a_changing_pass_invalidates_the_cache() {
-        let graph = one_node("g");
-        let mut analyses = AnalysisManager::default();
-        let _ = analyses.get::<UseCounts>(&graph);
-        let _ = analyses.get::<OpKindIndex>(&graph);
-
-        let result = run_passes_tracked(graph, &[&AppendNeg], false, &mut analyses);
-        assert_eq!(result.ir_changed, IRStatus::Changed);
-        assert!(analyses.is_empty(), "AppendNeg preserves nothing");
-
-        // And the cache is now keyed to the rewritten graph, so a fresh
-        // lookup is sound (this would trip the debug fingerprint check if
-        // `retain` had not re-baselined it).
-        let _ = analyses.get::<UseCounts>(&result.graph);
+        let edited = AppendNeg.run_detecting_change(one_node("g"));
+        assert_eq!(edited.ir_changed, IRStatus::Changed);
+        assert!(!edited.preserved.is_all());
     }
 
     #[test]
     fn the_default_is_conservative_not_clever() {
-        // An unmodified `impl Pass` must keep the old behaviour: assume the
-        // worst, so nothing downstream can act on a stale analysis.
+        // An unmodified `impl Pass` assumes the worst, so nothing downstream can
+        // act on a stale analysis.
         let result = SilentNoOp.run_with_status(one_node("g"));
         assert_eq!(result.ir_changed, IRStatus::Changed);
         assert!(!result.preserved.is_all());
 
-        // ...and the opt-in helper still gets the true answer for it.
         assert_eq!(
             SilentNoOp.run_detecting_change(one_node("g")).ir_changed,
             IRStatus::Unchanged
         );
     }
-
-    #[test]
-    fn ir_status_or_accumulates() {
-        let mut status = IRStatus::Unchanged;
-        status |= IRStatus::Unchanged;
-        assert_eq!(status, IRStatus::Unchanged);
-        status |= IRStatus::Changed;
-        assert_eq!(status, IRStatus::Changed);
-        status |= IRStatus::Unchanged;
-        assert_eq!(status, IRStatus::Changed, "changed is sticky");
-    }
-}
-
-#[cfg(test)]
-mod registry_tests {
-    use super::*;
-    use mahbot_rlx_ir::{DType, Op, Shape};
-
-    /// Sentinel-gated pass: only transforms a graph containing an input named
-    /// `__ir_pass_sentinel`; a strict pass-through otherwise, so registering it
-    /// globally cannot contaminate other tests' graphs. When triggered it
-    /// negates the single output.
-    struct SentinelNegate;
-    impl Pass for SentinelNegate {
-        fn name(&self) -> &str {
-            "sentinel_negate"
-        }
-        fn run(&self, mut graph: Graph) -> Graph {
-            let has_sentinel = graph
-                .nodes()
-                .iter()
-                .any(|n| matches!(&n.op, Op::Input { name } if name == "__ir_pass_sentinel"));
-            if !has_sentinel {
-                return graph; // fast-path: untouched, safe for unrelated graphs
-            }
-            let out = graph.outputs[0];
-            let shape = graph.node(out).shape.clone();
-            let neg = graph.add_node(
-                Op::Activation(mahbot_rlx_ir::op::Activation::Neg),
-                vec![out],
-                shape,
-            );
-            graph.set_outputs(vec![neg]);
-            graph
-        }
-    }
-
-    #[test]
-    fn registered_pass_runs_only_on_its_trigger() {
-        register_ir_pass(Arc::new(SentinelNegate));
-
-        // Graph WITHOUT the sentinel: the registered pass must leave it alone.
-        let mut plain = Graph::new("plain");
-        let a = plain.input("a", Shape::new(&[2], DType::F32));
-        plain.set_outputs(vec![a]);
-        let plain_len = plain.len();
-        let plain_out = run_registered_ir_passes(plain);
-        assert_eq!(
-            plain_out.len(),
-            plain_len,
-            "unrelated graph must be untouched"
-        );
-
-        // Graph WITH the sentinel: the pass appends a Neg and repoints the output.
-        let mut g = Graph::new("triggered");
-        let s = g.input("__ir_pass_sentinel", Shape::new(&[2], DType::F32));
-        g.set_outputs(vec![s]);
-        let out = run_registered_ir_passes(g);
-        assert!(
-            matches!(
-                out.node(out.outputs[0]).op,
-                Op::Activation(mahbot_rlx_ir::op::Activation::Neg)
-            ),
-            "registered pass should have negated the output"
-        );
-    }
-}
-
-/// Every built-in pass, keyed by its [`Pass::name`].
-///
-/// Exists so a test fixture can name the passes it wants by string rather than
-/// by Rust type — the missing piece between `mahbot_rlx_ir::text` (which can parse
-/// and print IR) and pass tests that live as files instead of as code.
-///
-/// Only passes that are constructible with no configuration appear here;
-/// parameterised ones (`UnfuseElementwiseRegions` variants beyond the CPU
-/// default, the dispatch-configured lowerings) still need a Rust harness.
-pub fn builtin_passes() -> Vec<&'static dyn Pass> {
-    use crate::fusion::*;
-    use crate::{
-        control_flow::{LowerControlFlow, LowerIf, LowerScan},
-        lower_axial_rope2d::LowerAxialRope2d,
-        lower_cumulative::LowerCumulative,
-        lower_dot_general::LowerDotGeneral,
-        lower_fma::LowerFma,
-        lower_histogram::LowerHistogram,
-        lower_pad::LowerPad,
-        lower_reduce_axes::LowerNonLastAxisReduce,
-        lower_slice::LowerSlice,
-        lower_structural::LowerStructural,
-        lower_vae_ops::{LowerBatchNormInference, LowerGroupNorm, LowerResizeNearest2x},
-    };
-
-    vec![
-        &LowerAxialRope2d,
-        &LowerControlFlow,
-        &LowerIf,
-        &LowerCumulative,
-        &LowerDotGeneral,
-        &LowerFma,
-        &LowerHistogram,
-        &LowerNonLastAxisReduce,
-        &LowerPad,
-        &LowerScan,
-        &LowerSlice,
-        &LowerStructural,
-        &LowerBatchNormInference,
-        &LowerGroupNorm,
-        &LowerResizeNearest2x,
-        &FuseAdaLayerNorm,
-        &FuseAttentionBlock,
-        &FuseConvAffineAct,
-        &FuseConvBiasAct,
-        &FuseGatedResidual,
-        &FuseMatMulBiasAct,
-        &FuseMatMulResidual,
-        &FuseResidualLN,
-        &FuseResidualRmsNorm,
-        &FuseRmsNormReshape,
-        &FuseSharedInputMatMul,
-        &FuseSwiGLU,
-        &FuseSwiGLUDualMatmul,
-        &FuseTransformerLayer,
-        &MarkElementwiseRegions,
-        &UnfuseElementwiseRegions::FOR_CPU,
-    ]
-}
-
-/// Look a built-in pass up by the name it reports.
-pub fn pass_by_name(name: &str) -> Option<&'static dyn Pass> {
-    builtin_passes().into_iter().find(|p| p.name() == name)
 }

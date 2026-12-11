@@ -32,10 +32,7 @@ impl MoeFfnStage {
     }
 }
 
-/// A Qwen3-family sparse MoE MLP (Qwen3-30B-A3B, Qwen3-VL-MoE): a router
-/// (`mlp.gate`, softmax over `num_experts`), the `top_k` experts each token
-/// picks (weights renormalized to sum to 1 when `norm_topk_prob`), each a
-/// SwiGLU of `intermediate` width, summed by weight.
+/// A Qwen3-family sparse MoE MLP (Qwen3-30B-A3B, Qwen3-VL-MoE): a router (`mlp.gate`, softmax over `num_experts`), the `top_k` experts each token picks (weights renormalized to sum to 1 when `norm_topk_prob`), each a SwiGLU of `intermediate` width, summed by weight.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Qwen3Moe {
     pub num_experts: usize,
@@ -50,12 +47,7 @@ pub(crate) enum Mlp<L> {
     Experts(MoeWeights),
 }
 
-/// A MoE layer's weights as graph params: the router `[hidden, experts]`,
-/// the experts' gate-and-up `[experts, hidden, 2·intermediate]` (gate first)
-/// and down `[experts, intermediate, hidden]` — `GroupedMatMul`'s layout.
-/// With `packed`, gate-and-up and down are instead quant banks of `[out, in]`
-/// slabs (`[2·intermediate, hidden]` and `[hidden, intermediate]` per expert)
-/// for `DequantGroupedMatMul` in that scheme.
+/// A MoE layer's weights as graph params: the router `[hidden, experts]`, the experts' gate-and-up `[experts, hidden, 2·intermediate]` (gate first) and down `[experts, intermediate, hidden]` — `GroupedMatMul`'s layout.
 pub(crate) struct MoeWeights {
     router: mahbot_rlx_ir::HirNodeId,
     gate_up: mahbot_rlx_ir::HirNodeId,
@@ -63,12 +55,7 @@ pub(crate) struct MoeWeights {
     packed: Option<mahbot_rlx_ir::quant::QuantScheme>,
 }
 
-/// The experts as packed banks, when the source hands their linears over
-/// packed (an FP8 safetensors or K-quant checkpoint, one tensor per expert).
-/// Each expert's gate and up rows are concatenated into one `[2I, H]` slab —
-/// a packed row is whole blocks, so rows concatenate byte for byte. `None`
-/// when expert 0's gate is not packed (or absent: a fused checkpoint), which
-/// leaves every tensor for the f32 path.
+/// The experts as packed banks, when the source hands their linears over packed (an FP8 safetensors or K-quant checkpoint, one tensor per expert).
 fn load_moe_packed(
     ctx: &mut crate::context::FlowCtx<'_>,
     lp: &str,
@@ -107,8 +94,7 @@ fn load_moe_packed(
                     w.in_dim
                 );
             }
-            // A declared blob has no bytes to join into the bank: refused by name rather
-            // than built at a length nothing can be bound to.
+            // A declared blob has no bytes to join into the bank: refused by name rather than built at a length nothing can be bound to.
             anyhow::ensure!(
                 w.w_q.carried_bytes().is_some(),
                 "{k}: the expert bank concatenates each slab's own bytes, and this one is \
@@ -149,11 +135,7 @@ fn transpose_slabs(x: &[f32], e: usize, a: usize, b: usize) -> Vec<f32> {
     out
 }
 
-/// Layer `lp`'s MoE weights, in either checkpoint layout: fused
-/// (`mlp.experts.gate_up_proj` / `down_proj`, `[E, H, 2I]` / `[E, I, H]` as
-/// stored by the original releases — taken as they are — or `[E, 2I, H]` /
-/// `[E, H, I]` as transformers 5 saves them, transposed), or one tensor per
-/// expert (`mlp.experts.{e}.gate_proj.weight`, …), stacked.
+/// Layer `lp`'s MoE weights, in either checkpoint layout: fused (`mlp.experts.gate_up_proj` / `down_proj`, `[E, H, 2I]` / `[E, I, H]` as stored by the original releases — taken as they are — or `[E, 2I, H]` / `[E, H, I]` as transformers 5 saves them, transposed), or one tensor per expert (`mlp.experts.{e}.gate_proj.weight`, …), stacked.
 pub(crate) fn load_moe(
     ctx: &mut crate::context::FlowCtx<'_>,
     lp: &str,
@@ -173,8 +155,7 @@ pub(crate) fn load_moe(
     }
     let f = |d: &[usize]| Shape::new(d, DType::F32);
     let gu_key = format!("{lp}.mlp.experts.gate_up_proj");
-    // Fused when the checkpoint has the fused tensor (taking it is the probe:
-    // not every weight source answers `has`).
+    // Fused when the checkpoint has the fused tensor (taking it is the probe: not every weight source answers `has`).
     let fused = ctx.weights.take(&gu_key, false).ok();
     let (gate_up, down) = if let Some((gu, gs)) = fused {
         let dn_key = format!("{lp}.mlp.experts.down_proj");
@@ -246,8 +227,7 @@ pub(crate) fn load_moe(
     })
 }
 
-/// The MoE MLP of `x` (`hidden_shape`, `[.., hidden]`): each token's
-/// `top_k` experts through `GroupedMatMul`, weighted and summed.
+/// The MoE MLP of `x` (`hidden_shape`, `[.., hidden]`): each token's `top_k` experts through `GroupedMatMul`, weighted and summed.
 pub(crate) fn emit_moe(
     gb: &mut mahbot_rlx_ir::hir::HirMut<'_>,
     x: mahbot_rlx_ir::HirNodeId,

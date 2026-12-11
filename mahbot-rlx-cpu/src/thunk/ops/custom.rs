@@ -44,10 +44,8 @@ pub(crate) fn compile_custom(
     }
 }
 
-/// Lower an F64 composite op to a `Thunk::CustomOp` carrying a
-/// directly-instantiated F64 kernel (see [`crate::f64_kernels`]). Mirrors
-/// [`compile_custom`] but takes the kernel by value instead of a
-/// registry lookup — these are built-in, not user-registered.
+/// Lower an F64 composite op to a `Thunk::CustomOp` carrying a directly-instantiated F64 kernel (see
+/// [`crate::f64_kernels`]).
 pub(crate) fn compile_f64_custom(
     node: &mahbot_rlx_ir::Node,
     graph: &Graph,
@@ -95,11 +93,8 @@ pub(crate) fn compile_custom_fn(
         unreachable!()
     };
     {
-        // Plan + compile the body sub-graph standalone, fill its
-        // Constants (mirrors the Op::Scan body lowering), then
-        // capture per-input copy specs and the output spec.
-        // Body Inputs in NodeId order match the outer node's
-        // operand vector by position.
+        // Plan + compile the body sub-graph standalone, fill its Constants (mirrors the Op::Scan body
+        // lowering), then capture per-input copy specs and the output spec.
         let body_plan = mahbot_rlx_compile::memory::plan_memory(fwd_body);
         let body_offsets: HashMap<NodeId, usize> = body_plan
             .assignments
@@ -193,9 +188,7 @@ pub(crate) fn compile_custom_fn(
     }
 }
 
-// CustomFn dispatch (interpreted path). Mirrors the
-// pre-compiled-closure variant elsewhere in this file.
-// Patched for a model crate.
+// CustomFn dispatch (interpreted path).
 #[inline(always)]
 pub(crate) fn exec_custom_fn(t: &Thunk, base: *mut u8) {
     let Thunk::CustomFn {
@@ -243,10 +236,8 @@ pub(crate) fn exec_sgd_momentum(t: &Thunk, base: *mut u8) {
         unreachable!()
     };
     {
-        // v' = mom·v + g ;  p' = p − lr·v'  — one fused pass per param,
-        // replacing the 4 BinaryFull ops the in-graph SGD chain lowers
-        // to. Element-wise, so in-place aliasing (p_out==param etc.) is
-        // safe: read index i, write index i.
+        // v' = mom·v + g ; p' = p − lr·v' — one fused pass per param, replacing the 4 BinaryFull ops the
+        // in-graph SGD chain lowers to.
         let len = *len as usize;
         let (lr, mom) = (*lr, *mom);
         unsafe {
@@ -297,11 +288,7 @@ pub(crate) fn exec_custom_op(t: &Thunk, base: *mut u8, arena_len: usize) {
     }
 }
 
-/// Shared dispatch path for `Thunk::CustomOp`. Builds a typed
-/// [`CpuTensorRef`] for each input *at that input's declared dtype*
-/// (so a sparse-LU op with mixed F64/I32 inputs gets the right
-/// typed slices) and a [`CpuTensorMut`] for the output, then calls
-/// the kernel's single `execute` method.
+/// Shared dispatch path for `Thunk::CustomOp`.
 pub(crate) unsafe fn dispatch_custom_op(
     kernel: &dyn crate::op_registry::CpuKernel,
     inputs: &[(usize, u32, Shape)],
@@ -316,17 +303,11 @@ pub(crate) unsafe fn dispatch_custom_op(
     use mahbot_rlx_ir::DType;
 
     // Clamp a slice length so `[off, off + n*elem)` never runs past the arena.
-    // Mirrors the defensive clamps in the Sgemm / Where thunks: a declared
-    // length can exceed the buffer actually planned for a node (e.g. probe /
-    // headroom-compile graphs pin an activation to a larger static shape than
-    // its producer fills), and reading past the arena `Vec` segfaults. Real
-    // inference has matching sizes, so this is a no-op there.
     let cap = |off: usize, elem: usize| -> usize { arena_len.saturating_sub(off) / elem.max(1) };
 
-    // One arm per `DType` variant — single source of truth for
-    // "which dtypes the CPU custom-op dispatcher wires." If a new
-    // DType lands in `mahbot-rlx-ir`, the compiler flags this match as
-    // non-exhaustive and the gap gets named at the right place.
+    // One arm per `DType` variant — single source of truth for "which dtypes the CPU custom-op dispatcher
+    // wires." If a new DType lands in `mahbot-rlx-ir`, the compiler flags this match as non-exhaustive and
+    // the gap gets named at the right place.
     macro_rules! build_in_view {
         ($shape:expr, $off:expr, $n:expr, $variant:ident, $rust_ty:ty) => {
             CpuTensorRef::$variant {
@@ -373,9 +354,8 @@ pub(crate) unsafe fn dispatch_custom_op(
                 DType::U8 => build_in_view!(shape, off, n, U8, u8),
                 DType::U32 => build_in_view!(shape, off, n, U32, u32),
                 DType::Bool => build_in_view!(shape, off, n, Bool, u8),
-                // C64 isn't a CpuTensor variant today; the user-registered
-                // op_registry path doesn't see complex inputs (those are
-                // handled by built-in ops with dedicated kernels).
+                // C64 isn't a CpuTensor variant today; the user-registered op_registry path doesn't see complex inputs
+                // (those are handled by built-in ops with dedicated kernels).
                 DType::C64 => panic!(
                     "Op::Custom kernel input has DType::C64 — built-in \
                  complex ops handle their own kernels; user-registered \

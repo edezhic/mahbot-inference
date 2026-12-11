@@ -2,32 +2,12 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Reduction builders: reduce, softmax, cumsum, sample
-//! (plan #53).
+//! Reduction builders: reduce, softmax, cumsum, sample.
 
 use crate::op::ReduceOp;
 use crate::{Graph, NodeId, Op, Shape};
 
 impl Graph {
-    /// Reduce.
-    /// Reduce over `axes`.
-    ///
-    /// Non-adjacent axes are emitted as a chain of single-axis reductions,
-    /// highest index first, rather than one node.
-    ///
-    /// The backends only implement a reduction over a *contiguous* axis range
-    /// — the shape folds to `[outer, reduced, inner]` and the kernel walks
-    /// that. Handed `[1, 3]` the CPU backend emits `Thunk::Nop`, so the output
-    /// buffer keeps whatever it held and the reduction silently answers zeros.
-    /// That is not a hypothetical: a hand-written 3-D max pool built this way
-    /// looked correct because it had been written around the bug, and the
-    /// workaround cost 30.8 ms of a 34 ms GPU forward pass.
-    ///
-    /// Chaining is exact for every `ReduceOp` this accepts. Sum/Max/Min/Prod
-    /// are associative and commutative; `Mean` works because each axis is
-    /// fully reduced, so the divisors multiply out to the same total count.
-    /// Going highest-first keeps the lower axis indices valid as the rank
-    /// drops.
     pub fn reduce(
         &mut self,
         input: NodeId,
@@ -87,9 +67,6 @@ impl Graph {
     }
 
     /// Histogram of `input` into `bins` equal-width buckets over `[min, max]`.
-    /// Output is a 1-D f32 tensor `[bins]` of counts. Elements outside the
-    /// range are dropped and `x == max` lands in the last bin (matches
-    /// `numpy.histogram`). Non-differentiable.
     pub fn histogram(&mut self, input: NodeId, bins: usize, min: f32, max: f32) -> NodeId {
         let out = Shape::new(&[bins], crate::DType::F32);
         self.push(Op::Histogram { bins, min, max }, vec![input], out, None)
@@ -121,8 +98,6 @@ impl Graph {
     }
 
     /// Fused sample: logits → token id (one f32-encoded id per row).
-    /// `output_shape` should be `[batch]` (one id per logit row). The
-    /// `logits` operand is read-only.
     pub fn sample(
         &mut self,
         logits: NodeId,

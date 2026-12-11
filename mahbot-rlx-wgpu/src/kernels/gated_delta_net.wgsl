@@ -14,8 +14,7 @@
 //   out_j   = Σ_i S[i,j]·q_i / sqrt(n)
 // Every term of column j depends only on column j, so each thread runs its
 // column on its own: decay fused into the first pass, write into the second,
-// no barriers. (Thread 0 used to decay all n² entries alone while the rest
-// waited — 16384 serial read-modify-writes per step for n = 128.)
+// no barriers.
 
 struct Params {
     batch: u32,

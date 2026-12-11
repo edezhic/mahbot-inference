@@ -4,19 +4,6 @@
 
 //! Lower `Op::AxialRope2d` (SAM2 axial 2-D RoPE) to primitives. Semantic
 //! oracle for every backend that does not rotate natively.
-//!
-//! Every output element is a fixed linear combination of exactly **two** input
-//! elements — the element itself and its interleaved GptJ partner:
-//!
-//! ```text
-//! out[i] = coefA[i]·x[i] + coefB[i]·x[pair[i]]
-//! ```
-//!
-//! `coefA` / `coefB` (the `cos` / `±sin` of the axial angle) and `pair` (the
-//! even↔odd partner index) are compile-time constants built from the *same*
-//! frequency tables the CPU kernel (`apply_axial_rope2d`) uses, so this is a
-//! bit-exact transcription of the reference loop — not an approximation. The
-//! whole op collapses to one `gather` + two `mul` + one `add`.
 
 use crate::pass::Pass;
 use mahbot_rlx_ir::infer::GraphExt;
@@ -24,7 +11,6 @@ use mahbot_rlx_ir::op::BinaryOp;
 use mahbot_rlx_ir::*;
 use std::collections::HashMap;
 
-/// Static dims of a shape (these ops are always statically shaped).
 fn static_dims(s: &Shape) -> Vec<usize> {
     s.dims()
         .iter()
@@ -35,8 +21,6 @@ fn static_dims(s: &Shape) -> Vec<usize> {
         .collect()
 }
 
-/// Build the `(coefA, coefB, pair)` constant tables for one **single-batch**
-/// `[n_tokens, num_heads*head_dim]` block (element-flattened order).
 fn axial_tables(
     n_tokens: usize,
     num_heads: usize,
@@ -66,7 +50,6 @@ fn axial_tables(
             let base = tok * hs + h * head_dim;
             for d in 0..head_dim {
                 let idx = base + d;
-                // Which half (X vs Y), quarter-channel `c`, even/odd role.
                 let (c, role, is_x) = if d < half {
                     (d / 2, d % 2, true)
                 } else {
@@ -79,11 +62,9 @@ fn axial_tables(
                 let si = ang.sin();
                 coef_a[idx] = co;
                 if role == 0 {
-                    // out[i0] = x0·cos − x1·sin ; partner is the odd sibling.
                     coef_b[idx] = -si;
                     pair[idx] = (idx + 1) as i64;
                 } else {
-                    // out[i1] = x0·sin + x1·cos ; partner is the even sibling.
                     coef_b[idx] = si;
                     pair[idx] = (idx - 1) as i64;
                 }
@@ -93,7 +74,6 @@ fn axial_tables(
     (coef_a, coef_b, pair)
 }
 
-/// Decompose one `Op::AxialRope2d` (input `x` already remapped into `g`).
 #[allow(clippy::too_many_arguments)]
 pub fn lower_axial_rope2d(
     g: &mut Graph,
@@ -116,7 +96,6 @@ pub fn lower_axial_rope2d(
 
     let (a1, b1, p1) = axial_tables(n_tokens, num_heads, head_dim, end_x, theta, repeat);
 
-    // Tile per-batch tables; `pair` gets a per-batch offset into the flat array.
     let mut coef_a = Vec::with_capacity(numel);
     let mut coef_b = Vec::with_capacity(numel);
     let mut pair = Vec::with_capacity(numel);
@@ -147,12 +126,9 @@ pub fn lower_axial_rope2d(
     g.reshape_(out_flat, dims_i64)
 }
 
-/// Rewrite every `Op::AxialRope2d` node into primitives.
 pub struct LowerAxialRope2d;
 
 impl Pass for LowerAxialRope2d {
-    // Lifted from the scan `run` already performs: without these kinds
-    // the pass rebuilds the graph node-for-node and returns it unchanged.
     fn trigger_kinds(&self) -> &[OpKind] {
         &[OpKind::AxialRope2d]
     }

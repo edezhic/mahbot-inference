@@ -2,12 +2,6 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! How precise is wgpu's f32 matmul at transformer widths, against CPU?
-//!
-//! A 12-head x 64-head_dim transformer agrees with CPU to `cos = 1.000000` on every stage yet its
-//! `head_out` relative L2 is 4.8e-4 on wgpu where the CPU reference sits at
-//! ~2e-6 — a ~240x gap that accumulates through a 768-wide, 12-head transformer.
-//! There is no structural error; the question is purely how the reduction is
-//! accumulated. This measures that directly at the model's own K.
 
 use mahbot_rlx_ir::{DType, Graph, GraphExt, Shape};
 use mahbot_rlx_runtime::{Device, Session};
@@ -32,7 +26,6 @@ fn case(m: usize, k: usize, n: usize) -> Option<f64> {
         true,
         mahbot_rlx_runtime::is_available(Device::Gpu),
     ) {
-        eprintln!("skip: wgpu unavailable");
         return None;
     }
     let mut g = Graph::new("mm_prec");
@@ -40,8 +33,6 @@ fn case(m: usize, k: usize, n: usize) -> Option<f64> {
     let b = g.input("b", Shape::new(&[k, n], DType::F32));
     let y = g.mm(a, b);
     g.set_outputs(vec![y]);
-    // Zero-mean inputs: cancellation is what exposes accumulation order, and a
-    // transformer's activations are roughly zero-mean after LayerNorm.
     let av: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.017).sin()).collect();
     let bv: Vec<f32> = (0..k * n).map(|i| ((i as f32) * 0.013).cos()).collect();
     let run = |d: Device| -> Vec<f32> {
@@ -55,14 +46,12 @@ fn case(m: usize, k: usize, n: usize) -> Option<f64> {
 
 #[test]
 fn matmul_relative_error_at_transformer_widths() {
-    // BrainBERT: d_h = 768, ffn = 3072, head_dim = 64.
     for (m, k, n) in [
         (64usize, 64usize, 64usize),
         (128, 768, 768),
         (128, 768, 3072),
     ] {
         let Some(r) = case(m, k, n) else { return };
-        eprintln!("matmul [{m}x{k}]·[{k}x{n}]: rel_l2 = {r:.3e}");
         assert!(
             r < 1e-5,
             "wgpu matmul rel_l2 {r:.3e} at K={k} — an f32 reduction should be \

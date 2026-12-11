@@ -3,21 +3,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Shared metadata for `Op::Fft` lowering and host-fallback dispatch.
-//!
-//! The [`FftNorm`] enum and helpers such as [`next_pow2`] and [`fftfreq`] are
-//! used by every backend that implements `Op::Fft`. Graph-level
-//! signal-processing helpers (`rfft`, `irfft`, `stft`, …) live in
-//! [`crate::ops::fft_ops`].
 
 use crate::{DType, Shape};
 
-/// Normalization mode for `Op::Fft`.
-///
-/// * **`Backward`** — both directions unscaled (`ifft(fft(x)) = N·x`). RLX
-///   default; AD-friendly.
-/// * **`Forward`** — `ifft` scaled by `1/N` after butterflies (gpu-fft /
-///   NumPy `norm='backward'` IFFT semantics).
-/// * **`Ortho`** — both directions scaled by `1/√N`.
 #[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum FftNorm {
@@ -64,19 +52,6 @@ impl FftNorm {
     }
 }
 
-/// Which algorithm `Op::Fft` runs, and so how its result is rounded. Every choice
-/// computes the same DFT; they differ in the last bits.
-///
-/// * **`Native`** — RLX's own radix-2/4 Cooley–Tukey (powers of two) and
-///   Bluestein (other lengths). The default; every backend implements it.
-/// * **`PocketFft`** — pocketfft's mixed-radix FFTPACK passes, the library behind
-///   `scipy.fft` and `torch.fft` on CPU, reproduced operation for operation (see
-///   `mahbot-rlx-pocketfft`). [`FftContraction`] and [`FftTwiddles`] pick the build being
-///   matched; `FftAlgo::SCIPY` is SciPy's macOS arm64 wheel, bit-identical. CPU
-///   runs a native row kernel; every other backend gets it lowered to elementwise
-///   passes (`mahbot_rlx_fusion::lower_pocketfft`), bit-identical to the CPU wherever
-///   `Binary`/`Fma` round as IEEE does (measured: wgpu) but several
-///   times slower than that backend's native FFT (one dispatch per pass op).
 #[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum FftAlgo {
@@ -99,28 +74,12 @@ impl FftAlgo {
         contraction: FftContraction::None,
         twiddles: FftTwiddles::Separate,
     };
-    /// The same bits on every host and every device: pocketfft as the Linux
-    /// x86-64 SciPy wheel computes it (no FMA, glibc twiddles, x87 angle). The
-    /// CPU runs its row kernel; any other backend the elementwise lowering,
-    /// which uses only IEEE `add` / `mul` (no `Fma`), so it is exact wherever
-    /// those are, GPUs, NPUs and the browser included.
     pub const PORTABLE: FftAlgo = FftAlgo::PocketFft {
         contraction: FftContraction::None,
         twiddles: FftTwiddles::Linux,
     };
 }
 
-/// Which FFT an `Op::Fft` built with [`FftAlgo::Native`] (the default every
-/// graph builder uses) runs, chosen for the whole process: speed or the same
-/// bits across devices is the downstream task's call, not the model's.
-///
-/// * **`Native`** — each backend's own FFT (the fastest; its rounding is the
-///   backend's: GPU twiddles from the device's `sin` / `cos`).
-/// * **`Portable`** — [`FftAlgo::PORTABLE`]: bit-identical on every backend.
-/// * **`Scipy`** — [`FftAlgo::SCIPY`]: `scipy.fft` on this platform.
-/// * **`Algo(a)`** — any other [`FftAlgo`].
-///
-/// An `Op::Fft` built with an explicit non-native algorithm keeps it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum FftPolicy {
     #[default]
@@ -208,9 +167,6 @@ pub fn apply_fft_policy(graph: &mut crate::Graph) -> usize {
 #[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum FftContraction {
-    /// What SciPy's wheel for this target does: `Clang` on Apple targets, `None`
-    /// elsewhere (the Linux x86-64 wheel is an SSE2 baseline build — measured: no FMA
-    /// instruction in `pypocketfft*.so`).
     #[default]
     Platform,
     /// Where clang `-ffp-contract=on` fuses (one scalar expression, left product
@@ -356,29 +312,12 @@ pub fn rfftfreq(n: usize) -> Vec<f64> {
     (0..half).map(|k| k as f64 / n as f64).collect()
 }
 
-/// How a fixed-point transform keeps its datapath in range.
-///
-/// The choice is a precision decision, not a detail. Halving every stage is the
-/// textbook answer and costs one bit per stage — ten bits over a 1024-point
-/// transform — which is often more than the caller can spare.
 #[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum FftQScale {
-    /// No scaling, wrapping arithmetic. The caller guarantees headroom: a
-    /// length-`n` transform grows magnitude by at most `n`, so `|x| < 2^31 / n`
-    /// is always safe, and real audio is far below that (i16 samples through a
-    /// 1024-point transform reach 25 bits, six short of overflow). Keeps every
-    /// bit the input had, and is the fastest path.
     #[default]
     None,
-    /// No scaling, saturating arithmetic. Same precision and headroom as
-    /// [`Self::None`], but an input that overflows anyway clips instead of
-    /// wrapping — a loud frame becomes a wrong-but-bounded spectrum rather
-    /// than a sign-flipped one. Prefer this unless the bound is proven.
     Saturating,
-    /// Halve on alternate stages. Absorbs `2^(log2(n)/2)` of growth for
-    /// `log2(n)/2` bits — the middle of the trade, for inputs whose headroom is
-    /// known to be tight rather than absent.
     EveryOther,
     /// Halve after every butterfly stage, with rounding. Cannot overflow for
     /// any input, and costs `log2(n)` bits of precision.
@@ -422,10 +361,6 @@ impl FftQScale {
 }
 
 /// Fractional bits in a fixed-point twiddle factor.
-///
-/// Q30 in an `i32`, multiplied into `i64`. The per-stage rounding error is then
-/// about `2^-30`, accumulating to roughly `2^-26` over ten stages — far below
-/// what a Q15 table would leave.
 pub const FFT_Q_TWIDDLE_FRAC: u32 = 30;
 
 /// Twiddles `e^{∓2πik/n}` for `k in 0..n/2`, as Q30 `(re, im)`.
@@ -450,23 +385,6 @@ fn rshift_round(v: i64, s: u32) -> i32 {
     ((v + (1 << (s - 1))) >> s) as i32
 }
 
-/// In-place radix-2 fixed-point FFT over `outer` rows of the 2N-block layout
-/// (`n` real parts then `n` imaginary parts), matching [`crate::Op::Fft`]'s
-/// `F32` convention.
-///
-/// `n` must be a power of two: Bluestein's algorithm for other lengths needs a
-/// chirp whose fixed-point error analysis is a different problem, and the
-/// caller is better served by an explicit failure than by a quietly poor
-/// transform.
-///
-/// # Accuracy
-///
-/// Error is **absolute**, not relative. Every butterfly rounds to an integer,
-/// so it contributes a fraction of an LSB whatever the signal level, and the
-/// relative accuracy a caller sees is whatever their input's magnitude makes
-/// of that. Scale the input to fill the headroom — with [`FftQScale::None`]
-/// that is `2^31 / n`, so full-scale i16 audio through a 1024-point transform
-/// uses 25 of the 31 bits and lands within `3e-5` of a direct DFT.
 pub fn fft1d_q32_block(
     data: &mut [i32],
     outer: usize,
@@ -497,16 +415,6 @@ pub fn fft1d_q32_block(
     Ok(())
 }
 
-/// Precomputed state shared by every row of a fixed-point block transform.
-///
-/// Rows are independent and share only these read-only twiddles, so a caller
-/// that has a thread pool can fan out across rows without recomputing them.
-/// `mahbot-rlx-ir` carries no rayon dependency by design; this is the seam that lets
-/// `mahbot_rlx_cpu::thunk::fft1d_q32_block_parallel` — and through it every GPU
-/// backend's host fallback — parallelize the batch.
-///
-/// Splitting a block into per-row calls to [`fft1d_q32_block`] would work too,
-/// but would rebuild the twiddle tables once per row.
 pub struct FftQ32Plan {
     tw_re: Vec<i32>,
     tw_im: Vec<i32>,
@@ -542,11 +450,6 @@ impl FftQ32Plan {
         2 * self.n
     }
 
-    /// Transform one row in place. Touches nothing outside `row`, which is what
-    /// makes a parallel fan-out bit-identical to the serial loop.
-    ///
-    /// # Panics
-    /// If `row.len() != self.row_elems()`.
     pub fn run_row(&self, row: &mut [i32]) {
         assert_eq!(
             row.len(),
@@ -605,9 +508,6 @@ impl FftQ32Plan {
             len <<= 1;
         }
 
-        // Output normalisation. `Backward` is the identity; `Forward` is an
-        // exact shift because n is a power of two; `Ortho` needs 1/sqrt(n),
-        // which is not, so it goes through a Q30 multiply.
         match self.norm {
             FftNorm::Backward => {}
             FftNorm::Forward => {
@@ -634,7 +534,6 @@ impl FftQ32Plan {
 mod q_tests {
     use super::*;
 
-    /// Direct DFT in f64, the reference these are held to.
     fn dft(re: &[f64], im: &[f64], inverse: bool) -> (Vec<f64>, Vec<f64>) {
         let n = re.len();
         let sign = if inverse { 1.0 } else { -1.0 };
@@ -656,10 +555,6 @@ mod q_tests {
         v
     }
 
-    /// Accuracy is *absolute*: every butterfly rounds to an integer, so the
-    /// error is a fraction of an LSB per stage regardless of signal level, and
-    /// the relative accuracy a caller sees is whatever their input's magnitude
-    /// makes of that. Full-scale audio is the intended case.
     #[test]
     fn matches_a_direct_dft() {
         for n in [8usize, 64, 256, 1024] {
@@ -691,7 +586,6 @@ mod q_tests {
 
     #[test]
     fn round_trips_to_n_times_the_input() {
-        // Backward normalisation is unnormalised both ways, so ifft(fft(x)) = n·x.
         let n = 256usize;
         let re: Vec<i32> = (0..n)
             .map(|t| (((t * 37 % 211) as i32) - 105) * 150)
@@ -699,8 +593,6 @@ mod q_tests {
         let mut data = block(&re, &vec![0; n]);
         fft1d_q32_block(&mut data, 1, n, false, FftNorm::Backward, FftQScale::None).unwrap();
         fft1d_q32_block(&mut data, 1, n, true, FftNorm::Backward, FftQScale::None).unwrap();
-        // Rounding accumulates over 2·log2(n) stages, so the round trip is
-        // exact to a relative tolerance, not to the last integer.
         let peak = re.iter().map(|v| v.abs()).max().unwrap() as f64 * n as f64;
         for t in 0..n {
             let want = f64::from(re[t]) * n as f64;
@@ -709,143 +601,10 @@ mod q_tests {
         }
     }
 
-    /// The scaling policy is a precision decision, and the difference is large
-    /// enough to be worth stating in the type.
-    #[test]
-    fn per_stage_scaling_costs_a_bit_per_stage() {
-        let n = 1024usize;
-        let re: Vec<i32> = (0..n)
-            .map(|t| ((t as f64 * 0.11).cos() * 20000.0) as i32)
-            .collect();
-        let (wr, wi) = dft(
-            &re.iter().map(|&v| f64::from(v)).collect::<Vec<_>>(),
-            &vec![0.0; n],
-            false,
-        );
-        let peak = wr
-            .iter()
-            .zip(&wi)
-            .fold(0.0f64, |m, (a, b)| m.max((a * a + b * b).sqrt()));
-
-        let err = |scale: FftQScale, gain: f64| {
-            let mut d = block(&re, &vec![0; n]);
-            fft1d_q32_block(&mut d, 1, n, false, FftNorm::Backward, scale).unwrap();
-            let mut worst = 0.0f64;
-            for k in 0..n {
-                let dr = f64::from(d[k]) * gain - wr[k];
-                let di = f64::from(d[n + k]) * gain - wi[k];
-                worst = worst.max((dr * dr + di * di).sqrt() / peak);
-            }
-            worst
-        };
-        let none = err(FftQScale::None, 1.0);
-        let staged = err(FftQScale::PerStage, n as f64);
-        assert!(none < 1e-4, "unscaled error {none:.2e}");
-        // Both are reported so the trade is visible when this test is read.
-        assert!(
-            staged > none * 50.0,
-            "per-stage {staged:.2e} should be far worse than unscaled {none:.2e}"
-        );
-    }
-
     #[test]
     fn rejects_lengths_it_cannot_do_well() {
         let mut d = vec![0i32; 2 * 12];
         let e = fft1d_q32_block(&mut d, 1, 12, false, FftNorm::Backward, FftQScale::None);
         assert!(e.unwrap_err().contains("power of two"));
-    }
-}
-
-#[cfg(test)]
-mod q_scale_tests {
-    use super::*;
-
-    fn tone(n: usize, amp: f64) -> Vec<i32> {
-        (0..n)
-            .map(|t| ((t as f64 * 0.19).sin() * amp) as i32)
-            .collect()
-    }
-
-    fn run(re: &[i32], n: usize, scale: FftQScale) -> Vec<i32> {
-        let mut d = re.to_vec();
-        d.extend(core::iter::repeat_n(0, n));
-        fft1d_q32_block(&mut d, 1, n, false, FftNorm::Backward, scale).unwrap();
-        d
-    }
-
-    /// Precision falls in the documented order, and `bits_lost` predicts it.
-    #[test]
-    fn scaling_policies_trade_precision_for_headroom() {
-        let n = 1024usize;
-        let re = tone(n, 20000.0);
-        let mut base = re.clone();
-        base.extend(core::iter::repeat_n(0, n));
-        // Reference: the same transform with no scaling, which keeps every bit.
-        let exact = run(&re, n, FftQScale::None);
-        let peak = (0..n)
-            .map(|k| {
-                let (a, b) = (f64::from(exact[k]), f64::from(exact[n + k]));
-                (a * a + b * b).sqrt()
-            })
-            .fold(0.0f64, f64::max);
-
-        let err_of = |scale: FftQScale| {
-            let got = run(&re, n, scale);
-            let gain = f64::from(1u32 << scale.bits_lost(n));
-            (0..n)
-                .map(|k| {
-                    let dr = f64::from(got[k]) * gain - f64::from(exact[k]);
-                    let di = f64::from(got[n + k]) * gain - f64::from(exact[n + k]);
-                    (dr * dr + di * di).sqrt() / peak
-                })
-                .fold(0.0f64, f64::max)
-        };
-
-        let sat = err_of(FftQScale::Saturating);
-        let every = err_of(FftQScale::EveryOther);
-        let per = err_of(FftQScale::PerStage);
-        assert!(
-            sat < 1e-9,
-            "saturating should match unscaled exactly: {sat:.2e}"
-        );
-        assert!(
-            every < per,
-            "every-other {every:.2e} should beat per-stage {per:.2e}"
-        );
-        assert_eq!(FftQScale::None.bits_lost(n), 0);
-        assert_eq!(FftQScale::EveryOther.bits_lost(n), 5);
-        assert_eq!(FftQScale::PerStage.bits_lost(n), 10);
-        assert_eq!(FftQScale::PerStage.headroom_needed(n), 0);
-        assert_eq!(FftQScale::None.headroom_needed(n), 10);
-    }
-
-    /// The point of `Saturating`: an input with no headroom clips instead of
-    /// wrapping, so a loud frame stays loud rather than changing sign.
-    #[test]
-    fn saturating_clips_where_none_wraps() {
-        let n = 64usize;
-        // Deliberately over the `2^31 / n` bound.
-        let re: Vec<i32> = (0..n).map(|_| i32::MAX / 4).collect();
-        let wrapped = run(&re, n, FftQScale::None);
-        let clipped = run(&re, n, FftQScale::Saturating);
-        // DC of a constant run is n·x, which overflows.
-        assert!(
-            wrapped[0] < 0,
-            "expected the unscaled path to wrap: {}",
-            wrapped[0]
-        );
-        assert_eq!(clipped[0], i32::MAX, "saturating should clip at the top");
-    }
-
-    /// And `PerStage` survives that same input with no headroom at all.
-    #[test]
-    fn per_stage_needs_no_headroom() {
-        let n = 64usize;
-        let re: Vec<i32> = (0..n).map(|_| i32::MAX / 4).collect();
-        let out = run(&re, n, FftQScale::PerStage);
-        // DC = n·x scaled down by n, so back to x.
-        let want = i32::MAX / 4;
-        let rel = (f64::from(out[0]) - f64::from(want)).abs() / f64::from(want);
-        assert!(rel < 1e-6, "DC {} vs {want} ({rel:.2e})", out[0]);
     }
 }

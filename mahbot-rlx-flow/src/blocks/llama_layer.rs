@@ -21,7 +21,6 @@ pub fn llama_prefill_layer_fused(layer_idx: usize, spec: LlamaDecoderSpec) -> Fl
 }
 
 /// DEBUG: attention half only (residual_save → rmsnorm → attn → o_proj → residual_add).
-/// Used to bisect layer divergence between the attn block and the MLP block.
 pub fn llama_prefill_layer_attn_only(layer_idx: usize, spec: LlamaDecoderSpec) -> FlowStage {
     let prefix = format!("model.layers.{layer_idx}");
     LayerStack::named(format!("layer{layer_idx}"))
@@ -35,8 +34,7 @@ pub fn llama_prefill_layer_attn_only(layer_idx: usize, spec: LlamaDecoderSpec) -
                 spec.num_kv_heads,
             )
             .with_n_rot(spec.n_rot)
-            // Match the (style-aware) decode path so GGUF-Llama prefill rotates
-            // GPT-J-style, not NeoX.
+            // Match the (style-aware) decode path so GGUF-Llama prefill rotates GPT-J-style, not NeoX.
             .with_rope_style(spec.rope_style),
         )
         .linear(format!("{prefix}.self_attn.o_proj.weight"), true)
@@ -72,8 +70,7 @@ pub fn llama_prefill_layer_composed(layer_idx: usize, spec: LlamaDecoderSpec) ->
                 spec.num_kv_heads,
             )
             .with_n_rot(spec.n_rot)
-            // Match the (style-aware) decode path so GGUF-Llama prefill rotates
-            // GPT-J-style, not NeoX.
+            // Match the (style-aware) decode path so GGUF-Llama prefill rotates GPT-J-style, not NeoX.
             .with_rope_style(spec.rope_style),
         )
         .linear(format!("{prefix}.self_attn.o_proj.weight"), true)
@@ -83,8 +80,7 @@ pub fn llama_prefill_layer_composed(layer_idx: usize, spec: LlamaDecoderSpec) ->
             format!("{prefix}.post_attention_layernorm.weight"),
             spec.eps,
         )
-        // `SwiGluStage::hf_mlp` appends `.gate_proj`/`.up_proj`/`.down_proj` to the
-        // prefix as-is, so the HF `.mlp.` infix must be included here.
+        // `SwiGluStage::hf_mlp` appends `.gate_proj`/`.up_proj`/`.down_proj` to the prefix as-is, so the HF `.mlp.` infix must be included here.
         .swiglu_hf_mlp(format!("{prefix}.mlp"))
         .residual_add()
         .build()

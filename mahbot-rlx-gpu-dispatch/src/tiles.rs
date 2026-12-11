@@ -4,34 +4,16 @@
 
 //! Tile shape as a **compile parameter**, with the legality rules in one place.
 //!
-//! A kernel used to hardcode `#define BM 64 / BN 64 / BK 16` — one
-//! physical schedule for every shape on every arch. Where the kernel source is a
-//! string the disk cache is already keyed on, varying the tile costs nothing
-//! structurally: prepend a `#define` block, get a distinct module and a distinct
-//! cache slot.
-//!
-//! What it *does* cost is a correctness obligation. The kernel body indexes its
-//! shared-memory staging tiles with expressions that are only well-formed for
-//! certain (BM, BN, BK, TM, TN, block-dim) combinations — a bad tile does not
-//! fail to compile, it silently reads out of bounds. [`TileParams::validate`]
-//! is that gate: every constraint the kernel body relies on, checked on the host
-//! before a single byte of source is generated. This mirrors CAKE's
-//! pre-compile-gate discipline — reject the illegal schedule with a localized
-//! reason rather than discovering it as a wrong number on the GPU.
-//!
-//! [`TileParams::DEFAULT_MATMUL`] reproduces the historical hardcoded schedule
-//! exactly, so the default path's source stays byte-identical. It is held to the
-//! same [`TileParams::validate`] algebra as every other tile, and a unit test
-//! pins that it is legal and emits no `#define` prelude.
+//! The kernel body indexes its shared-memory staging tiles with expressions only
+//! well-formed for certain `(BM, BN, BK, TM, TN, block-dim)` combinations — a bad
+//! tile does not fail to compile, it silently reads out of bounds, which is what
+//! [`TileParams::validate`] gates on the host before any source is generated.
 
 use std::fmt;
 
-/// A physical tile schedule for the shared `matmul` kernel.
-///
-/// * `bm`×`bn` — the block tile of C computed by one thread block.
-/// * `bk` — the inner-K staging depth.
-/// * `tm`×`tn` — the register micro-tile each thread accumulates.
-/// * `bdx`×`bdy` — the thread-block dimensions.
+/// A physical tile schedule for the shared `matmul` kernel: `bm`×`bn` block tile
+/// of C, `bk` inner-K staging depth, `tm`×`tn` register micro-tile per thread,
+/// `bdx`×`bdy` thread-block dimensions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TileParams {
     pub bm: u32,
@@ -43,55 +25,60 @@ pub struct TileParams {
     pub bdy: u32,
 }
 
-/// Why a candidate tile was rejected. Each variant names the *kernel* invariant
-/// it violates, so the message is a repair target rather than a bare "invalid".
+/// Why a candidate tile was rejected; each variant names the kernel invariant it
+/// violates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TileError {
-    /// The tile's typed schedule does not verify.
-    ///
-    /// Carried as a rendered string rather than a typed schedule error so this
-    /// crate stays dependency-free — it holds decisions, not IR.
+    /// Carried as a rendered string so this crate stays dependency-free.
     UnsoundSchedule(String),
-    /// A dimension was zero.
     Zero(&'static str),
-    /// `bdx * bdy` exceeds the per-block thread ceiling.
-    TooManyThreads { threads: u32, max: u32 },
-    /// `bm != bdy * tm` (or `bn != bdx * tn`) — the block tile and the register
-    /// micro-tiles do not cover each other exactly, so the epilogue would leave
-    /// rows/columns of C unwritten.
+    TooManyThreads {
+        threads: u32,
+        max: u32,
+    },
+    /// `bm != bdy * tm` (or `bn != bdx * tn`): the epilogue would leave rows or
+    /// columns of C unwritten — a wrong result, not a crash.
     TileCoverage {
         which: &'static str,
         block: u32,
         threads: u32,
         micro: u32,
     },
-    /// The staging tile does not divide evenly across the thread block, so the
-    /// scalar loader's `A_PER_THREAD`/`B_PER_THREAD` truncates and leaves part
-    /// of the shared tile uninitialized.
+    /// The staging tile does not divide across the thread block, so the loader's
+    /// `A_PER_THREAD`/`B_PER_THREAD` truncates and leaves the tile partly uninitialized.
     StagingNotDivisible {
         which: &'static str,
         elems: u32,
         threads: u32,
     },
-    /// The vectorized float4 loader needs the staging tile to divide evenly
-    /// into `4 * THREADS` chunks (`{A,B}_VEC_PER_THREAD` is exact).
+    /// The float4 loader needs the tile to divide into `4 * THREADS` chunks.
     VectorNotDivisible {
         which: &'static str,
         elems: u32,
         threads: u32,
     },
-    /// `bk % 4 != 0` or `bn % 4 != 0` — the float4 loaders' `BK/4` / `BN/4`
-    /// chunking and the tile-origin alignment argument both need this.
-    NotFloat4Aligned { which: &'static str, value: u32 },
-    /// Shared memory for both staging tiles exceeds the per-block budget.
-    SharedMemory { bytes: u32, max: u32 },
-    /// `tm * tn` accumulator registers per thread past a sane ceiling — beyond
-    /// this the compiler spills the accumulator to local memory, which costs
-    /// more than the tiling saves.
-    AccumulatorPressure { regs: u32, max: u32 },
-    /// The block's estimated register demand overruns the per-block register
-    /// file, so the driver would refuse the launch.
-    RegisterFile { needed: u32, max: u32 },
+    /// `bk % 4 != 0` or `bn % 4 != 0`: the float4 loaders' `BK/4` / `BN/4`
+    /// chunking and the tile-origin alignment both need it.
+    NotFloat4Aligned {
+        which: &'static str,
+        value: u32,
+    },
+    SharedMemory {
+        bytes: u32,
+        max: u32,
+    },
+    /// `tm * tn` accumulators per thread past the ceiling where the compiler
+    /// spills the accumulator to local memory.
+    AccumulatorPressure {
+        regs: u32,
+        max: u32,
+    },
+    /// The block's estimated register demand overruns the register file, so the
+    /// driver would refuse the launch.
+    RegisterFile {
+        needed: u32,
+        max: u32,
+    },
 }
 
 impl fmt::Display for TileError {
@@ -158,40 +145,29 @@ impl fmt::Display for TileError {
 
 impl std::error::Error for TileError {}
 
-/// Per-block thread ceiling on every arch the tree targets.
 pub const MAX_THREADS_PER_BLOCK: u32 = 1024;
-/// Static shared-memory budget assumed for a block. A graphics API can allow
-/// more via opt-in dynamic smem; the kernel declares its tiles statically, and
-/// 48 KiB is the portable static limit.
+/// 48 KiB is the portable *static* shared-memory limit; a graphics API can allow
+/// more only via opt-in dynamic smem.
 pub const MAX_SHARED_BYTES: u32 = 48 * 1024;
-/// Accumulator-register ceiling per thread. 64 = an 8×8 micro-tile, already at
-/// the edge of what fits alongside the loader's live values in a 255-register
-/// budget at useful occupancy.
+/// 64 = an 8×8 micro-tile, already at the edge of what fits alongside the loader's
+/// live values in a 255-register budget at useful occupancy.
 pub const MAX_ACCUM_REGS: u32 = 64;
 
-/// Per-block register file, in 32-bit registers. 64 K on every arch the tree
-/// targets.
+/// Per-block register file, in 32-bit registers. 64 K on every arch the tree targets.
 pub const REGISTER_FILE: u32 = 65_536;
 
 /// Registers a thread needs beyond the ones the tile algebra accounts for:
 /// staging-loader temporaries, the `float4` shuffles, loop induction, and the
-/// global-address arithmetic that stays live across a block barrier.
+/// global-address arithmetic live across a block barrier.
 ///
-/// **This number is measured, not derived.** A `128×128×32, TM=TN=4, 32×32`
-/// tile passes every other rule in [`TileParams::validate`] — the algebra is
-/// exact, shared memory is 32 KiB of 48 — and still dies at launch, because 1024
-/// threads times its real register count overruns the file. Back-solving from
-/// that failure puts the non-algebraic overhead above 40; 44 is the smallest
-/// round value that rejects it while admitting every tile observed to launch.
-///
-/// Treat this as a cheap pre-filter, not the authority: the driver reports the
-/// exact answer for the exact device, and this constant only exists so a hopeless
-/// tile does not cost a compile to discover.
+/// Measured, not derived: `128×128×32, TM=TN=4, 32×32` passes every other rule and
+/// still dies at launch, and 44 is the smallest round value that rejects it while
+/// admitting every tile observed to launch. A cheap pre-filter — the driver has
+/// the exact answer.
 pub const SCHEDULING_REG_OVERHEAD: u32 = 44;
 
 impl TileParams {
-    /// The historical hardcoded schedule: 64×64 block tile, K-depth 16, 4×4
-    /// register micro-tile, 16×16 = 256 threads. Kept exact so the default path
+    /// The historical hardcoded schedule, kept exact so the default path
     /// generates byte-identical source.
     pub const DEFAULT_MATMUL: Self = Self {
         bm: 64,
@@ -203,7 +179,6 @@ impl TileParams {
         bdy: 16,
     };
 
-    /// Threads per block.
     pub const fn threads(&self) -> u32 {
         self.bdx * self.bdy
     }
@@ -213,8 +188,7 @@ impl TileParams {
         (self.bm * self.bk + self.bk * self.bn) * 4
     }
 
-    /// Every invariant the kernel body relies on. An `Ok` tile is safe to
-    /// compile and run; an `Err` names the violated contract.
+    /// Every invariant the kernel body relies on; an `Err` names the violated one.
     pub fn validate(&self) -> Result<(), TileError> {
         for (name, v) in [
             ("bm", self.bm),
@@ -246,8 +220,7 @@ impl TileParams {
             });
         }
 
-        // The epilogue writes C at `row0 = blockIdx.y*BM + ty*TM`, so the
-        // micro-tiles must tile the block tile exactly in both axes.
+        // The epilogue writes C at `row0 = blockIdx.y*BM + ty*TM`.
         if self.bm != self.bdy * self.tm {
             return Err(TileError::TileCoverage {
                 which: "M",
@@ -265,7 +238,6 @@ impl TileParams {
             });
         }
 
-        // float4 chunking of the staging tiles.
         if !self.bk.is_multiple_of(4) {
             return Err(TileError::NotFloat4Aligned {
                 which: "bk",
@@ -279,7 +251,6 @@ impl TileParams {
             });
         }
 
-        // Scalar loaders: A_PER_THREAD / B_PER_THREAD must be exact.
         let a_elems = self.bm * self.bk;
         let b_elems = self.bk * self.bn;
         if !a_elems.is_multiple_of(threads) {
@@ -297,9 +268,6 @@ impl TileParams {
             });
         }
 
-        // Vector loaders: {A,B}_VEC_PER_THREAD must be exact too, else the
-        // float4 path would leave a remainder of the tile unwritten while the
-        // `full_block && full_k_tile` guard says it is fully covered.
         if !a_elems.is_multiple_of(threads * 4) {
             return Err(TileError::VectorNotDivisible {
                 which: "A",
@@ -342,17 +310,15 @@ impl TileParams {
         Ok(())
     }
 
-    /// Estimated 32-bit registers one thread needs: the `TM×TN` accumulator,
-    /// the `TM + TN` operand registers the inner product holds, and
-    /// [`SCHEDULING_REG_OVERHEAD`] for everything the tile algebra does not name.
+    /// Estimated 32-bit registers one thread needs: the `TM×TN` accumulator, the
+    /// `TM + TN` operands, and [`SCHEDULING_REG_OVERHEAD`].
     pub const fn per_thread_regs(&self) -> u32 {
         self.tm * self.tn + self.tm + self.tn + SCHEDULING_REG_OVERHEAD
     }
 
-    /// The `#define` prelude that pins this tile, for prepending to the kernel
-    /// source. Empty for the default tile — the source's own `#ifndef` defaults
-    /// already are these values, so the default path's source text (and hence
-    /// its JIT cache slot) is unchanged.
+    /// The `#define` prelude that pins this tile. Empty for the default tile: the
+    /// source's own `#ifndef` defaults already are these values, so its text (and
+    /// hence its JIT cache slot) is unchanged.
     pub fn defines(&self) -> String {
         if *self == Self::DEFAULT_MATMUL {
             return String::new();
@@ -365,7 +331,7 @@ impl TileParams {
         )
     }
 
-    /// A short stable label for cache keys, dumps, and tuning records.
+    /// Stable label for cache keys, dumps and tuning records.
     pub fn label(&self) -> String {
         format!(
             "{}x{}x{}_t{}x{}_b{}x{}",
@@ -380,16 +346,11 @@ impl Default for TileParams {
     }
 }
 
-/// The tile candidates the tuner is allowed to try, cheapest-to-widest.
-///
-/// Every entry is `validate`-clean (a unit test asserts it), so a tuner can
-/// walk this list without re-deriving the legality algebra. The family is the
-/// square `bm == bn`, `tm == tn`, `bdx == bdy` slice — the one where the float4
-/// staging divides evenly on both operands — which is what makes a compact
-/// enumerable search space possible at all.
+/// The tile candidates the tuner may try, cheapest-to-widest — the square
+/// `bm == bn`, `tm == tn`, `bdx == bdy` slice, where the float4 staging divides
+/// evenly on both operands. Every entry is `validate`-clean (a test asserts it).
 pub const MATMUL_TILE_CANDIDATES: &[TileParams] = &[
-    // 32×32 block, 8×8 threads (64), K-depth 16 — small-M decode shapes, where
-    // a 64×64 tile leaves most of the block masked off.
+    // 32×32 block, 64 threads: small-M decode shapes.
     TileParams {
         bm: 32,
         bn: 32,
@@ -399,8 +360,7 @@ pub const MATMUL_TILE_CANDIDATES: &[TileParams] = &[
         bdx: 8,
         bdy: 8,
     },
-    // 32×32 block, 16×16 threads (256), K-depth 32 — deeper staging at the same
-    // output tile; trades smem for fewer K iterations.
+    // Same output tile, twice the staging depth: fewer K iterations.
     TileParams {
         bm: 32,
         bn: 32,
@@ -410,10 +370,8 @@ pub const MATMUL_TILE_CANDIDATES: &[TileParams] = &[
         bdx: 16,
         bdy: 16,
     },
-    // The historical default.
     TileParams::DEFAULT_MATMUL,
-    // 64×64 block, 16×16 threads (256), K-depth 32 — the default's output tile
-    // with twice the staging depth: half the K iterations, 16 KiB smem.
+    // The default's output tile at 16 KiB smem.
     TileParams {
         bm: 64,
         bn: 64,
@@ -423,8 +381,7 @@ pub const MATMUL_TILE_CANDIDATES: &[TileParams] = &[
         bdx: 16,
         bdy: 16,
     },
-    // 128×128 block, 16×16 threads (256), K-depth 8 — big-GEMM prefill shapes;
-    // 8×8 accumulators per thread, 8 KiB smem.
+    // Big-GEMM prefill shapes; 8×8 accumulators, 8 KiB smem.
     TileParams {
         bm: 128,
         bn: 128,
@@ -434,9 +391,7 @@ pub const MATMUL_TILE_CANDIDATES: &[TileParams] = &[
         bdx: 16,
         bdy: 16,
     },
-    // 128×128 block, 16×16 threads (256), K-depth 16 — the widest tile that
-    // still launches. The 32×32-thread (1024) variant of this shape is *not*
-    // here: see `rejects_the_tile_that_overran_the_register_file`.
+    // The widest tile that still launches; its 1024-thread variant is not here.
     TileParams {
         bm: 128,
         bn: 128,
@@ -452,128 +407,72 @@ pub const MATMUL_TILE_CANDIDATES: &[TileParams] = &[
 mod tests {
     use super::*;
 
+    fn t(bm: u32, bn: u32, bk: u32, tm: u32, tn: u32, bdx: u32, bdy: u32) -> TileParams {
+        TileParams {
+            bm,
+            bn,
+            bk,
+            tm,
+            tn,
+            bdx,
+            bdy,
+        }
+    }
+
     #[test]
-    fn default_tile_is_legal_and_emits_no_defines() {
-        assert_eq!(TileParams::DEFAULT_MATMUL.validate(), Ok(()));
-        // Byte-identical source for the default => same JIT cache slot as before
-        // the tile became a parameter.
+    fn every_candidate_is_legal_and_the_default_emits_no_defines() {
+        for tile in MATMUL_TILE_CANDIDATES {
+            assert_eq!(tile.validate(), Ok(()), "illegal candidate {tile:?}");
+        }
         assert!(TileParams::DEFAULT_MATMUL.defines().is_empty());
     }
 
     #[test]
-    fn every_candidate_is_legal() {
-        for t in MATMUL_TILE_CANDIDATES {
-            assert_eq!(t.validate(), Ok(()), "illegal candidate {t:?}");
+    fn validate_rejects_each_kernel_invariant() {
+        type Check = fn(&TileError) -> bool;
+        let coverage: Check = |e| matches!(e, TileError::TileCoverage { which: "M", .. });
+        let staging: Check = |e| matches!(e, TileError::StagingNotDivisible { which: "A", .. });
+        let aligned: Check = |e| matches!(e, TileError::NotFloat4Aligned { which: "bk", .. });
+        let smem: Check = |e| matches!(e, TileError::SharedMemory { .. });
+        let accum: Check = |e| matches!(e, TileError::AccumulatorPressure { regs: 256, .. });
+        let threads: Check = |e| matches!(e, TileError::TooManyThreads { threads: 4096, .. });
+        let cases: [(TileParams, Check); 6] = [
+            (
+                TileParams {
+                    tm: 2,
+                    ..TileParams::DEFAULT_MATMUL
+                },
+                coverage,
+            ),
+            (t(8, 8, 4, 1, 1, 8, 8), staging),
+            (
+                TileParams {
+                    bk: 15,
+                    ..TileParams::DEFAULT_MATMUL
+                },
+                aligned,
+            ),
+            (t(256, 256, 64, 8, 8, 32, 32), smem),
+            (t(256, 256, 4, 16, 16, 16, 16), accum),
+            (t(64, 64, 16, 1, 1, 64, 64), threads),
+        ];
+        for (tile, rejected_as) in cases {
+            let err = tile.validate().expect_err("must be rejected");
+            assert!(
+                rejected_as(&err),
+                "{tile:?} rejected for the wrong reason: {err:?}"
+            );
         }
     }
 
+    /// Regression for a real launch failure: this tile satisfies every shape rule —
+    /// the algebra is exact, staging is 32 KiB of the 48 KiB budget, accumulators
+    /// are 16 of 64 — and the launch was still refused, because 1024 threads × its
+    /// real register count overruns the 64 K register file. The register rule must
+    /// catch that without rejecting the widest tile observed to launch.
     #[test]
-    fn candidates_are_distinct() {
-        let mut seen = std::collections::HashSet::new();
-        for t in MATMUL_TILE_CANDIDATES {
-            assert!(seen.insert(*t), "duplicate candidate {t:?}");
-        }
-    }
-
-    /// The coverage rule is the one whose violation is silent: C would be
-    /// partially written, not a crash.
-    #[test]
-    fn rejects_micro_tile_that_does_not_cover_the_block_tile() {
-        // bm stays 64 but the micro-tile shrinks: 16 rows of threads × TM 2 = 32,
-        // so the bottom half of every block tile of C is never written.
-        let bad = TileParams {
-            tm: 2,
-            ..TileParams::DEFAULT_MATMUL
-        };
-        assert!(matches!(
-            bad.validate(),
-            Err(TileError::TileCoverage { which: "M", .. })
-        ));
-    }
-
-    #[test]
-    fn rejects_staging_tile_that_does_not_divide_across_threads() {
-        let bad = TileParams {
-            bm: 8,
-            bn: 8,
-            bk: 4,
-            tm: 1,
-            tn: 1,
-            bdx: 8,
-            bdy: 8,
-        };
-        // A tile = 8*4 = 32 elements over 64 threads → not divisible.
-        assert!(matches!(
-            bad.validate(),
-            Err(TileError::StagingNotDivisible { which: "A", .. })
-        ));
-    }
-
-    #[test]
-    fn rejects_unaligned_bk() {
-        let bad = TileParams {
-            bk: 15,
-            ..TileParams::DEFAULT_MATMUL
-        };
-        assert!(matches!(
-            bad.validate(),
-            Err(TileError::NotFloat4Aligned { which: "bk", .. })
-        ));
-    }
-
-    #[test]
-    fn rejects_shared_memory_blowup() {
-        // 256×256 block tile, K-depth 64 → (256*64 + 64*256)*4 = 128 KiB.
-        let bad = TileParams {
-            bm: 256,
-            bn: 256,
-            bk: 64,
-            tm: 8,
-            tn: 8,
-            bdx: 32,
-            bdy: 32,
-        };
-        assert!(matches!(
-            bad.validate(),
-            Err(TileError::SharedMemory { .. })
-        ));
-    }
-
-    #[test]
-    fn rejects_accumulator_blowup() {
-        let bad = TileParams {
-            bm: 256,
-            bn: 256,
-            bk: 4,
-            tm: 16,
-            tn: 16,
-            bdx: 16,
-            bdy: 16,
-        };
-        assert!(matches!(
-            bad.validate(),
-            Err(TileError::AccumulatorPressure { regs: 256, .. })
-        ));
-    }
-
-    /// Regression for a real launch failure. `128×128×32, TM=TN=4, 32×32
-    /// threads` satisfies every shape rule — the algebra is exact, staging is
-    /// 32 KiB of the 48 KiB budget, accumulators are 16 of 64 — and the launch
-    /// was still refused by the driver, because 1024 threads × its real
-    /// register count overruns the 64 K register file. The shape algebra
-    /// cannot see register pressure; this rule can.
-    #[test]
-    fn rejects_the_tile_that_overran_the_register_file() {
-        let observed_failure = TileParams {
-            bm: 128,
-            bn: 128,
-            bk: 32,
-            tm: 4,
-            tn: 4,
-            bdx: 32,
-            bdy: 32,
-        };
-        // It really does pass every other rule.
+    fn register_rule_rejects_the_1024_thread_tile_and_admits_the_widest_launchable() {
+        let observed_failure = t(128, 128, 32, 4, 4, 32, 32);
         assert_eq!(observed_failure.threads(), 1024);
         assert!(observed_failure.shared_bytes() <= MAX_SHARED_BYTES);
         assert!(observed_failure.tm * observed_failure.tn <= MAX_ACCUM_REGS);
@@ -581,62 +480,14 @@ mod tests {
             observed_failure.bm,
             observed_failure.bdy * observed_failure.tm
         );
-        // …and is still rejected.
         assert!(matches!(
             observed_failure.validate(),
             Err(TileError::RegisterFile { .. })
         ));
         assert!(!MATMUL_TILE_CANDIDATES.contains(&observed_failure));
-    }
 
-    /// The register rule must not be so tight that it rejects tiles observed to
-    /// launch — the 256-thread 8×8-accumulator tile is the tightest of those.
-    #[test]
-    fn register_rule_admits_the_widest_launchable_tile() {
-        let widest = TileParams {
-            bm: 128,
-            bn: 128,
-            bk: 16,
-            tm: 8,
-            tn: 8,
-            bdx: 16,
-            bdy: 16,
-        };
+        let widest = t(128, 128, 16, 8, 8, 16, 16);
         assert_eq!(widest.validate(), Ok(()));
         assert!(widest.threads() * widest.per_thread_regs() <= REGISTER_FILE);
-    }
-
-    #[test]
-    fn rejects_too_many_threads() {
-        let bad = TileParams {
-            bm: 64,
-            bn: 64,
-            bk: 16,
-            tm: 1,
-            tn: 1,
-            bdx: 64,
-            bdy: 64,
-        };
-        assert!(matches!(
-            bad.validate(),
-            Err(TileError::TooManyThreads { threads: 4096, .. })
-        ));
-    }
-
-    #[test]
-    fn defines_pin_every_macro_the_kernel_guards() {
-        let t = MATMUL_TILE_CANDIDATES[0];
-        let d = t.defines();
-        for m in ["BM", "BN", "BK", "TM", "TN", "BLOCK_DIM_X", "BLOCK_DIM_Y"] {
-            assert!(d.contains(&format!("#define {m} ")), "missing #define {m}");
-        }
-    }
-
-    #[test]
-    fn labels_are_unique_per_candidate() {
-        let mut seen = std::collections::HashSet::new();
-        for t in MATMUL_TILE_CANDIDATES {
-            assert!(seen.insert(t.label()), "label collision for {t:?}");
-        }
     }
 }

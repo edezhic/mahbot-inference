@@ -47,8 +47,8 @@ rayon = "1"
 # a dev-dependency cycle (allowed by cargo, never a normal-build cycle).
 mahbot-rlx-flow = { workspace = true }
 mahbot-rlx-gguf = { workspace = true }
-# Warm-tier kernel codegen manifest — the `elementwise_backend_parity` test
-# checks its scalar-expression math against the trusted CPU activation kernel.
+# Warm-tier kernel codegen manifest: the elementwise parity test checks its
+# scalar-expression math against the CPU activation kernel.
 mahbot-rlxsl = { workspace = true }
 half = "2"
 
@@ -61,200 +61,23 @@ rustdoc-args = ["--cfg", "docsrs"]
 all-features = false
 
 [[test]]
-name = "activation_batch_parity"
+name = "activation_parity"
 required-features = ["hand-run"]
 
 [[test]]
-name = "activation_recip_parity"
+name = "attention_parity"
 required-features = ["hand-run"]
 
 [[test]]
-name = "argreduce_parity"
+name = "conv_parity"
 required-features = ["hand-run"]
 
 [[test]]
-name = "attention_bshd_parity"
-
-[[test]]
-name = "attention_mask_shapes"
+name = "cpu_kernels"
 required-features = ["hand-run"]
 
 [[test]]
-name = "bf16_activation_layout"
-required-features = ["hand-run"]
-
-[[test]]
-name = "capability_table_matches_backends"
-required-features = ["hand-run"]
-
-[[test]]
-name = "compiled_graph_clone"
-required-features = ["hand-run"]
-
-[[test]]
-name = "conv2d_groups_parity"
-
-[[test]]
-name = "conv_transpose2d_parity"
-required-features = ["hand-run"]
-
-[[test]]
-name = "cpu_batched_transpose"
-required-features = ["hand-run"]
-
-[[test]]
-name = "cpu_binary_bidirectional_broadcast"
-required-features = ["hand-run"]
-
-[[test]]
-name = "cpu_custom_op"
-required-features = ["hand-run"]
-
-[[test]]
-name = "cpu_half_activation_layout"
-required-features = ["hand-run"]
-
-[[test]]
-name = "cpu_matmul_transpose_fold"
-required-features = ["hand-run"]
-
-[[test]]
-name = "cpu_scalar_constant"
-required-features = ["hand-run"]
-
-[[test]]
-name = "custom_op_lowering"
-required-features = ["hand-run"]
-
-[[test]]
-name = "dequant_matmul_gguf"
-required-features = ["hand-run"]
-
-[[test]]
-name = "device_present"
-
-[[test]]
-name = "elementwise_backend_parity"
-required-features = ["hand-run"]
-
-[[test]]
-name = "fused_attention_block_parity"
-required-features = ["hand-run"]
-
-[[test]]
-name = "graph_devices_parity"
-required-features = ["hand-run"]
-
-[[test]]
-name = "host_fallback_never_nops"
-required-features = ["hand-run"]
-
-[[test]]
-name = "indexing_ops_parity"
-required-features = ["hand-run"]
-
-[[test]]
-name = "kv_append_backends"
-required-features = ["hand-run"]
-
-[[test]]
-name = "kv_resident_row_feed"
-required-features = ["hand-run"]
-
-[[test]]
-name = "lower_conv_transpose2d_parity"
-required-features = ["hand-run"]
-
-[[test]]
-name = "multi_shape_parity"
-required-features = ["hand-run"]
-
-[[test]]
-name = "nontrailing_reduce_parity"
-required-features = ["hand-run"]
-
-[[test]]
-name = "pad_parity"
-required-features = ["hand-run"]
-
-[[test]]
-name = "require_device_coverage"
-required-features = ["hand-run"]
-
-[[test]]
-name = "sample_parity"
-required-features = ["hand-run"]
-
-[[test]]
-name = "slice_parity"
-required-features = ["hand-run"]
-
-[[test]]
-name = "stable_norm_softmax_parity"
-required-features = ["hand-run"]
-
-[[test]]
-name = "structural_ops_parity"
-required-features = ["hand-run"]
-
-[[test]]
-name = "typed_io"
-required-features = ["hand-run"]
-
-[[test]]
-name = "wgpu_bf16_weight_matmul"
-required-features = ["hand-run"]
-
-[[test]]
-name = "wgpu_conv_bias_act"
-required-features = ["hand-run"]
-
-[[test]]
-name = "wgpu_indexing_nd_parity"
-required-features = ["hand-run"]
-
-[[test]]
-name = "wgpu_swiglu"
-required-features = ["hand-run"]
-
-[[test]]
-name = "wgpu_vision_ops_parity"
-required-features = ["hand-run"]
-
-[[test]]
-name = "cpu_resident_kv"
-required-features = ["hand-run"]
-
-[[test]]
-name = "arena_keep_ranges"
-required-features = ["hand-run"]
-
-[[test]]
-name = "arena_reuse_narrow_chain"
-required-features = ["hand-run"]
-
-[[test]]
-name = "binary_elementwise_paths"
-required-features = ["hand-run"]
-
-[[test]]
-name = "boundary_errors"
-required-features = ["hand-run"]
-
-[[test]]
-name = "concat_narrow_dtypes"
-required-features = ["hand-run"]
-
-[[test]]
-name = "cpu_gather_slot_reuse"
-required-features = ["hand-run"]
-
-[[test]]
-name = "cpu_half_weights"
-required-features = ["hand-run"]
-
-[[test]]
-name = "cpu_integer_storage"
+name = "pinned_plan_parity"
 required-features = ["hand-run"]
 
 [[test]]
@@ -266,19 +89,14 @@ name = "cpu_portable_digest"
 required-features = ["hand-run"]
 
 [[test]]
-name = "cpu_shared_weights"
+name = "custom_op"
 required-features = ["hand-run"]
 
 [[test]]
-name = "div_mod_gpu_parity"
-required-features = ["hand-run"]
+name = "device_present"
 
 [[test]]
-name = "expand_channel_broadcast"
-required-features = ["hand-run"]
-
-[[test]]
-name = "folded_transpose_liveness"
+name = "elementwise_parity"
 required-features = ["hand-run"]
 
 [[test]]
@@ -286,19 +104,15 @@ name = "fusions_fire_on_model_blocks"
 required-features = ["hand-run"]
 
 [[test]]
-name = "gqa_native_attention_backends"
+name = "indexing_parity"
 required-features = ["hand-run"]
 
 [[test]]
-name = "graph_compose"
+name = "kv_parity"
 required-features = ["hand-run"]
 
 [[test]]
-name = "half_casts"
-required-features = ["hand-run"]
-
-[[test]]
-name = "lower_conv_im2col_parity"
+name = "matmul_parity"
 required-features = ["hand-run"]
 
 [[test]]
@@ -306,37 +120,21 @@ name = "number_format"
 required-features = ["hand-run"]
 
 [[test]]
-name = "reproducible_device"
+name = "reduce_softmax_parity"
 required-features = ["hand-run"]
 
 [[test]]
-name = "rope_style_pairing"
+name = "require_device_coverage"
 required-features = ["hand-run"]
 
 [[test]]
-name = "simplify_transposes_parity"
+name = "runtime_contract"
 required-features = ["hand-run"]
 
 [[test]]
-name = "stateful_window_mask"
+name = "sample_parity"
 required-features = ["hand-run"]
 
 [[test]]
-name = "wgpu_argreduce_reverse_parity"
+name = "structural_parity"
 required-features = ["hand-run"]
-
-[[test]]
-name = "wgpu_expand_fold_parity"
-required-features = ["hand-run"]
-
-[[test]]
-name = "wgpu_greedy_sample"
-required-features = ["hand-run"]
-
-[[test]]
-name = "wgpu_matmul_gemv"
-
-[[test]]
-name = "wgpu_sqrt_parity"
-required-features = ["hand-run"]
-

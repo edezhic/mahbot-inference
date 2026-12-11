@@ -8,33 +8,16 @@
 // Vectorised wide-tile matmul: 64x64 output tile, 16x16 threads, 4x4 per
 // thread, every tile access a `vec4<f32>`.
 //
-// WHY: `matmul_wide.wgsl` measured ~120 GF/s on an M4 Pro — about 2.5% of peak.
-// Four structural hypotheses were tested against it and ALL came back flat:
-// fully unrolling the register block (naga/Metal already promotes
-// constant-bounded local arrays), dropping naga's serial workgroup zero-init,
-// padding `tile_a`'s row stride to kill a measured 4-way bank conflict, and
-// raising the workgroup from 64 to 256 threads (the `matmul_wide_nv` geometry).
-// None moved the number, and the generated MSL showed the arena loads are not
-// bounds-checked either.
-//
-// What did move it was VECTORISATION: same tiling, same 4x4 register block,
-// but `vec4` tile storage and a `vec4` FMA in the inner loop — 122 -> 346 GF/s
-// on the same device through the same WGSL -> naga -> Metal path. The scalar
-// form gives the driver no vector memory ops to schedule; the tiling was never
-// the problem.
-//
 // The ROW AXIS is a second geometry. `matmul_wide_vec4` keeps whole 64-row
 // tiles; `matmul_wide_vec4_tail` is the same body at 16x8 threads / 32 rows,
 // over the rows the 64-row grid rounds up — so a 96-row node computes 96 rows
-// and not 128, the padded quarter. For the node this was added for (96 rows,
-// 48000 columns, 672 contraction: a dense 1x7 convolution's im2col GEMM), an
-// interleaved A/B series against the single-tile build measured 9.37 -> 7.04 ms
-// per node. `kernels::wide_grid` is the Rust side of that rule and the
-// device-free tests at the end of `kernels/mod.rs` pin the two together;
-// `tests/matmul_vec4_parity.rs` pins the pair bit-identical to the single
-// rounded-up grid it replaces. (That node's GEMM may now take the f32
-// cooperative kernel where its alignment admits it — see `conv_gemm` — which
-// leaves these tiles to the shapes the cooperative alignment refuses.)
+// and not 128, the padded quarter. `kernels::wide_grid` is the Rust side of that
+// rule and the device-free tests at the end of `kernels/mod.rs` pin the two
+// together; `tests/matmul_vec4_parity.rs` pins the pair bit-identical to the
+// single rounded-up grid it replaces. (That node's GEMM may now take the f32
+// cooperative kernel where its
+// alignment admits it — see `conv_gemm` — which leaves these tiles to the shapes
+// the cooperative alignment refuses.)
 //
 // This is the path an adapter without the cooperative-matrix extension gets:
 // `matmul_coop_*` needs EXPERIMENTAL_COOPERATIVE_MATRIX and a shape the coop
@@ -75,8 +58,7 @@ const TILE_K: u32 = 16u;
 
 // Exact GELU — A&S 7.1.26 erf, the same as `matmul.wgsl` / `matmul_coop_f32.wgsl`
 // and mahbot-rlx-cpu's `scalar_gelu`. Opcode 9 (`Activation::Gelu`) is the EXACT form;
-// only opcode 11 (`GeluApprox`) is the tanh form. This kernel used to map both
-// to tanh, so a fused matmul+bias+GELU here drifted ~3e-4 from CPU at |x|≈2–3.
+// only opcode 11 (`GeluApprox`) is the tanh form.
 fn gelu_erf(x: f32) -> f32 {
     let arg = x * 0.70710678118654752;
     let s = select(-1.0, 1.0, arg >= 0.0);

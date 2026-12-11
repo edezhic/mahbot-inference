@@ -2,14 +2,9 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! x87 extended precision in software: the 64-bit-significand `long double`
-//! arithmetic x86-64 code runs with the FPU's default precision control
-//! (round-to-nearest-even). Each operation rounds exactly once to 64 bits, as one
-//! `fadd`/`fmul`/`fdiv`/`fsqrt` does; [`F80::to_f64`] is the store to a `double`
-//! (the second rounding).
-//!
-//! Finite values only (zero and normal numbers; the exponent range is wide enough
-//! that the sums of squares and quotients modelled here never leave it).
+//! x87 extended precision in software: each operation rounds once to 64 bits, as
+//! one `fadd`/`fmul`/`fdiv`/`fsqrt` does; [`F80::to_f64`] is the store to a
+//! `double`. Finite values only.
 
 use std::cmp::Ordering;
 
@@ -50,7 +45,6 @@ impl F80 {
         } else {
             (frac | (1 << 52), be - 1023)
         };
-        // m53 · 2^(e-52) → normalise so the top bit is bit 63
         let lz = m53.leading_zeros() as i32;
         F80 {
             neg,
@@ -59,7 +53,6 @@ impl F80 {
         }
     }
 
-    /// Exact conversion of an integer.
     pub fn from_u64(n: u64) -> F80 {
         if n == 0 {
             return F80::ZERO;
@@ -83,8 +76,7 @@ impl F80 {
         F80 { neg: false, ..self }
     }
 
-    /// `v · 2^(e127 - 127)` (plus `sticky`: nonzero bits below `v`'s last), rounded
-    /// to 64 bits, nearest-even.
+    /// `v · 2^(e127 - 127)` plus `sticky`, rounded to 64 bits, nearest-even.
     fn round(neg: bool, e127: i32, v: u128, sticky: bool) -> F80 {
         if v == 0 {
             return F80 { neg, ..F80::ZERO };
@@ -114,7 +106,6 @@ impl F80 {
         if self.is_zero() || o.is_zero() {
             return F80 { neg, ..F80::ZERO };
         }
-        // m1·m2 ∈ [2^126, 2^128) · 2^(e1+e2-126)
         let p = self.m as u128 * o.m as u128;
         F80::round(neg, self.e + o.e + 1, p, false)
     }
@@ -132,7 +123,6 @@ impl F80 {
         let (q, r) = (num / d, num % d);
         let (q2, r2) = ((r << 63) / d, (r << 63) % d);
         let v = (q << 63) | q2;
-        // v · 2^(e1 - e2 - 64 - 63)
         F80::round(neg, self.e - o.e, v, r2 != 0)
     }
 
@@ -156,7 +146,6 @@ impl F80 {
             (o, self)
         };
         let d = (a.e - b.e) as u32;
-        // a at bits 126..63 (one headroom bit for the carry)
         let va = (a.m as u128) << 63;
         let (vb, sticky) = if d >= 127 {
             (0u128, true)
@@ -168,7 +157,7 @@ impl F80 {
         if a.neg == b.neg {
             F80::round(a.neg, a.e + 1, va + vb, sticky)
         } else {
-            // |a| ≥ |b|; a lost sticky bit borrows one unit from the truncated difference
+            // a lost sticky bit borrows one unit from the truncated difference
             let diff = va - vb - u128::from(sticky);
             if diff == 0 && !sticky {
                 return F80::ZERO;
@@ -181,13 +170,13 @@ impl F80 {
         self.add(o.neg())
     }
 
-    /// `fsqrt` (non-negative operands).
+    /// `fsqrt`.
     pub fn sqrt(self) -> F80 {
         assert!(!self.neg || self.is_zero(), "F80 sqrt of a negative");
         if self.is_zero() {
             return self;
         }
-        // R = m·2^sh ∈ [2^126, 2^128) with e - 63 - sh even
+        // R = m·2^sh ∈ [2^126, 2^128), e - 63 - sh even
         let mut sh = 63;
         if (self.e - 63 - sh).rem_euclid(2) != 0 {
             sh += 1;
@@ -286,8 +275,8 @@ mod tests {
         assert!(f(1.0).sub(f(1.0)).is_zero());
     }
 
-    /// Against a 128-bit-exact reference: the extended results round to f64 within
-    /// one ulp of the f64 operation (they differ only by the double rounding).
+    /// The extended results are within one ulp of the f64 operation (double
+    /// rounding).
     #[test]
     fn close_to_f64_ops() {
         let mut s = 0x9e37_79b9_7f4a_7c15u64;

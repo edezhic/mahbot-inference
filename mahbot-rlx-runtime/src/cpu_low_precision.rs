@@ -2,11 +2,6 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//
-// CPU thunks execute f32/f64 kernels. Graphs authored in F16/BF16 are
-// promoted to F32 at compile time on CPU and GPU backends; boundary dtypes
-// are preserved for typed I/O (`run_typed` / `set_param_typed`).
-
 use mahbot_rlx_ir::{DType, Graph, NodeId, Op, Shape};
 use std::collections::HashMap;
 
@@ -65,10 +60,6 @@ pub fn prepare_f32_exec_graph(graph: Graph) -> (Graph, IoDtypeManifest) {
 }
 
 /// Widen integer *control* `Param` nodes (duration carry, masks, trip counts)
-/// to F32 so f32-uniform backends don't treat raw i64 uploads as denormals.
-///
-/// Packed U8/I8 weights and floating params are left alone. Callers must also widen
-/// matching `set_param_typed` uploads via [`crate::backend::widen_bytes_to_f32`].
 #[allow(dead_code)]
 pub fn widen_integer_control_params_to_f32(mut graph: Graph) -> Graph {
     for node in graph.nodes_mut() {
@@ -91,8 +82,6 @@ pub fn needs_f32_exec(g: &Graph) -> bool {
         if !matches!(n.shape.dtype(), DType::F16 | DType::BF16) {
             return false;
         }
-        // User-registered `Op::Custom` kernels may execute natively at
-        // F16/BF16; only built-in ops need the f32 promotion rewrite.
         !matches!(
             &n.op,
             Op::Custom { .. } | Op::Constant { .. } | Op::Input { .. } | Op::Param { .. }
@@ -143,24 +132,11 @@ fn is_lowp_layout_op(op: &Op) -> bool {
             | Op::Reshape { .. }
             | Op::Transpose { .. }
             | Op::Expand { .. }
-            // A single-row copy into the cache it aliases — it moves bits and
-            // computes nothing, so there is no arithmetic to promote. Promoting
-            // it split the op from its own buffer: the cache is a boundary
-            // tensor and keeps its declared F16/BF16, while every backend takes
-            // the row stride from the KvAppend NODE's dtype, so an F32 node over
-            // an F16 cache strides a layout it does not have.
             | Op::KvAppend { .. }
     )
 }
 
 /// [`crate::HalfCasts::Round`]: make every `Cast` to `f16` / `bf16` round.
-///
-/// Execution widens half graphs to f32 ([`promote_to_f32`]), which turns such a
-/// cast into a no-op. Rewriting `cast(x → h)` as `cast(round_h(x) → h)` (with
-/// `x` brought to f32 first when it is f64 or an integer) leaves a value the
-/// cast represents exactly, so widening it later changes nothing and the
-/// rounding survives on every backend. Casts between half formats and from
-/// half to wider formats are left alone.
 pub fn round_half_casts(graph: Graph) -> Graph {
     use mahbot_rlx_ir::number_format::{FloatFormat, FormatScaling};
     let narrowing = |n: &mahbot_rlx_ir::Node, g: &Graph| match n.op {
@@ -218,21 +194,10 @@ pub fn round_half_casts(graph: Graph) -> Graph {
 }
 
 /// Rewrite F16/BF16 node shapes (and constant payloads) to F32 for CPU exec.
-///
-/// Boundary tensors (`Param` / `Input`) keep their declared dtype so a backend
-/// with a native F16 weight path can store Linear weights at half width. Pure layout ops that only rearrange F16/BF16 tensors (e.g. the
-/// weight `Concat` from shared-input MatMul fusion) stay low-precision too —
-/// promoting those would materialize a full F32 copy of every packed weight.
 pub fn promote_to_f32(graph: Graph) -> Graph {
     promote(graph, Keep::NOTHING)
 }
 
-/// [`promote_to_f32`] for the CPU backend, which also keeps a half `Param`
-/// whose every consumer is a `MatMul`'s weight (its right operand) or an
-/// axis-0 `Gather`'s table at half width: the CPU's `SgemmF16` / `SgemmBf16`
-/// read packed half weights against f32 activations and its gather widens a
-/// packed table's rows, so a package opened with `weight_dtype: f16` holds
-/// them at 2 B each rather than widened back to 4.
 #[cfg(any(feature = "cpu", test))]
 pub fn promote_to_f32_keeping_half_weights(graph: Graph) -> Graph {
     promote(
@@ -267,32 +232,12 @@ fn promote(graph: Graph, keep: Keep) -> Graph {
     let mut out = Graph::new(format!("{}_f32_exec", graph.name));
     let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
 
-    // Consumers in the SOURCE graph, to decide whether a boundary may stay
-    // low-precision. See `boundary_stays_lowp`.
     let mut consumers: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
     for n in graph.nodes() {
         for &i in &n.inputs {
             consumers.entry(i).or_default().push(n.id);
         }
     }
-    // A low-precision `Input` / `Param` may keep its dtype only while every
-    // consumer also stays low-precision.
-    //
-    // Keeping *every* boundary low-p is load-bearing for one case and wrong for
-    // the rest. Load-bearing: `KvAppend` aliases its cache input's buffer and
-    // every backend takes the row stride from the KvAppend node's dtype, so
-    // promoting the op while the cache stays half-width strides a layout the
-    // buffer does not have (see the test below). Wrong for the rest: a BF16
-    // `Input` feeding a promoted F32 `Binary` gets a 2 B/elem slot that the f32
-    // thunk then reads 4 B/elem from, and the values come back as pairs of
-    // halves —
-    //
-    //   [1,2,3,4] into a BF16 input, + 0  ->  [2.0038757, 4.007843, 0.0, 0.0]
-    //
-    // with no error and no cast anywhere between them. Promoting the boundary
-    // is what makes producer and consumer agree on the width; the *declared*
-    // dtype is not lost, because `IoDtypeManifest` records it and
-    // `CompiledGraph::io_dtypes` narrows at the API edge.
     let boundary_stays_lowp = |id: NodeId| -> bool {
         let weight_only = keep.weights
             && matches!(graph.node(id).op, Op::Param { .. })
@@ -302,7 +247,6 @@ fn promote(graph: Graph, keep: Keep) -> Graph {
                     let matmul_weight = matches!(cn.op, Op::MatMul)
                         && cn.inputs.get(1) == Some(&id)
                         && cn.inputs.first() != Some(&id);
-                    // An embedding table: the CPU gather widens its rows.
                     let table = keep.tables
                         && matches!(cn.op, Op::Gather { axis: 0 })
                         && cn.inputs.first() == Some(&id)
@@ -314,7 +258,6 @@ fn promote(graph: Graph, keep: Keep) -> Graph {
             return true;
         }
         match consumers.get(&id) {
-            // Nothing reads it — nothing to disagree with.
             None => true,
             Some(cs) => cs.iter().all(|&c| {
                 let cn = graph.node(c);
@@ -322,7 +265,6 @@ fn promote(graph: Graph, keep: Keep) -> Graph {
             }),
         }
     };
-    // Node ids in the *source* graph whose dtype we intentionally kept low-p.
     let mut kept_lowp: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
     for node in graph.nodes() {
         let inputs: Vec<NodeId> = node.inputs.iter().map(|i| id_map[i]).collect();
@@ -365,14 +307,6 @@ mod tests {
     use super::*;
     use mahbot_rlx_ir::GraphExt;
 
-    /// **`KvAppend` must keep the dtype of the cache it writes into.**
-    ///
-    /// The op aliases its cache input's buffer, and every backend derives the
-    /// row stride from the KvAppend NODE's dtype. The cache is a boundary
-    /// tensor, so it keeps its declared F16/BF16 through this pass — promoting
-    /// the node to F32 while leaving the cache half-width therefore strides a
-    /// layout the buffer does not have, and the new token lands in the wrong
-    /// row with nothing to report it.
     #[test]
     fn a_low_precision_kv_append_is_not_promoted() {
         for dt in [DType::F16, DType::BF16] {
@@ -400,9 +334,6 @@ mod tests {
         }
     }
 
-    /// A half weight read only as a `MatMul`'s right operand stays half on
-    /// CPU (its packed GEMM reads it), the matmul's output promotes; one read
-    /// by anything else promotes, and other backends promote it too.
     #[test]
     fn a_half_matmul_weight_stays_half_on_cpu_only() {
         let build = |extra_use: bool| {
@@ -430,7 +361,6 @@ mod tests {
         };
         let cpu = promote_to_f32_keeping_half_weights(build(false));
         assert_eq!(param(&cpu), DType::F16);
-        // An embedding table read only by an axis-0 gather stays half too.
         let mut g = Graph::new("embed");
         let ids = g.input("ids", Shape::new(&[2], DType::I32));
         let t = g.param("table", Shape::new(&[5, 3], DType::F16));
@@ -450,8 +380,6 @@ mod tests {
         assert_eq!(param(&promote_to_f32(build(false))), DType::F32);
     }
 
-    /// The other half: a genuinely computed operand still promotes, so this
-    /// exemption cannot be read as "low precision executes natively".
     #[test]
     fn arithmetic_over_the_same_operands_still_promotes() {
         let mut g = Graph::new("mul");

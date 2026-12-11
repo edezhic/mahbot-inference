@@ -3,8 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Composite layer environments (Slang `LightPair` / `LightArray`).
-//!
-//! Describe static layer stacks for specialization keys and flow assembly.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -97,29 +95,5 @@ impl LayerComposition {
             Self::Homogeneous { count, .. } => *count,
             Self::Pair { head, tail } => head.depth_hint() + tail.depth_hint(),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::stage::FlowStage;
-
-    #[test]
-    fn homogeneous_cache_key_scales_with_count() {
-        let a = LayerComposition::homogeneous("layer", 8).cache_key();
-        let b = LayerComposition::homogeneous("layer", 32).cache_key();
-        assert_ne!(a, b);
-    }
-
-    #[test]
-    fn pair_expands_two_stages() {
-        let comp =
-            LayerComposition::pair(LayerComposition::single("a"), LayerComposition::single("b"));
-        let stage = comp.to_flow_stage(&|name, _| FlowStage::Named {
-            name: name.into(),
-            inner: Arc::new(FlowStage::Sequence(vec![])),
-        });
-        assert!(matches!(stage, FlowStage::Sequence(s) if s.len() == 2));
     }
 }

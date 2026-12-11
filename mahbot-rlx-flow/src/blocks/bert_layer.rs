@@ -70,9 +70,7 @@ impl BlockStage for BertEncoderLayerStage {
         let dh = spec.head_dim;
         let lp = &spec.layer_prefix;
 
-        // Packed (int8 / GGUF) projections run as fused `DequantMatMul`s over
-        // their quant blobs: no f32 copy of the weights, and none transposed.
-        // Dense weights keep the host-fused QKV graph exactly as before.
+        // Packed (int8 / GGUF) projections run as fused `DequantMatMul`s over their quant blobs: no f32 copy of the weights, and none transposed.
         let (wq_key, wk_key, wv_key) = qkv_weight_keys(lp, spec.qkv_style);
         let packed = ctx.weights.has_packed(&wq_key);
         let (qkv_w, qkv_b) = if packed {

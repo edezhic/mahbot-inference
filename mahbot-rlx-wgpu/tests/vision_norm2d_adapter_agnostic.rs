@@ -2,39 +2,12 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The channels-first normalisation and the flip, with this backend's
-//! adapter-dependent host policy forced on.
-//!
-//! `RLX_WGPU_DISCRETE_HOST=1` is the switch that puts a discrete adapter back on
-//! the whole-host route for the norm family, and the adapter-kind test behind it
-//! (`coop_discrete_backend`) is true on the software Vulkan adapter this
-//! project's Linux port is validated on. Neither of these two operations may
-//! consult it: their device path is exact on every adapter, so gating them on
-//! the adapter kind would return them to the host on exactly the adapters this
-//! backend is measured on. Forcing the policy on has to leave both on the device.
-//!
-//! On an adapter whose kind test is false — Metal, here — this is the same state
-//! the default configuration compiles in, so it is the software Vulkan gate that
-//! makes the arm bite; the route pins below hold on either kind, and this run also
-//! prices the two device steps' parity.
-//!
-//! Its own test binary: the switch is process-global and lowering reads it at the
-//! first compile.
-
 mod common;
 use common::max_abs_diff;
 use mahbot_rlx_ir::{DType, Graph, GraphExt, Shape};
 use mahbot_rlx_runtime::{Device, Session};
 use mahbot_rlx_wgpu::backend::WgpuExecutable;
 
-/// One graph with both operations, at the rank/dtype the synthesis path presents
-/// them: the channels-first normalisation, the rank-4 strip the speech encoder
-/// flips, and the rank-1 strip the mel front-end flips.
-///
-/// The elementwise multiply feeding the normalisation is deliberate: on the
-/// adapters this file's switch is about, the policy hosts that family, so the
-/// normalisation then reads an input a host step wrote — the cross-route chain
-/// the parity arm below is there to price.
 fn policy_graph() -> Graph {
     let mut g = Graph::new("adapter_policy");
     let x = g.input("x", Shape::new(&[1, 64, 1, 8], DType::F32));
@@ -64,13 +37,11 @@ fn the_adapter_host_policy_does_not_reach_either_operation() {
     }
     mahbot_rlx_ir::env::set("RLX_WGPU_DISCRETE_HOST", "1");
     mahbot_rlx_ir::env::set("RLX_WGPU_SHARD_CAP_MIB", "1048576");
-    if mahbot_rlx_ir::env::skip_unless_device("wgpu", true, mahbot_rlx_wgpu::is_available()) {
+    if common::no_device() {
         return;
     }
-
     let mut gpu = WgpuExecutable::compile(policy_graph());
     let kinds = gpu.step_kind_counts();
-    eprintln!("RLX_WGPU_DISCRETE_HOST=1: {kinds:?}");
     assert_eq!(
         kinds.get("layer_norm2d").copied().unwrap_or(0),
         1,
@@ -82,10 +53,6 @@ fn the_adapter_host_policy_does_not_reach_either_operation() {
         2,
         "the adapter-dependent host policy must not reach the flip; schedule = {kinds:?}"
     );
-
-    // The forced policy is also the run the two device steps are measured in —
-    // here the normalisation reads what the multiply produced, and on an adapter
-    // the policy bites on that multiply is a host step.
     let gamma: Vec<f32> = (0..64).map(|i| 1.0 + (i % 7) as f32 * 0.01).collect();
     let beta: Vec<f32> = (0..64).map(|i| (i % 5) as f32 * 0.02 - 0.04).collect();
     let xs: Vec<f32> = (0..512).map(|i| 128.0 + ((i % 11) as f32 - 5.0)).collect();
@@ -94,12 +61,10 @@ fn the_adapter_host_policy_does_not_reach_either_operation() {
     gpu.set_param("gamma", &gamma);
     gpu.set_param("beta", &beta);
     let got = gpu.run(&[("x", &xs), ("s4", &s4), ("s1", &s1)]);
-
     let mut cpu = Session::new(Device::Cpu).compile(policy_graph());
     cpu.set_param("gamma", &gamma);
     cpu.set_param("beta", &beta);
     let want = cpu.run(&[("x", &xs), ("s4", &s4), ("s1", &s1)]);
-
     let norm_diff = max_abs_diff(&got[0], &want[0]);
     assert!(
         norm_diff <= 1e-4,
@@ -107,5 +72,4 @@ fn the_adapter_host_policy_does_not_reach_either_operation() {
     );
     assert_eq!(got[1], want[1], "rank-4 flip under the forced policy");
     assert_eq!(got[2], want[2], "rank-1 flip under the forced policy");
-    eprintln!("forced-policy parity: norm {norm_diff:.2e}, flips exact");
 }

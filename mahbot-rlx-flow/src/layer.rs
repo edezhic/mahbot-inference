@@ -105,9 +105,7 @@ impl LayerStack {
         self
     }
 
-    /// Stack a downstream-defined [`LayerStage`](crate::LayerStage) block
-    /// (extension seam — see
-    /// [`ModelFlow::layer_stage`](crate::ModelFlow::layer_stage)).
+    /// Stack a downstream-defined [`LayerStage`](crate::LayerStage) block (extension seam — see [`ModelFlow::layer_stage`](crate::ModelFlow::layer_stage)).
     pub fn layer_stage(mut self, stage: impl crate::LayerStage + 'static) -> Self {
         self.stages.push(FlowStage::dynamic(stage));
         self

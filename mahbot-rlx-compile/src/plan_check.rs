@@ -4,41 +4,11 @@
 
 //! **Program-safety and schedule-semantics gates** over a [`MemoryPlan`].
 //!
-//! `mahbot_rlx_ir::verify` checks that a graph is well-formed. It does not look
-//! at the *schedule*: the execution order and the arena offsets every tensor
-//! lands on. That is where a whole class of defects lives, and this tree has
-//! shipped several of them:
-//!
-//! * A wgpu deferred host-to-device flush ran in `HashSet` order, so a dead
-//!   factor was written over a live scalar whose slot the planner had
-//!   legitimately reused. ~47% flake rate, invisible to any graph-level check.
-//! * A `Simd4x4` dispatch wrote 32 rows for a 16-row `C`, overrunning
-//!   into whatever tensor the arena placed next (all-zero Q outputs on Gemma
-//!   prefill).
-//!
-//! Both are *schedule* faults: the graph is correct, the representations
-//! agree, and the arithmetic is right. What is wrong is where a buffer sits
-//! relative to another buffer that is still live.
-//!
-//! # The two categories
-//!
-//! Following CAKE's Table 1, which separates the pre-compile gates by what
-//! they protect:
-//!
-//! * **Program safety** — memory-use and ordering hazards. Overlapping live
-//!   buffers, reading a slot that has been handed to a later writer, an output
-//!   clobbered after it is produced, a slot outside the arena.
-//! * **Schedule semantics** — structural invariants of the declared schedule
-//!   itself. Topological order, every node scheduled exactly once, every
-//!   output produced.
-//!
-//! # Why liveness is recomputed here
-//!
-//! [`crate::memory`] already computes live ranges — and this module
-//! deliberately does not use them. Checking a plan with the same liveness
-//! analysis that produced it is a tautology: any bug in that analysis is
-//! present identically on both sides and cancels out. Liveness is therefore
-//! re-derived here from `(graph, plan.schedule)` alone.
+//! `mahbot_rlx_ir::verify` checks that a graph is well-formed; it does not look at
+//! the *schedule* — the execution order and the arena offsets every tensor lands
+//! on — which is where a whole class of defects lives. Each finding names its
+//! repair target, and a report says how many nodes it checked so a clean verdict
+//! cannot be vacuous.
 
 use std::collections::{HashMap, HashSet};
 
@@ -46,20 +16,14 @@ use mahbot_rlx_ir::{Graph, NodeId};
 
 use crate::memory::{BufferSlot, MemoryPlan, collect_view_aliases};
 
-/// What class of contract a finding violates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlanFindingKind {
     /// Two buffers that are live at the same time occupy overlapping bytes.
     LiveOverlap,
-    /// A node reads a buffer whose bytes were given to a writer that already ran.
     ReadAfterOverwrite,
-    /// A graph output's bytes are written by a node scheduled after it.
     OutputClobbered,
-    /// A slot extends past the end of the arena.
     OutOfArena,
-    /// A node runs before a node it depends on.
     OrderViolation,
-    /// A node appears in the schedule more than once.
     DuplicateSchedule,
     /// A graph output is never produced by the schedule.
     OutputNotScheduled,
@@ -69,9 +33,7 @@ pub enum PlanFindingKind {
 }
 
 impl PlanFindingKind {
-    /// `true` for memory-use / ordering hazards, `false` for structural
-    /// invariants of the schedule. The split is the disposition boundary: both
-    /// block, but they name different repair targets.
+    /// `true` for memory-use / ordering hazards, `false` for structural ones.
     pub const fn is_program_safety(self) -> bool {
         matches!(
             self,
@@ -97,30 +59,20 @@ impl PlanFindingKind {
     }
 }
 
-/// One violation, naming the affected nodes so the message is a repair target
-/// rather than a bare "invalid plan".
 #[derive(Debug, Clone)]
 pub struct PlanFinding {
     pub kind: PlanFindingKind,
-    /// The node the finding is anchored at.
     pub node: NodeId,
-    /// The other node involved, when the finding is about a pair.
     pub other: Option<NodeId>,
     pub detail: String,
 }
 
-/// Result of [`check_plan`], including what it was able to inspect.
-///
-/// `checked_nodes` exists so a clean report can be distinguished from a report
-/// that inspected nothing. A plan with no assignments produces no findings, and
-/// that is not the same as a plan being safe.
+/// A report is only worth reading if it says how much it checked: reporting a plan
+/// clean is not the same as a plan being safe.
 #[derive(Debug, Clone)]
 pub struct PlanReport {
     pub findings: Vec<PlanFinding>,
-    /// Nodes that had an arena assignment and were therefore inspected.
     pub checked_nodes: usize,
-    /// Nodes skipped because they alias another node's storage: views, and the
-    /// elementwise members the planner writes in place.
     pub aliased_nodes: usize,
 }
 
@@ -167,19 +119,14 @@ impl PlanReport {
     }
 }
 
-/// Half-open byte interval `[start, end)`.
 fn overlaps(a: &BufferSlot, b: &BufferSlot) -> bool {
     a.offset < b.offset + b.size && b.offset < a.offset + a.size
 }
 
 /// Check a memory plan for program-safety and schedule-semantics violations.
-///
-/// Pure: no device, no allocation of the arena, no execution.
 pub fn check_plan(graph: &Graph, plan: &MemoryPlan) -> PlanReport {
     let mut findings = Vec::new();
 
-    // ── Schedule semantics ──────────────────────────────────────────────
-    // Position of each node in the schedule; duplicates reported once.
     let mut step_of: HashMap<NodeId, usize> = HashMap::new();
     for (step, id) in plan.schedule.iter().enumerate() {
         if let Some(prev) = step_of.insert(*id, step) {
@@ -227,10 +174,6 @@ pub fn check_plan(graph: &Graph, plan: &MemoryPlan) -> PlanReport {
     }
 
     // ── Program safety ──────────────────────────────────────────────────
-    // Views share their parent's bytes by design, and an elementwise step the
-    // planner aliased onto its input (`plan.in_place`) writes the bytes it
-    // read, so neither is independent storage and neither must be compared
-    // against its root. Fold both onto the storage root and check roots only.
     let aliases = collect_view_aliases(graph);
     let storage_of = |id: NodeId| plan.storage_root(id, &aliases);
 
@@ -251,9 +194,6 @@ pub fn check_plan(graph: &Graph, plan: &MemoryPlan) -> PlanReport {
     }
 
     // The in-place map asserts that a member's slot *is* its root's block.
-    // Nothing below re-checks it: the scan folds members onto their root, so a
-    // member the plan gave a different slot would simply drop out of it and the
-    // plan would read clean while the step writes bytes another tensor owns.
     for (&member, &root) in &plan.in_place {
         let slot = plan.assignments.get(&member);
         let root_slot = plan.assignments.get(&root);
@@ -273,11 +213,6 @@ pub fn check_plan(graph: &Graph, plan: &MemoryPlan) -> PlanReport {
         });
     }
 
-    // Liveness, re-derived from the schedule alone (see module docs).
-    //
-    // birth = the step that writes the storage; death = the last step that
-    // reads it. Graph outputs live to the end: the caller reads them after
-    // the final step, so their bytes are not free at any point in the run.
     let last_step = plan.schedule.len();
     let mut live: HashMap<NodeId, (usize, usize)> = HashMap::new();
     for (step, id) in plan.schedule.iter().enumerate() {
@@ -296,8 +231,6 @@ pub fn check_plan(graph: &Graph, plan: &MemoryPlan) -> PlanReport {
         }
     }
 
-    // Pairwise overlap among concurrently-live storage. Sorted by offset so
-    // the scan can stop early instead of being quadratic in the common case.
     let mut slots: Vec<(NodeId, &BufferSlot, (usize, usize))> = plan
         .assignments
         .iter()
@@ -316,17 +249,12 @@ pub fn check_plan(graph: &Graph, plan: &MemoryPlan) -> PlanReport {
     for i in 0..slots.len() {
         let (id_a, slot_a, (birth_a, death_a)) = slots[i];
         for &(id_b, slot_b, (birth_b, death_b)) in slots.iter().skip(i + 1) {
-            // Sorted by offset: once b starts past a's end, so does everything
-            // after it.
             if slot_b.offset >= slot_a.offset + slot_a.size {
                 break;
             }
             if !overlaps(slot_a, slot_b) {
                 continue;
             }
-            // Live ranges are inclusive of their endpoints. Sharing a slot is
-            // the planner's whole purpose; it is only a fault when the ranges
-            // actually intersect.
             let disjoint = death_a < birth_b || death_b < birth_a;
             if disjoint {
                 continue;
@@ -365,9 +293,6 @@ pub fn check_plan(graph: &Graph, plan: &MemoryPlan) -> PlanReport {
         }
     }
 
-    // A consumer reading a slot after the planner handed those bytes to a
-    // writer that already ran. Distinct from LiveOverlap: this one names the
-    // read that would return the wrong bytes.
     for (step, id) in plan.schedule.iter().enumerate() {
         for input in &graph.node(*id).inputs {
             let in_store = storage_of(*input);
@@ -388,8 +313,6 @@ pub fn check_plan(graph: &Graph, plan: &MemoryPlan) -> PlanReport {
                 if !overlaps(in_slot, w_slot) {
                     continue;
                 }
-                // Only a fault if the input was born before the writer ran;
-                // otherwise the bytes were legitimately recycled first.
                 if live
                     .get(&in_store)
                     .is_some_and(|(birth, _)| *birth < w_step)

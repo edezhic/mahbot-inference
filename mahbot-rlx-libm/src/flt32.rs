@@ -2,14 +2,12 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! glibc 2.43's single-precision `powf`, `exp2f`, `log2f` (the x86-64 `-mfma`
-//! variants: gcc fuses each multiply into the add that consumes it), and
-//! `exp10f`, `hypotf` (built without FMA there). Not correctly rounded, so
-//! ported line for line rather than computed in double and rounded.
+//! glibc 2.43's single-precision `powf`, `exp2f`, `log2f`, `exp10f`, `hypotf`
+//! and `atan2f`, line for line.
 
 use crate::{d, fma};
 
-/// `__exp2f_data.tab`: `uint(2^(i/32)) - (i << 47)`.
+/// `uint(2^(i/32)) - (i << 47)`.
 const EXP2F_TAB: [u64; 32] = [
     0x3ff0000000000000,
     0x3fefd9b0d3158574,
@@ -45,16 +43,14 @@ const EXP2F_TAB: [u64; 32] = [
     0x3fefd0765b6e4540,
 ];
 const EXP2F_N: u64 = 32;
-/// `0x1.8p+52`.
 const SHIFT: f64 = 6755399441055744.0;
-/// `__exp2f_data.poly`.
 const EXP2F_C: [f64; 3] = [
     f64::from_bits(0x3fac6af84b912394),
     f64::from_bits(0x3fcebfce50fac4f3),
     f64::from_bits(0x3fe62e42ff0c52d6),
 ];
 
-/// `(invc, logc)` of `__powf_log2_data` / `__log2f_data` (the same table).
+/// `(invc, logc)`, the table `powf` and `log2f` share.
 const LOG2F_TAB: [(f64, f64); 16] = [
     (
         f64::from_bits(0x3ff661ec79f8f3be),
@@ -125,23 +121,25 @@ fn oflowf(sign: bool) -> f32 {
     let y = f32::from_bits(0x7000_0000);
     (if sign { -y } else { y }) * y
 }
+
 /// `__math_uflowf(sign)`: `±0x1p-95f * 0x1p-95f`.
 fn uflowf(sign: bool) -> f32 {
     let y = f32::from_bits(0x1000_0000);
     (if sign { -y } else { y }) * y
 }
+
 /// `__math_may_uflowf(sign)`: `±0x1.4p-75f * 0x1.4p-75f`.
 fn may_uflowf(sign: bool) -> f32 {
     let y = f32::from_bits(0x1a20_0000);
     (if sign { -y } else { y }) * y
 }
+
 /// `__math_invalidf(x)`: `(x - x) / (x - x)`.
 fn invalidf(x: f32) -> f32 {
     (x - x) / (x - x)
 }
 
-/// `2^x·s`-style tail of `powf` / `exp2f`: `x = k/32 + r`, `2^(k/32)` from the
-/// table with `sign_bias` added to the exponent bits (it flips the sign).
+/// `2^x·s` tail: `x = k/32 + r`; `sign_bias` flips the sign.
 #[inline(always)]
 fn exp2_inline(xd: f64, sign_bias: u64) -> f64 {
     let kd0 = xd + SHIFT / EXP2F_N as f64;
@@ -157,8 +155,7 @@ fn exp2_inline(xd: f64, sign_bias: u64) -> f64 {
     y * s
 }
 
-/// `log2(x)` in double for `powf`; `ix` normalized (a subnormal has a negative
-/// biased exponent).
+/// `log2(x)` in double for `powf`; `ix` normalized.
 #[inline(always)]
 fn powf_log2_inline(ix: u32) -> f64 {
     const A: [f64; 5] = [
@@ -212,7 +209,6 @@ fn issignaling(x: f32) -> bool {
     2 * (x.to_bits() ^ 0x0040_0000) > 2 * 0x7fc0_0000
 }
 
-/// glibc `powf` (`e_powf.c`, x86-64 `-mfma`).
 pub fn powf(x: f32, y: f32) -> f32 {
     const SIGN_BIAS: u64 = 1 << (5 + 11);
     let mut sign_bias = 0u64;
@@ -244,7 +240,6 @@ pub fn powf(x: f32, y: f32) -> f32 {
                 sign_bias = 1;
             }
             if ix.wrapping_mul(2) == 0 && iy & 0x8000_0000 != 0 {
-                // __math_divzerof: (sign ? -1 : 1) / 0
                 return if sign_bias != 0 {
                     f32::NEG_INFINITY
                 } else {
@@ -253,7 +248,6 @@ pub fn powf(x: f32, y: f32) -> f32 {
             }
             return if iy & 0x8000_0000 != 0 { 1.0 / x2 } else { x2 };
         }
-        // x and y are non-zero finite
         if ix & 0x8000_0000 != 0 {
             let yint = checkint(iy);
             if yint == 0 {
@@ -265,7 +259,6 @@ pub fn powf(x: f32, y: f32) -> f32 {
             ix &= 0x7fff_ffff;
         }
         if ix < 0x0080_0000 {
-            // normalize a subnormal x so its exponent goes negative
             ix = (f32::from_bits(ix) * f32::from_bits(0x4b00_0000)).to_bits();
             ix &= 0x7fff_ffff;
             ix = ix.wrapping_sub(23 << 23);
@@ -294,7 +287,6 @@ pub fn powf(x: f32, y: f32) -> f32 {
     exp2_inline(ylogx, sign_bias) as f32
 }
 
-/// glibc `exp2f` (`e_exp2f.c`, x86-64 `-mfma`).
 pub fn exp2f(x: f32) -> f32 {
     let xd = x as f64;
     let abstop = (x.to_bits() >> 20) & 0x7ff;
@@ -318,7 +310,6 @@ pub fn exp2f(x: f32) -> f32 {
     exp2_inline(xd, 0) as f32
 }
 
-/// glibc `log2f` (`e_log2f.c`, x86-64 `-mfma`).
 pub fn log2f(x: f32) -> f32 {
     const A: [f64; 4] = [
         f64::from_bits(0xbfd712b6f70a7e4d),
@@ -332,7 +323,6 @@ pub fn log2f(x: f32) -> f32 {
     }
     if ix.wrapping_sub(0x0080_0000) >= 0x7f80_0000 - 0x0080_0000 {
         if ix.wrapping_mul(2) == 0 {
-            // __math_divzerof(1)
             return f32::NEG_INFINITY;
         }
         if ix == 0x7f80_0000 {
@@ -360,10 +350,8 @@ pub fn log2f(x: f32) -> f32 {
     fma(y, r2, p) as f32
 }
 
-/// glibc `exp10f` (`e_exp10f.c`; x86-64 has no FMA variant of it, so nothing
-/// here is fused).
+/// glibc `exp10f`; x86-64 has no FMA variant of it, so nothing here is fused.
 pub fn exp10f(x: f32) -> f32 {
-    // log(10)/log(2)·32, to nearest
     const INVLN10N: f64 = f64::from_bits(0x400a934f0979a371) * 32.0;
     let c = [
         EXP2F_C[0] / 32.0 / 32.0 / 32.0,
@@ -405,7 +393,7 @@ pub fn exp10f(x: f32) -> f32 {
     (y * s) as f32
 }
 
-/// glibc `hypotf` (`e_hypotf.c`): `sqrt(x² + y²)` in double, rounded once.
+/// `sqrt(x² + y²)` in double, rounded once.
 pub fn hypotf(x: f32, y: f32) -> f32 {
     if !x.is_finite() || !y.is_finite() {
         if (x.is_infinite() || y.is_infinite()) && !issignaling(x) && !issignaling(y) {
@@ -417,9 +405,6 @@ pub fn hypotf(x: f32, y: f32) -> f32 {
     (xd * xd + yd * yd).sqrt() as f32
 }
 
-// ── atan2f: CORE-MATH's (glibc since 2.43), correctly rounded ───────────────
-
-/// `(xh + xl)·(ch + cl)` as a double-double.
 #[inline(always)]
 fn muldd(xh: f64, xl: f64, ch: f64, cl: f64) -> (f64, f64) {
     let ahlh = ch * xl;
@@ -472,7 +457,7 @@ fn atan2f_tiny(y: f32, x: f32) -> f32 {
     rf
 }
 
-/// glibc `atan2f` (`e_atan2f.c`, CORE-MATH): correctly rounded.
+/// `atan2f`: CORE-MATH's (glibc since 2.43), correctly rounded.
 pub fn atan2f(y: f32, x: f32) -> f32 {
     const CN: [f64; 7] = [
         1.0,
@@ -609,7 +594,7 @@ pub fn atan2f(y: f32, x: f32) -> f32 {
     rf
 }
 
-/// CORE-MATH `atan2f`'s accurate-path polynomial (double-double).
+/// The accurate-path polynomial, in double-double.
 const ATAN2F_C: [[f64; 2]; 32] = [
     [
         f64::from_bits(0x3ff0000000000000),

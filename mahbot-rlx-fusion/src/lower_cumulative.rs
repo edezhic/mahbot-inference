@@ -2,31 +2,12 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Lower `Op::{CumProd, CumMax}` to a masked reduce over an inserted query axis —
-//! the decomposition oracle for a backend without a native scan kernel (CPU
-//! carries hand-written O(L) scans; wgpu legalizes here).
-//!
-//! For a length-`L` scan axis we insert a size-1 *query* axis in front of the
-//! *key* axis, then for each query `i` reduce over the keys `j` masked to the
-//! prefix `j <= i` (or `j < i` when exclusive):
-//!
-//! * CumProd — masked keys become the multiplicative identity `1`, then
-//!   `reduce_prod` over the key axis.
-//! * CumMax  — masked keys become a large negative sentinel, then `reduce_max`.
-//!
-//! Broadcasting expands the size-1 query axis against the `[L, L]` mask, so no
-//! explicit `Expand` node is needed. It's O(L²) — the native kernels are the
-//! perf path; this is the correctness fallback.
-
 use crate::pass::Pass;
 use mahbot_rlx_ir::infer::GraphExt;
 use mahbot_rlx_ir::op::ReduceOp;
 use mahbot_rlx_ir::*;
 use std::collections::HashMap;
 
-/// Sentinel standing in for `-inf` on the masked-out keys of a CumMax reduce.
-/// Finite so the `keep * x + (1-keep) * SENT` arithmetic can't hit `0 * -inf =
-/// NaN`; the native kernels emit a true `-inf` for the exclusive `[0]` slot.
 const NEG_SENTINEL: f32 = -3.0e38;
 
 fn static_dims(g: &Graph, x: NodeId) -> Vec<usize> {
@@ -37,8 +18,6 @@ fn static_dims(g: &Graph, x: NodeId) -> Vec<usize> {
         .collect()
 }
 
-/// Build the `[L, L]` prefix mask (reshaped to broadcast at the query/key axes)
-/// as an f32 constant: `keep[i, j] = exclusive ? j < i : j <= i`.
 fn prefix_mask(g: &mut Graph, rank: usize, axis: usize, len: usize, exclusive: bool) -> NodeId {
     let mut mask = vec![0f32; len * len];
     for i in 0..len {
@@ -53,14 +32,12 @@ fn prefix_mask(g: &mut Graph, rank: usize, axis: usize, len: usize, exclusive: b
         vec![],
         Shape::new(&[len, len], DType::F32),
     );
-    // Reshape to [1,…,L(query),L(key),…,1] so it broadcasts over the batch dims.
     let mut bshape = vec![1i64; rank + 1];
     bshape[axis] = len as i64;
     bshape[axis + 1] = len as i64;
     g.reshape_(node, bshape)
 }
 
-/// Reduce the (inserted) key axis, collapsing back to the input's rank/shape.
 fn reduce_key(
     g: &mut Graph,
     x: NodeId,
@@ -72,7 +49,6 @@ fn reduce_key(
     g.reduce(x, op, vec![key_axis], false, Shape::new(out_dims, dtype))
 }
 
-/// `cumprod(x)[…,i,…] = prod_{j<=i} x[…,j,…]` (or `j<i` when exclusive).
 pub fn lower_cumprod(g: &mut Graph, x: NodeId, axis: i32, exclusive: bool) -> NodeId {
     let dims = static_dims(g, x);
     let rank = dims.len();
@@ -84,12 +60,10 @@ pub fn lower_cumprod(g: &mut Graph, x: NodeId, axis: i32, exclusive: bool) -> No
     let len = dims[axis];
     let dtype = g.shape(x).dtype();
 
-    // Insert a size-1 query axis at `axis`; the key axis is now `axis + 1`.
     let mut q_dims: Vec<i64> = dims.iter().map(|&d| d as i64).collect();
     q_dims.insert(axis, 1);
     let xq = g.reshape_(x, q_dims);
 
-    // masked = 1 + keep * (x - 1)  → keeps x on the prefix, 1 (identity) elsewhere.
     let keep = prefix_mask(g, rank, axis, len, exclusive);
     let one = g.full(&[1], 1.0, dtype);
     let x_m1 = g.sub(xq, one);
@@ -100,7 +74,6 @@ pub fn lower_cumprod(g: &mut Graph, x: NodeId, axis: i32, exclusive: bool) -> No
     reduce_key(g, masked, axis + 1, &dims, ReduceOp::Prod)
 }
 
-/// `cummax(x)[…,i,…] = max_{j<=i} x[…,j,…]` (or `j<i` when exclusive).
 pub fn lower_cummax(g: &mut Graph, x: NodeId, axis: i32, exclusive: bool) -> NodeId {
     let dims = static_dims(g, x);
     let rank = dims.len();
@@ -116,7 +89,6 @@ pub fn lower_cummax(g: &mut Graph, x: NodeId, axis: i32, exclusive: bool) -> Nod
     q_dims.insert(axis, 1);
     let xq = g.reshape_(x, q_dims);
 
-    // masked = keep * x + (1 - keep) * SENT  → x on the prefix, -inf sentinel elsewhere.
     let keep = prefix_mask(g, rank, axis, len, exclusive);
     let kx = g.mul(keep, xq);
     let one = g.full(&[1], 1.0, dtype);
@@ -128,12 +100,9 @@ pub fn lower_cummax(g: &mut Graph, x: NodeId, axis: i32, exclusive: bool) -> Nod
     reduce_key(g, masked, axis + 1, &dims, ReduceOp::Max)
 }
 
-/// Rewrite every `Op::{CumProd, CumMax}` node that survives to the legalize loop.
 pub struct LowerCumulative;
 
 impl Pass for LowerCumulative {
-    // Lifted from the scan `run` already performs: without these kinds
-    // the pass rebuilds the graph node-for-node and returns it unchanged.
     fn trigger_kinds(&self) -> &[OpKind] {
         &[OpKind::CumProd, OpKind::CumMax]
     }

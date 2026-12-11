@@ -3,10 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Thunks — pre-compiled kernel dispatch with zero per-call overhead.
-//!
-//! At compile time, the graph is lowered into a flat `Vec<Thunk>` where each
-//! thunk holds pre-computed arena offsets, dimensions, and kernel type.
-//! At runtime, the executor just iterates thunks and calls kernels directly.
 
 // Edition 2024: bodies of `unsafe fn` are safe by default; `sl`/`sl_mut` stay `unsafe fn`.
 #![allow(unsafe_op_in_unsafe_fn)]

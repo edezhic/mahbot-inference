@@ -4,8 +4,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! IQ-family grid LUTs staged into a wgpu storage buffer.
-//!
-//! The IQ grid byte layout every RLX quantised path reads.
 
 use std::sync::{Mutex, OnceLock};
 
@@ -38,8 +36,6 @@ fn build_bytes() -> Vec<u8> {
     bytes
 }
 
-/// Build the IQ grid LUT storage buffer (uncached), in the shared IQ grid byte
-/// layout.
 fn create_grid_buffer(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::Buffer {
     let bytes = build_bytes();
     let padded = bytes.len().div_ceil(4) * 4;
@@ -55,7 +51,6 @@ fn create_grid_buffer(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::Buffe
     buf
 }
 
-/// Cached IQ grid LUT (read-only storage). Built once per process.
 pub fn wgpu_iq_grid_buffer(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::Buffer {
     static CACHE: OnceLock<Mutex<Option<wgpu::Buffer>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(None));

@@ -2,42 +2,15 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The stand's pinned wake enrolment: the one-time setup the listening rows do not price.
-//!
-//! The product enrols a voice saying the wake phrase, calibrates the floor against a
-//! negative pool and stores the prototype; a listening session loads it and never derives
-//! it. The rows need the same object before their first window, and deriving it would read
-//! the models the cold column exists to price, so it is pinned here — the way
-//! [`crate::speaker::SPEAKER_EMBED`] pins a voice.
-//!
-//! The derivation, once, and the test that keeps it: [`crate::reference::LISTEN_CLIP`]'s
-//! first [`UTTERANCES`] scoring strides, each window VAD-gated and embedded through
-//! [`crate::listen::Listener::embed`], the windows that gate no speech skipped rather than
-//! averaged, and the L2-normalised centroid of the rest. `the_pin_is_the_derivation`
-//! (hand-run, `#[ignore]`d) is that derivation: it rebuilds the centroid from the clip
-//! through the ear's own front end and holds the pin to it at cosine > 0.999. The voice is
-//! not the enrolled one and the words are not the wake phrase: the rows price the
-//! decision's cost, which is the same arithmetic whatever the prototype holds, and the
-//! corpus is the material they already read.
-//!
-//! The calibration is the shipped default — an enrolment with no usable negatives — so the
-//! floor is [`wake::DEFAULT_SOFT_FLOOR`] and the bar is three times the fire factor: the
-//! active row's speech never reaches it, which is what makes that row "speech that does
-//! not fire". The anti-prototypes are not pinned: this prototype is a different speaker from
-//! the row's audio, so the decision takes the same branch with or without them.
+//! The enrolled voice's wake prototype from its own windows and a negative pool.
 
 use anyhow::{Result, bail};
 
 use crate::loader;
 use crate::wake;
 
-/// Windows the prototype is the centroid of, each one scoring stride after the last: twice
-/// [`wake::MIN_ENROLLMENT_UTTERANCES`], so that the windows which gate no speech — skipped,
-/// not averaged — still leave an enrolment's worth.
 const UTTERANCES: usize = 10;
 
-/// The prototype, as [`crate::wake::Enrollment`] holds it: L2-normalised, 2 048 wide — the
-/// width a 1.7B body's projector answers.
 #[rustfmt::skip]
 const PROTOTYPE: [f32; 2048] = [
     -0.0026523613, -0.02717821, 0.011343842, -0.02757503, -0.0028619876, -0.020028733,
@@ -384,11 +357,6 @@ const PROTOTYPE: [f32; 2048] = [
     0.0014310206, -0.01543063,
 ];
 
-/// The stand's enrolment: the pinned prototype, the shipped thresholds and a calibration
-/// with no negatives — everything a listening session reads before its first window. The
-/// prototype must be as wide as the pair's embedding, or every cosine would score against
-/// part of a vector, so a pair of another width is refused here rather than at the
-/// printed witness.
 pub(crate) fn stand(pair: &loader::Pair) -> Result<wake::Enrollment> {
     let width = pair.body.config().d;
     if PROTOTYPE.len() != width {
@@ -417,7 +385,6 @@ mod tests {
     use crate::loader::{Pair, Role};
     use crate::reference;
 
-    /// The prototype from the pinned clip, through the ear's own one-window front end.
     fn derive(listener: &mut Listener) -> Vec<f32> {
         let path = crate::corpus::pinned(reference::LISTEN_CLIP)
             .expect("the pinned corpus recording is installed")
@@ -445,12 +412,6 @@ mod tests {
         wake::normalized_centroid(&utterances).expect("one width")
     }
 
-    /// The pin is the derivation, not a vector somebody typed: the same clip through the
-    /// same model must still centre on it, or the rows are scoring against a stale voice.
-    ///
-    /// `#[ignore]`d: it needs the ASR pair and the pinned corpus recording. Run with
-    /// `cargo test -p mahbot-inference --release --lib the_pin_is_the_derivation --
-    /// --ignored --nocapture`.
     #[test]
     #[ignore = "needs the ASR pair and the pinned recording"]
     fn the_pin_is_the_derivation() {

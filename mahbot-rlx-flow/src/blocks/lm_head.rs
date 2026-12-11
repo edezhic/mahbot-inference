@@ -43,24 +43,13 @@ impl LmHeadStage {
 
 impl BlockStage for LmHeadStage {
     fn emit(&self, ctx: &mut FlowCtx<'_>, input: FlowValue) -> Result<Option<FlowValue>> {
-        // The LM head is the single largest weight read per decoded token
-        // ([hidden, vocab]); store it F16-resident to halve that bandwidth on
-        // batch-1 decode. Same opt-in as the projection weights; the backend
-        // converts the f32 bytes at bind. (Only the head weight — the embed
-        // table used by the token gather stays F32.)
+        // The LM head is the single largest weight read per decoded token ([hidden, vocab]); store it F16-resident to halve that bandwidth on batch-1 decode.
         let w_dt = if mahbot_rlx_ir::env::flag("RLX_QWEN3_F16_WEIGHTS") {
             DType::F16
         } else {
             DType::F32
         };
-        // Opt-in packed head (`RLX_PACKED_LM_HEAD`): project through the
-        // checkpoint's quant blob with a fused `DequantMatMul` instead of an F32
-        // `[hidden, vocab]` copy — ~5x fewer bytes read per decoded token, and
-        // that copy is never built. Tied checkpoints use a separately stored
-        // `output.weight` when the file has one (as llama.cpp does), else the
-        // packed embedding table itself — available when no stage consumed it
-        // as F32 (a host-gathered embedding). Otherwise, or for a dense
-        // source, this falls through to the F32 head below.
+        // Opt-in packed head (`RLX_PACKED_LM_HEAD`): project through the checkpoint's quant blob with a fused `DequantMatMul` instead of an F32 `[hidden, vocab]` copy — ~5x fewer bytes read per decoded token, and that copy is never built.
         if mahbot_rlx_ir::env::flag("RLX_PACKED_LM_HEAD") {
             let mut keys = vec![self.weight_key.as_deref().unwrap_or("lm_head.weight")];
             if self.tie_word_embeddings && !ctx.params.contains_key("model.embed_tokens.weight") {
@@ -91,16 +80,7 @@ impl BlockStage for LmHeadStage {
             let hidden_size = self.hidden_size;
             let mut transposed = vec![0f32; vocab * hidden_size];
             {
-                // Usually the token-embed stage has already read the table, in
-                // which case reuse it. But a pipeline-parallel model's *last*
-                // block holds the head without embedding anything, so nothing
-                // has read it — it has to be read here rather than requiring a
-                // stage that this block deliberately does not have.
-                //
-                // Read, not loaded as a param: the table is only needed to
-                // build the transposed head, and declaring it a param would
-                // upload a second copy of the largest tensor in the model for
-                // a graph with no node that uses it.
+                // Usually the token-embed stage has already read the table, in which case reuse it.
                 let fetched: Option<Vec<f32>> = if ctx.params.contains_key(embed_key) {
                     None
                 } else {

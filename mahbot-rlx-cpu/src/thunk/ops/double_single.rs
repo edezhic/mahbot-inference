@@ -2,9 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! `Op::DoubleSingle` — f64 emulated as `(hi, lo)` f32 pairs. The arithmetic
-//! is `mahbot_rlxsl::dw::DoubleSingle`, the same operation sequence the GPU preludes
-//! emit, so this kernel is the reference they are compared against.
+//! `Op::DoubleSingle` — f64 emulated as `(hi, lo)` f32 pairs.
 
 use crate::thunk::*;
 use mahbot_rlx_ir::double_single::{DfOp, DfPlan, df_offset};

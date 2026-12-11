@@ -3,22 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Cycle-accurate timing primitive.
-//!
-//! `Instant::now()` on macOS already wraps `mach_continuous_time` (which on
-//! Apple Silicon ultimately reads `CNTVCT_EL0`), so the wall-clock precision
-//! is fine. The win from going direct is two-fold:
-//!
-//!   1. **Resolution.** `Instant` exposes nanoseconds via `Duration`, but the
-//!      hardware tick is ~41 ns on M-series (24 MHz `CNTFRQ_EL0`). Tracking
-//!      raw ticks lets the autotuner reason at the actual hardware grain
-//!      instead of pretending it has 1 ns precision.
-//!   2. **Overhead.** `Instant::now()` is a few hundred cycles of wrapper
-//!      and `Duration` math. The raw `mrs` is one instruction. For
-//!      sub-microsecond kernels (small-tile probes in `calibrate.rs`) the
-//!      wrapper itself becomes a measurable fraction of the timed region.
-//!
-//! Falls back to `Instant` on non-AArch64 / non-Apple targets so the API
-//! stays portable.
 
 #[cfg(not(all(target_arch = "aarch64", target_vendor = "apple")))]
 use std::time::Instant;
@@ -115,29 +99,11 @@ pub fn time_ns<R>(f: impl FnOnce() -> R) -> (R, u64) {
     (r, t1.elapsed_ns(t0))
 }
 
-/// Cache-busting buffer — sized to evict L1+L2 on Apple Silicon
-/// (M-series: 192 KB L1d / core, 16 MB L2 shared per cluster).
-/// Borrowed from MAX's `internal_utils/_cache_busting.mojo` (#19).
-///
-/// Allocate once, then call `.thrash()` between bench iterations to
-/// flush whatever the previous iteration left in cache. Without this,
-/// "cache-cold" timings actually measure cache-warm performance and
-/// over-report by 2-5×.
-///
-/// Host caches only: it does not evict a discrete GPU's L2 (or Apple GPU
-/// caches). For device kernels, stream a buffer larger than device L2
-/// between samples or rotate the kernel's operands through a pool larger than
-/// L2 — MAX saw an
-/// L4 memcpy read 1580 GB/s warm vs 235 GB/s cold on a 300 GB/s part.
 pub struct CacheBuster {
     buf: Vec<u8>,
 }
 
 impl CacheBuster {
-    /// Allocate a buster sized to evict the targeted cache. Defaults
-    /// to 32 MB — twice the M-series L2 — which guarantees full L2
-    /// eviction. Pass a custom size for finer control (e.g. 256 KB
-    /// to evict only L1).
     pub fn new() -> Self {
         Self::with_bytes(32 * 1024 * 1024)
     }
@@ -184,9 +150,6 @@ mod tests {
 
     #[test]
     fn tick_is_monotonic() {
-        // CNTVCT_EL0 ticks at ~24 MHz on Apple Silicon → ~41 ns per tick.
-        // Two back-to-back reads can land on the same tick. Sleep one
-        // tick period so the delta is guaranteed non-zero.
         let a = Tick::now();
         std::thread::sleep(std::time::Duration::from_micros(50));
         let b = Tick::now();

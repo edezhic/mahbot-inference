@@ -2,39 +2,9 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! No WGSL kernel may `return` from non-uniform control flow before a
-//! `workgroupBarrier()`.
-//!
-//! WGSL requires a barrier to be reached in uniform control flow. A `return`
-//! gated on `global_invocation_id` breaks that, and the consequences are
-//! platform-dependent in the worst way:
-//!
-//! * **naga → Metal** accepts it, so native wgpu tests pass.
-//! * **Dawn (a WebGPU implementation)** rejects the whole shader module: *"'workgroupBarrier'
-//!   must only be called from uniform control flow"*. Every pipeline built from
-//!   it is invalid, every dispatch fails, and the browser entry point of the day
-//!   (`run_async`) resolved — so a browser rank reported `webgpu`, trained on a
-//!   loss of exactly 0.0000 and poisoned a cluster's gradient average. No panic,
-//!   no error, just zeros.
-//! * **FXC (DirectX)** rejects it as X4026, which is why `matmul.wgsl` already
-//!   carries the fix and the comment explaining it.
-//!
-//! `matmul_f16w` and `matmul_f16_compute` were written later and missed it, and
-//! `reduce` acquired it when the tree-reduction path was added. A comment in one
-//! shader did not stop that, so this checks all of them.
-//!
-//! The rule applied here: within a function that contains a barrier, a `return`
-//! before the first barrier is an error if any **enclosing `if` condition**
-//! depends on `global_invocation_id` (directly or through a `let`). Conditions
-//! on `workgroup_id`, `num_workgroups` or uniform-buffer fields are fine —
-//! those are uniform across a workgroup, which is the granularity barriers care
-//! about.
-
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-/// Strip `//` and `/* */` comments: the word "return" appears in several
-/// comments that explain this very rule, and flagging those would be absurd.
 fn strip_comments(src: &str) -> String {
     let bytes = src.as_bytes();
     let mut out = String::with_capacity(src.len());
@@ -60,7 +30,6 @@ fn strip_comments(src: &str) -> String {
     out
 }
 
-/// `(name, body)` for each top-level `fn`.
 fn functions(src: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let bytes = src.as_bytes();
@@ -68,7 +37,6 @@ fn functions(src: &str) -> Vec<(String, String)> {
     while let Some(rel) = src[search..].find("fn ") {
         let at = search + rel;
         search = at + 3;
-        // A real declaration, not a substring of an identifier.
         if at > 0 && (bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_') {
             continue;
         }
@@ -99,12 +67,10 @@ fn functions(src: &str) -> Vec<(String, String)> {
     out
 }
 
-/// Names bound from `global_invocation_id` (directly or transitively).
 fn non_uniform_names(body: &str) -> HashSet<String> {
     let mut names: HashSet<String> = HashSet::new();
     names.insert("gid".into());
     names.insert("global_invocation_id".into());
-    // Two passes catch `let a = gid.x; let b = a * 2u;`.
     for _ in 0..2 {
         for line in body.lines() {
             let t = line.trim();
@@ -130,7 +96,6 @@ fn non_uniform_names(body: &str) -> HashSet<String> {
     names
 }
 
-/// Whole-identifier match, so `grid` does not count as `gid`.
 fn mentions(haystack: &str, ident: &str) -> bool {
     let bytes = haystack.as_bytes();
     let mut from = 0;
@@ -149,14 +114,12 @@ fn mentions(haystack: &str, ident: &str) -> bool {
     false
 }
 
-/// Offending returns: `(enclosing condition, line)`.
 fn bad_returns(body: &str) -> Vec<(String, usize)> {
     let Some(first_barrier) = body.find("workgroupBarrier(") else {
         return Vec::new();
     };
     let head = &body[..first_barrier];
     let suspect = non_uniform_names(body);
-
     let mut stack: Vec<Option<String>> = Vec::new(); // condition per open brace
     let mut found = Vec::new();
     let bytes = head.as_bytes();
@@ -166,7 +129,6 @@ fn bad_returns(body: &str) -> Vec<(String, usize)> {
         match bytes[i] {
             b'\n' => line += 1,
             b'{' => {
-                // Attribute this brace to the nearest preceding `if (...)`.
                 let before = &head[..i];
                 let cond = before.rfind("if").and_then(|at| {
                     let after = &before[at + 2..];
@@ -234,7 +196,6 @@ fn no_non_uniform_return_before_a_workgroup_barrier() {
             }
         }
     }
-
     assert!(
         checked > 10,
         "scanned only {checked} barrier functions — the walk is broken"
@@ -249,8 +210,6 @@ fn no_non_uniform_return_before_a_workgroup_barrier() {
     );
 }
 
-/// The scanner has to actually catch the pattern, or it is decoration. This is
-/// the shape `matmul_f16w` had when Chrome computed zeros.
 #[test]
 fn the_scanner_catches_the_pattern_it_exists_for() {
     let bad = r#"
@@ -268,9 +227,6 @@ fn the_scanner_catches_the_pattern_it_exists_for() {
         !bad_returns(&fns[0].1).is_empty(),
         "scanner missed a gid-gated return"
     );
-
-    // And must not flag the legal forms: workgroup-uniform guards, or a
-    // uniform-buffer-gated return (both appear in `reduce.wgsl`).
     let ok = r#"
         @compute @workgroup_size(64)
         fn fine(@builtin(workgroup_id) wid: vec3<u32>,

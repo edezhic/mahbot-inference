@@ -4,11 +4,8 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::thunk::*;
 
-/// Per-output-row element offset into a modulation tensor (`scale`/`shift`/
-/// `gate`) that broadcasts against `x` (NumPy right-alignment). Covers the DiT
-/// `[B,1,D]` modulation and any rank-N broadcast whose axes are each `1` or
-/// equal to `x`'s. The last axis is the feature axis `h` and is never
-/// broadcast; the returned offsets index the start of each `h`-length slice.
+/// Per-output-row element offset into a modulation tensor (`scale`/`shift`/ `gate`) that broadcasts
+/// against `x` (NumPy right-alignment).
 pub(crate) fn broadcast_row_offsets(x_dims: &[usize], mod_dims_in: &[usize], h: usize) -> Vec<u32> {
     let rank = x_dims.len();
     // Right-align (NumPy broadcast): left-pad the modulation dims with 1s.
@@ -421,10 +418,8 @@ pub(crate) fn exec_group_norm(t: &Thunk, base: *mut u8) {
         let (n, c, h, w) = (*n as usize, *c as usize, *h as usize, *w as usize);
         let plane = c * h * w;
         unsafe {
-            // Per-batch plane stride is `plane` *f32 elements*; `base`
-            // is a byte pointer, so advance by `plane * size_of::<f32>()`.
-            // (Was `base.add(ni * plane)` — a 4× under-advance that read
-            // batch row 1+ from the wrong offset; only n=1 was tested.)
+            // Per-batch plane stride is `plane` *f32 elements*; `base` is a byte pointer, so advance by `plane *
+            // size_of::<f32>()`.
             let stride = plane * std::mem::size_of::<f32>();
             for ni in 0..n {
                 let input = sl(*src, base.add(ni * stride), plane);
@@ -538,11 +533,6 @@ pub(crate) fn exec_rms_norm(t: &Thunk, base: *mut u8) {
                 let in_row = &input[row * h..(row + 1) * h];
                 let out_row = &mut output[row * h..(row + 1) * h];
                 // RMS = sqrt(mean(x^2) + eps); scale = 1/RMS.
-                // Two-pass: mean(x²) = mean((x−mean)²) + mean². Subtracting the
-                // row mean first keeps the deviation sum well-conditioned when a
-                // large per-row DC offset (pre-norm residual streams) otherwise
-                // swamps the small variations in the one-pass f32 Σx². This is
-                // the canonical form all backends match.
                 let mut sum = 0f32;
                 for &v in in_row {
                     sum += v;
@@ -563,7 +553,6 @@ pub(crate) fn exec_rms_norm(t: &Thunk, base: *mut u8) {
 }
 
 /// One row of DiT adaLN-Zero modulation: `out = norm(in)·(1+scale)+shift`.
-/// `layer_norm` selects mean+variance normalization vs. RMS-only.
 #[inline(always)]
 fn ada_modulate_row(
     in_row: &[f32],

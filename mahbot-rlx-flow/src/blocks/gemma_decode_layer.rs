@@ -23,13 +23,9 @@ pub struct GemmaDecodeLayerSpec {
     pub head_dim: usize,
     pub num_kv_heads: usize,
     pub kv_group_size: usize,
-    /// Number of leading per-head dims that get rotary-rotated. See
-    /// the equivalent field on [`crate::blocks::SelfAttnPrefillSpec`]
-    /// — used by Gemma 4 full-attention layers for partial RoPE.
+    /// Number of leading per-head dims that get rotary-rotated.
     pub n_rot: usize,
-    /// Optional named decode RoPE row (see
-    /// `crate::blocks::NamedRopeTablesStage`). `None` ⇒ uses the
-    /// default `decode.cos`/`decode.sin` bound by `BindDecodeInputs`.
+    /// Optional named decode RoPE row (see `crate::blocks::NamedRopeTablesStage`).
     pub rope_table: Option<String>,
     /// Reuse the K projection as V (Gemma 4 `attention_k_eq_v`).
     pub k_eq_v: bool,
@@ -39,9 +35,7 @@ pub struct GemmaDecodeLayerSpec {
     pub mask: MaskKind,
     pub score_scale: Option<f32>,
     pub attn_logit_softcap: Option<f32>,
-    /// With `use_custom_mask`: the named value (`state.named`) this layer
-    /// masks with instead of the step's mask, a sliding layer's windowed
-    /// one. `None` ⇒ the step's.
+    /// With `use_custom_mask`: the named value (`state.named`) this layer masks with instead of the step's mask, a sliding layer's windowed one.
     pub mask_input: Option<String>,
 }
 
@@ -51,12 +45,7 @@ pub struct GemmaDecodeLayerStage {
     pub spec: GemmaDecodeLayerSpec,
     pub layer_idx: usize,
     pub kv_out: Arc<Mutex<Vec<mahbot_rlx_ir::HirNodeId>>>,
-    /// Optional EAGLE3-style tap for the pre-attention-norm layer
-    /// input. When set, `emit` pushes `input.id` here before doing
-    /// any other work. Constructor leaves it `None`; opt in via
-    /// `with_aux_input_tap`. Push order across layers follows the
-    /// stage construction order — the caller drains in the same
-    /// order they pushed.
+    /// Optional EAGLE3-style tap for the pre-attention-norm layer input.
     pub aux_in_out: Option<Arc<Mutex<Vec<mahbot_rlx_ir::HirNodeId>>>>,
 }
 
@@ -76,8 +65,6 @@ impl GemmaDecodeLayerStage {
     }
 
     /// Tap the pre-attention-norm layer input into the given sink.
-    /// Used by EAGLE3 to capture the hidden states the draft model
-    /// expects from layers `eagle_aux_hidden_state_layer_ids`.
     pub fn with_aux_input_tap(mut self, sink: Arc<Mutex<Vec<mahbot_rlx_ir::HirNodeId>>>) -> Self {
         self.aux_in_out = Some(sink);
         self
@@ -184,8 +171,7 @@ impl BlockStage for GemmaDecodeLayerStage {
         let past_k = decode.past_k[self.layer_idx];
         let past_v = decode.past_v[self.layer_idx];
 
-        // Pick the rope row for this layer — secondary tables for
-        // Gemma 4 full-attention layers live in `state.named`.
+        // Pick the rope row for this layer — secondary tables for Gemma 4 full-attention layers live in `state.named`.
         let (decode_cos, decode_sin) = if let Some(slot) = spec.rope_table.as_deref() {
             let cos_key = format!("{slot}_cos");
             let sin_key = format!("{slot}_sin");
@@ -258,8 +244,7 @@ impl BlockStage for GemmaDecodeLayerStage {
             if spec.score_scale.is_none() && spec.attn_logit_softcap.is_none() {
                 gb.attention_(q_rope, k_rep, v_rep, mask, spec.num_heads, spec.head_dim)
             } else {
-                // Gemma 2's `query_pre_attn_scalar` and logit soft-cap hold
-                // under the caller's mask too.
+                // Gemma 2's `query_pre_attn_scalar` and logit soft-cap hold under the caller's mask too.
                 gb.0.mir(
                     mahbot_rlx_ir::ops::attention::attention_kind_op(
                         spec.num_heads,

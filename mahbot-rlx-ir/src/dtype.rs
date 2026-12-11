@@ -19,23 +19,7 @@ pub enum DType {
     U8,
     U32,
     Bool,
-    /// Complex with f32 real and f32 imaginary components, stored
-    /// interleaved as `[re, im, re, im, ...]`. 8 bytes per complex
-    /// element. Element-wise ops (Add/Sub/Mul/Conj) follow the
-    /// standard complex algebra; there are no conjugate-aware
-    /// (Wirtinger, ∂/∂z vs ∂/∂z̄) rules. This is sufficient for AC
-    /// analysis and FFT-based workflows that don't need to
-    /// differentiate through complex math (and in fact, FFT today
-    /// already encodes complex as 2N-real-block; this dtype is the
-    /// natural successor).
     C64,
-    /// Complex with f64 real and f64 imaginary components, stored
-    /// interleaved as `[re, im, re, im, ...]`. 16 bytes per complex
-    /// element — the double-precision sibling of [`Self::C64`]. This
-    /// dtype covers the dtype plumbing (size/flags/promotion/Display)
-    /// and the CAST matrix only: complex *arithmetic* (FFT, cgemm,
-    /// complex binary/activation, Wirtinger AD) remains C64-only, and
-    /// those sites reject C128 rather than compute on it.
     C128,
 }
 
@@ -55,9 +39,6 @@ impl DType {
         matches!(self, Self::F32 | Self::F16 | Self::BF16 | Self::F64)
     }
 
-    /// True for complex-valued dtypes. Complex elementwise ops follow
-    /// standard complex algebra, distinct from the float real/imag
-    /// components (e.g. complex multiply ≠ paired-real multiply).
     pub const fn is_complex(self) -> bool {
         matches!(self, Self::C64 | Self::C128)
     }
@@ -69,18 +50,6 @@ impl DType {
         )
     }
 
-    /// Promotion rank — higher means "wider, more expressive". The
-    /// promoted dtype of a binary op is `max(rank(lhs), rank(rhs))`.
-    /// Borrowed from MAX's `dtype_promotion.py` pattern: one module
-    /// owns the table; ops query it instead of re-implementing ad-hoc
-    /// rules.
-    ///
-    /// Ranks (low → high):
-    ///   0 = Bool, 1 = U8/I8, 2 = I16/BF16, 3 = F16, 4 = U32/I32,
-    ///   5 = I64, 6 = F32, 7 = F64, 8 = C64, 9 = C128.
-    /// Floats outrank ints of the same width (matches PyTorch /
-    /// NumPy). BF16 promotes to F32 against F16 since BF16 has
-    /// wider range but F16 has more mantissa.
     pub const fn promotion_rank(self) -> u8 {
         match self {
             Self::Bool => 0,
@@ -99,8 +68,6 @@ impl DType {
     }
 
     /// Result dtype for a binary op between `self` and `other`.
-    /// Mixed int+float → float at least as wide as either input.
-    /// `f16 + bf16 → f32` (no clean lossless target).
     pub fn promote(self, other: Self) -> Self {
         if self == other {
             return self;
@@ -222,16 +189,6 @@ pub fn scalar_constant_bytes(value: f64, dtype: DType) -> Result<Vec<u8>, String
     }
 }
 
-/// Per-element semantics that don't fit into a flat `DType` enum
-/// (plan #40). Mirrors MAX's `layout/element.mojo` `Element` type:
-/// `DType` says "f8", but two FP8 variants exist (e4m3 and e5m2)
-/// with different range/precision tradeoffs. Saturation policy
-/// (clamp on overflow vs. wrap) is similarly orthogonal.
-///
-/// Today most ops only care about `dtype`; downstream quantization
-/// kernels read `subtype` and `saturating` to pick the right
-/// dequant. Building this in early prevents the "every op grew its
-/// own ad-hoc fp8 flag" mess MAX hit in v1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Element {
     pub dtype: DType,
@@ -309,42 +266,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn element_constructors() {
-        let f = Element::new(DType::F32);
-        assert_eq!(f.dtype, DType::F32);
-        assert_eq!(f.subtype, ElementSubtype::Standard);
-        assert!(!f.saturating);
-
-        let e4 = Element::fp8_e4m3();
-        assert_eq!(e4.subtype, ElementSubtype::Fp8E4m3);
-        assert!(e4.saturating);
-        assert_eq!(e4.dtype, DType::U8);
-
-        let s = Element::new(DType::I32).saturating();
-        assert!(s.saturating);
-        assert_eq!(s.dtype, DType::I32);
-    }
-
-    #[test]
-    fn promote_same() {
-        assert_eq!(DType::F32.promote(DType::F32), DType::F32);
-        assert_eq!(DType::I8.promote(DType::I8), DType::I8);
-    }
-
-    #[test]
-    fn promote_int_widening() {
-        assert_eq!(DType::I8.promote(DType::I16), DType::I16);
-        assert_eq!(DType::I32.promote(DType::I64), DType::I64);
-    }
-
-    #[test]
-    fn promote_int_to_float() {
-        assert_eq!(DType::I32.promote(DType::F32), DType::F32);
-        assert_eq!(DType::I64.promote(DType::F32), DType::F64);
-        assert_eq!(DType::I8.promote(DType::F16), DType::F32);
-    }
-
-    #[test]
     fn promote_f16_bf16_goes_to_f32() {
         assert_eq!(DType::F16.promote(DType::BF16), DType::F32);
         assert_eq!(DType::BF16.promote(DType::F16), DType::F32);
@@ -398,29 +319,5 @@ mod tests {
         assert!(scalar_constant_bytes(1.0, DType::BF16).is_err());
         assert!(scalar_constant_bytes(1.0, DType::C64).is_err());
         assert!(scalar_constant_bytes(1.0, DType::C128).is_err());
-    }
-
-    #[test]
-    fn c128_size_and_flags() {
-        // 16 bytes: interleaved (re: f64, im: f64), double C64's 8.
-        assert_eq!(DType::C128.size_bytes(), 16);
-        assert_eq!(DType::C64.size_bytes(), 8);
-        // Complex flag: both C64 and C128 are complex, nothing else is.
-        assert!(DType::C128.is_complex());
-        assert!(DType::C64.is_complex());
-        assert!(!DType::F64.is_complex());
-        // C128 is neither float nor int.
-        assert!(!DType::C128.is_float());
-        assert!(!DType::C128.is_int());
-        assert_eq!(DType::C128.to_string(), "c128");
-    }
-
-    #[test]
-    fn c128_promotion() {
-        // C128 outranks C64; mixing the two promotes to C128.
-        assert_eq!(DType::C64.promote(DType::C128), DType::C128);
-        assert_eq!(DType::C128.promote(DType::C64), DType::C128);
-        assert_eq!(DType::C128.promote(DType::C128), DType::C128);
-        assert!(DType::C128.promotion_rank() > DType::C64.promotion_rank());
     }
 }

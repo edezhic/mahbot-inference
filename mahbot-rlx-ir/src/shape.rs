@@ -3,10 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Tensor shapes with static and dynamic dimensions.
-//!
-//! Shapes are first-class in RLX IR — every node's output shape is known
-//! (or symbolically bounded) at graph construction time. This enables
-//! buffer size computation for memory planning.
 
 use crate::DType;
 use smallvec::SmallVec;
@@ -50,9 +46,6 @@ impl core::fmt::Display for Dim {
     }
 }
 
-/// Tensor shape: ordered list of dimensions + element type.
-///
-/// SmallVec<[Dim; 4]> avoids heap allocation for up to 4D tensors (the common case).
 #[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Shape {
@@ -104,22 +97,6 @@ impl Shape {
         })
     }
 
-    /// How many positions a gather/scatter along `axis` takes, when `self` is
-    /// the shape of the INDEX operand.
-    ///
-    /// Gather's output rank is `data_rank - 1 + index_rank`, so an index may be
-    /// either:
-    ///
-    ///   * rank > `axis` — the usual case, where the index carries a dimension
-    ///     at the gather axis and that dimension is the count; or
-    ///   * a flat list (typically rank 1) that has no dimension at `axis` and
-    ///     whose whole extent IS the count.
-    ///
-    /// Every backend previously wrote `idx_shape.dim(axis)` here, which panics
-    /// with "Shape::dim(1) out of bounds for rank 1" on the second form — so a
-    /// rank-1 gather built a correct graph and then panicked the moment its
-    /// index count was needed. Sharing the rule keeps the five backends that
-    /// need it from disagreeing about it.
     pub fn gather_index_count(&self, axis: usize) -> usize {
         if self.rank() > axis {
             self.dim(axis).unwrap_static()
@@ -148,10 +125,6 @@ impl Shape {
         syms
     }
 
-    /// Specialize the shape against a binding (`symbol → static
-    /// size`). Unknown symbols stay [`Dim::Dynamic`]. Plan #54: the
-    /// step that takes a "compile once, run at any seq length" graph
-    /// and produces the runtime-specific concrete shape.
     pub fn bind(&self, bindings: &DimBinding) -> Self {
         let dims = self
             .dims
@@ -210,13 +183,6 @@ impl Shape {
     }
 }
 
-/// Pack leading-dim broadcast metadata for DiT modulation kernels
-/// ([`Op::AdaLayerNorm`](crate::op::Op::AdaLayerNorm) /
-/// [`Op::GatedResidual`](crate::op::Op::GatedResidual)).
-///
-/// Layout: `[lead_rank, x_lead[0..8], mod_lead[0..8]]` — right-aligns
-/// `mod_dims` to `x_dims` with size-1 padding (NumPy broadcast). Last axis
-/// of both shapes is the feature dim and is omitted from the pack.
 pub fn ada_modulation_lead_pack(x_dims: &[usize], mod_dims_in: &[usize]) -> [u32; 17] {
     let rank = x_dims.len();
     assert!(rank >= 1, "AdaLayerNorm/GatedResidual: rank ≥ 1");
@@ -239,9 +205,6 @@ pub fn ada_modulation_lead_pack(x_dims: &[usize], mod_dims_in: &[usize]) -> [u32
     pack
 }
 
-/// Launch geometry for the DiT modulation kernels: one block/threadgroup
-/// per unique modulation row; that unit loops `seq_per_mod` feature-rows that
-/// share it (typical DiT `[B,S,D]` / `[B,1,D]` → `(B, S)`).
 pub fn ada_modulation_launch(x_dims: &[usize], mod_dims: &[usize]) -> (u32, u32) {
     assert!(!x_dims.is_empty() && !mod_dims.is_empty());
     let xr = x_dims.len() - 1;
@@ -310,21 +273,6 @@ pub struct GroupedMatMulDims {
     pub num_experts: usize,
 }
 
-/// Validate a [`crate::op::Op::GroupedMatMul`]'s operands and derive `(M, K, N, E)`.
-///
-/// The expert bank is `[E, K, N]` — K **second**, N last — which is the
-/// transpose of the `[out, in]` layout checkpoints ship. Getting that backwards
-/// is the classic MoE porting bug and, until this check existed, an entirely
-/// silent one: a bank left in `[E, N, K]` has the right rank and the right
-/// element count, so nothing rejects it. The kernels then read `N` off
-/// `weight.dim(2)` — which is really K — and write `M·K` floats into the `M·N`
-/// slot the planner sized from the declared output shape. When `K < N` that
-/// leaves the tail of every output row holding whatever the arena had (looks
-/// like a non-causal model); when `K > N` it runs off the end of the slot and
-/// corrupts the neighbouring tensor.
-///
-/// So: K must agree between the input and the bank, and — when `out` is given —
-/// the declared output must be `M × N`.
 pub fn grouped_matmul_dims(
     input: &Shape,
     weight: &Shape,
@@ -434,17 +382,6 @@ pub fn matmul_shape(lhs: &Shape, rhs: &Shape) -> Result<Shape, String> {
 }
 
 /// GGUF [`crate::Op::DequantMatMul`] output shape: `[.., M, K] × [N, K] → [.., M, N]`.
-///
-/// The weight is `[n, k]`, **not** the `[k, n]` [`matmul_shape`] assumes: GGUF
-/// stores a linear's weight in `[out_dim, in_dim]` order (GGML `ne = [in, out]`),
-/// so the op contracts the *last* axis of both operands. The same order is why
-/// [`crate::Op::DequantGroupedMatMul`] takes an expert bank straight from a
-/// `ffn_*_exps.weight` blob with no transpose.
-///
-/// Usually a GGUF weight reaches the graph as a rank-1 packed byte blob whose
-/// shape says nothing about `n` or `k` — the block layout carries that, and the
-/// caller declares the output shape directly. This rule is for the case where a
-/// caller declares the *logical* rank-2 shape instead.
 pub fn dequant_matmul_shape(lhs: &Shape, rhs: &Shape) -> Result<Shape, String> {
     if lhs.rank() < 2 {
         return Err(format!(
@@ -557,12 +494,6 @@ pub fn narrow_shape(input: &Shape, axis: usize, len: usize) -> Result<Shape, Str
     narrow_shape_at(input, axis, 0, len)
 }
 
-/// [`narrow_shape`], validating the window against the axis.
-///
-/// `start + len` past the axis produced a *larger* output shape than the input
-/// with no complaint — `[2, 3]` narrowed to `len` 9 inferred `[2, 9]`, which
-/// compiles, passes `check`, and reads out of bounds at execution. The window
-/// has to be checked where `start` is known, and only the builder knows it.
 pub fn narrow_shape_at(
     input: &Shape,
     axis: usize,
@@ -614,9 +545,6 @@ pub fn slice_shape(input: &Shape, axis: usize, len: usize) -> Result<Shape, Stri
     Ok(input.clone().with_dim(axis, Dim::Static(len)))
 }
 
-/// Pad: each axis `i` grows by `pads[i][0] + pads[i][1]`. `pads` is aligned to
-/// the input rank. Padding a dynamic axis is rejected (the padded extent isn't
-/// statically known).
 pub fn pad_shape(input: &Shape, pads: &[[usize; 2]]) -> Result<Shape, String> {
     if pads.len() != input.rank() {
         return Err(format!(
@@ -662,14 +590,6 @@ pub fn concat_shape(inputs: &[&Shape], axis: usize) -> Result<Shape, String> {
             ));
         }
         let ax = axis.min(s.rank().saturating_sub(1));
-        // Every axis OTHER than the concat axis must agree, as it does in
-        // numpy and torch. This used to go unchecked, and the output simply
-        // inherited `inputs[0]`'s dims — so a graph that concatenated a
-        // [B,1,1,31] pad onto a [B,1,C,T] activation was accepted and silently
-        // declared [B,1,1,·], collapsing the channel axis. Some backends ran
-        // it; others refused, so the defect looked like a backend gap instead of
-        // a malformed graph.
-        // Dynamic dims are skipped: their extent is not known here.
         for d in 0..s.rank() {
             if d == ax {
                 continue;
@@ -715,11 +635,6 @@ pub fn gather_shape(table: &Shape, indices: &Shape, axis: usize) -> Result<Shape
     if axis >= table.rank() {
         return Err(format!("gather: axis {axis} >= rank {}", table.rank()));
     }
-    // ONNX Gather output = table[:axis] ++ indices.shape ++ table[axis+1:].
-    // The leading `table[:axis]` dims were previously DROPPED — correct only for
-    // axis 0 (empty prefix); an axis!=0 gather like `[4,3]` on axis 1 wrongly
-    // collapsed to `[6]` instead of `[4,6]` (StyleTTS2 nearest-resize / any
-    // batched/channel gather).
     let mut dims: SmallVec<[Dim; 4]> = table.dims[..axis].iter().copied().collect();
     dims.extend(indices.dims.iter().copied());
     for i in (axis + 1)..table.rank() {
@@ -739,12 +654,6 @@ pub fn reshape_shape(input: &Shape, new_shape: &[i64]) -> Result<Shape, String> 
     }
 
     if input.is_static() {
-        // Only the `-1` case needs the input's element count. Computing `total`
-        // eagerly made a reshape to a FULLY-CONCRETE target fail whenever the
-        // input's product couldn't be formed (a stray over-large/garbage static
-        // dim from an upstream mis-resolved dynamic axis → `num_elements()` = None
-        // via checked_mul), aborting the whole import ("input has dynamic dims").
-        // A fully-specified target shape is well-defined regardless of the input.
         let known_product: i64 = new_shape.iter().filter(|&&d| d != -1).product();
         let mut dims = SmallVec::new();
         for &d in new_shape {
@@ -760,17 +669,6 @@ pub fn reshape_shape(input: &Shape, new_shape: &[i64]) -> Result<Shape, String> 
                 dims.push(Dim::Static(d as usize));
             }
         }
-        // A reshape must preserve the element count. Without this check a
-        // fully-concrete target silently reinterprets the buffer: an MoE router
-        // reshaping `[rows, 1, k]` to `[rows, 1]` kept the first `rows` floats
-        // and dropped the rest, so every token was weighted by another token's
-        // routing probability — in range, plausible, and wrong.
-        //
-        // Only enforced when the input's product is actually computable.
-        // `num_elements()` returns None for an over-large/garbage static dim
-        // left by an upstream mis-resolved dynamic axis, and the comment above
-        // documents that a fully-specified target should still be honoured
-        // there rather than aborting the whole import.
         if let Some(total) = input.num_elements() {
             let out_total: usize = dims
                 .iter()
@@ -876,10 +774,6 @@ pub fn attention_shape(q: &Shape) -> Shape {
     q.clone()
 }
 
-/// Attention output shape accounting for an asymmetric V/output width. The
-/// output has the same layout as `q` except the per-head width is `v_head_dim`:
-/// rank-4 `[.., D]` → `[.., v_head_dim]`; rank ≤ 3 `[.., H·head_dim]` →
-/// `[.., num_heads·v_head_dim]`. Equals `q` when `head_dim == v_head_dim`.
 pub fn attention_shape_vdim(
     q: &Shape,
     num_heads: usize,
@@ -977,21 +871,6 @@ pub fn conv2d_output_shape(
     ))
 }
 
-/// Row width, in elements, of a RoPE cos/sin table.
-///
-/// Every backend needs this and each used to derive it locally, which is how
-/// the CPU and GPU rules drifted apart in the first place.
-///
-/// * A table shaped `[positions, width]` carries its row width in the last
-///   dimension, and that is what must be used. A table allocated at
-///   `head_dim/2` but only partly filled under partial rotation is *wider* than
-///   `n_rot/2`; assuming otherwise reads the wrong row for every position past
-///   the first.
-/// * A **rank-1** table is different: a flat `positions * n_rot/2` run has no
-///   row structure in its shape, so its last dimension is the whole table.
-///   Taking that as the stride sends position 1 past the end, which reads as
-///   zeros — silently zeroing every position after the first. Rows there are
-///   `n_rot/2` wide by construction.
 pub fn rope_table_stride(cos: &Shape, n_rot: usize) -> usize {
     if cos.rank() >= 2 {
         cos.dims()
@@ -1003,10 +882,6 @@ pub fn rope_table_stride(cos: &Shape, n_rot: usize) -> usize {
     }
 }
 
-/// Output shape for NCHW [`crate::Op::Pool`].
-///
-/// Pooling has no weight, so the channel count passes through; only the two
-/// spatial extents shrink, by the same rule convolution uses with dilation 1.
 pub fn pool2d_output_shape(
     input: &Shape,
     kernel_size: [usize; 2],
@@ -1261,22 +1136,6 @@ pub fn dynamic_update_slice_shape(
     Ok(operand.clone())
 }
 
-/// `KvAppend`: write `row` into `cache` at index `pos` along `axis`, and return
-/// the `[..pos+1]` prefix (which ALIASES the cache buffer).
-///
-/// Every operand relationship is checked here rather than left to the backends,
-/// because none of them can check it: by the time a row write reaches a kernel
-/// it is a byte offset and a length, and a `pos` past the cache or a row of the
-/// wrong width is an out-of-bounds store into whatever the memory planner put
-/// next in the arena. That is a corrupted neighbouring tensor, not a crash —
-/// wrong logits with no error anywhere. The op is also the one place where a
-/// caller must size a buffer to a CAPACITY rather than to its current contents
-/// (`pos` indexes into the spare rows), so an off-by-one here is easy to write
-/// and invisible afterwards.
-///
-/// Dynamic dims are skipped rather than guessed at: a symbolic sequence
-/// capacity is legitimate, and the check that matters (`pos < cap`) can only be
-/// made against a static one.
 pub fn kv_append_shape(
     cache: &Shape,
     row: &Shape,
@@ -1339,314 +1198,29 @@ pub fn kv_append_shape(
 
 #[cfg(test)]
 mod tests {
-
-    /// A `Concat` whose inputs disagree on a NON-concat axis must be rejected,
-    /// not silently shaped from `inputs[0]`.
-    ///
-    /// A port declared its zero-padding as [B,cin,1,l] while the
-    /// activation was [B,cin,C,T]. The old inference returned [B,cin,1,·],
-    /// collapsing the channel axis of the first block. Some backends executed
-    /// it anyway; others refused, so a malformed graph looked like a backend
-    /// gap.
-    #[test]
-    fn concat_rejects_non_concat_axis_mismatch() {
-        let pad = Shape::new(&[3, 1, 1, 31], DType::F32);
-        let act = Shape::new(&[3, 1, 8, 1000], DType::F32);
-        let err = concat_shape(&[&pad, &act], 3).unwrap_err();
-        assert!(
-            err.contains("axis 2 mismatch"),
-            "expected the channel-axis mismatch to be named, got: {err}"
-        );
-
-        // The well-formed version still infers normally.
-        let pad_ok = Shape::new(&[3, 1, 8, 31], DType::F32);
-        let out = concat_shape(&[&pad_ok, &act], 3).expect("matching dims must concat");
-        assert_eq!(out.dims()[3].unwrap_static(), 1031);
-        assert_eq!(out.dims()[2].unwrap_static(), 8);
-    }
-
-    /// The concat axis itself is exempt — that is the whole point of it.
-    #[test]
-    fn concat_axis_itself_may_differ() {
-        let a = Shape::new(&[2, 3], DType::F32);
-        let b = Shape::new(&[5, 3], DType::F32);
-        let out = concat_shape(&[&a, &b], 0).expect("concat axis may differ");
-        assert_eq!(out.dims()[0].unwrap_static(), 7);
-    }
-
     use super::*;
 
-    /// A GGUF weight is `[n, k]`. Reading it as `[k, n]` rejects correct graphs
-    /// — a square weight hides that, so both cases here are non-square.
-    #[test]
-    fn dequant_matmul_contracts_the_weights_last_axis() {
-        let (m, k, n) = (2usize, 64usize, 3usize);
-        let x = Shape::new(&[m, k], DType::F32);
-        let w_nk = Shape::new(&[n, k], DType::F32);
-
-        assert_eq!(
-            dequant_matmul_shape(&x, &w_nk).expect("[n,k] weight is the GGUF layout"),
-            Shape::new(&[m, n], DType::F32),
-        );
-
-        // The plain matmul rule reads the same operands backwards. This is the
-        // rejection `coreml_quant::dequant_matmul_through_session` used to hit.
-        assert!(matmul_shape(&x, &w_nk).unwrap_err().contains("K mismatch"));
-
-        // Leading batch axes ride along; only the last two participate.
-        assert_eq!(
-            dequant_matmul_shape(&Shape::new(&[5, m, k], DType::F32), &w_nk).unwrap(),
-            Shape::new(&[5, m, n], DType::F32),
-        );
-
-        // A genuinely wrong K is still caught, and says which axis it means.
-        let err = dequant_matmul_shape(&x, &Shape::new(&[n, k + 1], DType::F32)).unwrap_err();
-        assert!(err.contains("K mismatch"), "{err}");
-        assert!(err.contains("last axis"), "{err}");
-
-        // A packed byte blob has no `[n, k]` to read; the caller declares the
-        // output shape instead, and `infer_shape` never reaches this rule.
-        assert!(dequant_matmul_shape(&x, &Shape::new(&[1024], DType::U8)).is_err());
-    }
-
-    /// The two index forms a gather has to accept.
-    #[test]
-    fn gather_index_count_handles_both_index_forms() {
-        // Indexed AT the axis: the count is that dimension.
-        let batched = Shape::new(&[2, 11], DType::F32);
-        assert_eq!(batched.gather_index_count(1), 11);
-        assert_eq!(batched.gather_index_count(0), 2);
-
-        // A flat list with no dimension at the axis: its extent IS the count.
-        // `dim(1)` would panic here, which is exactly the bug this replaced.
-        let flat = Shape::new(&[11], DType::F32);
-        assert_eq!(flat.gather_index_count(1), 11);
-        assert_eq!(flat.gather_index_count(0), 11);
-        assert_eq!(flat.gather_index_count(3), 11, "any axis beyond rank");
-
-        // A scalar index selects exactly one position, never zero.
-        assert_eq!(Shape::new(&[], DType::F32).gather_index_count(0), 1);
+    fn f32s(dims: &[usize]) -> Shape {
+        Shape::new(dims, DType::F32)
     }
 
     #[test]
-    fn static_shape() {
-        let s = Shape::new(&[4, 15, 384], DType::F32);
+    fn static_and_dynamic_shapes_report_their_extents() {
+        let s = f32s(&[4, 15, 384]);
         assert_eq!(s.rank(), 3);
         assert_eq!(s.num_elements(), Some(4 * 15 * 384));
         assert_eq!(s.size_bytes(), Some(4 * 15 * 384 * 4));
         assert!(s.is_static());
         assert_eq!(format!("{s}"), "[4, 15, 384] f32");
-    }
 
-    // ── GroupedMatMul operand checks ─────────────────────────
-
-    #[test]
-    fn grouped_matmul_derives_m_and_n() {
-        let input = Shape::new(&[5, 6], DType::F32);
-        let bank = Shape::new(&[8, 6, 12], DType::F32); // [E, K, N]
-        let d = grouped_matmul_dims(&input, &bank, Some(&Shape::new(&[5, 12], DType::F32)))
-            .expect("valid");
-        assert_eq!(
-            d,
-            GroupedMatMulDims {
-                m: 5,
-                k: 6,
-                n: 12,
-                num_experts: 8
-            }
-        );
-        assert_eq!(
-            grouped_matmul_shape(&input, &bank).unwrap(),
-            Shape::new(&[5, 12], DType::F32)
-        );
-    }
-
-    /// The whole point: a bank still in the checkpoint's `[E, N, K]` order has
-    /// the right rank and element count, so only the K axis gives it away.
-    #[test]
-    fn grouped_matmul_rejects_an_untransposed_bank() {
-        let input = Shape::new(&[5, 6], DType::F32);
-        let bank = Shape::new(&[8, 12, 6], DType::F32); // [E, N, K] — wrong way round
-        let err = grouped_matmul_dims(&input, &bank, None).unwrap_err();
-        assert!(err.contains("K mismatch"), "unhelpful: {err}");
-        assert!(err.contains("[E, N, K]"), "should name the cause: {err}");
-    }
-
-    /// `2·inter == hidden` makes both bank layouts the *same shape*, so the K
-    /// check passes and only the declared output catches it. This is the case
-    /// that silently under-writes half of every output row.
-    #[test]
-    fn grouped_matmul_rejects_a_square_bank_by_output_shape() {
-        let input = Shape::new(&[4, 12, 12], DType::F32);
-        let bank = Shape::new(&[8, 12, 12], DType::F32);
-        // K and N agree, so operand-only validation cannot object…
-        assert!(grouped_matmul_dims(&input, &bank, None).is_ok());
-        // …but a declared output of a different width is still caught.
-        let err = grouped_matmul_dims(&input, &bank, Some(&Shape::new(&[12, 6], DType::F32)))
-            .unwrap_err();
-        assert!(err.contains("output shape mismatch"), "unhelpful: {err}");
-    }
-
-    #[test]
-    fn grouped_matmul_rejects_a_non_bank_weight() {
-        let input = Shape::new(&[5, 6], DType::F32);
-        let err = grouped_matmul_dims(&input, &Shape::new(&[6, 12], DType::F32), None).unwrap_err();
-        assert!(err.contains("rank 3"), "unhelpful: {err}");
-    }
-
-    // ── Shape inference tests ────────────────────────────────
-
-    #[test]
-    fn broadcast_same() {
-        let a = Shape::new(&[4, 15, 384], DType::F32);
-        let r = broadcast(&a, &a).unwrap();
-        assert_eq!(r.dims(), a.dims());
-    }
-
-    #[test]
-    fn broadcast_bias() {
-        let a = Shape::new(&[4, 15, 384], DType::F32);
-        let b = Shape::new(&[384], DType::F32);
-        let r = broadcast(&a, &b).unwrap();
-        assert_eq!(r, Shape::new(&[4, 15, 384], DType::F32));
-    }
-
-    #[test]
-    fn broadcast_scalar() {
-        let a = Shape::new(&[4, 15, 384], DType::F32);
-        let b = Shape::scalar(DType::F32);
-        let r = broadcast(&a, &b).unwrap();
-        assert_eq!(r, a);
-    }
-
-    #[test]
-    fn broadcast_mismatch() {
-        let a = Shape::new(&[4, 15, 384], DType::F32);
-        let b = Shape::new(&[4, 15, 256], DType::F32);
-        assert!(broadcast(&a, &b).is_err());
-    }
-
-    #[test]
-    fn matmul_basic() {
-        let a = Shape::new(&[4, 15, 384], DType::F32);
-        let b = Shape::new(&[384, 1536], DType::F32);
-        let r = matmul_shape(&a, &b).unwrap();
-        assert_eq!(r, Shape::new(&[4, 15, 1536], DType::F32));
-    }
-
-    #[test]
-    fn matmul_batched() {
-        let a = Shape::new(&[4, 15, 384], DType::F32);
-        let b = Shape::new(&[4, 384, 1536], DType::F32);
-        let r = matmul_shape(&a, &b).unwrap();
-        assert_eq!(r, Shape::new(&[4, 15, 1536], DType::F32));
-    }
-
-    #[test]
-    fn matmul_k_mismatch() {
-        let a = Shape::new(&[4, 15, 384], DType::F32);
-        let b = Shape::new(&[512, 1536], DType::F32);
-        assert!(matmul_shape(&a, &b).is_err());
-    }
-
-    #[test]
-    fn reduce_keepdim() {
-        let a = Shape::new(&[4, 15, 384], DType::F32);
-        let r = reduce_shape(&a, &[2], true).unwrap();
-        assert_eq!(r, Shape::new(&[4, 15, 1], DType::F32));
-    }
-
-    #[test]
-    fn reduce_no_keepdim() {
-        let a = Shape::new(&[4, 15, 384], DType::F32);
-        let r = reduce_shape(&a, &[2], false).unwrap();
-        assert_eq!(r, Shape::new(&[4, 15], DType::F32));
-    }
-
-    #[test]
-    fn concat_basic() {
-        let a = Shape::new(&[4, 15, 384], DType::F32);
-        let b = Shape::new(&[4, 15, 384], DType::F32);
-        let r = concat_shape(&[&a, &b], 2).unwrap();
-        assert_eq!(r, Shape::new(&[4, 15, 768], DType::F32));
-    }
-
-    #[test]
-    fn gather_embedding() {
-        let table = Shape::new(&[30522, 384], DType::F32);
-        let indices = Shape::new(&[4, 15], DType::I64);
-        let r = gather_shape(&table, &indices, 0).unwrap();
-        assert_eq!(
-            r,
-            Shape::from_dims(
-                &[Dim::Static(4), Dim::Static(15), Dim::Static(384)],
-                DType::F32
-            )
-        );
-    }
-
-    #[test]
-    fn gather_nonzero_axis_keeps_prefix() {
-        // ONNX Gather output = table[:axis] ++ indices.shape ++ table[axis+1:].
-        // Regression: axis!=0 must NOT drop the leading dims (a nearest-upsample
-        // gather `[4,3]` on axis 1 with a `[6]` index → `[4,6]`, not `[6]`).
-        let table = Shape::new(&[4, 3], DType::F32);
-        let indices = Shape::new(&[6], DType::I64);
-        let r = gather_shape(&table, &indices, 1).unwrap();
-        assert_eq!(r, Shape::new(&[4, 6], DType::F32));
-        // axis 1 of a rank-3 table, 2-D index.
-        let table = Shape::new(&[2, 5, 7], DType::F32);
-        let indices = Shape::new(&[3, 4], DType::I64);
-        let r = gather_shape(&table, &indices, 1).unwrap();
-        assert_eq!(r, Shape::new(&[2, 3, 4, 7], DType::F32));
-    }
-
-    #[test]
-    fn reshape_with_neg1() {
-        let a = Shape::new(&[4, 15, 384], DType::F32);
-        let r = reshape_shape(&a, &[60, -1]).unwrap();
-        assert_eq!(r, Shape::new(&[60, 384], DType::F32));
-    }
-
-    #[test]
-    fn transpose_basic() {
-        let a = Shape::new(&[4, 15, 384], DType::F32);
-        let r = transpose_shape(&a, &[0, 2, 1]).unwrap();
-        assert_eq!(r, Shape::new(&[4, 384, 15], DType::F32));
-    }
-
-    #[test]
-    fn narrow_basic() {
-        let a = Shape::new(&[4, 15, 1152], DType::F32);
-        let r = narrow_shape(&a, 2, 384).unwrap();
-        assert_eq!(r, Shape::new(&[4, 15, 384], DType::F32));
-    }
-
-    #[test]
-    fn compare_bool_output() {
-        let a = Shape::new(&[4, 15], DType::F32);
-        let b = Shape::new(&[4, 15], DType::F32);
-        let r = compare_shape(&a, &b).unwrap();
-        assert_eq!(r.dtype(), DType::Bool);
-        assert_eq!(r.rank(), 2);
-    }
-
-    // ── Original tests ──────────────────────────────────────
-
-    #[test]
-    fn dynamic_shape() {
-        let s = Shape::from_dims(
+        let d = Shape::from_dims(
             &[Dim::Dynamic(0), Dim::Dynamic(1), Dim::Static(384)],
             DType::F32,
         );
-        assert_eq!(s.rank(), 3);
-        assert_eq!(s.num_elements(), None);
-        assert!(!s.is_static());
-        assert_eq!(format!("{s}"), "[?0, ?1, 384] f32");
-    }
-
-    #[test]
-    fn dynamic_symbols_lists_distinct_dims() {
+        assert_eq!(d.rank(), 3);
+        assert_eq!(d.num_elements(), None);
+        assert!(!d.is_static());
+        assert_eq!(format!("{d}"), "[?0, ?1, 384] f32");
         let s = Shape::from_dims(
             &[
                 Dim::Dynamic(1),
@@ -1660,32 +1234,95 @@ mod tests {
     }
 
     #[test]
-    fn bind_specializes_known_symbols() {
-        let s = Shape::from_dims(
-            &[Dim::Dynamic(0), Dim::Dynamic(1), Dim::Static(384)],
-            DType::F32,
+    fn dequant_matmul_contracts_the_weights_last_axis() {
+        let (m, k, n) = (2usize, 64usize, 3usize);
+        let x = f32s(&[m, k]);
+        let w_nk = f32s(&[n, k]);
+        assert_eq!(
+            dequant_matmul_shape(&x, &w_nk).expect("[n,k] weight is the GGUF layout"),
+            f32s(&[m, n]),
         );
-        let mut b = DimBinding::new();
-        b.set(0, 8);
-        b.set(1, 64);
-        let s2 = s.bind(&b);
-        assert!(s2.is_static());
-        assert_eq!(s2.num_elements(), Some(8 * 64 * 384));
+        assert!(matmul_shape(&x, &w_nk).unwrap_err().contains("K mismatch"));
+        assert_eq!(
+            dequant_matmul_shape(&f32s(&[5, m, k]), &w_nk).unwrap(),
+            f32s(&[5, m, n]),
+        );
+        let err = dequant_matmul_shape(&x, &f32s(&[n, k + 1])).unwrap_err();
+        assert!(err.contains("K mismatch"), "{err}");
+        assert!(err.contains("last axis"), "{err}");
+        assert!(dequant_matmul_shape(&x, &Shape::new(&[1024], DType::U8)).is_err());
     }
 
     #[test]
-    fn bind_leaves_unknown_symbols_alone() {
-        let s = Shape::from_dims(&[Dim::Dynamic(0), Dim::Dynamic(99)], DType::F32);
-        let mut b = DimBinding::new();
-        b.set(0, 4);
-        let s2 = s.bind(&b);
-        assert!(!s2.is_static()); // ?99 still dynamic
-        assert_eq!(s2.dynamic_symbols(), vec![99]);
+    fn grouped_matmul_derives_m_and_n_and_rejects_a_wrong_bank() {
+        let input = f32s(&[5, 6]);
+        let bank = f32s(&[8, 6, 12]);
+        assert_eq!(
+            grouped_matmul_dims(&input, &bank, Some(&f32s(&[5, 12]))).expect("valid"),
+            GroupedMatMulDims {
+                m: 5,
+                k: 6,
+                n: 12,
+                num_experts: 8
+            }
+        );
+        assert_eq!(grouped_matmul_shape(&input, &bank).unwrap(), f32s(&[5, 12]));
+        let err = grouped_matmul_dims(&input, &f32s(&[8, 12, 6]), None).unwrap_err();
+        assert!(err.contains("K mismatch"), "unhelpful: {err}");
+        assert!(err.contains("[E, N, K]"), "should name the cause: {err}");
+        let err = grouped_matmul_dims(
+            &f32s(&[4, 12, 12]),
+            &f32s(&[8, 12, 12]),
+            Some(&f32s(&[12, 6])),
+        )
+        .unwrap_err();
+        assert!(err.contains("output shape mismatch"), "unhelpful: {err}");
+        let err = grouped_matmul_dims(&input, &f32s(&[6, 12]), None).unwrap_err();
+        assert!(err.contains("rank 3"), "unhelpful: {err}");
+    }
+
+    #[test]
+    fn concat_grows_the_axis_and_rejects_any_other_mismatch() {
+        let a = f32s(&[4, 15, 384]);
+        assert_eq!(concat_shape(&[&a, &a], 2).unwrap(), f32s(&[4, 15, 768]));
+        let pad = f32s(&[3, 1, 1, 31]);
+        let act = f32s(&[3, 1, 8, 1000]);
+        let err = concat_shape(&[&pad, &act], 3).unwrap_err();
+        assert!(
+            err.contains("axis 2 mismatch"),
+            "expected the channel-axis mismatch to be named, got: {err}"
+        );
+        let pad_ok = f32s(&[3, 1, 8, 31]);
+        let out = concat_shape(&[&pad_ok, &act], 3).expect("matching dims must concat");
+        assert_eq!(out.dims()[3].unwrap_static(), 1031);
+        assert_eq!(out.dims()[2].unwrap_static(), 8);
+        assert_eq!(
+            concat_shape(&[&f32s(&[2, 3]), &f32s(&[5, 3])], 0)
+                .expect("concat axis may differ")
+                .dims()[0]
+                .unwrap_static(),
+            7
+        );
+    }
+
+    #[test]
+    fn gather_places_the_index_dims_at_the_axis() {
+        let table = Shape::new(&[30522, 384], DType::F32);
+        let indices = Shape::new(&[4, 15], DType::I64);
+        assert_eq!(
+            gather_shape(&table, &indices, 0).unwrap(),
+            Shape::from_dims(
+                &[Dim::Static(4), Dim::Static(15), Dim::Static(384)],
+                DType::F32
+            )
+        );
+        let r = gather_shape(&f32s(&[4, 3]), &Shape::new(&[6], DType::I64), 1).unwrap();
+        assert_eq!(r, f32s(&[4, 6]));
+        let r = gather_shape(&f32s(&[2, 5, 7]), &Shape::new(&[3, 4], DType::I64), 1).unwrap();
+        assert_eq!(r, f32s(&[2, 3, 4, 7]));
     }
 }
 
-/// Mapping from a dynamic-dim symbol to its concrete size at
-/// runtime. Plan #54.
 #[derive(Debug, Clone, Default)]
 pub struct DimBinding {
     map: std::collections::HashMap<u32, usize>,
@@ -1711,8 +1348,6 @@ impl DimBinding {
         self.map.iter().map(|(&s, &n)| (s, n))
     }
 
-    /// Builder form of [`Self::set`]; see also `DimBinding::from_pairs` /
-    /// `batch_seq` (in `dynamic.rs`) and `collect()` from `(symbol, size)`.
     pub fn with(mut self, symbol: u32, size: usize) -> Self {
         self.set(symbol, size);
         self

@@ -3,26 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Checks on what a caller feeds a [`CompiledGraph`](crate::CompiledGraph).
-//!
-//! Every one of these used to return plausible numbers instead of an error:
-//! a misspelled input name, a buffer one row short, a weight never uploaded,
-//! no inputs at all — each read the arena's zeros where the data should have
-//! been. The graph is known at compile time, so the boundary can say what is
-//! wrong, by name:
-//!
-//! * **errors** (a `run` panics, [`try_run`](crate::CompiledGraph::try_run)
-//!   returns `Err`): an input name the graph does not declare, and a buffer
-//!   whose element count differs from a static input's or param's shape;
-//! * **warning, once per compiled graph**: declared inputs not supplied and
-//!   params never set. Some callers rely on those reading zero, so this names
-//!   them rather than refusing;
-//!   [`check_bindings`](crate::CompiledGraph::check_bindings) returns the same
-//!   list as an error.
-//!
-//! Unknown *param* names are accepted: loading a whole checkpoint into a
-//! graph that uses part of it is ordinary. A *param* name passed to `run` is
-//! uploaded with `set_param` (backends used to ignore it silently, so a
-//! training loop that fed its weights through `run` never changed them).
 
 use std::collections::{HashMap, HashSet};
 
@@ -154,10 +134,6 @@ struct Tensor {
     dtype: DType,
     /// Static shape; `None` when any dim is symbolic.
     shape: Option<Vec<usize>>,
-    /// For a cache that an `Op::KvAppend` writes into in place: the elements
-    /// of one row along its axis. Such an input declares spare rows for the
-    /// write and is fed only its filled rows, so any whole number of rows up
-    /// to the declared size is a valid length.
     row: Option<usize>,
 }
 
@@ -187,7 +163,6 @@ impl IoSpec {
                 .collect(),
             row: None,
         };
-        // Inputs a `KvAppend` appends to, and the row size along its axis.
         let mut rows: HashMap<mahbot_rlx_ir::NodeId, usize> = HashMap::new();
         for n in graph.nodes() {
             if let (Op::KvAppend { axis, .. }, Some(&cache)) = (&n.op, n.inputs.first()) {
@@ -298,8 +273,6 @@ impl IoSpec {
         self.bound_inputs.insert(name.to_string());
     }
 
-    /// A param upload of `elems` elements (`None`: not checkable, e.g. packed
-    /// bytes).
     pub(crate) fn note_param(&mut self, name: &str, elems: Option<usize>) -> Result<(), IoError> {
         if let (Some(t), Some(got)) = (self.params.get(name), elems)
             && let Some(shape) = &t.shape
@@ -326,8 +299,6 @@ impl IoSpec {
     ) -> Result<(), IoError> {
         for (name, elems) in inputs {
             let Some(t) = self.inputs.get(name) else {
-                // A param passed to `run` is uploaded with `set_param` by
-                // `CompiledGraph` before this check; anything else is a typo.
                 if self.params.contains_key(name) {
                     continue;
                 }
@@ -355,7 +326,6 @@ impl IoSpec {
         Ok(())
     }
 
-    /// Element count of an `&[f32]` buffer of `floats` values for input
     /// `name`: a complex element is two `f32`s (re, im), anything else one.
     pub(crate) fn f32_elems(&self, name: &str, floats: usize) -> usize {
         match self.inputs.get(name).map(|t| t.dtype) {
@@ -364,8 +334,6 @@ impl IoSpec {
         }
     }
 
-    /// Element count of `bytes` for input `name` when they are in its
-    /// declared dtype.
     pub(crate) fn typed_elems(&self, name: &str, bytes: usize, dtype: DType) -> Option<usize> {
         let t = self.inputs.get(name)?;
         (t.dtype == dtype && dtype.size_bytes() > 0).then(|| bytes / dtype.size_bytes())
@@ -443,9 +411,6 @@ mod tests {
         );
     }
 
-    /// A decode step's cache declares a spare row for `KvAppend` to write
-    /// in place and is fed only the rows it holds (`mahbot_rlx_flow::blocks::
-    /// kv_spare_rows`); any other input must be fed whole.
     #[test]
     fn a_kv_append_cache_takes_its_filled_rows() {
         let mut g = Graph::new("decode");
@@ -461,10 +426,8 @@ mod tests {
         for rows in [0, 3, 4, 5] {
             assert!(spec.check_inputs([("past_k_0", Some(rows * 16))]).is_ok());
         }
-        // Past the declared size, or not a whole row.
         assert!(spec.check_inputs([("past_k_0", Some(96))]).is_err());
         assert!(spec.check_inputs([("past_k_0", Some(70))]).is_err());
-        // The appended row is an ordinary input.
         assert!(spec.check_inputs([("new_k", Some(8))]).is_err());
     }
 

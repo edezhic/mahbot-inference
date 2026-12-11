@@ -2,9 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Shape-manipulation builders: reshape, gather, concat
-//! (plan #53). Other shape ops (narrow, transpose, expand) live
-//! on `GraphExt` in `infer.rs` since they need shape inference.
+//! Shape-manipulation builders: reshape, gather, concat, scatter.
 
 use crate::op::ScatterNdReduction;
 use crate::{Graph, NodeId, Op, Shape};

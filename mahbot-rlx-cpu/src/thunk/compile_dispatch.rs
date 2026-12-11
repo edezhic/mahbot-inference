@@ -9,15 +9,12 @@ pub fn compile_thunks(graph: &Graph, arena: &Arena) -> ThunkSchedule {
     compile_thunks_with_rng(graph, arena, mahbot_rlx_ir::RngOptions::default())
 }
 
-/// Compile a scan body `Graph` — `1` carry + `num_bcast` broadcast +
-/// `num_xs` per-step `Op::Input`s in NodeId order, a single output (the next
-/// carry) — into a [`ScanBodyPlan`]. RNG ops inside the body are not supported
-/// via this path (scan bodies are deterministic recurrences).
+/// Compile a scan body `Graph` — `1` carry + `num_bcast` broadcast + `num_xs` per-step `Op::Input`s in
+/// NodeId order, a single output (the next carry) — into a [`ScanBodyPlan`].
 pub fn compile_scan_body(body: &Graph, num_bcast: usize, num_xs: usize) -> ScanBodyPlan {
-    // The body runs on the same thunks as any graph, so it gets the same
-    // preparation: integer tensors kept as integers around the f32 kernels
-    // (an I32 gather index read as f32 bits selected row 0), claimed fused
-    // ops expanded. Inputs keep their order, so the slots below still follow.
+    // The body runs on the same thunks as any graph, so it gets the same preparation: integer tensors kept
+    // as integers around the f32 kernels (an I32 gather index read as f32 bits selected row 0), claimed
+    // fused ops expanded.
     let body = &crate::expand::prepare_graph_for_thunks(body.clone());
     let body_plan = mahbot_rlx_compile::memory::plan_memory(body);
     let body_offsets: HashMap<NodeId, usize> = body_plan
@@ -113,21 +110,14 @@ pub fn compile_thunks_with_rng(
     arena: &Arena,
     rng: mahbot_rlx_ir::RngOptions,
 ) -> ThunkSchedule {
-    // Ensure the ONNX reference kernels (ScatterND / NonZero / GatherND / Einsum /
-    // Mod / …) are registered before any `Op::Custom('onnx.*')` node is compiled.
-    // `CpuBackend::compile` does this, but the direct thunk-compile paths (e.g.
-    // a model crate's `compile_named` for imported ONNX graphs) bypass it — so
-    // register here too, at the chokepoint every path hits. Idempotent via `Once`.
+    // Ensure the ONNX reference kernels (ScatterND / NonZero / GatherND / Einsum / Mod / …) are registered
+    // before any `Op::Custom('onnx.*')` node is compiled.
     static ONNX_KERNELS: std::sync::Once = std::sync::Once::new();
     ONNX_KERNELS.call_once(crate::onnx_ref::register_onnx_reference_kernels);
     let rng_shared = Arc::new(std::sync::RwLock::new(rng));
     let mut thunks = Vec::with_capacity(graph.len());
 
     // ── Auto-fuse last-two-axis Transpose → MatMul into a trans-Sgemm ──
-    // Matmul with a transposed operand emits `Transpose(operand) → MatMul` for
-    // `Aᵀ·g` and `g·Bᵀ`; the transpose is a full copy (the dominant cost).
-    // Fold it into cblas trans flags (no copy). Guarded to the safe 2-D F32
-    // case where the transpose is used only by this matmul.
     let mut use_counts: std::collections::HashMap<NodeId, usize> = std::collections::HashMap::new();
     for n in graph.nodes() {
         for &i in &n.inputs {
@@ -144,26 +134,6 @@ pub fn compile_thunks_with_rng(
         }
         let w_id = n.inputs[1];
         // `Transpose -> GroupedMatMul` folds into a B-transposed GEMM.
-        //
-        // `Op::GroupedMatMul` wants `[E, K, N]` while GGUF stores expert banks
-        // as `[E, N, K]`, so every dense MoE layer emits `Transpose(bank,
-        // [0,2,1])` ahead of it — a full copy of the bank, per forward. On a
-        // paged GLM-5.3-Flash layer that transpose measured ~99% of the layer:
-        // 446 ms against 370 us for the eight grouped matmuls it feeds.
-        //
-        // The predicate lives in the memory planner, and is shared rather than
-        // restated here on purpose: the planner skips reserving arena for these
-        // nodes, so if the two ever disagreed about which vanish, this compiler
-        // would emit a transpose into a buffer that was never allocated.
-        //
-        // It is not numerically free. `sgemm_bt` walks the bank along K where
-        // `sgemm` walks it along N, so the sums land in a different order.
-        // Measured against an f64 evaluation over a 512-term contraction: 1.2e-6
-        // relative error folded against 4.7e-7 unfolded, about 2.5x worse and
-        // both at the f32 noise floor for that length (~sqrt(K)*eps = 2.7e-6).
-        // Buying ~8x layer throughput for a fraction of an ulp is the right side
-        // of that trade for inference, but a caller doing error analysis should
-        // know the order changed.
         if mahbot_rlx_compile::is_elidable_bank_transpose(graph, graph.node(w_id)) {
             matmul_fold.insert(n.id, (n.inputs[0], false, graph.node(w_id).inputs[0], true));
             folded_transpose.insert(w_id);
@@ -182,9 +152,8 @@ pub fn compile_thunks_with_rng(
         {
             continue;
         }
-        // Shared with the memory planner, which skips reserving arena for these
-        // nodes — restating the condition here would risk emitting a transpose
-        // into a buffer that was never allocated.
+        // Shared with the memory planner, which skips reserving arena for these nodes — restating the
+        // condition here would risk emitting a transpose into a buffer that was never allocated.
         let fold_a = mahbot_rlx_compile::is_elidable_matmul_transpose_indexed(
             graph,
             graph.node(a_id),
@@ -218,15 +187,6 @@ pub fn compile_thunks_with_rng(
     }
 
     // ── Auto-fuse the in-graph SGD-with-momentum update into one kernel ──
-    // The fully-fused training step appends, per parameter, the chain
-    //   v' = Add(Mul(vel, momᶜ), grad) ;  p' = Sub(param, Mul(v', lrᶜ))
-    // where `momᶜ`/`lrᶜ` are full-size constant tensors. That lowers to 4
-    // `BinaryFull` ops (+2 constants) per param and dominates the step
-    // (~60% of CPU time on the MLP). Collapse the whole chain into a single
-    // `SgdMomentum` thunk attached to the `Sub` (p'), which also writes v''s
-    // slot. Guarded to exactly this shape: both p' and v' are graph outputs,
-    // the inner nodes have a single in-graph use, and the scalars are
-    // uniform full-size F32 constants.
     let out_set: std::collections::HashSet<NodeId> = graph.outputs.iter().copied().collect();
     let const_scalar = |g: &Graph, id: NodeId, n: usize| -> Option<f32> {
         if let Op::Constant { data } = &g.node(id).op {
@@ -293,9 +253,8 @@ pub fn compile_thunks_with_rng(
     }
 
     for node in graph.nodes() {
-        // View ops (Reshape / same-dtype Cast / axis-0 Narrow) are aliased
-        // to their parent's slot by the memory planner — no copy needed.
-        // Plan #46.
+        // View ops (Reshape / same-dtype Cast / axis-0 Narrow) are aliased to their parent's slot by the
+        // memory planner — no copy needed.
         if mahbot_rlx_compile::is_pure_view(graph, node) {
             thunks.push(Thunk::Nop);
             continue;
@@ -310,8 +269,8 @@ pub fn compile_thunks_with_rng(
             thunks.push(Thunk::Nop);
             continue;
         }
-        // F64 composites (a graph promoted by `NumberFormat::F64`): the f32
-        // kernels below would read the f64 buffers as f32.
+        // F64 composites (a graph promoted by `NumberFormat::F64`): the f32 kernels below would read the f64
+        // buffers as f32.
         if node.shape.dtype() == mahbot_rlx_ir::DType::F64 {
             let in_shapes: Vec<&Shape> =
                 node.inputs.iter().map(|i| &graph.node(*i).shape).collect();
@@ -335,8 +294,7 @@ pub fn compile_thunks_with_rng(
             Op::MatMul => compile_mat_mul(node, graph, arena, &matmul_fold, &rng_shared, rng),
             Op::Binary(op) => {
                 if let Some(&(param, vel, grad, v_new, lr, mom, len)) = sgd_fold.get(&node.id) {
-                    // Folded SGD-momentum: this `Sub` (p') drives a single
-                    // SgdMomentum thunk that also writes v''s slot.
+                    // Folded SGD-momentum: this `Sub` (p') drives a single SgdMomentum thunk that also writes v''s slot.
                     thunks.push(Thunk::SgdMomentum {
                         param: node_offset(arena, param),
                         vel: node_offset(arena, vel),
@@ -353,9 +311,8 @@ pub fn compile_thunks_with_rng(
                 let rhs_len = get_len(graph, node.inputs[1]);
                 let out_len = node.shape.num_elements().unwrap();
                 if node.shape.dtype() == mahbot_rlx_ir::DType::C64 {
-                    // Native C64 element-wise. Add/Sub/Mul/Div lower
-                    // to `BinaryFullC64`; the rest don't have a
-                    // single natural complex definition.
+                    // Native C64 element-wise. Add/Sub/Mul/Div lower to `BinaryFullC64`; the rest don't have a single
+                    // natural complex definition.
                     match op {
                         BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {}
                         BinaryOp::Max
@@ -372,9 +329,7 @@ pub fn compile_thunks_with_rng(
                         }
                     }
                 }
-                // Compute broadcast strides for the slow path. Empty
-                // vectors when no broadcast is needed (the fast-path
-                // kernel ignores them anyway).
+                // Compute broadcast strides for the slow path.
                 let (out_dims_bcast, bcast_lhs_strides, bcast_rhs_strides) =
                     if lhs_len == out_len && rhs_len == out_len {
                         (Vec::new(), Vec::new(), Vec::new())
@@ -383,10 +338,8 @@ pub fn compile_thunks_with_rng(
                         let rhs_dims = get_static_dims(graph, node.inputs[1]);
                         let out_dims_v = get_static_dims(graph, node.id);
                         if lhs_dims.is_empty() || rhs_dims.is_empty() || out_dims_v.is_empty() {
-                            // Dynamic shape — fall back to the legacy
-                            // modulo path (correct for scalar / last-
-                            // axis broadcast, which is the only
-                            // dynamic case in practice).
+                            // Dynamic shape — fall back to the legacy modulo path (correct for scalar / last- axis broadcast,
+                            // which is the only dynamic case in practice).
                             (Vec::new(), Vec::new(), Vec::new())
                         } else {
                             let ls = broadcast_strides(&lhs_dims, &out_dims_v);
@@ -409,8 +362,7 @@ pub fn compile_thunks_with_rng(
                         bcast_rhs_strides,
                     }
                 } else if node.shape.dtype() == mahbot_rlx_ir::DType::F64 {
-                    // f64 path — no BiasAdd fast-path (yet); use the
-                    // general binary-with-broadcast kernel.
+                    // f64 path — no BiasAdd fast-path (yet); use the general binary-with-broadcast kernel.
                     Thunk::BinaryFullF64 {
                         lhs: node_offset(arena, node.inputs[0]),
                         rhs: node_offset(arena, node.inputs[1]),
@@ -432,20 +384,7 @@ pub fn compile_thunks_with_rng(
                         graph.node(node.id).shape.dims(),
                     )
                 {
-                    // `BiasAdd` is an f32-only fast path. Rank-0 / scalar I64
-                    // Add (`is_trailing_bias_broadcast([], [N])` is vacuously
-                    // true) must NOT take it — BiasAdd reads/writes 4-byte
-                    // lanes and packs two i32 results into each i64 slot
-                    // (Soprano Vocos gather indices: `floor+1` became
-                    // `value | (1<<32)`).
-                    //
-                    // Also only correct when the bias is a *trailing*
-                    // broadcast — rhs dims match the right-hand side of the
-                    // output dims (with size-1 only allowed in left-padded
-                    // outer positions). SAM's rel-pos
-                    // `[bh, h, w, 1, w] + [bh, h, w, h, w]` has rhs_len divide
-                    // out_len cleanly but is a mid-shape singleton, NOT a
-                    // trailing broadcast.
+                    // `BiasAdd` is an f32-only fast path.
                     Thunk::BiasAdd {
                         src: node_offset(arena, node.inputs[0]),
                         bias: node_offset(arena, node.inputs[1]),
@@ -476,10 +415,7 @@ pub fn compile_thunks_with_rng(
                 let in_off = node_offset(arena, node.inputs[0]);
                 let out_off = node_offset(arena, node.id);
                 if node.shape.dtype() == mahbot_rlx_ir::DType::C64 {
-                    // Only Neg/Exp/Log/Sqrt have natural complex
-                    // extensions used in signal-processing graphs.
-                    // Everything else (Sigmoid, Tanh, Relu, Abs,
-                    // Sin/Cos/Tan/Atan, Round, GeLU family) is rejected.
+                    // Only Neg/Exp/Log/Sqrt have natural complex extensions used in signal-processing graphs.
                     match act {
                         Activation::Neg | Activation::Exp | Activation::Log | Activation::Sqrt => {}
                         other => panic!(
@@ -502,9 +438,7 @@ pub fn compile_thunks_with_rng(
                         kind: *act,
                     }
                 } else if in_off == out_off {
-                    // ActivationInPlace operates on a single buffer. When the
-                    // planner has assigned input and output the same slot
-                    // (typical post-fusion case), we just run on that slot.
+                    // ActivationInPlace operates on a single buffer.
                     Thunk::ActivationInPlace {
                         data: out_off,
                         len: len as u32,
@@ -512,8 +446,6 @@ pub fn compile_thunks_with_rng(
                     }
                 } else {
                     // Two-step: copy input → output, then activate output in place.
-                    // The schedule executes them in this order; downstream
-                    // thunks see the activated output at out_off.
                     thunks.push(Thunk::Copy {
                         src: in_off,
                         dst: out_off,
@@ -538,8 +470,8 @@ pub fn compile_thunks_with_rng(
                     u8::from(graph.node(node.inputs[1]).shape.dtype() == mahbot_rlx_ir::DType::I64);
                 let table_dtype = graph.node(node.inputs[0]).shape.dtype();
                 let table_bytes = table_dtype.size_bytes() as u8;
-                // Packed only where the slot really is 2 B/elem (a half param), and only
-                // into an f32-wide output: one width rule, [`slot_is_widened`]'s.
+                // Packed only where the slot really is 2 B/elem (a half param), and only into an f32-wide output: one
+                // width rule, [`slot_is_widened`]'s.
                 let packed = matches!(
                     table_dtype,
                     mahbot_rlx_ir::DType::F16 | mahbot_rlx_ir::DType::BF16
@@ -702,22 +634,13 @@ pub fn compile_thunks_with_rng(
                 };
                 let cols = node.shape.dim(ax).unwrap_static();
                 let total = node.shape.num_elements().unwrap();
-                // Elements between neighbours along the softmax axis. For the
-                // last axis this is 1 and the row is contiguous; for any other
-                // it is the product of the trailing dims, and treating the data
-                // as contiguous normalises over neighbouring *positions*
-                // instead of over the axis — a plausible-looking result that is
-                // entirely wrong.
+                // Elements between neighbours along the softmax axis.
                 let inner: usize = (ax + 1..rank)
                     .map(|d| node.shape.dim(d).unwrap_static())
                     .product();
                 let in_off = node_offset(arena, node.inputs[0]);
                 let out_off = node_offset(arena, node.id);
-                // Softmax kernel runs in-place on its data buffer. If the
-                // planner gave input and output separate slots (their live
-                // ranges overlap, so no aliasing), the output starts
-                // uninitialized — emit a Copy first so the data is there.
-                // Same pattern as Op::Activation.
+                // Softmax kernel runs in-place on its data buffer.
                 if in_off != out_off {
                     thunks.push(Thunk::Copy {
                         src: in_off,
@@ -951,13 +874,8 @@ pub fn compile_thunks_with_rng(
                 }
             }
             Op::KvAppend { axis, pos } => {
-                // The stride between outer slices is the CACHE's capacity, not
-                // the output's axis dim: the output declares the `[..pos+1]`
-                // prefix while aliasing a buffer with `seq_cap` rows. Taking it
-                // from the output writes slice `o` at `o*(pos+1)*inner` instead
-                // of `o*seq_cap*inner` — invisible at batch 1 (where `outer`
-                // is 1 and the stride is unused) and wrong for every batch
-                // above it.
+                // The stride between outer slices is the CACHE's capacity, not the output's axis dim: the output
+                // declares the `[..pos+1]` prefix while aliasing a buffer with `seq_cap` rows.
                 let cache_shape = &graph.node(node.inputs[0]).shape;
                 let out = &node.shape;
                 let rank = out.rank();
@@ -1095,8 +1013,8 @@ pub fn compile_thunks_with_rng(
                     })
                 }
 
-                // One implementation, the interpreter's: this closure is a second entry
-                // point to it, not a second copy of the operand rules.
+                // One implementation, the interpreter's: this closure is a second entry point to it, not a second copy
+                // of the operand rules.
                 Thunk::FusedMmBiasAct { .. } => {
                     let thunk = thunk.clone();
                     Arc::new(move |base: *mut u8| {
@@ -1269,8 +1187,7 @@ pub fn compile_thunks_with_rng(
                         let src_base = base.add(src);
                         let dst_base = base.add(dst);
                         for o in 0..total {
-                            // Output flat index → multi-index → (axis-reversed)
-                            // input flat index.
+                            // Output flat index → multi-index → (axis-reversed) input flat index.
                             let mut rem = o;
                             let mut in_flat = 0usize;
                             for ax in 0..rank {
@@ -1769,14 +1686,8 @@ pub fn compile_thunks_with_rng(
                     if mahbot_rlx_ir::env::var("RLX_ATTN_DEBUG").is_some() {
                         eprintln!("[attn-compile] batch={batch} seq={seq} kv_seq={kv_seq} heads={heads} bhsd={bhsd}");
                     }
-                    // Q seq length (`q_s`) and K/V seq length (`k_s`) differ
-                    // during cached decode (`q_s=1`, `k_s=past_seq+1`). The
-                    // earlier version of this kernel destructured
-                    // `kv_seq: _` and used a single `s = seq` for both axes,
-                    // so cached decode only scored 1×1 instead of 1×k_s —
-                    // attention couldn't see the past K cache and decode
-                    // collapsed into repetitive fragments
-                    // (`Self-based on [1\nAnswer: Self-based on [1…`).
+                    // Q seq length (`q_s`) and K/V seq length (`k_s`) differ during cached decode (`q_s=1`,
+                    // `k_s=past_seq+1`).
                     let (b, q_s, k_s, nh, dh) = (
                         batch as usize,
                         seq as usize,
@@ -1784,13 +1695,11 @@ pub fn compile_thunks_with_rng(
                         heads as usize,
                         head_dim as usize,
                     );
-                    // V/output per-head width (== dh for symmetric SDPA; MLA
-                    // reads V and writes the output `v_head_dim`-wide while
-                    // Q/K scores still use `head_dim`).
+                    // V/output per-head width (== dh for symmetric SDPA; MLA reads V and writes the output
+                    // `v_head_dim`-wide while Q/K scores still use `head_dim`).
                     let dh_v = v_head_dim as usize;
                     let hs_v = nh * dh_v; // output row stride (V-width)
-                    // GQA/MQA: `group` query heads share one KV head. group == 1
-                    // for MHA (kv_heads == heads), so this is a no-op there.
+                    // GQA/MQA: `group` query heads share one KV head.
                     let nkv = (kv_heads as usize).max(1);
                     let group = (nh / nkv).max(1);
                     let qrs = q_row_stride as usize;
@@ -1801,10 +1710,8 @@ pub fn compile_thunks_with_rng(
                         if mahbot_rlx_ir::env::var("RLX_ATTN_DEBUG").is_some() {
                             eprintln!("[attn] b={b} q_s={q_s} k_s={k_s} nh={nh} dh={dh} bhsd={bhsd} mask_kind={:?}", mask_kind);
                         }
-                        // Slice lengths use the source's row stride so the
-                        // compiler-emitted bounds checks cover the whole
+                        // Slice lengths use the source's row stride so the compiler-emitted bounds checks cover the whole
                         // strided span (the kernel walks with q/k/v_rs).
-                        // For [B, H, S, D] the buffer is dense B*H*S*D.
                         let (q_len, k_len, v_len, o_len) = if bhsd {
                             let qn = b * nh * q_s * dh;
                             let kn = b * nkv * k_s * dh;
@@ -1840,9 +1747,8 @@ pub fn compile_thunks_with_rng(
                                     qh[si * dh..(si + 1) * dh]
                                         .copy_from_slice(&q_d[q_off..q_off + dh]);
                                 }
-                                // Gather per-head K, V. GQA/MQA: several query
-                                // heads share one KV head (kv_hi); group == 1 for
-                                // MHA, so kv_hi == hi.
+                                // Gather per-head K, V. GQA/MQA: several query heads share one KV head (kv_hi); group == 1 for MHA, so
+                                // kv_hi == hi.
                                 let kv_hi = hi / group;
                                 for si in 0..k_s {
                                     let (k_off, v_off) = if bhsd {
@@ -1870,9 +1776,8 @@ pub fn compile_thunks_with_rng(
                                         sc[qi * k_s + ki] = dot * scale;
                                     }
                                 }
-                                // Apply mask. Causal/SlidingWindow use absolute
-                                // positions so they handle Lq != Lk (decode mode
-                                // with cached K/V): q_offset = k_s - q_s.
+                                // Apply mask. Causal/SlidingWindow use absolute positions so they handle Lq != Lk (decode mode with
+                                // cached K/V): q_offset = k_s - q_s.
                                 let q_offset = k_s.saturating_sub(q_s);
                                 match mask_kind {
                                     mahbot_rlx_ir::op::MaskKind::None => {}
@@ -1924,13 +1829,11 @@ pub fn compile_thunks_with_rng(
                                         }
                                     }
                                 }
-                                // Gemma 2 attention logit soft-cap (post-mask,
-                                // pre-softmax) — matches the GPU backends'
-                                // native attention.
+                                // Gemma 2 attention logit soft-cap (post-mask, pre-softmax) — matches the GPU backends' native
+                                // attention.
                                 if softcap > 0.0 {
                                     for s in sc.iter_mut() {
-                                        // Polynomial tanh, not libm: this
-                                        // runs per score inside attention.
+                                        // Polynomial tanh, not libm: this runs per score inside attention.
                                         *s = softcap
                                             * crate::vmath::tanh_poly(*s / softcap);
                                     }
@@ -2022,11 +1925,7 @@ pub fn compile_thunks_with_rng(
                     output,
                     attrs,
                 } => {
-                    // Capture-by-move: clone the Arc and Vecs once into the
-                    // closure. Dispatch by output dtype each call (the
-                    // dtype is fixed at compile time but it's cheaper to
-                    // branch once per execution than to monomorphize a
-                    // dozen closure variants).
+                    // Capture-by-move: clone the Arc and Vecs once into the closure.
                     let kernel = kernel.clone();
                     let attrs = attrs.clone();
                     let inputs = inputs.clone();
@@ -2213,8 +2112,6 @@ pub fn compile_thunks_with_rng(
         .collect();
 
     // ── Thunk-level attention fusion ──────────────────────
-    // For small batch*seq, fuse QKV→Narrow×3→[Rope×2]→Attention→OutProj
-    // into a single FusedAttnBlock. Auto-detects from Attention thunks.
     let fuse_threshold: usize = mahbot_rlx_ir::env::var("RLX_FUSE_ATTN_THRESHOLD")
         .and_then(|v| v.parse().ok())
         .unwrap_or(64);
@@ -2252,8 +2149,6 @@ pub fn compile_thunks_with_rng(
                 let (_, t3) = a(3)?;
 
                 // a[0] must be FusedMmBiasAct or Sgemm (QKV projection).
-                // Capture its K (input width) and N (3·qkv_hidden) so we can
-                // reject shapes the fused kernel can't represent.
                 let (hidden, qkv_w, qkv_b, has_b, qkv_k, qkv_n) = match t0 {
                     Thunk::FusedMmBiasAct {
                         a,
@@ -2280,10 +2175,7 @@ pub fn compile_thunks_with_rng(
                     return None;
                 }
 
-                // Look for optional Rope×2 then Attention. Capture the rope
-                // pairing (`interleaved` = GPT-J) from the q-rope thunk and
-                // require the k-rope to agree — the fused kernel applies one
-                // pairing to both.
+                // Look for optional Rope×2 then Attention.
                 let (has_rope, attn_ai, cos_off, sin_off, cl, rope_interleaved) = if let Some((
                     _,
                     Thunk::Rope {
@@ -2331,12 +2223,9 @@ pub fn compile_thunks_with_rng(
                     ),
                     _ => return None,
                 };
-                // The fused kernel synthesizes Causal / SlidingWindow in-kernel
-                // and reads the buffer for Custom; it has no additive-`Bias`
-                // path, no attention logit soft-cap (Gemma 2), and its in-kernel
-                // position math assumes prefill (`q_seq == kv_seq`, i.e. no KV
-                // cache). Fall back to the unfused Attention thunk (which honors
-                // softcap) for anything else.
+                // The fused kernel synthesizes Causal / SlidingWindow in-kernel and reads the buffer for Custom; it
+                // has no additive-`Bias` path, no attention logit soft-cap (Gemma 2), and its in-kernel position math
+                // assumes prefill (`q_seq == kv_seq`, i.e. no KV cache).
                 if matches!(mask_kind, mahbot_rlx_ir::op::MaskKind::Bias)
                     || kv_seq != seq
                     || softcap != 0.0
@@ -2345,7 +2234,6 @@ pub fn compile_thunks_with_rng(
                 }
 
                 // Next active must be out projection (FusedMmBiasAct or Sgemm).
-                // Capture its K (qkv_hidden) and N (output width) too.
                 let (_out_real_idx, out_t) = a(attn_ai + 1)?;
                 let (out_w, out_b, out_dst, out_k, out_n) = match out_t {
                     Thunk::FusedMmBiasAct {
@@ -2363,20 +2251,8 @@ pub fn compile_thunks_with_rng(
                 };
 
                 let hs = heads * head_dim;
-                // Structural constraints of the fused kernel: QKV emits q|k|v each
-                // `hs` wide (`qkv_n == 3*hs`) and the out proj consumes the
-                // `hs`-wide attention output (`out_k == hs`).
-                //
-                // The kernel ALSO carries `in_dim`/`out_dim` and can run
-                // `hidden != hs` (MoonViT vision), but benchmarking the 27-block
-                // MoonViT tower (12×128 heads @ seq 64) showed the fused path —
-                // even with the batch×head-parallel SDPA below — runs ~1.8×
-                // SLOWER than the unfused Attention thunk, whose score matrix uses
-                // cblas/AMX vs the fused kernel's scalar QK^T (+ redundant inline
-                // RoPE). So gate fusion to the same-width (BERT/Nomic) shape it was
-                // tuned for — where the parallelism is a clear win on batched
-                // inputs — and let `hidden != hs` take the faster unfused path. A
-                // future BLAS-score fused variant could lift the width equality.
+                // Structural constraints of the fused kernel: QKV emits q|k|v each `hs` wide (`qkv_n == 3*hs`) and the
+                // out proj consumes the `hs`-wide attention output (`out_k == hs`).
                 let hs_us = hs as usize;
                 if qkv_n != 3 * hs_us || out_k != hs_us || qkv_k != hs_us || out_n != hs_us {
                     return None;
@@ -2450,9 +2326,6 @@ pub fn compile_thunks_with_rng(
     }
 
     // ── Full layer fusion ──────────────────────────────────
-    // After attention blocks are fused, scan for full layer patterns:
-    // BERT:  FusedAttnBlock → FusedResidualLN → FusedMmBiasAct(gelu) → Sgemm → BiasAdd → FusedResidualLN
-    // Nomic: FusedAttnBlock → BinaryFull(add) → LayerNorm → Sgemm → [Narrow×2 → Silu → BinaryFull(mul)] → Sgemm → BinaryFull(add) → LayerNorm
     if should_fuse {
         let active: Vec<usize> = thunks
             .iter()
@@ -2484,17 +2357,15 @@ pub fn compile_thunks_with_rng(
                         out_w,
                         out_b,
                         mask,
-                        // FusedBertLayer applies only the per-key padding mask;
-                        // it has no synthesized causal/sliding path, so it must
-                        // not swallow a non-`Custom` attention block.
+                        // FusedBertLayer applies only the per-key padding mask; it has no synthesized causal/sliding path, so
+                        // it must not swallow a non-`Custom` attention block.
                         mask_kind: mahbot_rlx_ir::op::MaskKind::Custom,
                         batch,
                         seq,
                         hs,
                         nh,
                         dh,
-                        // FusedBertLayer's kernel assumes hidden == hs == in == out;
-                        // only fold a same-width attention block.
+                        // FusedBertLayer's kernel assumes hidden == hs == in == out; only fold a same-width attention block.
                         in_dim,
                         out_dim,
                         has_bias: true,
@@ -2573,22 +2444,7 @@ pub fn compile_thunks_with_rng(
                 continue;
             }
 
-            // Nomic full-layer fusion — DISABLED. The matcher below targets a
-            // stale pipeline shape (`FusedAttnBlock → FusedResidualLN → Sgemm →
-            // Narrow×2 → SiLU → Mul → Sgemm → FusedResidualLN`). The current CPU
-            // pipeline collapses the SwiGLU itself (`FuseSwiGLU` → one
-            // `Op::FusedSwiGLU`/`Thunk::FusedSwiGLU`) and emits a runtime weight
-            // `Concat` (runtime weight concat) before the fused fc matmul. So the
-            // current post-fusion shape is:
-            //   FusedAttnBlock(rope,no-bias) → FusedResidualLN(LN1) → [Concat] →
-            //   Sgemm(fc11‖fc12) → FusedSwiGLU → Sgemm(fc2) → FusedResidualLN(LN2)
-            // which this matches (the weight `Concat`s are kept — they produce the
-            // fused fc weight the kernel reads). The `FusedNomicLayer` exec only
-            // implements the up‖gate SwiGLU (`gate_first == false`, what real
-            // Nomic emits: `up=fc11`, `gate=silu(fc12)`) and a per-key (`Custom`)
-            // mask, so the match bails otherwise. Escape hatch:
-            // `RLX_DISABLE_NOMIC_FUSION`. Validated against the real model
-            // (CPU fused-vs-unfused parity).
+            // Nomic full-layer fusion — DISABLED.
             let nomic_match = (|| -> Option<usize> {
                 if mahbot_rlx_ir::env::flag("RLX_DISABLE_NOMIC_FUSION") {
                     return None;
@@ -2651,8 +2507,8 @@ pub fn compile_thunks_with_rng(
                     Thunk::FusedResidualLN { g, b, eps, .. } => (*g, *b, *eps),
                     _ => return None,
                 };
-                // Consumed active thunks to remove (the kept weight `Concat`s are
-                // NOT added here — the fused kernel still reads their output).
+                // Consumed active thunks to remove (the kept weight `Concat`s are NOT added here — the fused kernel
+                // still reads their output).
                 let mut kills: Vec<usize> = vec![ai, ai + 1];
                 // Optional runtime weight Concat (fc11‖fc12), then Sgemm.
                 let mut o = 2;
@@ -2665,8 +2521,8 @@ pub fn compile_thunks_with_rng(
                 };
                 kills.push(ai + o);
                 o += 1;
-                // FusedSwiGLU — int_dim is its half width; the exec only handles
-                // up‖gate (gate is the SECOND half), so require !gate_first.
+                // FusedSwiGLU — int_dim is its half width; the exec only handles up‖gate (gate is the SECOND half), so
+                // require !gate_first.
                 let int_dim = match a(ai + o)? {
                     Thunk::FusedSwiGLU {
                         n_half,
@@ -2696,10 +2552,9 @@ pub fn compile_thunks_with_rng(
                     kill[active[ki]] = true;
                 }
                 FUSED_NOMIC_LAYER_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                // Insert at the LAST consumed position (LN2), NOT the first
-                // (FusedAttnBlock): the fused kernel reads the runtime weight
-                // `Concat` (fc11‖fc12, and qkv for split-qkv models) that sits
-                // between them, so it must execute AFTER those concats run.
+                // Insert at the LAST consumed position (LN2), NOT the first (FusedAttnBlock): the fused kernel reads
+                // the runtime weight `Concat` (fc11‖fc12, and qkv for split-qkv models) that sits between them, so it
+                // must execute AFTER those concats run.
                 insertions.push((
                     active[ai + o],
                     Thunk::FusedNomicLayer {
@@ -2762,27 +2617,17 @@ pub fn compile_thunks_with_rng(
     }
 
     // ── Narrow → Rope thunk fusion (plan #45) ──────────────
-    // Runs *after* FusedAttnBlock fusion so it only catches the medium-
-    // batch path (batch*seq > 64) where the bigger fusion didn't fire.
-    // Pattern: a Rope thunk whose `src` is the dst of an immediately-
-    // preceding Narrow whose dst has no other consumer in this schedule.
-    // Rewrite Rope to read directly from the parent buffer with the
-    // parent's row stride; the Narrow becomes a Nop.
-    //
-    // Skipping the Narrow's write saves one full pass over Q/K (B*S*hs
-    // f32) per Rope. For Nomic h=768 / batch=8 / seq=15 / 12 layers
-    // that's 2 ropes/layer × 369 KB = ~8.9 MB of write traffic gone.
     {
-        // Collect every byte-offset that's read as a thunk's `src` so
-        // we know whether a Narrow's dst has consumers other than Rope.
+        // Collect every byte-offset that's read as a thunk's `src` so we know whether a Narrow's dst has
+        // consumers other than Rope.
         let mut read_offsets: HashMap<usize, usize> = HashMap::new();
         for t in &thunks {
             for off in thunk_read_offsets(t) {
                 *read_offsets.entry(off).or_insert(0) += 1;
             }
         }
-        // A graph output is read by the caller after the run: one more reader,
-        // so an exported Narrow is never turned into a Nop.
+        // A graph output is read by the caller after the run: one more reader, so an exported Narrow is never
+        // turned into a Nop.
         for &id in &graph.outputs {
             if arena.has_buffer(id) {
                 *read_offsets.entry(node_offset(arena, id)).or_insert(0) += 1;
@@ -2791,8 +2636,8 @@ pub fn compile_thunks_with_rng(
 
         let mut fused_count = 0usize;
         for i in 0..thunks.len().saturating_sub(1) {
-            // Look for Rope at i+1 reading from Narrow at i (skip Nops
-            // between them since the planner left them in place).
+            // Look for Rope at i+1 reading from Narrow at i (skip Nops between them since the planner left them in
+            // place).
             let narrow = match &thunks[i] {
                 Thunk::Narrow { .. } => i,
                 _ => continue,
@@ -2816,14 +2661,8 @@ pub fn compile_thunks_with_rng(
                 } => (*src, *dst, *src_stride, *outer),
                 _ => continue,
             };
-            // Rope must read the Narrow's dst, and the Narrow's row geometry
-            // must match Rope's flattened `batch·seq` row model. Rewiring Rope
-            // to read the parent with a single row stride is only valid when
-            // the Narrow slices the terminal axis (`outer == batch·seq`, which
-            // then forces its slice width to equal Rope's `hidden`). A Narrow
-            // on a non-terminal axis — e.g. MLA's per-head `qk_rope` slice out
-            // of `[B, S, H, qk]`, whose `outer == batch·seq·H` — has more,
-            // narrower rows and would be misread. Leave those unfused.
+            // Rope must read the Narrow's dst, and the Narrow's row geometry must match Rope's flattened
+            // `batch·seq` row model.
             let rope_rows_ok = match &thunks[j] {
                 Thunk::Rope {
                     src, batch, seq, ..
@@ -2833,15 +2672,12 @@ pub fn compile_thunks_with_rng(
             if !rope_rows_ok {
                 continue;
             }
-            // Conservatively require that the Narrow's dst has exactly
-            // one reader (the Rope). Anything else and rewriting would
-            // skip a needed write.
+            // Conservatively require that the Narrow's dst has exactly one reader (the Rope).
             if read_offsets.get(&n_dst).copied().unwrap_or(0) != 1 {
                 continue;
             }
 
-            // Rewire: Rope reads from Narrow's adjusted source with the
-            // parent buffer's row stride.
+            // Rewire: Rope reads from Narrow's adjusted source with the parent buffer's row stride.
             if let Thunk::Rope {
                 src,
                 src_row_stride,
@@ -2864,16 +2700,6 @@ pub fn compile_thunks_with_rng(
     }
 
     // ── Narrow×3 → Attention thunk fusion (plan #46 deep) ────
-    // For each Attention thunk in the schedule, look up the producers
-    // of its q/k/v inputs. If each is a Narrow whose dst has exactly
-    // one consumer (the Attention), rewire Attention to read directly
-    // from the parent buffer with the parent's row stride. The three
-    // Narrows become Nops.
-    //
-    // This catches the BERT/Nomic QKV split path that FusedAttnBlock
-    // misses (batch*seq > 64) — eliminates Q/K/V copies entirely.
-    // For minilm6 batch=32 seq=16 hs=384: 3 × 32*16*384*4 = 2.3 MB
-    // per layer × 6 layers = ~14 MB of write traffic gone.
     {
         let mut read_counts: HashMap<usize, usize> = HashMap::new();
         for t in &thunks {

@@ -2,8 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! glibc 2.43's `asinh`: CORE-MATH's correctly rounded binary64 `asinh`
-//! (`sysdeps/ieee754/dbl-64/s_asinh.c`, MIT), statement for statement.
+//! glibc 2.43's `asinh`: CORE-MATH's, statement for statement.
 
 #[path = "asinh_local.rs"]
 mod local;
@@ -25,7 +24,6 @@ fn asinh_zero(x: f64, x2h: f64, x2l: f64) -> f64 {
     y0 + nudge(y1, y2)
 }
 
-/// glibc `asinh`.
 pub fn asinh(x: f64) -> f64 {
     let ax = x.abs();
     let u = ax.to_bits();

@@ -2,33 +2,11 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Lower `Op::Roll` (cyclic shift) to primitives. Semantic oracle for every
-//! backend — no backend claims `OpKind::Roll`, so this pass is the only
-//! implementation, which means it is also the definition.
-//!
-//! One axis, shift `k` (already reduced into `0..n`):
-//!
-//! ```text
-//! roll(x, k, axis) = concat([narrow(x, axis, n-k, k), narrow(x, axis, 0, n-k)], axis)
-//! ```
-//!
-//! because `out[i] = x[(i − k) mod n]` puts the last `k` elements first. Both
-//! halves are contiguous narrows, so the cost is exactly one copy of the tensor
-//! regardless of `k`.
-//!
-//! Multiple `(shift, dim)` pairs compose left to right. A shift that reduces to
-//! zero is dropped rather than emitted as a degenerate concat of an empty
-//! narrow — an empty narrow is not universally legal, and the identity is the
-//! right answer anyway.
-
 use crate::pass::Pass;
 use mahbot_rlx_ir::infer::GraphExt;
 use mahbot_rlx_ir::*;
 use std::collections::HashMap;
 
-/// Decompose one `Op::Roll` (input `x` already remapped) into narrows + concats.
-///
-/// Returns `x` unchanged when every shift is a no-op.
 pub fn lower_roll(g: &mut Graph, x: NodeId, shifts: &[i64], dims: &[usize]) -> NodeId {
     let mut cur = x;
     for (&shift, &axis) in shifts.iter().zip(dims.iter()) {
@@ -42,8 +20,6 @@ pub fn lower_roll(g: &mut Graph, x: NodeId, shifts: &[i64], dims: &[usize]) -> N
         if n == 0 {
             continue;
         }
-        // Rust's `%` keeps the sign of the dividend; rem_euclid gives the
-        // mathematical modulus, so negative shifts land in `0..n` as intended.
         let k = shift.rem_euclid(n as i64) as usize;
         if k == 0 {
             continue;
@@ -55,7 +31,6 @@ pub fn lower_roll(g: &mut Graph, x: NodeId, shifts: &[i64], dims: &[usize]) -> N
     cur
 }
 
-/// Rewrite every `Op::Roll` node into primitives.
 pub struct LowerRoll;
 
 impl Pass for LowerRoll {

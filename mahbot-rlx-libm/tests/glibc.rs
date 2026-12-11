@@ -2,11 +2,10 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Against the platform's glibc itself (x86_64 Linux on a CPU with FMA, where
-//! glibc runs the `*_fma` variants these model). Zero tolerance.
+//! Against the platform's glibc itself (x86_64 Linux with FMA). Zero tolerance.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
-// glibc itself, by `dlsym` (see the module: not std, not `extern "C"`).
+// glibc itself, by `dlsym`.
 #[path = "../src/sys.rs"]
 mod sys;
 
@@ -42,132 +41,114 @@ fn check(
             first.get_or_insert((x, a, b));
         }
     }
-    eprintln!("{name}: {bad}/{n} differ, first {first:?}");
     assert_eq!(bad, 0, "{name}: {bad}/{n} differ, first {first:?}");
 }
 
 const N: usize = 20_000_000;
 
-#[test]
-fn exp_matches_glibc() {
-    check(
-        "exp",
-        mahbot_rlx_libm::exp,
-        sys::exp,
-        &mut |r| -50.0 + 100.0 * r.u(),
-        N,
-    );
-    check(
-        "exp wide",
-        mahbot_rlx_libm::exp,
-        sys::exp,
-        &mut |r| -745.0 + 1455.0 * r.u(),
-        N,
-    );
-    check(
-        "exp bits",
-        mahbot_rlx_libm::exp,
-        sys::exp,
-        &mut |r| f64::from_bits(r.bits()),
-        N,
-    );
+/// One `check` per `(label, lo, hi, signed)` row: samples in `[lo, hi)`, both
+/// signs when `signed`.
+fn ranges(
+    name: &str,
+    ours: fn(f64) -> f64,
+    theirs: fn(f64) -> f64,
+    rows: &[(&str, f64, f64, bool)],
+    n: usize,
+) {
+    for &(label, lo, hi, signed) in rows {
+        check(
+            &format!("{name} {label}"),
+            ours,
+            theirs,
+            &mut |r| {
+                let x = lo + (hi - lo) * r.u();
+                if signed && r.u() < 0.5 { -x } else { x }
+            },
+            n,
+        );
+    }
 }
 
 #[test]
-fn log_matches_glibc() {
-    check(
-        "log",
-        mahbot_rlx_libm::log,
-        sys::log,
-        &mut |r| 1e-6 + 1e6 * r.u(),
-        N,
-    );
-    check(
-        "log near 1",
-        mahbot_rlx_libm::log,
-        sys::log,
-        &mut |r| 0.9 + 0.2 * r.u(),
-        N,
-    );
-    check(
-        "log bits",
-        mahbot_rlx_libm::log,
-        sys::log,
-        &mut |r| f64::from_bits(r.bits() >> 1),
-        N,
-    );
+fn exp_log_log2_match_glibc() {
+    for (name, ours, theirs, lo, hi) in [
+        (
+            "exp",
+            mahbot_rlx_libm::exp as fn(f64) -> f64,
+            sys::exp as fn(f64) -> f64,
+            -50.0,
+            50.0,
+        ),
+        ("exp wide", mahbot_rlx_libm::exp, sys::exp, -745.0, 710.0),
+        ("log", mahbot_rlx_libm::log, sys::log, 1e-6, 1e6),
+        ("log near 1", mahbot_rlx_libm::log, sys::log, 0.9, 1.1),
+        ("log2", mahbot_rlx_libm::log2, sys::log2, 1e-6, 1e6),
+        ("log2 near 1", mahbot_rlx_libm::log2, sys::log2, 0.94, 1.06),
+    ] {
+        check(name, ours, theirs, &mut |r| lo + (hi - lo) * r.u(), N);
+    }
+    for (name, ours, theirs, shift) in [
+        (
+            "exp bits",
+            mahbot_rlx_libm::exp as fn(f64) -> f64,
+            sys::exp as fn(f64) -> f64,
+            0u32,
+        ),
+        ("log bits", mahbot_rlx_libm::log, sys::log, 1),
+        ("log2 bits", mahbot_rlx_libm::log2, sys::log2, 1),
+    ] {
+        check(
+            name,
+            ours,
+            theirs,
+            &mut |r| f64::from_bits(r.bits() >> shift),
+            N,
+        );
+    }
 }
 
-#[test]
-fn log2_matches_glibc() {
-    check(
-        "log2",
-        mahbot_rlx_libm::log2,
-        sys::log2,
-        &mut |r| 1e-6 + 1e6 * r.u(),
-        N,
-    );
-    check(
-        "log2 near 1",
-        mahbot_rlx_libm::log2,
-        sys::log2,
-        &mut |r| 0.94 + 0.12 * r.u(),
-        N,
-    );
-    check(
-        "log2 bits",
-        mahbot_rlx_libm::log2,
-        sys::log2,
-        &mut |r| f64::from_bits(r.bits() >> 1),
-        N,
-    );
-}
-
-fn check2(name: &str, sample: &mut dyn FnMut(&mut R) -> (f64, f64), n: usize) {
+fn check2(
+    name: &str,
+    ours: fn(f64, f64) -> f64,
+    theirs: fn(f64, f64) -> f64,
+    sample: &mut dyn FnMut(&mut R) -> (f64, f64),
+    n: usize,
+) {
     let mut r = R(0x51ed270b27e6a4a5 ^ name.len() as u64);
     let (mut bad, mut first) = (0usize, None);
     for _ in 0..n {
         let (x, y) = sample(&mut r);
         let (a, b) = (
-            mahbot_rlx_libm::pow(x, y),
-            sys::pow(std::hint::black_box(x), std::hint::black_box(y)),
+            ours(x, y),
+            theirs(std::hint::black_box(x), std::hint::black_box(y)),
         );
         if a.to_bits() != b.to_bits() && !(a.is_nan() && b.is_nan()) {
             bad += 1;
             first.get_or_insert((x, y, a, b));
         }
     }
-    eprintln!("{name}: {bad}/{n} differ, first {first:?}");
     assert_eq!(bad, 0, "{name}: {bad}/{n} differ, first {first:?}");
 }
 
 #[test]
 fn pow_matches_glibc() {
-    check2(
-        "pow",
-        &mut |r| (0.01 + 10.0 * r.u(), -5.0 + 10.0 * r.u()),
-        N,
-    );
-    check2(
-        "pow wide",
-        &mut |r| (r.u() * 1e3, -300.0 + 600.0 * r.u()),
-        N,
-    );
-    check2(
-        "pow neg int",
-        &mut |r| (-(0.5 + 3.0 * r.u()), (-40.0 + 80.0 * r.u()).round()),
-        N,
-    );
-    check2(
-        "pow bits",
-        &mut |r| (f64::from_bits(r.bits()), f64::from_bits(r.bits())),
-        N,
-    );
-    check2(
-        "pow near 1",
-        &mut |r| (1.0 + (r.u() - 0.5) * 1e-3, -1e4 + 2e4 * r.u()),
-        N,
-    );
+    let (ours, theirs) = (mahbot_rlx_libm::pow as fn(f64, f64) -> f64, sys::pow);
+    let rows: [(&str, fn(&mut R) -> (f64, f64)); 5] = [
+        ("pow", |r| (0.01 + 10.0 * r.u(), -5.0 + 10.0 * r.u())),
+        ("pow wide", |r| (r.u() * 1e3, -300.0 + 600.0 * r.u())),
+        ("pow neg int", |r| {
+            (-(0.5 + 3.0 * r.u()), (-40.0 + 80.0 * r.u()).round())
+        }),
+        ("pow bits", |r| {
+            (f64::from_bits(r.bits()), f64::from_bits(r.bits()))
+        }),
+        ("pow near 1", |r| {
+            (1.0 + (r.u() - 0.5) * 1e-3, -1e4 + 2e4 * r.u())
+        }),
+    ];
+    for (label, mut sample) in rows {
+        check2(&format!("pow {label}"), ours, theirs, &mut sample, N);
+    }
 }
 
 /// `exp`'s `kd = InvLn2N*x + Shift` (fused or not) only matters when `InvLn2N*x`
@@ -205,35 +186,22 @@ fn log2_near_one_dense() {
 
 #[test]
 fn sin_cos_match_glibc() {
-    // every branch: |x| < 2^-26, Taylor (< 0.126), table (< 0.855), π/2 − |x| (< 2.43),
-    // the 136-bit reduction (< 105414350), `__branred` beyond
-    for (name, lo, hi) in [
-        ("tiny", 1e-9, 0.126),
-        ("table", 0.126, 0.855469),
-        ("near pi/2", 0.855469, 2.426265),
-        ("reduce", 2.426265, 1000.0),
-        ("reduce wide", 1000.0, 1.0e8),
+    const ROWS: &[(&str, f64, f64, bool)] = &[
+        ("tiny", 1e-9, 0.126, true),
+        ("table", 0.126, 0.855469, true),
+        ("near pi/2", 0.855469, 2.426265, true),
+        ("reduce", 2.426265, 1000.0, true),
+        ("reduce wide", 1000.0, 1.0e8, true),
+    ];
+    for (f, ours, theirs) in [
+        (
+            "sin",
+            mahbot_rlx_libm::sin as fn(f64) -> f64,
+            f64::sin as fn(f64) -> f64,
+        ),
+        ("cos", mahbot_rlx_libm::cos, f64::cos),
     ] {
-        for (f, ours, theirs) in [
-            (
-                "sin",
-                mahbot_rlx_libm::sin as fn(f64) -> f64,
-                f64::sin as fn(f64) -> f64,
-            ),
-            ("cos", mahbot_rlx_libm::cos, f64::cos),
-        ] {
-            let tag = format!("{f} {name}");
-            check(
-                &tag,
-                ours,
-                theirs,
-                &mut |r| {
-                    let x = lo + (hi - lo) * r.u();
-                    if r.u() < 0.5 { -x } else { x }
-                },
-                N / 4,
-            );
-        }
+        ranges(f, ours, theirs, ROWS, N / 4);
     }
     check(
         "sin bits",
@@ -251,38 +219,32 @@ fn sin_cos_match_glibc() {
     );
 }
 
-fn c_erfc(x: f64) -> f64 {
-    sys::erfc(x)
-}
-
 #[test]
 fn erfc_matches_glibc() {
-    for (name, lo, hi) in [
-        ("negative", -6.0, 0.0),
-        ("small", 0.0, 0.0625),
-        ("erf poly", 0.0625, 2.88),
-        ("asymptotic", 2.88, 27.3),
-        ("subnormal tail", 26.0, 27.3),
-    ] {
-        check(
-            &format!("erfc {name}"),
-            mahbot_rlx_libm::erfc,
-            c_erfc,
-            &mut |r| lo + (hi - lo) * r.u(),
-            N / 4,
-        );
-    }
+    ranges(
+        "erfc",
+        mahbot_rlx_libm::erfc,
+        sys::erfc,
+        &[
+            ("negative", -6.0, 0.0, false),
+            ("small", 0.0, 0.0625, false),
+            ("erf poly", 0.0625, 2.88, false),
+            ("asymptotic", 2.88, 27.3, false),
+            ("subnormal tail", 26.0, 27.3, false),
+        ],
+        N / 4,
+    );
     check(
         "erfc bits",
         mahbot_rlx_libm::erfc,
-        c_erfc,
+        sys::erfc,
         &mut |r| f64::from_bits(r.bits()),
         N / 4,
     );
     check(
         "erfc tiny",
         mahbot_rlx_libm::erfc,
-        c_erfc,
+        sys::erfc,
         &mut |r| f64::from_bits(r.bits() >> 2),
         N / 8,
     );
@@ -294,32 +256,29 @@ fn erfc_hard_cases_match_glibc() {
     let bad: Vec<f64> = xs
         .iter()
         .copied()
-        .filter(|&x| mahbot_rlx_libm::erfc(x).to_bits() != c_erfc(x).to_bits())
+        .filter(|&x| mahbot_rlx_libm::erfc(x).to_bits() != sys::erfc(x).to_bits())
         .collect();
     assert!(
         xs.len() > 300 && bad.is_empty(),
-        "{} of {} differ: {bad:?}",
-        bad.len(),
-        xs.len()
+        "{} differ: {bad:?}",
+        bad.len()
     );
 }
 
 #[test]
 fn expm1_log1p_match_glibc() {
-    for (name, lo, hi) in [
-        ("small", -0.35, 0.35),
-        ("k=±1", -1.1, 1.1),
-        ("mid", -40.0, 40.0),
-        ("wide", -50.0, 709.7),
-    ] {
-        check(
-            &format!("expm1 {name}"),
-            mahbot_rlx_libm::expm1,
-            sys::expm1,
-            &mut |r| lo + (hi - lo) * r.u(),
-            N / 4,
-        );
-    }
+    ranges(
+        "expm1",
+        mahbot_rlx_libm::expm1,
+        sys::expm1,
+        &[
+            ("small", -0.35, 0.35, false),
+            ("k=±1", -1.1, 1.1, false),
+            ("mid", -40.0, 40.0, false),
+            ("wide", -50.0, 709.7, false),
+        ],
+        N / 4,
+    );
     check(
         "expm1 bits",
         mahbot_rlx_libm::expm1,
@@ -327,20 +286,18 @@ fn expm1_log1p_match_glibc() {
         &mut |r| f64::from_bits(r.bits()),
         N / 4,
     );
-    for (name, lo, hi) in [
-        ("tiny", -1e-8, 1e-8),
-        ("near 0", -0.3, 0.42),
-        ("mid", -0.999, 10.0),
-        ("wide", 10.0, 1e300),
-    ] {
-        check(
-            &format!("log1p {name}"),
-            mahbot_rlx_libm::log1p,
-            sys::log1p,
-            &mut |r| lo + (hi - lo) * r.u(),
-            N / 4,
-        );
-    }
+    ranges(
+        "log1p",
+        mahbot_rlx_libm::log1p,
+        sys::log1p,
+        &[
+            ("tiny", -1e-8, 1e-8, false),
+            ("near 0", -0.3, 0.42, false),
+            ("mid", -0.999, 10.0, false),
+            ("wide", 10.0, 1e300, false),
+        ],
+        N / 4,
+    );
     check(
         "log1p bits",
         mahbot_rlx_libm::log1p,
@@ -352,23 +309,18 @@ fn expm1_log1p_match_glibc() {
 
 #[test]
 fn tan_hypot_match_glibc() {
-    for (name, lo, hi) in [
-        ("tiny", 1e-9, 0.0608),
-        ("table", 0.0608, 0.787),
-        ("reduce i", 0.787, 25.0),
-        ("reduce ii", 25.0, 1.0e8),
-    ] {
-        check(
-            &format!("tan {name}"),
-            mahbot_rlx_libm::tan,
-            sys::tan,
-            &mut |r| {
-                let x = lo + (hi - lo) * r.u();
-                if r.u() < 0.5 { -x } else { x }
-            },
-            N / 4,
-        );
-    }
+    ranges(
+        "tan",
+        mahbot_rlx_libm::tan,
+        sys::tan,
+        &[
+            ("tiny", 1e-9, 0.0608, true),
+            ("table", 0.0608, 0.787, true),
+            ("reduce i", 0.787, 25.0, true),
+            ("reduce ii", 25.0, 1.0e8, true),
+        ],
+        N / 4,
+    );
     check(
         "tan bits",
         mahbot_rlx_libm::tan,
@@ -376,37 +328,19 @@ fn tan_hypot_match_glibc() {
         &mut |r| f64::from_bits(r.bits()),
         N / 4,
     );
-    check2_named(
-        "hypot",
-        &mut |r| (f64::from_bits(r.bits()), f64::from_bits(r.bits())),
-        N / 4,
-    );
-    check2_named(
-        "hypot near",
-        &mut |r| {
+    let (hypot, theirs) = (mahbot_rlx_libm::hypot as fn(f64, f64) -> f64, sys::hypot);
+    let rows: [(&str, fn(&mut R) -> (f64, f64)); 2] = [
+        ("hypot", |r| {
+            (f64::from_bits(r.bits()), f64::from_bits(r.bits()))
+        }),
+        ("hypot near", |r| {
             let a = 1e3 * (r.u() - 0.5);
             (a, a * (0.5 + r.u()))
-        },
-        N / 4,
-    );
-}
-
-fn check2_named(name: &str, sample: &mut dyn FnMut(&mut R) -> (f64, f64), n: usize) {
-    let mut r = R(0x7f4a7c15 ^ name.len() as u64);
-    let (mut bad, mut first) = (0usize, None);
-    for _ in 0..n {
-        let (x, y) = sample(&mut r);
-        let (a, b) = (
-            mahbot_rlx_libm::hypot(x, y),
-            sys::hypot(std::hint::black_box(x), y),
-        );
-        if a.to_bits() != b.to_bits() && !(a.is_nan() && b.is_nan()) {
-            bad += 1;
-            first.get_or_insert((x, y, a, b));
-        }
+        }),
+    ];
+    for (label, mut sample) in rows {
+        check2(&format!("hypot {label}"), hypot, theirs, &mut sample, N / 4);
     }
-    eprintln!("{name}: {bad}/{n} differ, first {first:?}");
-    assert_eq!(bad, 0, "{name}");
 }
 
 use sys::Cplx;
@@ -415,8 +349,7 @@ use sys::Cplx;
 fn cexp_csqrt_match_glibc() {
     let mut r = R(0xc0ffee);
     let (mut bad_e, mut bad_s, mut first) = (0usize, 0usize, None);
-    let n = N / 4;
-    for i in 0..n {
+    for i in 0..N / 4 {
         let (re, im) = if i % 2 == 0 {
             (40.0 * (r.u() - 0.5), 20.0 * (r.u() - 0.5))
         } else {
@@ -438,12 +371,10 @@ fn cexp_csqrt_match_glibc() {
             first.get_or_insert(("csqrt", re, im));
         }
     }
-    eprintln!("cexp {bad_e}/{n}, csqrt {bad_s}/{n} differ, first {first:?}");
-    assert!(bad_e == 0 && bad_s == 0);
+    assert!(bad_e == 0 && bad_s == 0, "first {first:?}");
 }
 
-/// glibc's merged `sincos` (what gcc emits for `sin`+`cos` of one argument) equals
-/// the separate ports: the same reduction and kernels.
+/// glibc's merged `sincos` equals the separate ports.
 #[test]
 fn sincos_equals_sin_and_cos() {
     let mut r = R(0x5c05);
@@ -456,9 +387,8 @@ fn sincos_equals_sin_and_cos() {
         };
         let (s, c) = sys::sincos(x);
         let (a, b) = (mahbot_rlx_libm::sin(x), mahbot_rlx_libm::cos(x));
-        if !((a.to_bits() == s.to_bits() || (a.is_nan() && s.is_nan()))
-            && (b.to_bits() == c.to_bits() || (b.is_nan() && c.is_nan())))
-        {
+        let same = |p: f64, q: f64| p.to_bits() == q.to_bits() || (p.is_nan() && q.is_nan());
+        if !(same(a, s) && same(b, c)) {
             bad += 1;
         }
     }

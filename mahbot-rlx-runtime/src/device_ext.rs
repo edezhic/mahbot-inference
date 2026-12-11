@@ -3,11 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Engine-layer extensions for [`mahbot_rlx_driver::Device`].
-//!
-//! `is_available` and `available_devices` consult the runtime's
-//! backend registry + Cargo features, both of which are
-//! engine-layer concerns. Keeping them here preserves the
-//! one-way dep direction (driver doesn't know about engine).
 
 use mahbot_rlx_driver::Device;
 use mahbot_rlx_ir::{Graph, Op};
@@ -15,23 +10,14 @@ use mahbot_rlx_ir::{Graph, Op};
 use crate::CompileOptions;
 
 /// Preferred probe order for ML workloads (highest throughput first).
-///
-/// Used by [`fastest_device`] and by [`crate::cost::fastest_device_for`] when
-/// calibrated cost models are unavailable for every candidate backend.
 pub(crate) const DEVICE_PRIORITY: &[Device] = &[Device::Gpu, Device::Cpu];
 
 /// Whether [`crate::CompiledGraph::run_slots`] + [`crate::CompiledGraph::arena_ptr`]
-/// are implemented (host readback layout; not a GPU-mapped arena).
 pub fn supports_run_slots(device: Device) -> bool {
     matches!(device, Device::Cpu)
 }
 
 /// Whether this build was *compiled* with the backend feature for `device`.
-///
-/// Distinct from [`is_available`], which additionally requires the hardware /
-/// driver to be present. Splitting the two lets callers say which of the
-/// two is actually missing: "enable the `gpu` feature" is actively misleading
-/// on a headless box where the feature IS on and there is simply no adapter.
 pub fn feature_compiled(device: Device) -> bool {
     match device {
         Device::Cpu => cfg!(feature = "cpu"),
@@ -52,8 +38,6 @@ pub fn is_available(device: Device) -> bool {
     crate::registry::registered_devices().contains(&device)
 }
 
-/// Every variant currently available — Cargo-feature-gated or
-/// runtime-registered.
 pub fn available_devices() -> Vec<Device> {
     Device::all()
         .iter()
@@ -62,18 +46,12 @@ pub fn available_devices() -> Vec<Device> {
         .collect()
 }
 
-/// Intersection of [`available_devices`] and [`supports_graph`]. Use with
 /// [`crate::GraphDevices`] or [`crate::DevicePolicy`] to restrict the set.
 pub fn devices_for(graph: &Graph) -> Vec<Device> {
     crate::device_policy::devices_for_with_policy(graph, &crate::DevicePolicy::default())
 }
 
 /// Highest-priority backend that is compiled in and live on this host.
-///
-/// Probes `DEVICE_PRIORITY` in order (GPU → CPU). Use this when you want a
-/// sensible default `Session` target without building a graph first. For
-/// workload-specific selection, prefer [`crate::cost::fastest_device_for`].
-/// Under [`mahbot_rlx_ir::reproducible`] it is the CPU: the host's GPU does not pick.
 pub fn fastest_device() -> Device {
     let available = available_devices();
     if mahbot_rlx_ir::reproducible::reproducible() && available.contains(&Device::Cpu) {
@@ -93,27 +71,8 @@ pub fn fastest_among(candidates: &[Device]) -> Device {
 }
 
 // ── Per-device op-support introspection ──────────────────────────
-//
-// Callers that want to dispatch graphs to a particular device need
-// to know up front whether the device's backend has every op the
-// graph uses wired up. Before this API, the only signal was a
-// runtime panic ("not yet implemented"), which forced downstream
-// crates to bake hand-maintained "what's missing on X" tables into
-// their own source — those drift the moment a backend lands the
-// missing op.
-//
-// [`supports`] consults the backend-side knowledge (CPU is the
-// reference and assumed complete; wgpu names the ops it claims) so
-// consumers can ask once and stop re-implementing the table.
 
 /// Is `op` lowerable by the backend for `device` *in this build*?
-///
-/// - CPU is the reference; always returns `true`.
-/// - GPU backends return `false` only for the specific ops/variants
-///   their lowering currently rejects. As backends close gaps, the
-///   matches here shrink and consumers automatically pick them up.
-/// - For devices not feature-gated in, returns `false` (you can't
-///   dispatch to a backend that isn't compiled in regardless).
 pub fn supports(device: Device, op: &Op) -> bool {
     if !is_available(device) {
         return false;
@@ -125,10 +84,6 @@ pub fn supports(device: Device, op: &Op) -> bool {
 }
 
 /// Is every op in `graph` lowerable by `device`?
-///
-/// When a backend is registered, uses the same rewrite + legalization probe as
-/// [`legalize_graph_for_device`] (see [`KernelDispatchReport::compile_ready`](mahbot_rlx_compile::KernelDispatchReport::compile_ready)).
-/// Otherwise falls back to per-op [`supports`] heuristics.
 pub fn supports_graph(device: Device, graph: &Graph) -> bool {
     supports_graph_with_options(device, graph, &CompileOptions::default())
 }
@@ -155,13 +110,6 @@ pub fn supports_graph_with_options(
 }
 
 /// Legalize `graph` for `device` using that backend's claimed `OpKind` set.
-///
-/// Applies the same rewrite + legalization path as `Backend::compile`.
-/// Returns an error when the backend feature is not enabled or the graph
-/// contains unsupported ops.
-///
-/// Does not require a live GPU adapter — only that the backend crate is
-/// compiled in.
 pub fn legalize_graph_for_device(graph: Graph, device: Device) -> Result<Graph, String> {
     let (graph, _report) = legalize_graph_for_device_with_report(graph, device)?;
     Ok(graph)
@@ -176,7 +124,6 @@ pub fn legalize_graph_for_device_with_report(
 }
 
 /// Like [`legalize_graph_for_device_with_report`] using [`CompileOptions::kernel_dispatch`]
-/// (and the same rewrite path as `Backend::compile`).
 pub fn legalize_graph_for_device_with_options(
     graph: Graph,
     device: Device,
@@ -272,10 +219,6 @@ pub fn first_unsupported_op_with_options<'a>(
         .find_map(|(i, n)| (!supports(device, &n.op)).then_some((i, &n.op)))
 }
 
-/// Per-op support for the wgpu backend: the ops its own `SUPPORTED_OPS` list
-/// claims, which is what `legalize_or_rewrite_for_backend` and the compiler's
-/// check consult. A build without the `gpu` feature keeps the permissive
-/// answer, since there is no list to consult and nothing will dispatch there.
 #[allow(unused_variables)]
 fn gpu_supports(op: &Op) -> bool {
     let kind = op.kind();
@@ -315,7 +258,6 @@ mod tests {
         let x = g.input("x", s.clone());
         let _e = g.activation(Activation::Exp, x, s.clone());
         let _sin = g.activation(Activation::Sin, x, s);
-        // CPU always supports.
         assert!(supports_graph(Device::Cpu, &g));
         assert!(first_unsupported_op(Device::Cpu, &g).is_none());
     }
@@ -349,8 +291,6 @@ mod tests {
 mod feature_compiled_tests {
     use super::*;
 
-    /// The CPU needs no hardware probe, so "compiled" and "available" must
-    /// agree; when they disagreed the panic message named the wrong fix.
     #[test]
     fn cpu_feature_compiled_matches_availability() {
         assert_eq!(feature_compiled(Device::Cpu), is_available(Device::Cpu));

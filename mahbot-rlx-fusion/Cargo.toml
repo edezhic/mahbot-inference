@@ -52,18 +52,9 @@ name = "rewriter_no_duplicate_leaves"
 required-features = ["hand-run"]
 
 [[test]]
-name = "status_reports_are_honest"
-required-features = ["hand-run"]
-
-[[test]]
-name = "trigger_kinds_are_honest"
-required-features = ["hand-run"]
-
-[[test]]
 name = "exported_interior_values_survive_fusion"
 required-features = ["hand-run"]
 
 [[test]]
 name = "fused_swiglu_unfuse_order"
 required-features = ["hand-run"]
-

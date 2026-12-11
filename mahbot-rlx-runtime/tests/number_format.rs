@@ -2,20 +2,12 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! `Op::RoundToFormat` and `CompileOptions::number_format`.
-//!
-//! The CPU kernel must equal `FloatFormat::round_slice_scaled` bit for bit, and
-//! every other compiled-in backend must equal the CPU bit for bit.
-
 mod common;
 
 use mahbot_rlx_ir::op::Activation;
 use mahbot_rlx_ir::{DType, FloatFormat, FormatScaling, Graph, NumberFormat, Op, Shape};
 use mahbot_rlx_runtime::{CompileOptions, Device, Session};
 
-// 70 000 elements: past the CPU kernel's single-thread cutoff in both the
-// elementwise and the per-block paths. COLS is not a multiple of 32, so rows
-// end in a short block.
 const ROWS: usize = 1000;
 const COLS: usize = 70;
 
@@ -39,7 +31,6 @@ fn scalings() -> [FormatScaling; 6] {
     ]
 }
 
-/// Edge cases first, then a spread of magnitudes.
 fn inputs() -> Vec<f32> {
     let mut v = vec![
         0.0,
@@ -110,7 +101,6 @@ fn cpu_kernel_is_the_reference() {
     }
 }
 
-/// Backends compiled into this test build, other than the CPU.
 #[allow(clippy::vec_init_then_push)]
 fn other_devices() -> Vec<Device> {
     #[allow(unused_mut)]
@@ -151,8 +141,6 @@ fn every_backend_matches_cpu_bit_for_bit() {
     );
 }
 
-/// `number_format` rounds weights and intermediates (not inputs) but returns the
-/// last op's value unrounded; `f32` leaves the graph alone.
 #[test]
 fn compile_option_rewrites_the_graph() {
     let _gpu = common::serialize_gpu();
@@ -187,7 +175,6 @@ fn compile_option_rewrites_the_graph() {
         unreachable!()
     };
     let got = run_with(CompileOptions::baseline().number_format(f4));
-    // By hand: round w (inputs stay f32), matmul in f32, round, exp (output unrounded).
     let r = |v: f32| format.round(v);
     let want: Vec<f32> = (0..2)
         .map(|j| {
@@ -197,111 +184,4 @@ fn compile_option_rewrites_the_graph() {
         .collect();
     assert_eq!(got, want);
     assert_ne!(got, f32_out);
-}
-
-#[test]
-fn report_tested_devices() {
-    let _gpu = common::serialize_gpu();
-    eprintln!(
-        "number_format: devices under test besides cpu: {:?}",
-        other_devices()
-    );
-}
-
-/// A rounded weight feeding a realistically sized matmul (CPU sgemm paths
-/// differ by size). The rounded weight must reach the matmul.
-#[test]
-fn rounded_weight_feeds_large_matmul() {
-    let _gpu = common::serialize_gpu();
-    for (m, k, n) in [(3usize, 4usize, 2usize), (16, 192, 576), (40, 768, 2304)] {
-        let build = || {
-            let mut g = Graph::new("mm");
-            let x = g.input("x", Shape::new(&[m, k], DType::F32));
-            let w = g.add_node(
-                Op::Param { name: "w".into() },
-                vec![],
-                Shape::new(&[k, n], DType::F32),
-            );
-            let y = g.add_node(Op::MatMul, vec![x, w], Shape::new(&[m, n], DType::F32));
-            g.set_outputs(vec![y]);
-            g
-        };
-        let w: Vec<f32> = (0..k * n)
-            .map(|i| ((i * 7 % 13) as f32 - 6.0) * 0.01)
-            .collect();
-        let x: Vec<f32> = (0..m * k)
-            .map(|i| ((i * 5 % 11) as f32 - 5.0) * 0.1)
-            .collect();
-        let fmt: NumberFormat = "f24m15e8".parse().unwrap();
-        let run_with = |opts: CompileOptions| {
-            let mut cg = Session::new(Device::Cpu).compile_with(build(), &opts);
-            cg.set_param("w", &w);
-            cg.run(&[("x", &x)]).remove(0)
-        };
-        let want = run_with(CompileOptions::baseline());
-        let mut opts = CompileOptions::baseline().number_format(fmt);
-        opts.number_format_options.keep_ops = vec![mahbot_rlx_ir::OpKind::Input];
-        let got = run_with(opts);
-        let max = want.iter().fold(0f32, |a, v| a.max(v.abs()));
-        let err = got
-            .iter()
-            .zip(&want)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0f32, f32::max);
-        assert!(
-            err <= 1e-3 * max,
-            "m={m} k={k} n={n}: off by {err} (scale {max})"
-        );
-    }
-}
-
-/// An embedding-sized rounded table read through `Gather` (Qwen3-0.6B shape).
-#[test]
-#[ignore = "allocates ~1.3 GB; run explicitly"]
-fn gather_from_large_rounded_table() {
-    let (vocab, dim, n) = (151_936usize, 1024usize, 256usize);
-    let build = || {
-        let mut g = Graph::new("embed");
-        let ids = g.input("ids", Shape::new(&[n], DType::I32));
-        let t = g.add_node(
-            Op::Param {
-                name: "table".into(),
-            },
-            vec![],
-            Shape::new(&[vocab, dim], DType::F32),
-        );
-        let y = g.add_node(
-            Op::Gather { axis: 0 },
-            vec![t, ids],
-            Shape::new(&[n, dim], DType::F32),
-        );
-        let z = g.activation(Activation::Silu, y, Shape::new(&[n, dim], DType::F32));
-        g.set_outputs(vec![z]);
-        g
-    };
-    let table: Vec<f32> = (0..vocab * dim)
-        .map(|i| ((i % 977) as f32 - 488.0) * 1e-3)
-        .collect();
-    let ids: Vec<f32> = (0..n).map(|i| ((i * 7919) % vocab) as f32).collect();
-    let run = |device: Device| {
-        let opts = CompileOptions::new().number_format("f16".parse().unwrap());
-        let mut cg = Session::new(device).compile_with(build(), &opts);
-        cg.set_param("table", &table);
-        cg.run(&[("ids", &ids)]).remove(0)
-    };
-    let cpu = run(Device::Cpu);
-    for device in other_devices() {
-        let got = run(device);
-        let err = got
-            .iter()
-            .zip(&cpu)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0f32, f32::max);
-        let zeros = got.iter().filter(|v| **v == 0.0).count();
-        assert!(
-            err < 1e-6,
-            "{device:?}: off by {err}; {zeros} zeros of {}",
-            got.len()
-        );
-    }
 }

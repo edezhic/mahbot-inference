@@ -22,10 +22,6 @@ pub(super) fn unfuse_fused_mat_mul_bias_act(
         unreachable!()
     };
     {
-        // Inputs: [input, weight, bias]. Decomposes to:
-        //   y0 = MatMul(input, weight)
-        //   y1 = y0 + bias_expanded
-        //   y2 = activation(y1)   [if Some(act)]
         let in_x = new_inputs[0];
         let in_w = new_inputs[1];
         let in_b = new_inputs[2];
@@ -73,14 +69,6 @@ pub(super) fn unfuse_fused_conv_bias_act(
         unreachable!()
     };
     {
-        // Inputs: [input, weight, bias] (+ residual when has_residual).
-        // Rebuilds the canonical conv-bias-activation graph:
-        //   y0 = Conv(input, weight)
-        //   b4 = Reshape(bias, [1, C, 1, 1])
-        //   be = Expand(b4, y0.shape)          # [N, C, H, W]
-        //   y1 = y0 + be
-        //   y2 = activation(y1)                # if Some(act)
-        //   y3 = y2 + residual                 # if has_residual
         let in_x = new_inputs[0];
         let in_w = new_inputs[1];
         let in_b = new_inputs[2];
@@ -113,7 +101,6 @@ pub(super) fn unfuse_fused_conv_bias_act(
             )
         };
 
-        // bias [C_out] → [1, C_out, 1, 1(, 1)].
         let c_out = match y_shape.dim(1) {
             Dim::Static(n) => n,
             _ => panic!("FusedConvBiasAct unfuse: dynamic channel dim"),
@@ -140,8 +127,6 @@ pub(super) fn unfuse_fused_conv_bias_act(
             y_shape.clone(),
         );
         let y1 = out.binary(BinaryOp::Add, y0, be, y_shape.clone());
-        // Residual (cuDNN `z`) is added BEFORE the activation:
-        // `act(conv + bias + residual)`, matching the fused-op semantics.
         let y1r = if *has_residual {
             let in_res = new_inputs
                 .get(3)
@@ -168,11 +153,6 @@ pub(super) fn unfuse_fused_residual_l_n(
         unreachable!()
     };
     {
-        // Inputs: [x, residual, [bias], gamma, beta]
-        // Decomposes to:
-        //   r = x + residual
-        //   r' = r + bias_expanded   [if has_bias]
-        //   y = LayerNorm(r', gamma, beta, axis=-1, eps)
         let in_x = new_inputs[0];
         let in_res = new_inputs[1];
         let (in_bias, in_gamma, in_beta) = if *has_bias {
@@ -289,17 +269,6 @@ pub(super) fn unfuse_fused_transformer_layer(
         unreachable!()
     };
     {
-        // BERT-style post-norm transformer layer. Decomposes
-        // to primitive ops (matmul, add, narrow, attention,
-        // layer_norm, activation). Output shape == hidden shape.
-        //
-        // Inputs (with bias, 14 entries):
-        //   0 hidden, 1 qkv_w, 2 qkv_b, 3 out_w, 4 out_b,
-        //   5 ln1_g, 6 ln1_b, 7 fc1_w, 8 fc1_b,
-        //   9 fc2_w, 10 fc2_b, 11 ln2_g, 12 ln2_b, 13 mask
-        // Without bias (8 entries):
-        //   0 hidden, 1 qkv_w, 2 out_w, 3 ln1_g, 4 fc1_w,
-        //   5 fc2_w, 6 ln2_g, 7 mask
         let nh = *num_heads;
         let dh = *head_dim;
         let inner = nh * dh;
@@ -346,9 +315,6 @@ pub(super) fn unfuse_fused_transformer_layer(
                 new_inputs[13],
             )
         } else {
-            // Synthesize zero beta vectors for the two
-            // LayerNorms so we can always emit Op::LayerNorm
-            // (which takes a beta input). Shape [H_dim].
             let zero_bytes = vec![0u8; h_dim * 4];
             let zero_beta_shape = IrShape::from_dims(&[Dim::Static(h_dim)], dtype);
             let zero_beta =
@@ -371,7 +337,6 @@ pub(super) fn unfuse_fused_transformer_layer(
             )
         };
 
-        // 1) qkv projection.
         let qkv_shape = IrShape::from_dims(&[b, s, Dim::Static(3 * inner)], dtype);
         let mut qkv = out.matmul(in_hidden, in_qkv_w, qkv_shape.clone());
         if let Some(qb) = in_qkv_b {
@@ -392,7 +357,6 @@ pub(super) fn unfuse_fused_transformer_layer(
             qkv = out.binary(BinaryOp::Add, qkv, qb_e, qkv_shape);
         }
 
-        // 2) Narrow into Q/K/V, each [B, S, H*D].
         let proj_shape = IrShape::from_dims(&[b, s, Dim::Static(inner)], dtype);
         let q = out.add_node(
             Op::Narrow {
@@ -422,11 +386,6 @@ pub(super) fn unfuse_fused_transformer_layer(
             proj_shape.clone(),
         );
 
-        // 3) Attention. The attention op takes a rank-4 [B, H, S, D]
-        // layout, so reshape Q/K/V from
-        // [B, S, H*D] → [B, S, H, D] → transpose → [B, H, S, D],
-        // run attention, then transpose+reshape back to
-        // [B, S, H*D].
         let r4_shape = IrShape::from_dims(&[b, s, Dim::Static(nh), Dim::Static(dh)], dtype);
         let bhsd_shape = IrShape::from_dims(&[b, Dim::Static(nh), s, Dim::Static(dh)], dtype);
         let s_static = match s {
@@ -477,7 +436,6 @@ pub(super) fn unfuse_fused_transformer_layer(
             proj_shape.clone(),
         );
 
-        // 4) Output projection.
         let mut attn_out = out.matmul(attn, in_out_w, h_shape.clone());
         if let Some(ob) = in_out_b {
             let ob_e = out.add_node(
@@ -497,11 +455,9 @@ pub(super) fn unfuse_fused_transformer_layer(
             attn_out = out.binary(BinaryOp::Add, attn_out, ob_e, h_shape.clone());
         }
 
-        // 5) Residual + LayerNorm 1.
         let r1 = out.binary(BinaryOp::Add, attn_out, in_hidden, h_shape.clone());
         let h1 = out.layer_norm(r1, in_ln1_g, in_ln1_b, -1, *eps1, h_shape.clone());
 
-        // 6) FFN: act(h1 @ fc1_w + fc1_b) @ fc2_w + fc2_b.
         let inter_shape = IrShape::from_dims(&[b, s, Dim::Static(inter)], dtype);
         let mut fc1 = out.matmul(h1, in_fc1_w, inter_shape.clone());
         if let Some(fb) = in_fc1_b {
@@ -542,7 +498,6 @@ pub(super) fn unfuse_fused_transformer_layer(
             ffn_out = out.binary(BinaryOp::Add, ffn_out, fb_e, h_shape.clone());
         }
 
-        // 7) Residual + LayerNorm 2.
         let r2 = out.binary(BinaryOp::Add, ffn_out, h1, h_shape.clone());
         out.layer_norm(r2, in_ln2_g, in_ln2_b, -1, *eps2, h_shape)
     }
@@ -561,9 +516,6 @@ pub(super) fn unfuse_fused_swi_g_l_u(
         unreachable!()
     };
     {
-        // Inputs: [packed]. Forward splits the last axis into [up | gate] halves —
-        // reversed when `gate_first` says the builder emitted gate first — and
-        // computes `out = silu(gate) * up`. Optionally cast at the end.
         let in_packed = new_inputs[0];
         let in_shape = out.node(in_packed).shape.clone();
         let dtype = in_shape.dtype();
@@ -608,19 +560,6 @@ pub(super) fn unfuse_fused_swi_g_l_u(
     }
 }
 
-/// Decompose [`Op::AdaLayerNorm`] (`norm(x)·(1+scale)+shift`) into primitives.
-///
-/// Using the identity `n·(1+scale) = n + n·scale`, this needs no `1+scale`
-/// constant — only broadcast `Mul`/`Add`:
-///
-/// ```text
-///   n   = norm(x)                 (affine-free: gamma = 1, beta = 0, shape [D])
-///   out = n + n * scale + shift   # NumPy broadcast; no Expand
-/// ```
-///
-/// Preferring implicit Binary broadcast over `Op::Expand` avoids materializing
-/// `[B,S,D]` modulation on a backend that unfuses it again. A kernel that only
-/// trailing-broadcasts may re-legalize via `LegalizeBroadcast`.
 pub(super) fn unfuse_ada_layer_norm(
     node: &mahbot_rlx_ir::Node,
     new_inputs: Vec<NodeId>,
@@ -641,7 +580,6 @@ pub(super) fn unfuse_ada_layer_norm(
         _ => panic!("AdaLayerNorm unfuse: dynamic last (feature) dim"),
     };
 
-    // norm(x) with synthesized affine-free params of shape [D].
     let gamma = out.full(&[d], 1.0, dtype);
     let beta = out.zeros(&[d], dtype);
     let n = match norm {
@@ -649,17 +587,11 @@ pub(super) fn unfuse_ada_layer_norm(
         AdaNormKind::RmsNorm => out.rms_norm(in_x, gamma, beta, *eps),
     };
 
-    // n·(1+scale) + shift  ==  n + n·scale + shift (broadcast).
     let n_scale = out.binary(BinaryOp::Mul, n, in_scale, y_shape.clone());
     let m = out.binary(BinaryOp::Add, n, n_scale, y_shape.clone());
     out.binary(BinaryOp::Add, m, in_shift, y_shape)
 }
 
-/// Decompose [`Op::GatedResidual`] (`x + gate·y`) into primitives:
-///
-/// ```text
-///   out = x + gate * y     # NumPy broadcast on gate; no Expand
-/// ```
 pub(super) fn unfuse_gated_residual(
     node: &mahbot_rlx_ir::Node,
     new_inputs: Vec<NodeId>,

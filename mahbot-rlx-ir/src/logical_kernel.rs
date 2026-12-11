@@ -2,14 +2,6 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! One logical kernel, many backends — dispatch policy and registry.
-//!
-//! A **logical kernel** is a single [`OpKind`] (e.g. [`OpKind::GroupNorm`]) with a
-//! documented semantic contract. Backends may provide a **native** implementation (fast path:
-//! a CPU thunk, a WGSL kernel on wgpu). When native is unavailable or [`KernelDispatchPolicy::ForceCommon`]
-//! is set, the compiler lowers to a **common** subgraph built only from primitive MIR ops so each
-//! backend schedules the same math through its usual fusion/GEMM/elementwise paths.
-//!
-//! Native kernels are never removed from backends; common lowering is additive.
 
 use crate::env;
 use crate::op::OpKind;

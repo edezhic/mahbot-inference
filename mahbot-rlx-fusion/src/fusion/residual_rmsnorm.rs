@@ -12,25 +12,14 @@ use mahbot_rlx_ir::op::*;
 use mahbot_rlx_ir::*;
 use std::collections::HashMap;
 
-// ── Helper: graph rewriter ──────────────────────────────────────────────
-
 use crate::graph_rewrite::Rewriter;
-
-// ── Pass 1: MatMul + Bias + Activation → FusedMatMulBiasAct ─────────────
 
 use super::*;
 use mahbot_rlx_ir::OpKind;
 
-/// Fuses `add(x, residual) → rms_norm` into [`Op::FusedResidualRmsNorm`].
 pub struct FuseResidualRmsNorm;
 
 impl FuseResidualRmsNorm {
-    /// The pass body, parameterised over where its use-counts come from.
-    ///
-    /// `shared` carries the pipeline-wide relation when one is cached, so a
-    /// run of ~20 fusion passes builds it once rather than once per pass.
-    /// `None` falls back to a deferred per-pass build, which is what a direct
-    /// `pass.run(graph)` call gets.
     fn fuse_with(&self, graph: Graph, shared: Option<&UseCounts>) -> PassResult {
         let uses = LazyUseCounts::from_shared(shared, &graph);
 
@@ -124,5 +113,3 @@ impl Pass for FuseResidualRmsNorm {
         self.fuse_with(graph, Some(shared))
     }
 }
-
-// ── Pass 2c: RmsNorm → Reshape(leading flatten) ─────────────────────────

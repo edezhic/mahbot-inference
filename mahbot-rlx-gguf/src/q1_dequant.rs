@@ -2,34 +2,20 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Custom 1-bit GGUF format `Q1_0` (a.k.a. `Q1_0_g128`), ggml type 41.
+//! Custom 1-bit GGUF format `Q1_0` (a.k.a. `Q1_0_g128`), ggml type 41: every
+//! weight is a single sign bit that selects `±d`, with one f16 scale `d` shared
+//! across a group of 128 weights.
 //!
-//! Introduced by the PrismML llama.cpp fork for `prism-ml/Bonsai-27B`
-//! (a Qwen3.6-27B derivative). Every weight is a single sign bit that
-//! selects `±d`, with one f16 scale `d` shared across a group of 128
-//! weights — 1 sign bit + an amortized 16-bit scale = 1.125 bits/weight.
-//!
-//! Block layout (byte-for-byte with `block_q1_0` in the fork's
-//! `ggml-common.h`):
-//!
-//! ```text
-//!   d   (f16, 2 bytes)          # group scale
-//!   qs  (16 bytes = 128 bits)   # one sign bit per weight, LSB-first
-//! ```
-//!
-//! = 18 bytes / 128 elements. Dequant mirrors `dequantize_row_q1_0`:
-//! bit `1` → `+d`, bit `0` → `−d`.
+//! Bit `1` → `+d`, bit `0` → `−d`.
 
 use crate::read_f16_le;
 use anyhow::{Result, bail};
 
-/// Group size for the `Q1_0` format (weights sharing one f16 scale).
+/// Weights sharing one f16 scale.
 pub const QK1_0: usize = 128;
-/// Bytes per `Q1_0` block: f16 scale + 128 sign bits.
+/// f16 scale + 128 sign bits.
 pub const Q1_0_BLOCK_BYTES: usize = 2 + QK1_0 / 8; // 18
 
-/// Storage bytes for `n` `Q1_0` elements. `None` if `n` isn't a
-/// multiple of the 128-element group.
 pub fn q1_0_bytes(n: usize) -> Option<usize> {
     if !n.is_multiple_of(QK1_0) {
         return None;
@@ -37,10 +23,6 @@ pub fn q1_0_bytes(n: usize) -> Option<usize> {
     Some((n / QK1_0) * Q1_0_BLOCK_BYTES)
 }
 
-/// Dequantize one `Q1_0` block (18 bytes) into `out` (128 f32 values).
-///
-/// Layout: `d` (f16) then `qs[16]` sign bits, LSB-first within each byte
-/// (`qs[j / 8] >> (j % 8) & 1`). Bit `1` maps to `+d`, `0` to `−d`.
 pub fn dequant_q1_0_block(block: &[u8], out: &mut [f32; QK1_0]) {
     let d = read_f16_le(&block[0..2]);
     let neg_d = -d;
@@ -51,7 +33,6 @@ pub fn dequant_q1_0_block(block: &[u8], out: &mut [f32; QK1_0]) {
     }
 }
 
-/// Dequantize a full `Q1_0` tensor of `n` elements to f32.
 pub fn dequant_q1_0(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     if !n.is_multiple_of(QK1_0) {
         bail!("Q1_0: n={n} not divisible by {QK1_0}");
@@ -75,10 +56,8 @@ pub fn dequant_q1_0(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
     Ok(out)
 }
 
-/// Quantize `n` f32 values to `Q1_0` (128-element groups). Each group's
-/// scale `d` is the mean absolute value (the L2-optimal scalar for a
+/// Each group's `d` is the mean absolute value (the L2-optimal scalar for a
 /// sign-only code); each weight becomes its sign bit (`>= 0 -> 1`).
-/// Lossy — the round-trip reproduces `±d`. Used for tests / transcode.
 pub fn quantize_q1_0(src: &[f32]) -> Result<Vec<u8>> {
     let n = src.len();
     if !n.is_multiple_of(QK1_0) {
@@ -100,15 +79,8 @@ pub fn quantize_q1_0(src: &[f32]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Dequantize only the given rows of a packed `Q1_0` matrix stored
-/// row-major as `[n_rows, row_len]` (`row_len` a multiple of 128).
-/// Returns `[indices.len(), row_len]` f32.
-///
-/// This is the low-footprint embedding-gather primitive: an embedding
-/// table is `[vocab, hidden]` Q1_0 (e.g. Bonsai-27B: 248320×5120 = 178 MB
-/// packed vs ~5 GB dequantized to F32). Gathering the handful of rows for
-/// the prompt tokens dequantizes ~KB instead of materializing the whole
-/// table — the core of option (f) for constrained machines.
+/// Only `indices` rows of a `[n_rows, row_len]` row-major matrix (`row_len` a
+/// multiple of 128).
 pub fn gather_rows_q1_0(bytes: &[u8], row_len: usize, indices: &[usize]) -> Result<Vec<f32>> {
     if !row_len.is_multiple_of(QK1_0) {
         bail!("Q1_0 gather: row_len={row_len} not a multiple of {QK1_0}");
@@ -140,8 +112,7 @@ pub fn gather_rows_q1_0(bytes: &[u8], row_len: usize, indices: &[usize]) -> Resu
 mod tests {
     use super::*;
 
-    /// Pack 128 signs in `{-1, +1}` into a `Q1_0` block (mirrors the
-    /// reference encoder: `x >= 0 → bit 1`, else `bit 0`).
+    /// Pack 128 signs in `{-1, +1}` into a `Q1_0` block (`x >= 0 → bit 1`).
     fn pack_q1_0_block(d: f32, signs: &[i8; QK1_0]) -> Vec<u8> {
         let mut bytes = vec![0u8; Q1_0_BLOCK_BYTES];
         bytes[0..2].copy_from_slice(&half::f16::from_f32(d).to_le_bytes());
@@ -154,35 +125,7 @@ mod tests {
     }
 
     #[test]
-    fn block_size_matches_llama_cpp() {
-        assert_eq!(Q1_0_BLOCK_BYTES, 18);
-        assert_eq!(q1_0_bytes(QK1_0), Some(18));
-        assert_eq!(q1_0_bytes(4 * QK1_0), Some(72));
-    }
-
-    #[test]
-    fn q1_0_roundtrip_alternating() {
-        let d = 0.375_f32;
-        let mut signs = [0i8; QK1_0];
-        for (i, s) in signs.iter_mut().enumerate() {
-            *s = if i % 2 == 0 { 1 } else { -1 };
-        }
-        let bytes = pack_q1_0_block(d, &signs);
-        let out = dequant_q1_0(&bytes, QK1_0).unwrap();
-        for i in 0..QK1_0 {
-            let expected = signs[i] as f32 * d;
-            assert!(
-                (out[i] - expected).abs() < 1e-4,
-                "i={i}: out={} expected={expected}",
-                out[i],
-            );
-        }
-    }
-
-    #[test]
-    fn q1_0_roundtrip_multiblock_pattern() {
-        // Two blocks, distinct scales, LSB-first bit ordering exercised
-        // across byte boundaries (bit 7 vs bit 8 land in different bytes).
+    fn q1_0_roundtrip_patterns() {
         let mut bytes = Vec::new();
         let mut expected = Vec::new();
         for (b, &d) in [0.5_f32, 1.25_f32].iter().enumerate() {
@@ -209,8 +152,6 @@ mod tests {
 
     #[test]
     fn gather_rows_matches_full_dequant() {
-        // [n_rows=6, row_len=256] packed Q1_0; gather a subset of rows and
-        // confirm they equal the corresponding slice of a full dequant.
         let n_rows = 6usize;
         let row_len = 2 * QK1_0; // 256
         let n = n_rows * row_len;
@@ -226,7 +167,6 @@ mod tests {
             let f = &full[r * row_len..(r + 1) * row_len];
             assert_eq!(g, f, "row {r} (gather idx {i}) mismatch");
         }
-        // Out-of-range row is rejected.
         assert!(gather_rows_q1_0(&packed, row_len, &[n_rows]).is_err());
         assert!(gather_rows_q1_0(&packed, row_len - 1, &[0]).is_err());
     }

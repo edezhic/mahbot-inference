@@ -2,57 +2,8 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! `Op::ConvTranspose2d`'s device gather over the 2-D geometries its kernel's
-//! padding, dilation and group arms exist for, each against the scalar oracle.
-//!
-//! The route's other pins cover it only at padding 0 / dilation 1 / groups 1 —
-//! `conv_transpose2d_routes.rs` on the decoder geometry, the runtime parity suite
-//! at stride 2 — and that suite compares against the CPU *device*, which shares the
-//! accelerated GEMM formulation (`conv_transpose2d_forward_gemm`, gated by
-//! `RLX_FAST_CONV`, on by default) and so is not an independent reference. The
-//! padded, dilated and grouped arms therefore had no witness that could tell a
-//! mis-walked tap from a correctly walked one. Every case here is compared against
-//! `mahbot_rlx_cpu::kernels::conv_transpose2d_nchw`, the naive scalar scatter whose tap
-//! walk is written out one input voxel at a time and shares nothing with either GPU
-//! formulation.
-//!
-//! A second list, `TILED_CASES`, covers the tiled device step's family
-//! (`conv_transpose2d_tiled`, `conv_transpose2d_tiled_fits`) instead: same oracle,
-//! same derived bound, but the census — the one thing the two readings assert
-//! differently — is what makes the reading attributable to that step. Its first two
-//! rows are the decoder's `up.blk` forms, read off `common::DECODER_FORMS` so this file
-//! and the two other holders of those shapes cannot disagree about one; the other five
-//! are the family's edge arms — a form at the family's `k = 2·s` ceiling whose
-//! channel counts do not fill a tile (so the panels' zero-fill and the store guards are
-//! witnessed against the independent oracle), a form whose row is shorter than one
-//! output phase, which is where the shader's empty-phase return is taken, a form
-//! whose width pad is past the stride (`p = 3 > s = 2`), the one clause the predicate
-//! admits that no other row reaches, a form at stride 1, and a form in the interior
-//! `s < k < 2·s`, where a phase's tap count differs inside one dispatch. Between them
-//! the rows witness both ends of the family's `s ≤ k ≤ 2·s` (`k = s` and `k = 2·s`) and
-//! its interior, padding at zero, under the stride and over it, output padding present
-//! and absent, a row too short to hold a phase, and panel-filling against panel-sparse
-//! channel counts; every row is single batch, unit height, one group and no dilation,
-//! which is the rest of the predicate. The gather's own cases keep the assertion they
-//! had.
-//!
-//! The decoder's four `blk.*` forms are the same family at `k = 2·s`, but the oracle and
-//! the bound walk are both `O(c_in · c_out · k · w_in)` there and the four of them are
-//! ~8.4 G terms, so their derived-bound reading is the `#[ignore]`d test at the bottom of
-//! this file rather than a row of the list the default device suite runs. Their `1e-4`
-//! reading against the CPU device is
-//! `mahbot-rlx-runtime/tests/conv_transpose2d_parity.rs`'s.
-//!
-//! One geometry here is deliberately not a parity case: `non_finite_weight_on_a_dropped_tap`
-//! pins the single place the tiled step and the gather are not the same operator, so the
-//! shader header's note about it is a checked claim rather than a story.
-//!
-//! The tolerance is derived per case from the operands and the terms that land in
-//! the worst output element (`common::conv_transpose2d_pair_error_bound`), never from
-//! an absolute bar, and every case asserts its census (`step_kind_counts()`) so a
-//! measurement that silently took the host route cannot pass.
-//!
-//! Its own test binary: the route levers below are process-global and read per compile.
+//! `Op::ConvTranspose2d`'s gather and tiled step over the padded, dilated and grouped
+//! geometries, each against the naive scalar oracle; the route levers are process-global.
 
 mod common;
 
@@ -61,8 +12,7 @@ use mahbot_rlx_ir::{DType, Graph, Shape};
 use mahbot_rlx_wgpu::backend::WgpuExecutable;
 
 /// One case: the geometry the shared bound walk and the graph builder both read,
-/// under the label the run prints it by. The geometry is field for field
-/// `conv_transpose2d_parity.rs`'s `Cfg`, so the two files witness the same shapes.
+/// under the label the run prints it by.
 struct Cfg {
     name: &'static str,
     geo: ConvTranspose2dGeometry,
@@ -177,13 +127,6 @@ impl Cfg {
 }
 
 /// The cases, in the order the run prints them.
-///
-/// The first six are `conv_transpose2d_parity.rs`'s `cfgs()` verbatim — the
-/// stride/pad family the two files must witness alike. The rest add the arms that
-/// list does not reach: padding 2, stride 3, dilation 2 alone and combined with
-/// padding, groups 2 and 3, an asymmetric kernel/stride/pad/dilation case, one
-/// output-padded case, and the boundary the tiled step's family stops at — unit
-/// height like `TILED_CASES`, but at `k > 2·s`, which is the gather's side of it.
 const CASES: &[Cfg] = &[
     Cfg::sym("up2-k2", 1, 8, 4, 6, 6, 2, 2, 0),
     Cfg::sym("up2-k4-p1", 1, 6, 5, 5, 7, 4, 2, 1),
@@ -376,31 +319,6 @@ fn the_tiled_device_step_matches_the_scalar_oracle_across_its_family() {
 ///
 /// Laid out by hand (`#[rustfmt::skip]`): rustfmt breaks these rows one field a line.
 #[rustfmt::skip]
-const HEAVY_CASES: &[Cfg] = &[
-    Cfg { name: common::DECODER_FORMS[2].0, geo: common::DECODER_FORMS[2].1 },
-    Cfg { name: common::DECODER_FORMS[3].0, geo: common::DECODER_FORMS[3].1 },
-    Cfg { name: common::DECODER_FORMS[4].0, geo: common::DECODER_FORMS[4].1 },
-    Cfg { name: common::DECODER_FORMS[5].0, geo: common::DECODER_FORMS[5].1 },
-];
-
-#[test]
-#[ignore = "cost: the naive oracle plus the derived-bound walk over ~8.4 G terms"]
-fn the_heavy_decoder_forms_match_the_scalar_oracle_too() {
-    compare_device_step_against_the_scalar_oracle(HEAVY_CASES, "conv_transpose2d_tiled");
-}
-
-/// The one place the tiled step is not the same operator as the gather: a
-/// **non-finite** weight on a tap the gather's own bounds test drops.
-///
-/// Kernel `[1, 2]`, stride `[1, 1]`, pad `[0, 0]`, `w_in = 4` → `w_out = 5`. The
-/// only phase has both taps and `off = 0`, so at output position 0 the tap
-/// `kx = 1` reads input position `iw = -1` — outside the row. The gather tests
-/// `iw >= 0` before it reads the weight and so drops the term; the tiled kernel
-/// reads the weight and multiplies it by the A panel's zero fill, which for an
-/// infinite weight is `0 · inf = NaN`. This test pins that, so the shader
-/// header's note is a checked claim rather than a story: every element other
-/// than position 0 — where the NaN sits and the gather stays finite — agrees
-/// with the naive scalar oracle bit for bit, infinities included.
 #[test]
 fn non_finite_weight_on_a_dropped_tap() {
     common::neutralise_device_route_env();

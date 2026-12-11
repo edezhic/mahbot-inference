@@ -111,8 +111,6 @@ pub use vit_attn::{VitSelfAttnSpec, VitSelfAttnStage};
 use anyhow::Result;
 
 /// Compatibility shim for SigLIP-style ViT encoders.
-///
-/// Current RLX uses the NomicVision fused block as a placeholder.
 pub fn siglip_layer_fused_with_prefix(
     _prefix: String,
     layer_idx: usize,

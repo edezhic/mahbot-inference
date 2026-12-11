@@ -18,8 +18,7 @@ pub fn dinov2_layer_fused(
     dinov2_layer_fused_gelu(layer_idx, hidden_size, num_heads, eps, true)
 }
 
-/// Same as [`dinov2_layer_fused`] but with exact (erf) GELU — for parity with
-/// checkpoints trained against `torch.nn.GELU()`.
+/// Same as [`dinov2_layer_fused`] but with exact (erf) GELU — for parity with checkpoints trained against `torch.nn.GELU()`.
 pub fn dinov2_layer_fused_exact(
     layer_idx: usize,
     hidden_size: usize,

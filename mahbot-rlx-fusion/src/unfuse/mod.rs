@@ -40,7 +40,6 @@ pub fn unfuse_gated_delta_net_always(g: Graph) -> Graph {
                 let (y, final_state) =
                     unfuse_gated_delta_net_with_state(node, new_inputs, &mut out);
                 if *carry_state && let Some(fs) = final_state {
-                    // Later readers of the state input see the updated state.
                     id_map.insert(node.inputs[5], fs);
                 }
                 y
@@ -53,11 +52,7 @@ pub fn unfuse_gated_delta_net_always(g: Graph) -> Graph {
     out
 }
 
-/// Expand every fused block into its primitive chain.
 pub fn unfuse_fused_ops(g: Graph) -> Graph {
-    // Walk the input graph, copy node-by-node into a new graph,
-    // expanding each fused op into the primitive chain inline.
-
     let mut out = Graph::new(g.name.clone());
     let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
 
@@ -104,39 +99,19 @@ pub fn unfuse_fused_ops(g: Graph) -> Graph {
             Op::Rnn { .. } => unfuse_rnn(node, new_inputs, &mut out),
             Op::Mamba2 { .. } => unfuse_mamba2(node, new_inputs, &mut out),
             Op::SelectiveScan { .. } => unfuse_selective_scan(node, new_inputs, &mut out),
-            // AdaLayerNorm / GatedResidual keep their fused form; a backend
-            // that does not claim them uses `unfuse_dit_modulation`. So does
-            // GatedDeltaNet: unrolling its time loop runs ~32x slower (every
-            // timestep materializes a fresh `[B·H, N, N]` state in SSA form,
-            // where the kernel updates one working set in place), and a device
-            // with no GDN kernel at all uses `unfuse_gated_delta_net_always`.
             _ => {
-                // Pass through unchanged.
+                // AdaLayerNorm / GatedResidual / GatedDeltaNet keep their fused form.
                 out.add_node(node.op.clone(), new_inputs, node.shape.clone())
             }
         };
         id_map.insert(node.id, new_id);
     }
 
-    // Re-pin outputs.
     let new_outputs: Vec<NodeId> = original_outputs.iter().map(|i| id_map[i]).collect();
     out.set_outputs(new_outputs);
     out
 }
 
-/// Decompose a single `Op::FusedAttentionBlock` into its primitive chain,
-/// appending the nodes to `out` and returning the NodeId of the
-/// output-projection result:
-///
-/// `MatMul` → \[bias\] → `Narrow`×3 → `Reshape`+`Transpose` (→ `[B,H,S,D]`)
-/// → \[`Rope` on Q/K\] → `Attention`(custom mask) → `Transpose`+`Reshape`
-/// → `MatMul` → \[bias\].
-///
-/// `new_inputs` are the FAB's inputs already remapped into `out`, in IR
-/// order: `hidden, qkv_w, out_w, mask, [qkv_b, out_b], [rope_cos, rope_sin]`.
-///
-/// Shared by [`unfuse_fused_ops`] (whole-graph unfuse) and
-/// the unfuse pass, so the decomposition has a single source of truth.
 pub fn expand_attention_block(
     out: &mut Graph,
     new_inputs: &[NodeId],
@@ -176,7 +151,6 @@ pub fn expand_attention_block(
     let b = h_shape.dim(0);
     let s = h_shape.dim(1);
 
-    // qkv = hidden @ qkv_w   shape [B, S, 3*H*D]
     let qkv_shape = IrShape::from_dims(&[b, s, Dim::Static(3 * hd)], dtype);
     let mut qkv = out.matmul(in_hidden, in_qkv_w, qkv_shape.clone());
     if let Some(qb) = in_qkv_b {
@@ -197,7 +171,6 @@ pub fn expand_attention_block(
         qkv = out.binary(BinaryOp::Add, qkv, qb_b, qkv_shape);
     }
 
-    // Narrow into Q/K/V each shape [B, S, H*D].
     let qkv_part_shape = IrShape::from_dims(&[b, s, Dim::Static(hd)], dtype);
     let q = out.add_node(
         Op::Narrow {
@@ -227,7 +200,6 @@ pub fn expand_attention_block(
         qkv_part_shape,
     );
 
-    // Reshape to [B, S, H, D], transpose to [B, H, S, D].
     let r4_shape = IrShape::from_dims(&[b, s, Dim::Static(nh), Dim::Static(dh)], dtype);
     let bhsd_shape = IrShape::from_dims(&[b, Dim::Static(nh), s, Dim::Static(dh)], dtype);
 
@@ -272,10 +244,6 @@ pub fn expand_attention_block(
             Op::Rope {
                 head_dim: dh,
                 n_rot: dh,
-                // Unfusing a fused attention block — preserve the
-                // pre-fusion default rope style (NeoX was the only
-                // style; thread the source style here once fused ops
-                // carry it).
                 style: RopeStyle::NeoX,
             },
             vec![q_h, rc, rs],
@@ -295,10 +263,8 @@ pub fn expand_attention_block(
         (q_h, k_h)
     };
 
-    // Attention with custom mask (4-input form).
     let attn_h = out.attention(q_h, k_h, v_h, in_mask, nh, dh, bhsd_shape);
 
-    // Transpose back to [B, S, H, D] and reshape to [B, S, H*D].
     let bshd_shape = IrShape::from_dims(&[b, s, Dim::Static(nh), Dim::Static(dh)], dtype);
     let attn_back = out.add_node(
         Op::Transpose {
@@ -314,7 +280,6 @@ pub fn expand_attention_block(
         bsh_shape.clone(),
     );
 
-    // Output projection.
     let mut out_node = out.matmul(attn_2d, in_out_w, bsh_shape.clone());
     if let Some(ob) = in_out_b {
         let ob_b = out.add_node(
@@ -336,11 +301,6 @@ pub fn expand_attention_block(
     out_node
 }
 
-/// Expand [`Op::AdaLayerNorm`] / [`Op::GatedResidual`] into primitives.
-///
-/// Claim the ops for fusion / legalize, then call this where there is no
-/// native DiT modulation kernel. Idempotent — returns `g` unchanged when
-/// neither op is present.
 pub fn unfuse_dit_modulation(g: Graph) -> Graph {
     if !g
         .nodes()

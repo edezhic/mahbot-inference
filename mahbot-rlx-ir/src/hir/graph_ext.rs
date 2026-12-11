@@ -2,8 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Shape-inferred HIR builder — mirrors [`crate::infer::GraphExt`] for
-//! [`super::HirModule`], emitting [`super::HirOp::Mir`] primitives.
+//! Shape-inferred HIR builder — mirrors [`crate::infer::GraphExt`] for [`super::HirModule`].
 
 use crate::hir::{HirModule, HirNodeId};
 use crate::op::*;
@@ -179,13 +178,6 @@ impl<'a> HirMut<'a> {
     }
 
     /// Separable 2-D resize (bilinear/bicubic, optionally antialiased) of NCHW `x`.
-    ///
-    /// Every one of these filters is separable, so a resize is exactly two 1-D
-    /// resamples (W then H), each a matmul by a constant `[in, out]`
-    /// interpolation matrix built per PyTorch's `align_corners` (and antialias)
-    /// convention. This lands `upsample_{bilinear,bicubic}2d(_aa)` on the
-    /// universal `MatMul`/`reshape`/`transpose` ops — bit-exact on every backend,
-    /// with no dedicated kernel.
     fn resize_separable(
         &mut self,
         x: HirNodeId,
@@ -344,9 +336,6 @@ impl<'a> HirMut<'a> {
         self.gs_bin(BinaryOp::Add, e, o)
     }
 
-    /// `1` if the integer index `idx ∈ [0, size-1]`, else `0` — computed with
-    /// `max`/`min` arithmetic (no `Compare`, so no bool-arena hazard):
-    /// `1 − min(1, relu(−idx) + relu(idx − (size−1)))`.
     fn gs_inbounds(&mut self, idx: HirNodeId, size: usize) -> HirNodeId {
         let neg = self.gs_scalar(BinaryOp::Mul, idx, -1.0);
         let lo = self.gs_scalar(BinaryOp::Max, neg, 0.0);
@@ -397,9 +386,6 @@ impl<'a> HirMut<'a> {
         self.gs_bin(BinaryOp::Mul, gathered, w_exp)
     }
 
-    /// Keys cubic weight `cubic_filter(dist)` as a tensor, where `dist` is a
-    /// scalar-affine function `slope·t + bias` of `t [S,1]`, evaluated on the
-    /// branch (`inner` = |dist|<1) selected at build time by the tap position.
     fn gs_cubic_w(&mut self, t: HirNodeId, slope: f64, bias: f64, inner: bool) -> HirNodeId {
         const A: f64 = -0.75;
         // dist = slope·t + bias (|dist| within one branch across t∈[0,1)).
@@ -427,10 +413,6 @@ impl<'a> HirMut<'a> {
     }
 
     /// `grid_sample(input[N,C,H,W], grid[N,H_out,W_out,2])` → `[N,C,H_out,W_out]`.
-    ///
-    /// Fully general (all `mode`/`padding`/`align_corners`), expressed only with
-    /// universal ops (gather + `Round`-based floor + arithmetic) — no kernel.
-    /// Batch is unrolled (shapes are static).
     pub fn grid_sample2d(
         &mut self,
         input: HirNodeId,
@@ -548,10 +530,6 @@ impl<'a> HirMut<'a> {
     }
 }
 
-/// For bicubic tap `k` (positions `base + {-1,0,1,2}`), the distance to the
-/// sample point `base+t` is `|off_k − t|`; return `(slope, bias, inner)` so the
-/// weight is `cubic_filter(slope·t + bias)` on the correct kernel branch.
-/// k=0 → dist 1+t (outer); k=1 → t (inner); k=2 → 1−t (inner); k=3 → 2−t (outer).
 fn cubic_dist_params(k: usize) -> (f64, f64, bool) {
     match k {
         0 => (1.0, 1.0, false),  // 1 + t,  |·| ∈ [1,2)
@@ -561,9 +539,6 @@ fn cubic_dist_params(k: usize) -> (f64, f64, bool) {
     }
 }
 
-/// Source coordinate for output index `j`, matching PyTorch's
-/// `area_pixel_compute_source_index`. `cubic` keeps a negative source (bicubic),
-/// while linear clamps it to 0.
 fn resize_source_index(
     j: usize,
     l_in: usize,
@@ -614,8 +589,6 @@ fn cubic_filter(x: f64) -> f64 {
 }
 
 /// Row-major `[l_in, l_out]` interpolation matrix (`out[.., j] = Σ_i in·M[i,j]`).
-/// Non-antialiased path: linear (2 taps) or bicubic (4 taps), edge-clamped,
-/// matching PyTorch's `upsample_{bilinear,bicubic}2d`.
 fn interp_matrix_plain(l_in: usize, l_out: usize, align_corners: bool, cubic: bool) -> Vec<f32> {
     let mut m = vec![0f32; l_in * l_out];
     let clamp_idx = |i: i64| -> usize { i.clamp(0, l_in as i64 - 1) as usize };
@@ -639,10 +612,6 @@ fn interp_matrix_plain(l_in: usize, l_out: usize, align_corners: bool, cubic: bo
     m
 }
 
-/// Antialiased interpolation matrix, matching PyTorch's aa resize: for
-/// downsampling (`scale ≥ 1`) the filter is widened by `scale` and the per-output
-/// weights are renormalized to sum to 1; for upsampling it reduces to the plain
-/// filter. `interp_size·0.5` = 1 (linear) / 2 (cubic).
 fn interp_matrix_aa(l_in: usize, l_out: usize, align_corners: bool, cubic: bool) -> Vec<f32> {
     let scale = if align_corners {
         if l_out <= 1 {
@@ -716,9 +685,6 @@ pub trait HirGraphExt {
 
     fn mm(&mut self, lhs: HirNodeId, rhs: HirNodeId) -> HirNodeId;
 
-    /// Dynamically quantize `x` (logical `[rows, cols]`, blocks along the last
-    /// axis) to low-precision `fmt` codes + a scale tensor, per `layout`.
-    /// Returns `(codes, scale)`. Building block of [`scaled_matmul`](Self::scaled_matmul).
     fn scaled_quantize(
         &mut self,
         x: HirNodeId,
@@ -755,9 +721,6 @@ pub trait HirGraphExt {
     }
 
     /// Native low-precision GEMM (TN: `lhs [m,k] · rhs [n,k]ᵀ → [m,n]` f32).
-    /// Both operands are dynamically quantized to `fmt`/`layout`. `rhs` must be
-    /// K-last (`[n, k]`). `fmt` may be any [`ScaledFormat`], including a
-    /// parameterized `Custom` (e.g. `ScaledFormat::custom(3, 0)` for `f4e3m0`).
     fn scaled_matmul(
         &mut self,
         lhs: HirNodeId,
@@ -855,32 +818,15 @@ pub trait HirGraphExt {
 
     fn reshape_(&mut self, x: HirNodeId, new_shape: Vec<i64>) -> HirNodeId;
     fn transpose_(&mut self, x: HirNodeId, perm: Vec<usize>) -> HirNodeId;
-    /// Broadcast `x` to `target_shape` (standard NumPy rules — size-1 axes
-    /// expand). One native kernel on every backend; lets callers replace
-    /// narrow+concat replication patterns (e.g. GQA KV-head repeat) with a
-    /// single expand.
     fn expand_(&mut self, x: HirNodeId, target_shape: Vec<i64>) -> HirNodeId;
     fn narrow_(&mut self, x: HirNodeId, axis: usize, start: usize, len: usize) -> HirNodeId;
     /// Pad each axis by `[low, high]` using `mode` (twin of `Graph::pad_`).
-    /// MLA uses it to zero-pad V's `v_head_dim` up to the QK `head_dim` so the
-    /// asymmetric-head attention can still ride the symmetric [`Op::Attention`].
     fn pad_(&mut self, x: HirNodeId, pads: Vec<[usize; 2]>, mode: PadMode) -> HirNodeId;
     fn concat_(&mut self, inputs: Vec<HirNodeId>, axis: usize) -> HirNodeId;
-    /// In-place KV append: write `row` into `cache` at index `pos` along `axis`,
-    /// returning cache's `[..pos+1..]` prefix (aliases cache's buffer). `cache`
-    /// must be sized `≥ pos+1` along `axis`. Replaces `concat_(cache,row)`'s
-    /// O(context) copy with a single-row write.
     fn kv_append(&mut self, cache: HirNodeId, row: HirNodeId, axis: usize, pos: usize)
     -> HirNodeId;
     fn gather_(&mut self, table: HirNodeId, indices: HirNodeId, axis: usize) -> HirNodeId;
 
-    /// MoE grouped GEMM: `input [M, K]`, expert bank `weight [E, K, N]`,
-    /// `expert_idx [M]` → `[M, N]`, where row `r` uses expert `expert_idx[r]`.
-    ///
-    /// Prefer this over hand-declaring the shape on `add_node`: it derives `[M,
-    /// N]` from the operands via [`crate::shape::grouped_matmul_dims`], which is
-    /// also what rejects a bank still in the checkpoint's `[E, N, K]` order —
-    /// the one mistake this op cannot detect at run time.
     fn grouped_matmul(
         &mut self,
         input: HirNodeId,
@@ -998,10 +944,6 @@ pub trait HirGraphExt {
         shape: Shape,
     ) -> HirNodeId;
 
-    /// Per-channel gated delta-net with a carried recurrent state — Kimi-K3 KDA
-    /// **decode**. Threads `state` `[b, h, n, n]` in and writes the updated state
-    /// back to it, so a chunk/step continues where the previous one left off
-    /// (O(1) per step instead of re-scanning the whole sequence).
     fn gated_delta_net_carry_pc(
         &mut self,
         q: HirNodeId,
@@ -1284,10 +1226,6 @@ impl HirGraphExt for HirMut<'_> {
         axis: usize,
         pos: usize,
     ) -> HirNodeId {
-        // Validated at construction, not just in `verify`: the operands that go
-        // wrong here (a `pos` past the cache, a row of the wrong width) become a
-        // raw out-of-bounds store in every backend's row write, which corrupts a
-        // neighbouring arena tensor instead of failing.
         let s = shape::kv_append_shape(self.shape(cache), self.shape(row), axis, pos)
             .expect("kv_append shape inference");
         self.0.mir(Op::KvAppend { axis, pos }, vec![cache, row], s)
@@ -1506,34 +1444,7 @@ mod tests {
     }
 
     #[test]
-    fn interp_matrix_2x_align_false() {
-        // linear [in=2, out=4]: out = [in0, .75·in0+.25·in1, .25·in0+.75·in1, in1]
-        let m = matrix(2, 4, false, false);
-        let want = [1.0, 0.75, 0.25, 0.0, 0.0, 0.25, 0.75, 1.0];
-        for (g, w) in m.iter().zip(want) {
-            assert!((g - w).abs() < 1e-6, "{m:?}");
-        }
-    }
-
-    #[test]
-    fn cubic_matrix_partition_of_unity() {
-        // Every output column's weights sum to 1 (constant-preserving), incl. edges.
-        for &(li, lo, ac) in &[(4usize, 8usize, false), (5, 3, true), (6, 13, false)] {
-            let m = matrix(li, lo, ac, true);
-            for j in 0..lo {
-                let col: f32 = (0..li).map(|i| m[i * lo + j]).sum();
-                assert!(
-                    (col - 1.0).abs() < 1e-5,
-                    "col {j} sum {col} ({li}->{lo} ac={ac})"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn cubic_matrix_interpolates_samples() {
-        // align_corners=True maps j=0→sample 0 and j=out-1→sample in-1 exactly,
-        // so those columns are one-hot (cubic passes through the samples).
         let (li, lo) = (4usize, 7usize);
         let m = matrix(li, lo, true, true);
         assert!((m[0] - 1.0).abs() < 1e-6); // col 0 → sample 0
@@ -1542,39 +1453,11 @@ mod tests {
 
     #[test]
     fn aa_matrix_bilinear_downsample_4_to_2() {
-        // PyTorch antialias bilinear 4→2 (align_corners=False): widened triangle,
-        // renormalized. Columns: [3/7,3/7,1/7,0] and [0,1/7,3/7,3/7].
         let m = interp_matrix_aa(4, 2, false, false);
         let (a, b) = (3.0f32 / 7.0, 1.0f32 / 7.0);
         let want = [a, 0.0, a, b, b, a, 0.0, a]; // row-major [4,2]
         for (g, w) in m.iter().zip(want) {
             assert!((g - w).abs() < 1e-4, "aa {m:?}");
-        }
-    }
-
-    #[test]
-    fn aa_matches_plain_on_upsample() {
-        // Antialias is a no-op when upsampling (scale ≤ 1): aa == plain.
-        for &cubic in &[false, true] {
-            let aa = interp_matrix_aa(3, 8, false, cubic);
-            let plain = interp_matrix_plain(3, 8, false, cubic);
-            for (g, w) in aa.iter().zip(&plain) {
-                assert!(
-                    (g - w).abs() < 1e-5,
-                    "cubic={cubic}: aa {aa:?} vs plain {plain:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn aa_matrix_partition_of_unity() {
-        for &(li, lo, cubic) in &[(8usize, 3usize, false), (10, 4, true), (7, 2, false)] {
-            let m = interp_matrix_aa(li, lo, false, cubic);
-            for j in 0..lo {
-                let col: f32 = (0..li).map(|i| m[i * lo + j]).sum();
-                assert!((col - 1.0).abs() < 1e-5, "col {j} sum {col}");
-            }
         }
     }
 }

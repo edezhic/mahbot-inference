@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! `GgufFile::from_bytes` (the in-place parse a wasm32 page needs) must read
-//! exactly what `from_reader` does: same metadata, same tensors, same bytes.
+//! `GgufFile::from_bytes` (the in-place parse a wasm32 page needs) must read exactly
+//! what `from_reader` does: same metadata, same tensors, same bytes.
 
 use mahbot_rlx_gguf::{GgmlType, GgufFile, GgufWriter, MetaValue};
 
@@ -51,7 +51,6 @@ fn from_bytes_rejects_a_truncated_header() {
     assert!(GgufFile::from_bytes(bytes[..16].to_vec()).is_err());
 }
 
-/// `retain` keeps exactly the chosen tensors, byte for byte, and frees the rest.
 #[test]
 fn retain_keeps_only_the_chosen_tensors() {
     let bytes = sample();
@@ -67,8 +66,7 @@ fn retain_keeps_only_the_chosen_tensors() {
     );
 }
 
-/// `retain_map` renames what it keeps (a pipeline stage renumbering its
-/// blocks) and refuses to merge two tensors into one name.
+/// Renames what it keeps and refuses to merge two tensors into one name.
 #[test]
 fn retain_map_renames_and_rejects_collisions() {
     let bytes = sample();
@@ -87,9 +85,8 @@ fn retain_map_renames_and_rejects_collisions() {
     assert!(clash.retain_map(|_| Some("same".to_string())).is_err());
 }
 
-/// A header plus only the byte ranges `tensor_ranges` names reads the chosen
-/// tensors exactly as the whole file does — the partial download a pipeline
-/// stage makes.
+/// A header plus only the byte ranges `tensor_ranges` names reads the chosen tensors
+/// exactly as the whole file does.
 #[test]
 fn tensor_ranges_and_chunks_rebuild_a_subset() {
     let bytes = sample();
@@ -123,8 +120,8 @@ fn tensor_ranges_and_chunks_rebuild_a_subset() {
     assert!(header.with_tensor_chunks(|_| true, &[]).is_err());
 }
 
-/// `begin_partial` + `feed` in uneven, out-of-order pieces assembles the
-/// same tensors as the whole file; a missing piece is an error.
+/// `begin_partial` + `feed` in uneven, out-of-order pieces assembles the same tensors
+/// as the whole file; a missing piece is an error.
 #[test]
 fn partial_assembly_from_uneven_pieces() {
     let bytes = sample();

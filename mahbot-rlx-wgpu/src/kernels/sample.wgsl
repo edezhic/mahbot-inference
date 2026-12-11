@@ -416,21 +416,6 @@ fn staged_sum(n: u32) -> f32 {
 /// they compute — and a WGSL `ptr` is bound to one address space, so a helper
 /// cannot take the arena and the staged row as one parameter; the passes are
 /// therefore spelled twice rather than shared.
-///
-/// The product's draw here is a 2 048-wide row at `top_k` 50, `top_p` 1: thirteen
-/// rounds of four picks, 234.7 µs end to end (`RLX_BENCH_DISPATCH_ONLY=1`) against
-/// 79.2 µs for the same draw with the filter off — 155 µs of selection, and it was
-/// not the round count. The pick loop kept `picks` sorted by index as it went, a
-/// serial chain of workgroup accesses on lane 0 that grew with the set: appending
-/// instead and ranking the set once afterwards takes 70 µs of it off. The candidate
-/// list's nested `if`s and its short-circuit comparison cost 8 more (see
-/// `cand_better`, `cand_push`). What is left is 73 µs — about 6 µs a round — so the
-/// round count is no longer what a draw pays for, and a wider or a lazily refilled
-/// per-lane list would buy nothing: a round's tree is six levels of four pushes
-/// whatever the list width, so its work is six levels times the pick count either
-/// way. Each arm is the median of nine rounds of twenty draws, min over three such
-/// rounds, one process, at `tests/sample_staged_paths.rs`; on the tree this lands,
-/// the `top_k` 50 arm reads 153–156 µs and the `top_k` 4 arm 82–83 µs across takes.
 fn sample_one_staged(lane: u32) {
     let inner = params.inner;
     let base = params.in_off;

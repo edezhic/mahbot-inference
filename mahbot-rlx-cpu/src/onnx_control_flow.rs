@@ -10,9 +10,6 @@ static ACTIVE_TOKENS: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_TOKENS_SET: AtomicBool = AtomicBool::new(false);
 
 /// Hint the active padded token count for this infer (e.g. Kitten `[1, seq]` width).
-///
-/// Stored process-wide (not thread-local) so parallel CPU kernels (matmul pool,
-/// host fallback) observe the same active width as the caller thread.
 pub fn set_active_token_count(count: Option<usize>) {
     match count.filter(|&n| n > 0) {
         Some(n) => {
@@ -171,10 +168,6 @@ pub fn vocoder_waveform_slice(
 }
 
 /// Resolve trip count from ORT tensor + optional runtime active token hint.
-///
-/// Kitten ONNX often binds trip count to compile-slot width (`80`) while the
-/// runtime infer uses fewer active tokens (`74`). Always clamp to
-/// [`active_token_count`] when set; substitute when the scalar trip is `0`/`1`.
 pub fn resolve_concat_trip_count(
     trip: &[i64],
     duration_mask_len: usize,
@@ -213,21 +206,6 @@ pub fn resolve_concat_trip_count(
 mod tests {
     use super::*;
 
-    /// Serialises the tests that drive [`set_active_token_count`].
-    ///
-    /// The active-token count is process-wide *by design* — parallel CPU
-    /// kernels must observe the same active width as the caller thread — so
-    /// tests that set it are mutually exclusive, and `cargo test` runs them on
-    /// parallel threads by default. Observed failure without this lock:
-    /// `trip_count_without_active_uses_tensor`'s `set_active_token_count(None)`
-    /// landed between the two assertions of
-    /// `trip_count_clamps_compile_slot_to_active_tokens`, so the second one saw
-    /// no active count and resolved `trip=[1]` to `1` instead of `74`. It
-    /// reproduces roughly once in a heavily-loaded full-workspace run.
-    ///
-    /// Poisoning is ignored deliberately: a panic in one of these tests should
-    /// surface as that test's own failure, not as a cascade of poison errors
-    /// hiding it.
     static ACTIVE_TOKEN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn lock_active_tokens() -> std::sync::MutexGuard<'static, ()> {
@@ -237,59 +215,30 @@ mod tests {
     }
 
     #[test]
-    fn hello_alignment_pattern() {
+    fn the_alignment_mask_and_the_trip_count_follow_the_split_lens() {
         let mask = vec![19i64, 2, 1, 2, 3, 2, 3, 2];
         let range = (0i64..8).collect::<Vec<_>>();
-        let lens = vec![1i64; 8];
         let mut out = vec![0i64; 64];
-        concat_alignment_durations(&mask, &range, &lens, 8, &mut out);
+        concat_alignment_durations(&mask, &range, &[1i64; 8], 8, &mut out);
         assert_eq!(out[..34].iter().filter(|&&v| v >= 0).count(), 34);
-    }
 
-    #[test]
-    fn trip_count_clamps_compile_slot_to_active_tokens() {
+        let mut zero = vec![0i64; 64];
+        concat_alignment_durations(&mask, &range, &[0i64], 8, &mut zero);
+        let expected_sum: usize = mask.iter().map(|&d| d.max(0) as usize).sum();
+        assert_eq!(
+            zero[..expected_sum].iter().filter(|&&v| v >= 0).count(),
+            expected_sum
+        );
+
+        let mut scalar = vec![0i64; 64];
+        concat_alignment_durations(&mask, &range, &[1i64], 8, &mut scalar);
+        assert_eq!(scalar, out);
+
         let _guard = lock_active_tokens();
         set_active_token_count(Some(74));
         assert_eq!(resolve_concat_trip_count(&[80], 80, 80), 74);
         assert_eq!(resolve_concat_trip_count(&[1], 80, 80), 74);
-        set_active_token_count(None);
-    }
-
-    #[test]
-    fn concat_scalar_zero_split_lens() {
-        let mask = vec![19i64, 2, 1, 2, 3, 2, 3, 2];
-        let range = (0i64..8).collect::<Vec<_>>();
-        let mut out = vec![0i64; 64];
-        concat_alignment_durations(&mask, &range, &[0i64], 8, &mut out);
-        let expected_sum: usize = mask.iter().map(|&d| d.max(0) as usize).sum();
-        assert_eq!(
-            out[..expected_sum].iter().filter(|&&v| v >= 0).count(),
-            expected_sum
-        );
-    }
-
-    #[test]
-    fn concat_broadcast_scalar_split_lens() {
-        let mask = vec![19i64, 2, 1, 2, 3, 2, 3, 2];
-        let range = (0i64..8).collect::<Vec<_>>();
-        let mut out_full = vec![0i64; 64];
-        concat_alignment_durations(&mask, &range, &[1i64; 8], 8, &mut out_full);
-        let mut out_scalar = vec![0i64; 64];
-        concat_alignment_durations(&mask, &range, &[1i64], 8, &mut out_scalar);
-        assert_eq!(out_scalar, out_full);
-    }
-
-    #[test]
-    fn trip_count_broadcast_split_len() {
-        let _guard = lock_active_tokens();
-        set_active_token_count(Some(74));
         assert_eq!(resolve_concat_trip_count(&[1], 80, 1), 74);
-        set_active_token_count(None);
-    }
-
-    #[test]
-    fn trip_count_without_active_uses_tensor() {
-        let _guard = lock_active_tokens();
         set_active_token_count(None);
         assert_eq!(resolve_concat_trip_count(&[8], 8, 8), 8);
     }

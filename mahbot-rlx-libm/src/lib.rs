@@ -4,40 +4,14 @@
 
 //! # mahbot-rlx-libm — glibc's `libm`, bit for bit, in pure Rust
 //!
-//! NumPy, SciPy and torch on Linux call glibc's `exp`/`log`/`log2`/`pow` (and torch's
-//! sampler `logf`/`sincosf`, checked against aarch64 glibc). On
-//! x86_64 glibc selects the variant compiled with `-mfma -mavx2`
-//! (`__exp_fma`, …) on any CPU with FMA, and gcc (`-ffp-contract=fast`) turns a
-//! multiply into FMAs when every use of the product is an add or subtract. These
-//! are those functions — the algorithms are ARM's optimized-routines (which glibc
-//! carries verbatim; the `tables` module holds its data, as compiled) with each
-//! FMA where gcc's build has one (gcc fuses a product only when every use of it is
-//! an add/subtract in the product's own basic block) — so a wasm or non-glibc build reproduces the
-//! Linux reference exactly. Verified against glibc 2.43 on x86_64 (Alder Lake).
-//!
-//! Exceptions and `errno` are not modelled; the returned values are.
-//!
-//! ## Verification
-//!
-//! Against glibc 2.43 itself, zero tolerance, on two builds: x86-64 with FMA
-//! (the root functions) and aarch64 ([`aarch64`] holds the five functions
-//! that build rounds differently).
-//!
-//! * `tests/glibc_2_43_vectors.rs` — hashed glibc outputs for every exported
-//!   function over sampled input sets, both builds, replayed in pure Rust on
-//!   any OS; it fails on an export with no vectors.
-//! * `tests/f32_exhaustive.rs` (run with `-- --ignored`) — every
-//!   one-argument f32 function on all 2^32 inputs, against stored hashes of
-//!   both builds' outputs.
-//! * `tests/glibc.rs` — live against the platform's glibc (x86-64 Linux).
+//! glibc 2.43's x86_64 `-mfma` variants, with each FMA where gcc's
+//! `-ffp-contract=fast` build has one: a product is fused only when every use of
+//! it is an add or subtract in its own basic block.
 
 #![allow(clippy::excessive_precision, clippy::unreadable_literal)]
-// Deliberate in a bit-exact port, flagged by clippy 1.99:
-// - `x - x`, `(x - x) / (x - x)`: the IEEE idioms that turn ±inf into NaN
-//   (glibc's `__math_invalid`); "simplifying" them changes results.
-// - constants are glibc's literals as written (`INVLN2`), not `std` consts, and
-//   the control flow mirrors glibc's source line for line so the port can be
-//   reviewed against it (late init, `a = (t - b) + a`, `(j + 1) / 2`).
+// `x - x` and `(x - x) / (x - x)` are glibc's `__math_invalid` idioms (they turn
+// ±inf into NaN), and constants are glibc's literals as written: simplifying
+// either changes results.
 #![allow(
     clippy::eq_op,
     clippy::approx_constant,
@@ -98,10 +72,12 @@ pub use tgamma::tgamma;
 fn d(bits: u64) -> f64 {
     f64::from_bits(bits)
 }
+
 #[inline(always)]
 fn top12(x: f64) -> u32 {
     (x.to_bits() >> 52) as u32
 }
+
 #[inline(always)]
 fn fma(a: f64, b: f64, c: f64) -> f64 {
     a.mul_add(b, c)
@@ -116,6 +92,7 @@ fn oflow(sign: bool) -> f64 {
     };
     y * f64::from_bits(0x7000000000000000)
 }
+
 /// `__math_uflow(sign)`: `±0x1p-767 * 0x1p-767`.
 fn uflow(sign: bool) -> f64 {
     let y = if sign {
@@ -125,8 +102,6 @@ fn uflow(sign: bool) -> f64 {
     };
     y * f64::from_bits(0x1000000000000000)
 }
-
-// ── exp ───────────────────────────────────────────────────────────────────────
 
 const EXP_TABLE_BITS: u32 = 7;
 const EXP_N: u64 = 1 << EXP_TABLE_BITS;
@@ -140,8 +115,6 @@ fn exp_specialcase(tmp: f64, sbits: u64, ki: u64) -> f64 {
     }
     // k < 0: subnormal range
     let scale = d(sbits.wrapping_add(1022u64 << 52));
-    // `scale * tmp` is also used inside the `if` below — another basic block — and
-    // gcc only fuses a product whose uses are all adds in its own block: unfused.
     let st = scale * tmp;
     let mut y = scale + st;
     if y < 1.0 {
@@ -156,7 +129,6 @@ fn exp_specialcase(tmp: f64, sbits: u64, ki: u64) -> f64 {
     f64::from_bits(0x0010000000000000) * y // 0x1p-1022
 }
 
-/// glibc `exp` (`__exp_fma`).
 pub fn exp(x: f64) -> f64 {
     let mut abstop = top12(x) & 0x7ff;
     if abstop.wrapping_sub(top12(f64::from_bits(0x3c90000000000000)))
@@ -180,7 +152,6 @@ pub fn exp(x: f64) -> f64 {
         }
         abstop = 0; // large |x|: special-cased below
     }
-    // z = InvLn2N*x has one use (+ Shift): gcc fuses it
     let kd0 = fma(d(EXP_DATA[EXP_INVLN2N]), x, d(EXP_DATA[EXP_SHIFT]));
     let ki = kd0.to_bits();
     let kd = kd0 - d(EXP_DATA[EXP_SHIFT]);
@@ -200,7 +171,6 @@ pub fn exp(x: f64) -> f64 {
         d(EXP_DATA[EXP_POLY + 2]),
         d(EXP_DATA[EXP_POLY + 3]),
     );
-    // tmp = tail + r + r2*(C2 + r*C3) + r2*r2*(C4 + r*C5)
     let tmp = fma(r2 * r2, fma(r, c5, c4), fma(r2, fma(r, c3, c2), tail + r));
     if abstop == 0 {
         return exp_specialcase(tmp, sbits, ki);
@@ -209,12 +179,9 @@ pub fn exp(x: f64) -> f64 {
     fma(scale, tmp, scale)
 }
 
-// ── log ───────────────────────────────────────────────────────────────────────
-
 const LOG_TABLE_BITS: u32 = 7;
 const LOG_OFF: u64 = 0x3fe6000000000000;
 
-/// glibc `log` (`__log_fma`).
 pub fn log(x: f64) -> f64 {
     let mut ix = x.to_bits();
     let top = (ix >> 48) as u32;
@@ -228,11 +195,9 @@ pub fn log(x: f64) -> f64 {
         let r = x - 1.0;
         let r2 = r * r;
         let r3 = r * r2;
-        // y = r3*(B1 + r*B2 + r2*B3 + r3*(B4 + r*B5 + r2*B6 + r3*(B7 + r*B8 + r2*B9 + r3*B10)))
         let inner3 = fma(r3, b(10), fma(r2, b(9), fma(r, b(8), b(7))));
         let inner2 = fma(r3, inner3, fma(r2, b(6), fma(r, b(5), b(4))));
         let p = fma(r3, inner2, fma(r2, b(3), fma(r, b(2), b(1))));
-        // `y = r3*(...)` is only used by `y += lo`: gcc fuses it
         // N > 64: Dekker split of r (exact power-of-two scaling, so FMA-neutral)
         let w = r * f64::from_bits(0x41a0000000000000); // 0x1p27
         let rhi = r + w - w;
@@ -271,17 +236,13 @@ pub fn log(x: f64) -> f64 {
     let lo = fma(kd, ln2lo, w - hi + r);
     let r2 = r * r;
     let a = |i: usize| d(LOG_DATA[LOG_POLY + i]);
-    // y = lo + r2*A0 + r*r2*(A1 + r*A2 + r2*(A3 + r*A4)) + hi
     let p = fma(r2, fma(r, a(4), a(3)), fma(r, a(2), a(1)));
     let y = fma(r * r2, p, fma(r2, a(0), lo));
     y + hi
 }
 
-// ── log2 ──────────────────────────────────────────────────────────────────────
-
 const LOG2_TABLE_BITS: u32 = 6;
 
-/// glibc `log2` (`__log2_fma`).
 pub fn log2(x: f64) -> f64 {
     let mut ix = x.to_bits();
     let top = (ix >> 48) as u32;
@@ -299,7 +260,6 @@ pub fn log2(x: f64) -> f64 {
         let mut lo = fma(r, inv_lo, fma(r, inv_hi, -hi));
         let r2 = r * r;
         let r4 = r2 * r2;
-        // p = r2*(B0 + r*B1) feeds `hi + p` and `... + p` in this block: fused into both
         let q = fma(r, b(1), b(0));
         let y = fma(r2, q, hi);
         lo += fma(r2, q, hi - y);
@@ -338,7 +298,6 @@ pub fn log2(x: f64) -> f64 {
     let r2 = r * r;
     let r4 = r2 * r2;
     let a = |i: usize| d(LOG2_DATA[LOG2_POLY + i]);
-    // p = A0 + r*A1 + r2*(A2 + r*A3) + r4*(A4 + r*A5); y = lo + r2*p + hi
     let p = fma(
         r4,
         fma(r, a(5), a(4)),
@@ -347,13 +306,11 @@ pub fn log2(x: f64) -> f64 {
     fma(r2, p, lo) + hi
 }
 
-// ── pow ───────────────────────────────────────────────────────────────────────
-
 const POW_LOG_TABLE_BITS: u32 = 7;
 const POW_OFF: u64 = 0x3fe6955500000000;
 const SIGN_BIAS: u64 = 0x800 << EXP_TABLE_BITS;
 
-/// `log_inline(ix, &tail)`: `(y, tail)` with `y + tail = log(x)`.
+/// `(y, tail)` with `y + tail = log(x)`.
 fn pow_log_inline(ix: u64) -> (f64, f64) {
     let tmp = ix.wrapping_sub(POW_OFF);
     let i = ((tmp >> (52 - POW_LOG_TABLE_BITS)) % (1 << POW_LOG_TABLE_BITS)) as usize;
@@ -378,7 +335,6 @@ fn pow_log_inline(ix: u64) -> (f64, f64) {
     let hi = t2 + ar2;
     let lo3 = fma(ar, r, -ar2);
     let lo4 = t2 - hi + ar2;
-    // p = ar3*(A1 + r*A2 + ar2*(A3 + r*A4 + ar2*(A5 + r*A6))), only used by the sum below
     let q = fma(
         ar2,
         fma(ar2, fma(r, a(6), a(5)), fma(r, a(4), a(3))),
@@ -397,7 +353,6 @@ fn pow_specialcase(tmp: f64, sbits: u64, ki: u64) -> f64 {
     }
     let sbits = sbits.wrapping_add(1022u64 << 52);
     let scale = d(sbits);
-    // `scale * tmp` is also used inside the `if`: unfused (as in exp)
     let st = scale * tmp;
     let mut y = scale + st;
     if y.abs() < 1.0 {
@@ -485,7 +440,6 @@ fn issignaling(x: f64) -> bool {
     2u64.wrapping_mul(x.to_bits() ^ 0x0008000000000000) > 2 * 0x7ff8000000000000u64
 }
 
-/// glibc `pow` (`__pow_fma`).
 pub fn pow(x: f64, y: f64) -> f64 {
     let mut sign_bias = 0u64;
     let mut ix = x.to_bits();
@@ -555,21 +509,14 @@ pub fn pow(x: f64, y: f64) -> f64 {
         }
     }
     let (hi, lo) = pow_log_inline(ix);
-    // `ehi` also feeds an explicit fma: a plain multiply
     let ehi = y * hi;
     let elo = fma(y, lo, fma(y, hi, -ehi));
     pow_exp_inline(ehi, elo, sign_bias)
 }
 
-// ── single precision: `logf`, `sincosf` (sysdeps/ieee754/flt-32) ─────────────
-
-/// glibc `logf` (`e_logf.c`; the `-mfma` x86-64 variant and aarch64 contract alike —
-/// for a float result the placement of the FMAs is inert: un-fusing them changes no
-/// output on 15M sampled inputs).
 pub fn logf(x: f32) -> f32 {
     const OFF: u32 = 0x3f33_0000;
     const LN2: f64 = f64::from_bits(0x3fe62e42fefa39ef);
-    // (invc, logc)
     const T: [(u64, u64); 16] = [
         (0x3ff661ec79f8f3be, 0xbfd57bf7808caade),
         (0x3ff571ed4aaf883d, 0xbfd2bef0a7c06ddb),
@@ -613,7 +560,6 @@ pub fn logf(x: f32) -> f32 {
     let (invc, logc) = (f64::from_bits(T[i].0), f64::from_bits(T[i].1));
     let z = f32::from_bits(iz) as f64;
     let a = |j: usize| f64::from_bits(A[j]);
-    // gcc contracts every single-use product into its add
     let r = fma(z, invc, -1.0);
     let y0 = fma(k as f64, LN2, logc);
     let r2 = r * r;
@@ -623,7 +569,7 @@ pub fn logf(x: f32) -> f32 {
     y as f32
 }
 
-/// `sincos_t` (`sincosf_poly.h`): the aarch64 (`TOINT_INTRINSICS`) table.
+/// `sincos_t`: the aarch64 (`TOINT_INTRINSICS`) table.
 struct SinCosT {
     sign: [f64; 4],
     hpi_inv: f64,
@@ -694,8 +640,7 @@ fn sincosf_poly(x: f64, x2: f64, p: &SinCosT, n: i64) -> (f32, f32) {
     if n & 1 != 0 { (cv, sv) } else { (sv, cv) }
 }
 
-/// glibc `sincosf(x)` → `(sin x, cos x)` (`s_sincosf.c`) as aarch64 builds it
-/// (`TOINT_INTRINSICS`: the quadrant by `round`/`lround`, `x − n·π/2` fused).
+/// `(sin x, cos x)` as aarch64 builds it (`TOINT_INTRINSICS`).
 pub fn sincosf(y: f32) -> (f32, f32) {
     let pio4 = f32::from_bits(0x3f490fdb);
     let mut x = y as f64;
@@ -744,12 +689,8 @@ pub fn sincosf(y: f32) -> (f32, f32) {
     (nan, nan)
 }
 
-/// glibc's `log1pf`. Since 2.41 that is CORE-MATH's, correctly rounded, so
-/// any correctly rounded `log1pf` is it: `log1p` in double, rounded once,
-/// except on 9 inputs where the double's error straddles a float rounding
-/// boundary. Those take glibc 2.43's (correct) value from a table, as
-/// CORE-MATH handles its own hard cases. Checked against glibc 2.43 on every
-/// one of the 2^32 inputs: 0 mismatches.
+/// Correctly rounded since glibc 2.41: `log1p` in double rounded once, except on
+/// the 9 inputs below.
 pub fn log1pf(x: f32) -> f32 {
     const HARD: [(u32, u32); 9] = [
         (0x3540_0003, 0x353f_ffff),
@@ -769,16 +710,11 @@ pub fn log1pf(x: f32) -> f32 {
     log1p(x as f64) as f32
 }
 
-/// glibc `expf` (`e_expf.c`, the `-mfma` x86-64 variant: gcc fuses each
-/// multiply into the add that consumes it). `2^(i/32)` is entry `4i` of the
-/// double `exp` table, which carries `2^(j/128)` with the same rounding.
 pub fn expf(x: f32) -> f32 {
     expf_impl::<false>(x)
 }
 
-/// `expf`; `TOINT`: glibc's aarch64 build, `k` by `round` / `lround`
-/// (`TOINT_INTRINSICS`: ties away from zero) from the unfused `z = x·N/ln2`,
-/// which then also feeds `round` — so gcc no longer fuses it into the adds.
+/// `expf`; `TOINT`: the aarch64 build, `k` by `round` from the unfused `z`.
 fn expf_impl<const TOINT: bool>(x: f32) -> f32 {
     const N: u64 = 32;
     const INVLN2N: f64 = f64::from_bits(0x3ff71547652b82fe) * 32.0;
@@ -809,7 +745,6 @@ fn expf_impl<const TOINT: bool>(x: f32) -> f32 {
         let kd = round(z);
         (kd as i64 as u64, z - kd)
     } else {
-        // z = InvLn2N*x feeds two adds (+ Shift, - kd): gcc fuses both
         let kd0 = fma(INVLN2N, xd, SHIFT);
         let kd = kd0 - SHIFT;
         (kd0.to_bits(), fma(INVLN2N, xd, -kd))
@@ -823,14 +758,9 @@ fn expf_impl<const TOINT: bool>(x: f32) -> f32 {
     (y * s) as f32
 }
 
-/// The libm a port that must agree with NumPy / SciPy / torch computes with:
-/// these pure-Rust ports (glibc's algorithms, so the Linux reference bit for
-/// bit) by default on every target; with the `libm` feature, Apple's system
-/// libm on Apple targets (the macOS reference).
+/// The libm NumPy / SciPy / torch computes with: these ports, or Apple's libm.
 pub mod reference {
-    /// The platform libm on Apple with the `libm` feature (validation against
-    /// NumPy / SciPy on macOS) while [`crate::platform::apple_reference`]
-    /// holds, the ports everywhere else.
+    /// The platform libm while [`crate::platform::apple_reference`] holds.
     macro_rules! apple_or {
         ($apple:expr, $port:expr) => {{
             #[cfg(all(target_vendor = "apple", feature = "libm"))]
@@ -848,70 +778,52 @@ pub mod reference {
         }};
     }
 
-    /// `log(x)`.
     pub fn log(x: f64) -> f64 {
         apple_or!(crate::sys::log(x), super::log(x))
     }
-    /// `exp(x)`.
     pub fn exp(x: f64) -> f64 {
         apple_or!(crate::sys::exp(x), super::exp(x))
     }
-    /// `log2(x)`.
     pub fn log2(x: f64) -> f64 {
         apple_or!(crate::sys::log2(x), super::log2(x))
     }
-    /// `pow(x, y)`.
     pub fn pow(x: f64, y: f64) -> f64 {
         apple_or!(crate::sys::pow(x, y), super::pow(x, y))
     }
-    /// `sin(x)`.
     pub fn sin(x: f64) -> f64 {
         apple_or!(crate::sys::sin(x), super::sin(x))
     }
-    /// `cos(x)`.
     pub fn cos(x: f64) -> f64 {
         apple_or!(crate::sys::cos(x), super::cos(x))
     }
-    /// `erfc(x)` (glibc's is correctly rounded since 2.42).
     pub fn erfc(x: f64) -> f64 {
         apple_or!(crate::sys::erfc(x), super::erfc(x))
     }
-    /// `tan(x)`.
     pub fn tan(x: f64) -> f64 {
         apple_or!(crate::sys::tan(x), super::tan(x))
     }
-    /// `hypot(x, y)`.
     pub fn hypot(x: f64, y: f64) -> f64 {
         apple_or!(crate::sys::hypot(x, y), super::hypot(x, y))
     }
-    /// `expm1(x)`.
     pub fn expm1(x: f64) -> f64 {
         apple_or!(crate::sys::expm1(x), super::expm1(x))
     }
-    /// `log1p(x)`.
     pub fn log1p(x: f64) -> f64 {
         apple_or!(crate::sys::log1p(x), super::log1p(x))
     }
-    /// `logf(x)`.
     pub fn logf(x: f32) -> f32 {
         apple_or!(crate::sys::logf(x), super::logf(x))
     }
-    /// `log1pf(x)`.
     pub fn log1pf(x: f32) -> f32 {
         apple_or!(crate::sys::log1pf(x), super::log1pf(x))
     }
-    /// `expf(x)`.
     pub fn expf(x: f32) -> f32 {
         apple_or!(crate::sys::expf(x), super::expf(x))
     }
-    /// `tanhf(x)`.
     pub fn tanhf(x: f32) -> f32 {
         apple_or!(crate::sys::tanhf(x), super::tanhf(x))
     }
-    /// `(sin(x), cos(x))` from one call: Apple's `__sincos_stret` (what
-    /// clang turns an adjacent `sin` + `cos` into, so macOS-built C such as
-    /// pocketfft computes this) with the `libm` feature on macOS; the separate
-    /// Rust ports otherwise.
+    /// Apple's `__sincos_stret`.
     pub fn sincos(x: f64) -> (f64, f64) {
         #[cfg(all(target_os = "macos", feature = "libm"))]
         if crate::platform::macos_reference() {
@@ -919,17 +831,14 @@ pub mod reference {
         }
         (sin(core::hint::black_box(x)), cos(core::hint::black_box(x)))
     }
-    /// `(sinf(x), cosf(x))` — glibc's `sinf` / `cosf` share `sincosf`'s
-    /// reduction and polynomials, so one call gives both bit for bit.
+    /// `sinf` / `cosf` share `sincosf`'s reduction and polynomials.
     pub fn sincosf(x: f32) -> (f32, f32) {
         apple_or!(
             (crate::sys::sinf(x), crate::sys::cosf(x)),
             super::sincosf(x)
         )
     }
-    /// `sincosf` as clang merges an adjacent `sinf` + `cosf`: Apple's
-    /// `__sincosf_stret` with the `libm` feature on macOS (what torch's
-    /// macOS wheel computes); glibc's `sincosf` otherwise.
+    /// Apple's `__sincosf_stret` on macOS.
     pub fn sincosf_merged(x: f32) -> (f32, f32) {
         #[cfg(all(target_os = "macos", feature = "libm"))]
         if crate::platform::macos_reference() {
@@ -937,11 +846,9 @@ pub mod reference {
         }
         super::sincosf(x)
     }
-    /// `asin(x)`.
     pub fn asin(x: f64) -> f64 {
         apple_or!(crate::sys::asin(x), super::asin(x))
     }
-    /// `cexp(re + i·im)` → `(re, im)`.
     pub fn cexp(re: f64, im: f64) -> (f64, f64) {
         apple_or!(
             {
@@ -951,7 +858,6 @@ pub mod reference {
             super::cexp(re, im)
         )
     }
-    /// `csqrt(re + i·im)` → `(re, im)`.
     pub fn csqrt(re: f64, im: f64) -> (f64, f64) {
         apple_or!(
             {
@@ -965,36 +871,40 @@ pub mod reference {
 
 #[cfg(test)]
 mod tests {
-    /// On a native target, `reference` must BE the platform's libm: std calls
-    /// glibc on Linux, so the ports have to agree with it bit for bit on the
-    /// angles mahbot-rlx-cpu's FFT twiddles use (and Apple's path is std itself).
-    /// Not on wasm, where std is Rust's own libm — the reason `reference` exists.
-    /// `expf` against the platform's (glibc's on Linux, where the port was also
-    /// checked on all 2^32 inputs: 0 mismatches) on every 257th bit pattern.
+    /// The ports against the platform's libm, every 257th bit pattern.
     // `reference` IS the platform libm only off Apple, or on Apple with `libm`.
     #[cfg(all(unix, any(not(target_vendor = "apple"), feature = "libm")))]
     #[test]
-    fn reference_expf_is_the_platform_expf() {
-        let mut bad = Vec::new();
-        let mut i: u64 = 0;
-        while i < (1u64 << 32) {
-            let x = f32::from_bits(i as u32);
-            let (a, b) = (super::reference::expf(x), crate::sys::expf(x));
-            if a.to_bits() != b.to_bits() && !(a.is_nan() && b.is_nan()) {
-                bad.push((x, a, b));
+    fn reference_f32_functions_are_the_platforms() {
+        for (name, ours, theirs) in [
+            (
+                "expf",
+                super::reference::expf as fn(f32) -> f32,
+                crate::sys::expf as fn(f32) -> f32,
+            ),
+            ("tanhf", super::reference::tanhf, crate::sys::tanhf),
+            ("log1pf", super::reference::log1pf, crate::sys::log1pf),
+        ] {
+            let mut bad = Vec::new();
+            let mut i: u64 = 0;
+            while i < (1u64 << 32) {
+                let x = f32::from_bits(i as u32);
+                let (a, b) = (ours(x), theirs(x));
+                if a.to_bits() != b.to_bits() && !(a.is_nan() && b.is_nan()) {
+                    bad.push((x, a, b));
+                }
+                i += 257;
             }
-            i += 257;
+            assert!(
+                bad.is_empty(),
+                "{name}: {} mismatches, first {:?}",
+                bad.len(),
+                bad.first()
+            );
         }
-        assert!(
-            bad.is_empty(),
-            "{} mismatches, first {:?}",
-            bad.len(),
-            bad.first()
-        );
     }
 
-    /// The 9 inputs where `log1p` in double rounds to the wrong float, against
-    /// glibc (correctly rounded since 2.41). The 257-stride sweep misses them.
+    /// The 9 inputs the 257-stride sweep misses.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]
     fn log1pf_hard_cases_are_glibcs() {
@@ -1023,53 +933,6 @@ mod tests {
         }
     }
 
-    /// `tanhf` against the platform's (glibc 2.43's on Linux, where the port
-    /// was also checked on all 2^32 inputs) on every 257th bit pattern.
-    #[cfg(all(unix, any(not(target_vendor = "apple"), feature = "libm")))]
-    #[test]
-    fn reference_tanhf_is_the_platform_tanhf() {
-        let mut bad = Vec::new();
-        let mut i: u64 = 0;
-        while i < (1u64 << 32) {
-            let x = f32::from_bits(i as u32);
-            let (a, b) = (super::reference::tanhf(x), crate::sys::tanhf(x));
-            if a.to_bits() != b.to_bits() && !(a.is_nan() && b.is_nan()) {
-                bad.push((x, a, b));
-            }
-            i += 257;
-        }
-        assert!(
-            bad.is_empty(),
-            "{} mismatches, first {:?}",
-            bad.len(),
-            bad.first()
-        );
-    }
-
-    /// `log1pf` against the platform's (glibc 2.43's on Linux, where the port
-    /// was also checked on all 2^32 inputs) on every 257th bit pattern.
-    #[cfg(all(unix, any(not(target_vendor = "apple"), feature = "libm")))]
-    #[test]
-    fn reference_log1pf_is_the_platform_log1pf() {
-        let mut bad = Vec::new();
-        let mut i: u64 = 0;
-        while i < (1u64 << 32) {
-            let x = f32::from_bits(i as u32);
-            let (a, b) = (super::reference::log1pf(x), crate::sys::log1pf(x));
-            if a.to_bits() != b.to_bits() && !(a.is_nan() && b.is_nan()) {
-                bad.push((x, a, b));
-            }
-            i += 257;
-        }
-        assert!(
-            bad.is_empty(),
-            "{} mismatches, first {:?}",
-            bad.len(),
-            bad.first()
-        );
-    }
-
-    // `reference` IS the platform libm only off Apple, or on Apple with `libm`.
     #[cfg(all(unix, any(not(target_vendor = "apple"), feature = "libm")))]
     #[test]
     fn reference_is_the_platform_libm_on_fft_twiddle_angles() {

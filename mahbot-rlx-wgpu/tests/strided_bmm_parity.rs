@@ -2,16 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! `fold_strided_bmm`: multi-head attention whose Q / Kᵀ / V are
-//! `narrow → reshape → transpose → reshape` copies of one qkv projection. On
-//! Metal-backed wgpu the two batched matmuls become `mahbot_rlx_wgpu.strided_bmm`
-//! nodes that read the qkv tensor through strided views (no narrow /
-//! transpose copies). The softmax sits BETWEEN the two matmuls, so the qkv
-//! tensor must stay alive past it — the rewrite makes it the matmuls' input so
-//! the planner knows. Compared against CPU at ragged sizes (head_dim 25, 191
-//! tokens) and with the attention output also returned, so a dropped copy that
-//! something else still needed would show up.
-
+mod common;
 use mahbot_rlx_ir::infer::GraphExt as _;
 use mahbot_rlx_ir::{DType, Graph, Shape};
 use mahbot_rlx_runtime::{Device, Session};
@@ -53,7 +44,6 @@ fn attention(b: usize, s: usize, h: usize, dh: usize, keep_q: bool, merge: bool)
     let scores = g.mm(qh, kt);
     let p = g.softmax(scores, -1, Shape::new(&[b * h, s, s], F));
     let ctx = g.mm(p, vh);
-    // `merge`: heads back to [b, s, h·dh] — the matmul writes that layout itself.
     let ctx = if merge {
         let c4 = g.reshape_(ctx, vec![b as i64, h as i64, s as i64, dh as i64]);
         let ct = g.transpose_(c4, vec![0, 2, 1, 3]);
@@ -61,7 +51,6 @@ fn attention(b: usize, s: usize, h: usize, dh: usize, keep_q: bool, merge: bool)
     } else {
         ctx
     };
-    // `keep_q`: the Q head copy is ALSO a graph output, so it must survive.
     g.set_outputs(if keep_q { vec![ctx, qh] } else { vec![ctx] });
     g
 }
@@ -93,7 +82,7 @@ fn check(b: usize, s: usize, h: usize, dh: usize, keep_q: bool, merge: bool) {
 
 #[test]
 fn strided_attention_matches_cpu() {
-    if mahbot_rlx_ir::env::skip_unless_device("wgpu", true, mahbot_rlx_wgpu::is_available()) {
+    if common::no_device() {
         return;
     }
     check(2, 191, 8, 25, false, false); // EEG-DINO Small shape class

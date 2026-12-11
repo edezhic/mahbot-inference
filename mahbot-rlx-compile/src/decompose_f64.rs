@@ -2,29 +2,15 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! **Decompose F64 composites for double-single** (`NumberFormat::F64` on GPUs).
-//!
-//! Double-single kernels exist for a small set of primitives (elementwise
-//! add/sub/mul/div/max, sqrt, exp, matmul, sum and max reductions; see
-//! [`mahbot_rlx_ir::double_single::DfOp`]). [`decompose_f64`] rewrites the F64 ops
-//! models use on top of those — RMS/layer norm, softmax, SiLU / sigmoid /
-//! tanh / tanh-GELU, RoPE and attention — into them, before
-//! [`crate::lower_f64`] pairs the graph. The semantics are those of the CPU's
-//! native f64 kernels (`mahbot_rlx_cpu::f64_kernels`): the same layouts, grouped KV
-//! heads, mask kinds and softcap.
-//!
-//! Masked attention scores get a large negative bias added rather than being
-//! replaced by it, which only differs when every key of a query is masked.
-//! `exp` arguments are clamped to 80 where the result feeds a division
-//! (double-single `x / inf` is NaN); that changes values below ~1e-35.
+//! Rewrite the F64 ops models use — RMS/layer norm, softmax, SiLU/sigmoid/tanh,
+//! RoPE, attention — onto the double-single primitives [`crate::lower_f64`]
+//! pairs, with the CPU's native f64 kernel semantics.
 
 use std::collections::HashMap;
 
 use mahbot_rlx_ir::op::{Activation, BinaryOp, CmpOp, MaskKind, ReduceOp, RopeStyle};
 use mahbot_rlx_ir::{DType, Graph, NodeId, Op, Shape};
 
-/// Rewrite `g`'s F64 composites into double-single primitives. Ops on other
-/// dtypes, and F64 ops that are already primitive, are copied unchanged.
 pub fn decompose_f64(g: &Graph) -> Result<Graph, String> {
     let mut b = B {
         g: Graph::new(&g.name),
@@ -48,13 +34,11 @@ pub fn decompose_f64(g: &Graph) -> Result<Graph, String> {
     Ok(b.g)
 }
 
-/// An f32 op attribute as the decimal it was written as: `1e-6f32 as f64` is
-/// not `1e-6`.
+/// Parse a literal epsilon from source text; a failed parse falls back to the value.
 fn attr(x: f32) -> f64 {
     x.to_string().parse().unwrap_or(x as f64)
 }
 
-/// Largest magnitude an `exp` argument may have where the result is divided by
 /// (keeps double-single away from `x / inf`).
 const EXP_CLAMP: f64 = 80.0;
 
@@ -137,9 +121,7 @@ impl B {
         Ok(self.g.add_node(Op::Activation(act), vec![x], Self::f64(&d)))
     }
 
-    /// `e^x` with `x` clamped to at most `EXP_CLAMP`.
     fn exp_clamped(&mut self, x: NodeId) -> Result<NodeId, String> {
-        // min(x, c) = -max(-x, -c)
         let neg = self.mul_s(x, -1.0)?;
         let lim = self.scalar(-EXP_CLAMP);
         let m = self.bin(BinaryOp::Max, neg, lim)?;
@@ -232,7 +214,6 @@ impl B {
             .ok_or_else(|| format!("decompose_f64: axis {axis} out of range for rank {r}"))
     }
 
-    /// `Some(id)` when `op` is decomposed, `None` to copy it unchanged.
     fn lower(&mut self, op: &Op, ins: &[NodeId], shape: &Shape) -> Result<Option<NodeId>, String> {
         let id = match op {
             Op::RmsNorm { axis, eps } => {
@@ -294,7 +275,6 @@ impl B {
                     Self::f64(&out),
                 );
                 let m = self.mul_s(sum, 1.0 / n.max(1) as f64)?;
-                // The `[1]` scale broadcasts a rank-0 mean up to `[1]`.
                 if self.dims(m)? == out {
                     m
                 } else {
@@ -309,7 +289,6 @@ impl B {
                 Activation::Sigmoid => self.sigmoid(ins[0])?,
                 Activation::Tanh => self.tanh(ins[0])?,
                 Activation::GeluApprox => {
-                    // 0.5·x·(1 + tanh(√(2/π)·(x + 0.044715·x³)))
                     let x = ins[0];
                     let x2 = self.mul(x, x)?;
                     let x3 = self.mul(x2, x)?;
@@ -370,7 +349,6 @@ impl B {
         self.div(e, s)
     }
 
-    /// `1 / (1 + e^-x)`, the exponent clamped.
     fn sigmoid(&mut self, x: NodeId) -> Result<NodeId, String> {
         let n = self.mul_s(x, -1.0)?;
         let e = self.exp_clamped(n)?;
@@ -380,7 +358,6 @@ impl B {
         self.div(one, d)
     }
 
-    /// `1 - 2 / (e^{2x} + 1)`, the exponent clamped.
     fn tanh(&mut self, x: NodeId) -> Result<NodeId, String> {
         let t = self.mul_s(x, 2.0)?;
         let e = self.exp_clamped(t)?;
@@ -392,9 +369,6 @@ impl B {
         self.sub(one, q)
     }
 
-    /// `mahbot_rlx_cpu`'s RoPE: `x` read as `[tokens, hidden]` from its last two axes
-    /// (`[batch.., seq, hidden]`), per-token tables when they have one row per
-    /// token, else row `t % seq`; the first `n_rot` lanes of each head rotate.
     fn rope(
         &mut self,
         ins: &[NodeId],
@@ -478,8 +452,6 @@ impl B {
         Ok(self.reshape(full, &out))
     }
 
-    /// `mahbot_rlx_cpu`'s attention over `[B,S,H·D]`, `[B,S,H,D]`, `[B,H,S,D]` or
-    /// `[S,H·D]`, with grouped KV heads, every mask kind and softcap.
     #[allow(clippy::too_many_arguments)]
     fn attention(
         &mut self,
@@ -503,7 +475,6 @@ impl B {
         let k_len: usize = kd.iter().product();
         let nkv = (k_len / (b * ks * dh).max(1)).max(1);
         let group = (nh / nkv).max(1);
-        // To [b, heads, s, w].
         let heads_first = |bd: &mut B, t: NodeId, n: usize, s: usize, w: usize| {
             if bhsd {
                 Ok(bd.reshape(t, &[b, n, s, w]))
@@ -524,7 +495,6 @@ impl B {
         }
         let kt = self.transpose(kh, &[0, 1, 3, 2])?;
         let scores = self.matmul(qh, kt)?;
-        // The CPU reads an f32 `score_scale` that equals hd^-0.5 exactly.
         let scale = match score_scale {
             Some(s) if s != (dh as f32).powf(-0.5) => attr(s),
             _ => (dh as f64).powf(-0.5),
@@ -552,8 +522,6 @@ impl B {
                 s = self.add(s, c)?;
             }
             MaskKind::Window(w) => {
-                // Two-sided band, matching `apply_synthetic_mask` in mahbot-rlx-cpu:
-                // `ki ∈ [aq - w, aq + w]` with no causal edge.
                 let bias: Vec<f64> = (0..qs * ks)
                     .map(|i| {
                         let (qi, ki) = (i / ks, i % ks);
@@ -566,8 +534,6 @@ impl B {
                 s = self.add(s, c)?;
             }
             MaskKind::Custom => {
-                // Valid where mask ≥ 0.5 (the CPU's `mask_binary_threshold`),
-                // compared in f32; the bias is (valid - 1)·1e30.
                 let m = ins[3];
                 let md = self.dims(m)?;
                 let m32 = self.g.add_node(

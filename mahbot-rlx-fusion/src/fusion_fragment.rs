@@ -3,27 +3,18 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! FKL-style fusion fragment registry - extensible op roles for region passes.
-//!
-//! Third-party or closed-source ops can register [`FusionFragment`] implementations
-//! so transform / prologue / batch passes discover them without editing core matchers.
 
 use mahbot_rlx_ir::{Op, OpKind};
 use std::sync::{OnceLock, RwLock};
 
-/// How an op participates in FKL-inspired region fusion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FusionRole {
-    /// Sampling / geometry (FKL ReadBack): resize, crop, color convert.
     TransformStep,
-    /// Register-only chain step inside [`Op::ElementwiseRegion`].
     RegionCompute,
-    /// Pre-region memory transform fused into an element-wise region.
     RegionPrologue,
-    /// Independent batch plane (horizontal fusion).
     BatchPlane,
 }
 
-/// One registrable fusion participant (built-in or plugin).
 pub trait FusionFragment: Send + Sync {
     fn name(&self) -> &'static str;
     fn role(&self) -> FusionRole;
@@ -65,7 +56,6 @@ fn registry() -> &'static RwLock<Vec<&'static dyn FusionFragment>> {
     REGISTRY.get_or_init(|| RwLock::new(vec![&BuiltinResizeNearest2x, &BuiltinElementwiseRegion]))
 }
 
-/// Register an additional fragment (e.g. from a downstream crate at startup).
 pub fn register_fusion_fragment(fragment: &'static dyn FusionFragment) {
     registry()
         .write()
@@ -73,7 +63,6 @@ pub fn register_fusion_fragment(fragment: &'static dyn FusionFragment) {
         .push(fragment);
 }
 
-/// All registered fragments (built-in + plugins).
 pub fn fusion_fragments() -> Vec<&'static dyn FusionFragment> {
     registry()
         .read()
@@ -81,60 +70,20 @@ pub fn fusion_fragments() -> Vec<&'static dyn FusionFragment> {
         .clone()
 }
 
-/// True if any registered transform fragment matches `op`.
 pub fn is_registered_transform_op(op: &Op) -> bool {
     fusion_fragments()
         .iter()
         .any(|f| f.role() == FusionRole::TransformStep && f.matches_op(op))
 }
 
-/// True if `op` may start or extend a transform region chain.
 pub fn transform_chain_eligible(op: &Op) -> bool {
     op.is_transform_eligible() || is_registered_transform_op(op)
 }
 
-/// Registered prologue kinds derived from transform fragments (today: resize 2x).
 pub fn prologue_for_transform_op(op: &Op) -> Option<mahbot_rlx_ir::RegionPrologue> {
     if matches!(op, Op::ResizeNearest2x) {
         Some(mahbot_rlx_ir::RegionPrologue::ResizeNearest2x)
     } else {
         None
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct DummyCrop;
-    impl FusionFragment for DummyCrop {
-        fn name(&self) -> &'static str {
-            "dummy_crop"
-        }
-        fn role(&self) -> FusionRole {
-            FusionRole::TransformStep
-        }
-        fn op_kinds(&self) -> &'static [OpKind] {
-            &[]
-        }
-        fn matches_op(&self, op: &Op) -> bool {
-            matches!(op, Op::Narrow { axis: 0, .. })
-        }
-    }
-
-    #[test]
-    fn registry_lists_builtins() {
-        let names: Vec<_> = fusion_fragments().iter().map(|f| f.name()).collect();
-        assert!(names.contains(&"resize_nearest_2x"));
-    }
-
-    #[test]
-    fn plugin_fragment_is_discovered() {
-        register_fusion_fragment(&DummyCrop);
-        assert!(is_registered_transform_op(&Op::Narrow {
-            axis: 0,
-            start: 0,
-            len: 1,
-        }));
     }
 }

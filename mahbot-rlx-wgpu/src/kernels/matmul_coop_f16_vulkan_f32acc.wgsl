@@ -22,10 +22,6 @@ enable f16;
 // Measured on an RTX 3080 Ti (Vulkan, VK_KHR_cooperative_matrix) with the
 // non-commuting probe in `src/coop_probe.rs`, over all eight load/store
 // combinations: only `coopLoadT` on A and B with `coopStoreT` computes `a·b`.
-// The spelling this family shipped with (`coopLoad` on A, `coopStore` on the
-// tile) failed it in every variant, so the runtime probe had been refusing the
-// whole path on that device.
-//
 // The `_widen` siblings read B with `coopLoad` and were picked for `n > 768`.
 // A layout does not depend on N, and that form computes `a·bᵀ`. They now match
 // their base kernels token for token (save the entry point) and stay only
@@ -61,8 +57,7 @@ var<workgroup> f32_tile: array<f32, 256>;
 
 // Exact GELU — A&S 7.1.26 erf, the same as `matmul.wgsl` / `matmul_coop_f32.wgsl`
 // and mahbot-rlx-cpu's `scalar_gelu`. Opcode 9 (`Activation::Gelu`) is the EXACT form;
-// only opcode 11 (`GeluApprox`) is the tanh form. This kernel used to map both
-// to tanh, so a fused matmul+bias+GELU here drifted ~3e-4 from CPU at |x|≈2–3.
+// only opcode 11 (`GeluApprox`) is the tanh form.
 fn gelu_erf(x: f32) -> f32 {
     let arg = x * 0.70710678118654752;
     let s = select(-1.0, 1.0, arg >= 0.0);

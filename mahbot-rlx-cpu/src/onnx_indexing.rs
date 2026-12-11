@@ -2,11 +2,8 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Reference CPU kernels for ONNX indexing / contraction ops that lower to
-//! `Op::Custom("onnx.*")`: GatherND, ScatterND, OneHot, NonZero, CumProd, and
-//! Einsum. These are correctness-first reference implementations exercised by
-//! the ONNX import path on the CPU backend; the per-element loops are not the
-//! perf-critical path (those ops are rare in the LLM/vision hot loops).
+//! Reference CPU kernels for ONNX indexing / contraction ops that lower to `Op::Custom("onnx.*")`:
+//! GatherND, ScatterND, OneHot, NonZero, CumProd, and Einsum.
 
 use std::sync::Arc;
 
@@ -47,15 +44,7 @@ fn row_major_strides(shape: &[usize]) -> Vec<usize> {
     strides
 }
 
-// ---------------------------------------------------------------------------
-// GatherND
-// ---------------------------------------------------------------------------
-
 /// Source element offsets, in output order, for an ONNX GatherND.
-///
-/// `data_shape`/`indices_shape` are the full operand shapes, `indices` the flat
-/// I64 index buffer, `batch_dims` the leading shared-batch rank. Each returned
-/// offset is the start of a contiguous `slice_size`-element run in `data`.
 pub fn gather_nd_src_offsets(
     data_shape: &[usize],
     indices: &[i64],
@@ -171,10 +160,6 @@ fn copy_slices<T: Copy>(src: &[T], dst: &mut [T], src_offsets: &[usize], slice: 
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// ScatterND
-// ---------------------------------------------------------------------------
 
 /// Destination element offsets, in updates order, for an ONNX ScatterND.
 pub fn scatter_nd_dst_offsets(
@@ -322,8 +307,8 @@ impl CpuKernel for ScatterNdKernel {
         let indices_owned;
         let indices: &[i64] = match inputs[1].dtype() {
             DType::I64 => inputs[1].expect_i64("indices")?,
-            // A f32-uniform GPU arena widens I64 indices to F32; accept
-            // them the same way GatherND does (ChatterBox HiFT / S3Gen ISTFT).
+            // A f32-uniform GPU arena widens I64 indices to F32; accept them the same way GatherND does
+            // (ChatterBox HiFT / S3Gen ISTFT).
             DType::F32 => {
                 let f = inputs[1].expect_f32("indices")?;
                 indices_owned = f.iter().map(|&x| x as i64).collect::<Vec<_>>();
@@ -359,24 +344,12 @@ impl CpuKernel for ScatterNdKernel {
     }
 }
 
-// ---------------------------------------------------------------------------
-// ScatterElements
-// ---------------------------------------------------------------------------
-
 fn normalize_axis(axis: i32, rank: usize) -> usize {
     let a = if axis < 0 { axis + rank as i32 } else { axis };
     (a.max(0) as usize).min(rank.saturating_sub(1))
 }
 
 /// ONNX ScatterElements into `out` (starts as a copy of `data` when not aliased).
-/// ONNX ScatterElements.
-///
-/// `idx_shape` is the shape of `indices` (== the shape of `updates`). It may be
-/// **smaller than `data` along any axis**, in which case a flat position in
-/// `indices` decomposes by the *indices'* strides. Pass an empty slice (or a
-/// shape whose element count disagrees with the index count) to fall back to the
-/// pre-`idx_shape` heuristics, which are only right when the two shapes agree
-/// off-axis.
 #[allow(clippy::too_many_arguments)]
 pub fn scatter_elements_f32(
     data: &[f32],
@@ -417,9 +390,8 @@ pub fn scatter_elements_f32(
     let axis_dim = data_shape[axis].max(1);
     let n = indices.len().min(updates.len());
 
-    // Exact path: with the indices' own shape we can decompose a flat index
-    // properly — coordinate `axis` comes from `indices`, every other coordinate
-    // is carried across unchanged.
+    // Exact path: with the indices' own shape we can decompose a flat index properly — coordinate `axis`
+    // comes from `indices`, every other coordinate is carried across unchanged.
     if idx_shape.len() == rank && idx_shape.iter().product::<usize>() == n {
         let mut idx_strides = vec![1usize; rank];
         let mut data_strides = vec![1usize; rank];
@@ -452,7 +424,6 @@ pub fn scatter_elements_f32(
             row.min(out.len().saturating_sub(1))
         } else if dense && n == outer * inner {
             // indices shape equals data with axis squeezed to size of updates along axis...
-            // ISTFT-style: one index per (outer, inner) position.
             let o = flat_i / inner;
             let i = flat_i % inner;
             o.min(outer.saturating_sub(1)) * axis_dim * inner
@@ -571,16 +542,7 @@ impl CpuKernel for ScatterElementsKernel {
     }
 }
 
-// ---------------------------------------------------------------------------
-// GatherElements
-// ---------------------------------------------------------------------------
-
 /// ONNX GatherElements / take_along_axis into `out` (shape = indices shape).
-/// Dtype-agnostic `GatherElements`: copies `elem_bytes`-wide elements verbatim,
-/// so it is correct for I64/I32/F32/… data alike (the f32-only variant silently
-/// reinterpreted int64 token-id data as f32 — MOSS's sampler gathers int64 TopK
-/// indices, and reading `788i64`'s high word as f32 yielded `0.0` → code 0 →
-/// garbage). `data`/`out` are raw byte slices; `indices` are element indices.
 #[allow(clippy::too_many_arguments)]
 pub fn gather_elements_bytes(
     data: &[u8],
@@ -733,10 +695,6 @@ impl CpuKernel for GatherElementsKernel {
     }
 }
 
-// ---------------------------------------------------------------------------
-// OneHot
-// ---------------------------------------------------------------------------
-
 struct OneHotKernel;
 
 impl CpuKernel for OneHotKernel {
@@ -836,10 +794,6 @@ fn one_hot_fill<T: Copy>(
     }
 }
 
-// ---------------------------------------------------------------------------
-// NonZero
-// ---------------------------------------------------------------------------
-
 struct NonZeroKernel;
 
 impl CpuKernel for NonZeroKernel {
@@ -891,10 +845,6 @@ fn nonzero_positions<T>(data: &[T], is_nz: impl Fn(&T) -> bool) -> Vec<usize> {
         .collect()
 }
 
-// ---------------------------------------------------------------------------
-// CumProd
-// ---------------------------------------------------------------------------
-
 struct CumProdKernel;
 
 impl CpuKernel for CumProdKernel {
@@ -913,9 +863,8 @@ impl CpuKernel for CumProdKernel {
         }
         let shape = dims_usize(&inputs[0]);
         let rank = shape.len().max(1) as i64;
-        // `axis` arrives either as a second operand (codegen path) or baked
-        // into the first attr word (import path); `exclusive`/`reverse` always
-        // live in the attr blob at bytes 4/5.
+        // `axis` arrives either as a second operand (codegen path) or baked into the first attr word (import
+        // path); `exclusive`/`reverse` always live in the attr blob at bytes 4/5.
         let raw_axis = inputs
             .get(1)
             .and_then(|t| t.as_i64())
@@ -988,10 +937,6 @@ fn cumprod<T: Copy + std::ops::Mul<Output = T>>(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Einsum
-// ---------------------------------------------------------------------------
-
 struct EinsumKernel;
 
 impl CpuKernel for EinsumKernel {
@@ -1027,8 +972,7 @@ impl CpuKernel for EinsumKernel {
     }
 }
 
-/// A parsed Einsum equation bound to concrete operand shapes. Does not support
-/// ellipsis (`...`) — those equations fall back to an error at parse time.
+/// A parsed Einsum equation bound to concrete operand shapes.
 struct EinsumPlan {
     /// Per-operand label sequence (indices into `label_sizes`).
     operand_labels: Vec<Vec<usize>>,
@@ -1116,8 +1060,7 @@ impl EinsumPlan {
         })
     }
 
-    /// Contract operands into `out`. `add`/`mul` are the accumulate/product ops;
-    /// `zero` seeds the output. Output buffer is overwritten.
+    /// Contract operands into `out`. `add`/`mul` are the accumulate/product ops; `zero` seeds the output.
     fn contract<T: Copy>(
         &self,
         operands: &[&[T]],
@@ -1213,10 +1156,12 @@ mod tests {
     fn i64_ref<'a>(d: &'a [i64], s: &'a Shape) -> CpuTensorRef<'a> {
         CpuTensorRef::I64 { data: d, shape: s }
     }
+    fn f32_mut<'a>(d: &'a mut [f32], s: &'a Shape) -> CpuTensorMut<'a> {
+        CpuTensorMut::F32 { data: d, shape: s }
+    }
 
     #[test]
     fn gather_nd_basic() {
-        // data [2,2] = [[0,1],[2,3]], indices [2,2] = [[0,0],[1,1]] -> [0,3]
         let ds = Shape::new(&[2, 2], DType::F32);
         let data = [0.0f32, 1.0, 2.0, 3.0];
         let is = Shape::new(&[2, 2], DType::I64);
@@ -1226,10 +1171,7 @@ mod tests {
         GatherNdKernel
             .execute(
                 &[f32_ref(&data, &ds), i64_ref(&idx, &is)],
-                CpuTensorMut::F32 {
-                    data: &mut out,
-                    shape: &os,
-                },
+                f32_mut(&mut out, &os),
                 &0i32.to_le_bytes(),
             )
             .unwrap();
@@ -1238,7 +1180,6 @@ mod tests {
 
     #[test]
     fn gather_nd_slice() {
-        // data [2,2] indices [2,1] -> rows: [[0,1],[2,3]] reversed -> [[2,3],[0,1]]
         let ds = Shape::new(&[2, 2], DType::F32);
         let data = [0.0f32, 1.0, 2.0, 3.0];
         let is = Shape::new(&[2, 1], DType::I64);
@@ -1248,10 +1189,7 @@ mod tests {
         GatherNdKernel
             .execute(
                 &[f32_ref(&data, &ds), i64_ref(&idx, &is)],
-                CpuTensorMut::F32 {
-                    data: &mut out,
-                    shape: &os,
-                },
+                f32_mut(&mut out, &os),
                 &0i32.to_le_bytes(),
             )
             .unwrap();
@@ -1291,7 +1229,6 @@ mod tests {
 
     #[test]
     fn scatter_nd_basic() {
-        // data [4,4] of ones, scatter rows 0 and 2 with zeros/twos.
         let ds = Shape::new(&[4, 4], DType::F32);
         let data = [1.0f32; 16];
         let is = Shape::new(&[2, 1], DType::I64);
@@ -1306,10 +1243,7 @@ mod tests {
                     i64_ref(&idx, &is),
                     f32_ref(&updates, &us),
                 ],
-                CpuTensorMut::F32 {
-                    data: &mut out,
-                    shape: &ds,
-                },
+                f32_mut(&mut out, &ds),
                 &[],
             )
             .unwrap();
@@ -1320,7 +1254,6 @@ mod tests {
 
     #[test]
     fn scatter_nd_add_duplicate_indices() {
-        // data [2] = [1,1], indices [[0],[0]], updates [3,4], reduction=add → [8,1]
         let ds = Shape::new(&[2], DType::F32);
         let data = [1.0f32, 1.0];
         let is = Shape::new(&[2, 1], DType::I64);
@@ -1335,10 +1268,7 @@ mod tests {
                     i64_ref(&idx, &is),
                     f32_ref(&updates, &us),
                 ],
-                CpuTensorMut::F32 {
-                    data: &mut out,
-                    shape: &ds,
-                },
+                f32_mut(&mut out, &ds),
                 &scatter_nd_reduction_to_attrs(ScatterNdReduction::Add),
             )
             .unwrap();
@@ -1361,10 +1291,7 @@ mod tests {
                     i64_ref(&idx, &is),
                     f32_ref(&updates, &us),
                 ],
-                CpuTensorMut::F32 {
-                    data: &mut out,
-                    shape: &ds,
-                },
+                f32_mut(&mut out, &ds),
                 &scatter_nd_reduction_to_attrs(ScatterNdReduction::Mul),
             )
             .unwrap();
@@ -1378,10 +1305,7 @@ mod tests {
                     i64_ref(&idx, &is),
                     f32_ref(&updates, &us),
                 ],
-                CpuTensorMut::F32 {
-                    data: &mut out,
-                    shape: &ds,
-                },
+                f32_mut(&mut out, &ds),
                 &scatter_nd_reduction_to_attrs(ScatterNdReduction::Max),
             )
             .unwrap();
@@ -1395,10 +1319,7 @@ mod tests {
                     i64_ref(&idx, &is),
                     f32_ref(&updates, &us),
                 ],
-                CpuTensorMut::F32 {
-                    data: &mut out,
-                    shape: &ds,
-                },
+                f32_mut(&mut out, &ds),
                 &scatter_nd_reduction_to_attrs(ScatterNdReduction::Min),
             )
             .unwrap();
@@ -1407,7 +1328,6 @@ mod tests {
 
     #[test]
     fn one_hot_basic() {
-        // indices [2] = [1,2], depth 3, axis -1 -> [2,3]
         let is = Shape::new(&[2], DType::I64);
         let idx = [1i64, 2];
         let depth = [3i64];
@@ -1423,10 +1343,7 @@ mod tests {
                     i64_ref(&depth, &dsh),
                     f32_ref(&values, &vsh),
                 ],
-                CpuTensorMut::F32 {
-                    data: &mut out,
-                    shape: &os,
-                },
+                f32_mut(&mut out, &os),
                 &(-1i32).to_le_bytes(),
             )
             .unwrap();
@@ -1435,8 +1352,6 @@ mod tests {
 
     #[test]
     fn non_zero_basic() {
-        // x [2,3] = [[0,1,0],[2,0,3]] -> coords (row,col) for 1,2,3
-        // nonzero (row-major): (0,1),(1,0),(1,2) -> [[0,1,1],[1,0,2]]
         let xs = Shape::new(&[2, 3], DType::F32);
         let x = [0.0f32, 1.0, 0.0, 2.0, 0.0, 3.0];
         let os = Shape::new(&[2, 3], DType::I64); // cols upper bound = numel/rank = 3
@@ -1451,90 +1366,57 @@ mod tests {
                 &[],
             )
             .unwrap();
-        // rows: dim0 = [0,1,1], dim1 = [1,0,2]
         assert_eq!(&out[0..3], &[0, 1, 1]);
         assert_eq!(&out[3..6], &[1, 0, 2]);
     }
 
     #[test]
-    fn cumprod_basic() {
-        // x [2,3], axis 1, inclusive forward
+    fn cumprod_follows_its_attributes() {
         let xs = Shape::new(&[2, 3], DType::F32);
         let x = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
         let os = xs.clone();
         let mut out = [0.0f32; 6];
         let attrs = {
             let mut a = 1i32.to_le_bytes().to_vec();
-            a.push(0); // exclusive=false
-            a.push(0); // reverse=false
+            a.push(0);
+            a.push(0);
             a
         };
         CumProdKernel
-            .execute(
-                &[f32_ref(&x, &xs)],
-                CpuTensorMut::F32 {
-                    data: &mut out,
-                    shape: &os,
-                },
-                &attrs,
-            )
+            .execute(&[f32_ref(&x, &xs)], f32_mut(&mut out, &os), &attrs)
             .unwrap();
         assert_eq!(out, [1.0, 2.0, 6.0, 4.0, 20.0, 120.0]);
-    }
 
-    #[test]
-    fn cumprod_exclusive_reverse() {
-        let xs = Shape::new(&[3], DType::F32);
-        let x = [2.0f32, 3.0, 4.0];
-        let os = xs.clone();
+        let xs3 = Shape::new(&[3], DType::F32);
+        let x3 = [2.0f32, 3.0, 4.0];
+        let os3 = xs3.clone();
         let mut out = [0.0f32; 3];
         let attrs = {
             let mut a = 0i32.to_le_bytes().to_vec();
-            a.push(1); // exclusive
-            a.push(1); // reverse
+            a.push(1);
+            a.push(1);
             a
         };
         CumProdKernel
-            .execute(
-                &[f32_ref(&x, &xs)],
-                CpuTensorMut::F32 {
-                    data: &mut out,
-                    shape: &os,
-                },
-                &attrs,
-            )
+            .execute(&[f32_ref(&x3, &xs3)], f32_mut(&mut out, &os3), &attrs)
             .unwrap();
-        // reverse exclusive: out[2]=1, out[1]=4, out[0]=12
         assert_eq!(out, [12.0, 4.0, 1.0]);
-    }
 
-    #[test]
-    fn cumprod_axis_as_input() {
-        // codegen path: axis supplied as a second operand (here -1 -> last axis)
-        let xs = Shape::new(&[2, 3], DType::F32);
-        let x = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
         let axis_s = Shape::new(&[1], DType::I64);
         let axis = [-1i64];
-        let os = xs.clone();
         let mut out = [0.0f32; 6];
-        // attrs carry only exclusive/reverse (placeholder axis word).
-        let attrs = vec![0u8, 0, 0, 0, 0, 0];
         CumProdKernel
             .execute(
                 &[f32_ref(&x, &xs), i64_ref(&axis, &axis_s)],
-                CpuTensorMut::F32 {
-                    data: &mut out,
-                    shape: &os,
-                },
-                &attrs,
+                f32_mut(&mut out, &os),
+                &[0u8, 0, 0, 0, 0, 0],
             )
             .unwrap();
         assert_eq!(out, [1.0, 2.0, 6.0, 4.0, 20.0, 120.0]);
     }
 
     #[test]
-    fn einsum_matmul() {
-        // ij,jk->ik with A[2,3], B[3,2]
+    fn einsum_contracts_its_subscripts() {
         let a = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
         let asx = Shape::new(&[2, 3], DType::F32);
         let b = [7.0f32, 8.0, 9.0, 10.0, 11.0, 12.0];
@@ -1544,73 +1426,39 @@ mod tests {
         EinsumKernel
             .execute(
                 &[f32_ref(&a, &asx), f32_ref(&b, &bsx)],
-                CpuTensorMut::F32 {
-                    data: &mut out,
-                    shape: &os,
-                },
+                f32_mut(&mut out, &os),
                 b"ij,jk->ik",
             )
             .unwrap();
-        // [[58,64],[139,154]]
         assert_eq!(out, [58.0, 64.0, 139.0, 154.0]);
-    }
 
-    #[test]
-    fn einsum_trace_and_transpose() {
-        // transpose ij->ji
-        let a = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
-        let asx = Shape::new(&[2, 3], DType::F32);
-        let os = Shape::new(&[3, 2], DType::F32);
-        let mut out = [0.0f32; 6];
+        let tsx = Shape::new(&[3, 2], DType::F32);
+        let mut tr = [0.0f32; 6];
         EinsumKernel
-            .execute(
-                &[f32_ref(&a, &asx)],
-                CpuTensorMut::F32 {
-                    data: &mut out,
-                    shape: &os,
-                },
-                b"ij->ji",
-            )
+            .execute(&[f32_ref(&a, &asx)], f32_mut(&mut tr, &tsx), b"ij->ji")
             .unwrap();
-        assert_eq!(out, [1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
+        assert_eq!(tr, [1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
 
-        // diagonal sum (trace) ii->
         let m = [1.0f32, 2.0, 3.0, 4.0];
         let ms = Shape::new(&[2, 2], DType::F32);
         let scalar = Shape::new(&[1], DType::F32);
-        let mut tr = [0.0f32; 1];
+        let mut trace = [0.0f32; 1];
         EinsumKernel
-            .execute(
-                &[f32_ref(&m, &ms)],
-                CpuTensorMut::F32 {
-                    data: &mut tr,
-                    shape: &scalar,
-                },
-                b"ii->",
-            )
+            .execute(&[f32_ref(&m, &ms)], f32_mut(&mut trace, &scalar), b"ii->")
             .unwrap();
-        assert_eq!(tr, [5.0]);
-    }
+        assert_eq!(trace, [5.0]);
 
-    #[test]
-    fn einsum_implicit_output() {
-        // implicit: "ij,jk" -> sorted free labels "ik"
-        let a = [1.0f32, 0.0, 0.0, 1.0];
-        let asx = Shape::new(&[2, 2], DType::F32);
-        let b = [5.0f32, 6.0, 7.0, 8.0];
-        let bsx = Shape::new(&[2, 2], DType::F32);
-        let os = Shape::new(&[2, 2], DType::F32);
-        let mut out = [0.0f32; 4];
+        let id = [1.0f32, 0.0, 0.0, 1.0];
+        let b2 = [5.0f32, 6.0, 7.0, 8.0];
+        let b2sx = Shape::new(&[2, 2], DType::F32);
+        let mut implicit = [0.0f32; 4];
         EinsumKernel
             .execute(
-                &[f32_ref(&a, &asx), f32_ref(&b, &bsx)],
-                CpuTensorMut::F32 {
-                    data: &mut out,
-                    shape: &os,
-                },
+                &[f32_ref(&id, &ms), f32_ref(&b2, &b2sx)],
+                f32_mut(&mut implicit, &os),
                 b"ij,jk",
             )
             .unwrap();
-        assert_eq!(out, [5.0, 6.0, 7.0, 8.0]); // identity * B = B
+        assert_eq!(implicit, [5.0, 6.0, 7.0, 8.0]);
     }
 }

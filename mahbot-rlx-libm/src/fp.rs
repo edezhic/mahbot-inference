@@ -2,11 +2,8 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The float operations `core` lacks, in Rust: `sqrt`, `floor`, `ceil`,
-//! `trunc`, `round`, `rint` (`round_ties_even`) and their f32 forms, each exact
-//! or correctly rounded as IEEE 754 defines them.
+//! The float operations `core` lacks, exact or correctly rounded.
 
-/// Towards zero: drop the fraction bits.
 pub fn trunc(x: f64) -> f64 {
     let b = x.to_bits();
     let e = ((b >> 52) & 0x7ff) as i32 - 1023;
@@ -19,7 +16,7 @@ pub fn trunc(x: f64) -> f64 {
     f64::from_bits(b & !((1u64 << (52 - e)) - 1))
 }
 
-/// `⌊√n⌋` (Newton from above).
+/// `⌊√n⌋`, Newton from above.
 fn isqrt(n: u128) -> u128 {
     if n < 2 {
         return n;
@@ -34,7 +31,6 @@ fn isqrt(n: u128) -> u128 {
     }
 }
 
-/// Correctly rounded square root, on integers.
 pub fn sqrt(x: f64) -> f64 {
     {
         let this = x;
@@ -60,7 +56,7 @@ pub fn sqrt(x: f64) -> f64 {
             m <<= 1;
             e -= 1;
         }
-        // √(m·2^54) has 54–55 bits: one more than kept, plus the remainder
+        // √(m·2^54) has 54–55 bits: one more than kept.
         let n = (m as u128) << 54;
         let r = isqrt(n);
         let exact = r * r == n;
@@ -117,8 +113,7 @@ pub fn rint(x: f64) -> f64 {
     r.copysign(x)
 }
 
-/// `x mod y` with the sign of `x` (C's `fmod`, Rust's `%`): always exact,
-/// by long division on the significands.
+/// C's `fmod`: `x mod y` with the sign of `x`, exact by long division.
 pub fn fmod(x: f64, y: f64) -> f64 {
     let (mut ux, mut uy) = (x.to_bits(), y.to_bits());
     let mut ex = ((ux >> 52) & 0x7ff) as i64;
@@ -130,7 +125,6 @@ pub fn fmod(x: f64, y: f64) -> f64 {
     if ux << 1 <= uy << 1 {
         return if ux << 1 == uy << 1 { 0.0 * x } else { x };
     }
-    // normalize to integer significands with their exponents
     if ex == 0 {
         let sh = (ux << 12).leading_zeros() as i64;
         ex -= sh;
@@ -175,7 +169,7 @@ pub fn fmod(x: f64, y: f64) -> f64 {
     f64::from_bits(ux | sx)
 }
 
-/// `x − y` when `x > y`, else `+0` (C's `fdim`; NaN in, NaN out).
+/// C's `fdim`: `x − y` when `x > y`, else `+0`.
 pub fn fdim(x: f64, y: f64) -> f64 {
     if x.is_nan() || y.is_nan() {
         x + y
@@ -186,11 +180,10 @@ pub fn fdim(x: f64, y: f64) -> f64 {
     }
 }
 
-/// [`fmod`] for `f32` (exact, so exact in `f64` too).
 pub fn fmodf(x: f32, y: f32) -> f32 {
     fmod(x as f64, y as f64) as f32
 }
-/// [`fdim`] for `f32` (the `f64` difference of two `f32` rounds once).
+
 pub fn fdimf(x: f32, y: f32) -> f32 {
     if x.is_nan() || y.is_nan() {
         x + y
@@ -201,28 +194,27 @@ pub fn fdimf(x: f32, y: f32) -> f32 {
     }
 }
 
-/// Correctly rounded `f32` square root: the `f64` root rounded once (`f64`
-/// carries more than `2·24 + 2` bits, so the double rounding is exact).
+/// Correctly rounded `f32` square root: the `f64` root, rounded once.
 pub fn sqrtf(x: f32) -> f32 {
     sqrt(x as f64) as f32
 }
-/// [`floor`] for `f32` (exact in `f64`).
+
 pub fn floorf(x: f32) -> f32 {
     floor(x as f64) as f32
 }
-/// [`ceil`] for `f32`.
+
 pub fn ceilf(x: f32) -> f32 {
     ceil(x as f64) as f32
 }
-/// [`trunc`] for `f32`.
+
 pub fn truncf(x: f32) -> f32 {
     trunc(x as f64) as f32
 }
-/// [`round`] for `f32`.
+
 pub fn roundf(x: f32) -> f32 {
     round(x as f64) as f32
 }
-/// [`rint`] for `f32`.
+
 pub fn rintf(x: f32) -> f32 {
     rint(x as f64) as f32
 }

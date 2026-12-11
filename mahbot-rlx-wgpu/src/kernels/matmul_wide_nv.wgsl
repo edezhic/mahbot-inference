@@ -45,8 +45,7 @@ var<workgroup> tile_b: array<array<f32, 64>, 32>;
 
 // Exact GELU — A&S 7.1.26 erf, the same as `matmul.wgsl` / `matmul_coop_f32.wgsl`
 // and mahbot-rlx-cpu's `scalar_gelu`. Opcode 9 (`Activation::Gelu`) is the EXACT form;
-// only opcode 11 (`GeluApprox`) is the tanh form. This kernel used to map both
-// to tanh, so a fused matmul+bias+GELU here drifted ~3e-4 from CPU at |x|≈2–3.
+// only opcode 11 (`GeluApprox`) is the tanh form.
 fn gelu_erf(x: f32) -> f32 {
     let arg = x * 0.70710678118654752;
     let s = select(-1.0, 1.0, arg >= 0.0);

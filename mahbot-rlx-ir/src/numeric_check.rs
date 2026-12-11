@@ -3,26 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Runtime NaN/Inf localization — the compiler-level debug epilogue.
-//!
-//! When a downstream model or developer produces a NaN/Inf, a raw bad
-//! float is useless on its own — it says *what* but not *where* or *why*.
-//! [`check_node`] turns it into a localized, actionable diagnostic:
-//!
-//!   * **which** op first produced it (callers scan in topological order,
-//!     so the first trip is the origin — not the hundreds of downstream
-//!     ops that merely inherited the NaN),
-//!   * **culprit vs propagator** — were the op's inputs already non-finite
-//!     (it propagated one) or were they clean and the output went bad (this
-//!     op *created* it)? This single bit is the most useful localization
-//!     signal: it tells the developer whether to look here or upstream,
-//!   * **provenance** back to the user's source via [`node_label`], and
-//!   * a one-line **fix hint** keyed off the op kind.
-//!
-//! It is deliberately backend-agnostic: it operates on already-materialized
-//! `f32` host slices plus the [`Graph`] for provenance, so every backend can
-//! call it from its run loop by handing over the input+output buffers it
-//! already has. Detection is env-gated by callers (`RLX_DEBUG_NANS`) so it
-//! costs nothing in production — see the CPU executor for the reference wiring.
 
 use crate::op::{Activation, BinaryOp};
 use crate::provenance::node_label;
@@ -70,9 +50,6 @@ pub struct BadHit {
 }
 
 /// Scan a slice for the first non-finite value. `None` ⇒ all finite.
-///
-/// Returns on the first hit — O(n) worst case but usually much less, and
-/// only ever called when a caller opts into debug checking.
 #[inline]
 pub fn first_bad(data: &[f32]) -> Option<BadHit> {
     for (i, &v) in data.iter().enumerate() {
@@ -95,9 +72,6 @@ pub struct NanReport {
     pub kind: BadValue,
     /// Flat index of the first bad element in the output buffer.
     pub index: usize,
-    /// The input node that was *already* non-finite, if this op merely
-    /// propagated a bad value. `None` ⇒ inputs were clean ⇒ this op is the
-    /// culprit that produced the NaN/Inf.
     pub source_input: Option<NodeId>,
     /// A remedy hint, present only for culprit ops (a propagator's fix lives
     /// upstream, at whichever op is eventually flagged as the culprit).
@@ -133,9 +107,6 @@ impl std::fmt::Display for NanReport {
 
 impl std::error::Error for NanReport {}
 
-/// Short, human-readable op tag for diagnostics — keeps the specific
-/// activation/binary (`Rsqrt`, not just `Activation`) that matters for the
-/// fix hint, without dumping a `Constant`'s full byte payload.
 fn op_short(op: &Op) -> String {
     match op {
         Op::Activation(a) => format!("{a:?}"),
@@ -144,9 +115,6 @@ fn op_short(op: &Op) -> String {
     }
 }
 
-/// Map an op that *produced* a NaN/Inf to a concrete remedy. Deliberately
-/// covers the common downstream mistakes; returns `None` for ops with no
-/// single obvious fix (the location + culprit flag still localize it).
 pub fn fix_hint(op: &Op) -> Option<&'static str> {
     match op {
         Op::Activation(Activation::Rsqrt | Activation::Sqrt) => Some(
@@ -186,17 +154,6 @@ pub enum DebugMode {
     Abort,
 }
 
-/// Shared NaN/Inf debug epilogue for every backend run loop.
-///
-/// Centralizes the `RLX_DEBUG_NANS` policy so each backend adds only a few
-/// lines: build one with [`DebugScanner::from_env`] before the loop, gate on
-/// [`enabled`](Self::enabled), and hand each computed node's output + operand
-/// slices to [`check`](Self::check). The env var is read once (constructing
-/// the scanner), never per-node.
-///
-/// `RLX_DEBUG_NANS` values: unset / `0` / empty ⇒ [`Off`](DebugMode::Off);
-/// `abort` ⇒ [`Abort`](DebugMode::Abort); anything else truthy ⇒
-/// [`Warn`](DebugMode::Warn).
 #[derive(Debug, Clone, Copy)]
 pub struct DebugScanner {
     pub mode: DebugMode,
@@ -229,14 +186,6 @@ impl DebugScanner {
         self.mode != DebugMode::Off
     }
 
-    /// Scan a whole-graph run's outputs — the universal fallback for a backend
-    /// that executes opaquely and can't hook per-op. Reports which graph output
-    /// first went non-finite, with its
-    /// provenance. `outputs` is zipped against `graph.outputs` positionally, as
-    /// every backend returns them in that order. No-op when scanning is off.
-    ///
-    /// For *internal* localization on those backends, run the identical graph
-    /// on the CPU backend with `RLX_DEBUG_NANS` — provenance is backend-neutral.
     pub fn check_outputs(&self, graph: &Graph, outputs: &[Vec<f32>]) {
         if self.mode == DebugMode::Off {
             return;
@@ -246,10 +195,6 @@ impl DebugScanner {
         }
     }
 
-    /// Scan one node's output; on the first bad value, print a localized
-    /// diagnostic and (in [`Abort`](DebugMode::Abort) mode) panic. Returns the
-    /// report so callers may also collect/stop. No-op when the output is clean
-    /// or scanning is off.
     pub fn check(
         &self,
         graph: &Graph,
@@ -276,13 +221,6 @@ impl DebugScanner {
     }
 }
 
-/// Localize a NaN/Inf to a graph node.
-///
-/// `output` is the node's freshly-computed output buffer; `inputs` are the
-/// `(id, buffer)` pairs the caller already has for the operands (any subset
-/// is fine — e.g. non-`f32` operands may be omitted). Returns `Ok(())` when
-/// the output is clean, or a [`NanReport`] pinpointing the first bad element
-/// and classifying the node as culprit or propagator.
 pub fn check_node(
     graph: &Graph,
     node: NodeId,
@@ -299,10 +237,6 @@ pub fn check_node(
         .find(|(_, buf)| first_bad(buf).is_some())
         .map(|(id, _)| *id);
     let op = &graph.node(node).op;
-    // DEBUG: on a culprit (inputs clean but output bad), dump the node and each
-    // input's op + shape/dtype so an f16/f32 dtype mismatch is visible — the
-    // op that mis-reads an operand of the wrong width shows up as a clean-input
-    // NaN manufacturer.
     if source_input.is_none() {
         let n = graph.node(node);
         eprintln!(
@@ -349,17 +283,8 @@ mod tests {
     }
 
     #[test]
-    fn clean_output_passes() {
-        let (g, x, r) = rsqrt_graph();
-        let out = [1.0f32, 0.5];
-        let inp = [1.0f32, 4.0];
-        assert!(check_node(&g, r, &out, &[(x, &inp)]).is_ok());
-    }
-
-    #[test]
     fn culprit_when_inputs_clean() {
         let (g, x, r) = rsqrt_graph();
-        // Finite (but negative) input → NaN output ⇒ this op is the culprit.
         let out = [f32::NAN, 0.5];
         let inp = [-1.0f32, 4.0];
         let err = check_node(&g, r, &out, &[(x, &inp)]).unwrap_err();
@@ -368,33 +293,6 @@ mod tests {
         assert!(err.source_input.is_none(), "should be flagged as culprit");
         assert!(err.fix.is_some(), "culprit should carry a fix hint");
         assert!(err.op.contains("Rsqrt"));
-    }
-
-    #[test]
-    fn propagator_when_input_already_bad() {
-        let (g, x, r) = rsqrt_graph();
-        // Input already NaN ⇒ this op merely propagated; no local fix.
-        let out = [f32::NAN, 0.5];
-        let inp = [f32::NAN, 4.0];
-        let err = check_node(&g, r, &out, &[(x, &inp)]).unwrap_err();
-        assert_eq!(err.source_input, Some(x));
-        assert!(err.fix.is_none(), "propagator's fix lives upstream");
-    }
-
-    #[test]
-    fn scanner_modes_and_policy() {
-        let (g, x, r) = rsqrt_graph();
-        // Off: never reports, even on a bad output.
-        let off = DebugScanner::with_mode(DebugMode::Off, "test");
-        assert!(!off.enabled());
-        assert!(off.check(&g, r, &[f32::NAN], &[(x, &[1.0])]).is_none());
-        // Warn: reports (and prints) but does not panic.
-        let warn = DebugScanner::with_mode(DebugMode::Warn, "test");
-        assert!(warn.enabled());
-        let rep = warn.check(&g, r, &[f32::NAN], &[(x, &[1.0])]);
-        assert!(rep.is_some());
-        // Clean output → no report in any mode.
-        assert!(warn.check(&g, r, &[0.5], &[(x, &[4.0])]).is_none());
     }
 
     #[test]

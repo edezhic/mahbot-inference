@@ -3,9 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Host-side `Op::Fft` for wgpu arenas.
-//!
-//! Thin adapter over [`mahbot_rlx_gpu_host::run_fft1d`] and, for the fixed-point
-//! `Op::FftQ`, [`mahbot_rlx_gpu_host::run_fft1d_q_valued`].
 
 use crate::buffer::Arena;
 use crate::host_stage::WgpuArena;
@@ -41,11 +38,6 @@ pub fn run_fft1d(
     );
 }
 
-/// Fixed-point `Op::FftQ`.
-///
-/// The wgpu arena stores integer tensors as f32 *values*, so the adapter
-/// converts at the boundary; see [`mahbot_rlx_gpu_host::run_fft1d_q_valued`] for the
-/// exactness bound it enforces.
 #[allow(clippy::too_many_arguments)]
 pub fn run_fft1d_q(
     arena: &Arena,

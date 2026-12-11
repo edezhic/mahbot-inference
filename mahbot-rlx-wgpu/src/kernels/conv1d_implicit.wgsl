@@ -32,16 +32,6 @@ enable wgpu_cooperative_matrix;
 // tile count instead — the multiply and the store of a set the shape does not reach are
 // skipped, so a narrower output costs a set's registers but not its arithmetic.
 //
-// A shape inside one row group takes exactly the path this entry had before the
-// groups existed: `wid.y` is 0, so every term below that names the group is a zero
-// addend, the grid's `y` is 1, and the accumulators, gather, barriers and stores are
-// the ones the 96-channel shapes were measured on — 28.9 ms against the panel route's
-// 39.4 ms at 96 channels in and out, kernel 7, dilation 3, 276 480 output columns
-// (`conv_implicit_vs_panel_measurement`, that geometry; the route reads 30.6 ms in the
-// binary before the row groups and 30.8 ms in the one after, five alternating process
-// pairs, while the panel arm moved 42.1 → 42.3 ms over the same pairs — both inside the
-// ±5 % one binary's own takes move by — so widening the class cannot tax them.
-//
 // Three things the gather does that the panel did not have to:
 // * **`(c, tap)` is carried, not divided.** The k index decomposes as
 //   `c = k / kw`, `tap = k % kw`; incrementing the pair once per gathered row

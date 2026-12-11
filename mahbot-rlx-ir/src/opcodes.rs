@@ -2,23 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Canonical integer opcodes for the standalone elementwise kernels — the
-//! **single source of truth** for the small `u32` "op id" every backend hands to
-//! its unary / binary / compare / reduce kernel switch.
-//!
-//! Historically each backend hand-rolled its own `binary_op_id` / `act_id` /
-//! `reduce_id` match. Being copies, they drifted: the forward-activation
-//! numbering on one backend (`Relu=0 … Gelu=9`) diverged from another's
-//! (`Gelu=0 … Relu=3`), and one even carried two disagreeing activation
-//! tables. Divergent-but-same-shaped opcode tables are exactly the silent
-//! wrong-output failure mode we want to design out.
-//!
-//! These inherent methods pin every id in one place. Each backend wrapper now
-//! delegates here (a value-preserving change — the numbers are unchanged), and
-//! the `#[cfg(test)]` bijection guards below fail the moment a new enum variant
-//! is added without an id, or two variants collide on one id. The exhaustive
-//! `match` means adding an [`Activation`]/[`BinaryOp`]/… variant won't even
-//! compile until it is given an opcode.
+//! Canonical integer opcodes for the standalone elementwise kernels — one source of truth per backend.
 
 use crate::op::{Activation, BinaryOp, CmpOp, ReduceOp};
 
@@ -109,10 +93,6 @@ impl ReduceOp {
         }
     }
 
-    /// Opcode passed to the `pool{1,2,3}d` kernels, whose legend differs from
-    /// [`ReduceOp::opcode`]: `max=0, mean=1, sum=2, min=3, prod=4` (Max and Sum
-    /// are swapped). Using the reduce legend here made max-pooling compute the
-    /// window sum.
     pub const fn pool_opcode(self) -> u32 {
         match self {
             ReduceOp::Max => 0,
@@ -158,10 +138,6 @@ impl Activation {
         Activation::LogSigmoid,
     ];
 
-    /// "Relu-first" activation opcode: the wgpu **forward** unary
-    /// kernels.
-    /// `Relu=0 … Gelu=9 …
-    /// Recip=17 … LogSigmoid=28`.
     pub const fn opcode_relu_first(self) -> u32 {
         match self {
             Activation::Relu => 0,
@@ -201,9 +177,6 @@ impl Activation {
 mod tests {
     use super::*;
 
-    /// A scheme is valid iff its ids are a bijection onto `0..N` — no gaps, no
-    /// collisions. This is what fails if someone adds a variant and reuses an id
-    /// or leaves a hole.
     fn assert_bijection(name: &str, ids: &[u32]) {
         let n = ids.len();
         let mut sorted = ids.to_vec();
@@ -246,9 +219,6 @@ mod tests {
         assert_bijection("Activation::opcode_relu_first", &relu);
     }
 
-    /// `ALL` must list every variant exactly once (guards against forgetting to
-    /// extend `ALL` when a variant is added — the bijection would still pass on
-    /// a short list, but the count check here won't).
     #[test]
     fn all_arrays_have_expected_lengths() {
         assert_eq!(BinaryOp::ALL.len(), 14);
@@ -257,15 +227,8 @@ mod tests {
         assert_eq!(Activation::ALL.len(), 29);
     }
 
-    /// Pin the *exact* opcode of every variant to the value its GPU shader
-    /// switch expects. A bijection check alone would still pass if two ids were
-    /// swapped — but a swap silently mismatches the paired `.wgsl`
-    /// switch. This is the lock: if the canonical table above is edited, this
-    /// fails, forcing whoever changes it to also update the shaders (and the
-    /// cross-backend parity sweep to re-confirm on hardware).
     #[test]
     fn canonical_ids_are_pinned() {
-        // Binary — identical on every backend.
         for (op, want) in [
             (BinaryOp::Add, 0),
             (BinaryOp::Div, 3),
@@ -276,16 +239,13 @@ mod tests {
         ] {
             assert_eq!(op.opcode(), want, "BinaryOp::{op:?}");
         }
-        // Compare / reduce.
         assert_eq!(CmpOp::Eq.opcode(), 0);
         assert_eq!(CmpOp::Ge.opcode(), 5);
         assert_eq!(ReduceOp::Sum.opcode(), 0);
         assert_eq!(ReduceOp::Prod.opcode(), 4);
-        // Pool legend swaps Max/Sum vs the reduce legend.
         assert_eq!(ReduceOp::Max.opcode(), 2);
         assert_eq!(ReduceOp::Max.pool_opcode(), 0);
         assert_eq!(ReduceOp::Sum.pool_opcode(), 2);
-        // Relu-first (the wgpu forward unary kernels).
         assert_eq!(Activation::Relu.opcode_relu_first(), 0);
         assert_eq!(Activation::Gelu.opcode_relu_first(), 9);
         assert_eq!(Activation::Recip.opcode_relu_first(), 17);

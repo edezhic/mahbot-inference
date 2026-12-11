@@ -23,9 +23,6 @@ pub enum LowerError {
     MissingBias {
         op: &'static str,
     },
-    /// A panic during compilation (e.g. a `debug_assert_valid!` graph check on an
-    /// invalid model graph) was caught and turned into a recoverable error so it
-    /// can't abort the process — see `CompilePipeline::compile_hir`.
     Panicked {
         message: String,
     },
@@ -55,11 +52,6 @@ pub fn lower_module(hir: HirModule) -> Result<MirModule, LowerError> {
 
     for node in hir.nodes {
         let hir_id = node.id;
-        // Fast-path `Constant`: MOVE its byte buffer into the MIR graph instead
-        // of cloning it. `hir` is consumed here, so the source is dropped anyway;
-        // for large folded constants (RoPE cos/sin caches, embedding tables) this
-        // avoids a full duplicate during lowering. `tag_hir_subgraph` is a no-op
-        // for constants (its Input/Param/Constant arm), so nothing is skipped.
         if matches!(node.op, HirOp::Constant { .. }) {
             let data = match node.op {
                 HirOp::Constant { data } => data,
@@ -73,9 +65,6 @@ pub fn lower_module(hir: HirModule) -> Result<MirModule, LowerError> {
         let inputs: Vec<NodeId> = node.inputs.iter().map(|&id| map[&id]).collect();
 
         let op = &node.op;
-        // Capture MIR length before lowering so provenance tags only the
-        // nodes this HIR op produces — the old prior-map HashSet scan was
-        // O(N²) on large packed graphs (Qwen35 Bonsai ~90k nodes).
         let first_new = g.len();
         let mir_id = match op {
             HirOp::Input { name } => g.input(name.clone(), node.shape),

@@ -11,19 +11,9 @@ use mahbot_rlx_ir::op::*;
 use mahbot_rlx_ir::*;
 use std::collections::HashMap;
 
-/// Fuses `Add(x, Mul(Expand(gate), y))` into [`Op::GatedResidual`].
-///
-/// Prefers the pre-`Expand` gate tensor when present so the fused op can
-/// broadcast `[B,1,D]` over `[B,S,D]` without materializing the expand.
 pub struct FuseGatedResidual;
 
 impl FuseGatedResidual {
-    /// The pass body, parameterised over where its use-counts come from.
-    ///
-    /// `shared` carries the pipeline-wide relation when one is cached, so a
-    /// run of ~20 fusion passes builds it once rather than once per pass.
-    /// `None` falls back to a deferred per-pass build, which is what a direct
-    /// `pass.run(graph)` call gets.
     fn fuse_with(&self, graph: Graph, shared: Option<&UseCounts>) -> PassResult {
         let uses = LazyUseCounts::from_shared(shared, &graph);
 
@@ -44,10 +34,6 @@ impl FuseGatedResidual {
             }
         }
 
-        // Nothing matched: hand back the original graph instead of rebuilding
-        // it node-for-node into an identical copy. On a graph that merely
-        // *contains* this pass's anchor op without the full pattern, that
-        // rebuild was the pass's entire cost.
         if matches.is_empty() {
             return PassResult::unchanged(graph);
         }
@@ -159,7 +145,6 @@ fn match_add_mul(
     let x_shape = &graph.node(x_id).shape;
     let (p, q) = (mul.inputs[0], mul.inputs[1]);
 
-    // Prefer: Mul(Expand(gate), y) where y matches x shape.
     if let Some(m) = classify_gate_y(graph, uses, out_id, x_id, x_shape, p, q, mul_id, is_output) {
         return Some(m);
     }
@@ -198,8 +183,6 @@ fn classify_gate_y(
         return None;
     }
 
-    // The expand may still be live for another reader (the mul reads the
-    // expanded gate). Only absorb it when mul is the sole consumer.
     if let Some(e) = gate_expand {
         if is_output.contains_key(&e) || uses.use_count(e) != 1 {
             return None;
@@ -228,9 +211,6 @@ fn peel_expand(graph: &Graph, id: NodeId) -> (NodeId, Option<NodeId>) {
     }
 }
 
-/// True when `gate` NumPy-broadcasts to `x` with matching last (feature) dim
-/// and is strictly smaller than `x` (at least one axis where gate is 1 and
-/// `x` is not).
 fn strict_modulation_broadcast(gate: &Shape, x: &Shape) -> bool {
     if gate.rank() == 0 || x.rank() == 0 || gate.dims() == x.dims() {
         return false;
@@ -249,9 +229,6 @@ mod tests {
     use super::*;
 
     fn build(dtype: DType) -> Graph {
-        // `Add(b, Mul(a, gate))` with a `[1]` gate broadcasting over `[2, 1]` —
-        // the shape the LEiDA voxel pipeline produces when it scales a per-row
-        // reduction by a scalar constant.
         let mut g = Graph::new("gr");
         let a = g.input("a", Shape::new(&[2, 1], dtype));
         let b = g.input("b", Shape::new(&[2, 1], dtype));
@@ -278,17 +255,10 @@ mod tests {
     }
 
     #[test]
-    fn fuses_f32() {
+    fn only_f32_fuses() {
         let out = FuseGatedResidual.run(build(DType::F32));
         assert_eq!(fused_count(&out), 1, "f32 should still fuse");
-    }
 
-    /// Every backend's `GatedResidual` kernel is f32-only and does not check the
-    /// node dtype, so fusing a non-F32 graph silently walks 4-byte lanes over
-    /// wider data. Leaving `Mul` + `Add` in place routes to the correct
-    /// per-dtype kernels instead.
-    #[test]
-    fn does_not_fuse_non_f32() {
         for dtype in [DType::F64, DType::F16, DType::BF16, DType::I32] {
             let out = FuseGatedResidual.run(build(dtype));
             assert_eq!(
@@ -296,7 +266,6 @@ mod tests {
                 0,
                 "{dtype:?} must not fuse into GatedResidual"
             );
-            // ...and the original ops survive so the graph still computes.
             let muls = out
                 .nodes()
                 .iter()

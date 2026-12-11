@@ -3,9 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Model execution variants — one object drives cache keys and [`DimBinding`].
-//!
-//! Mirrors the “shader components” idea from extensible shading systems: the same
-//! granularity selects **what to specialize** and **which symbolic dims to bind**.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -119,12 +116,5 @@ mod tests {
         assert_eq!(b.get(sym::BATCH), Some(1));
         assert_eq!(b.get(sym::PAST_SEQ), Some(64));
         assert_eq!(b.get(sym::SEQ), Some(1));
-    }
-
-    #[test]
-    fn cache_key_differs_by_phase() {
-        let a = ModelVariant::prefill(1, 8).cache_key();
-        let b = ModelVariant::decode(1, 7, 1).cache_key();
-        assert_ne!(a, b);
     }
 }

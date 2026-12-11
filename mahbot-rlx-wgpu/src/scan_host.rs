@@ -3,13 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Host-side `Op::Scan` / nested-body ops for wgpu arenas.
-//!
-//! Scan / HostOp / indexing go through [`mahbot_rlx_gpu_host`] (span-rebased). Concat
-//! and Expand stay here — they need per-piece reads on sharded arenas.
-//!
-//! Structural host steps (Expand / Narrow / Transpose / Concat) optionally
-//! share a [`HostTensorCache`] with HostOp/Conv so Kitten discrete Vulkan can
-//! stay on the host across ~900 PCIe round-trips per infer.
 
 use crate::buffer::Arena;
 use crate::host_stage::WgpuArena;
@@ -37,29 +30,11 @@ pub fn run_host_op(
     run_host_op_with_cache(arena, device, queue, desc, param_operands, None);
 }
 
-/// The bound every operand read of the generic host route is checked against, at the
-/// one runner the route stages through.
-///
-/// Every host step carries its operands as `(offset, shape)`, and the read
-/// `mahbot_rlx_gpu_host` makes of each is [`crate::buffer::unstageable_reason`]'s question,
-/// asked with the bytes the arena's record holds for that operand's storage: the plan's
-/// slot where a *parameter's* storage is in the activation arena, the weight buffer's own
-/// sizing where it is parked. Only the operands `param_operands` flags are judged — the
-/// record is keyed by byte offset alone, so an operand that is not a *parameter's*
-/// storage is left alone whatever the record holds at its offset (`lower::host_op_step`
-/// records the flags when the step is emitted). An activation's slot holds one f32 lane
-/// per element by construction, so its read always fits and skipping it hides no overrun.
-///
-/// This is one of the two places "the read never runs past the operand" is held, and the
-/// one for the sites that reach the route without a plan-time check
-/// (`lower::assert_host_route_stageable` runs only for the ops the ceiling rule hands
-/// over): an op with no GPU kernel, a non-contiguous reduce, a non-last-axis softmax. The
-/// other is [`assert_read_fits`], which covers the structural hosts.
-///
-/// [`run_scan`] and [`run_indexing`] are covered by neither, by design rather than by
-/// oversight: `mahbot_rlx_gpu_host` stages each as one span over every operand, and
-/// `run_indexing` may mirror the whole arena. No case has been established in which a
-/// parameter narrower than four bytes per element reaches either.
+/// The bound every operand read of the generic host route is checked against, at the one runner the
+/// route stages through. Only the operands `param_operands` flags are judged — the record is keyed
+/// by byte offset alone, so an operand that is not a *parameter's* storage is left alone whatever
+/// the record holds at its offset (`lower::host_op_step` records the flags when the step is
+/// emitted).
 fn assert_host_reads_fit(
     arena: &Arena,
     op: mahbot_rlx_ir::OpKind,
@@ -81,28 +56,14 @@ fn assert_host_reads_fit(
     }
 }
 
-/// The same question asked by a structural host step (Expand / Narrow / Transpose /
-/// Concat), which reads one f32 lane per element but knows only its operands' byte
-/// offsets and element counts — not their declared encodings ([`assert_host_reads_fit`]'s
-/// `Shape`s come from a `HostOpDesc` these steps do not carry).
-///
-/// So this is the slot half of [`crate::buffer::unstageable_reason`] alone: `4 * elems`
-/// bytes against what the arena's record holds at `off`, which is exactly the read these
-/// steps make and exactly the flat plan's native slot for a two-byte parameter. The
-/// encoding half — a raw `U8`/`I8`/`BF16` parameter, or one declared wider than a lane —
-/// these steps cannot ask, because a descriptor here carries no operand encoding; where
-/// such an operand reaches a route that does carry its shape,
-/// `lower::assert_host_route_stageable` and [`assert_host_reads_fit`] refuse it, and none
-/// has been established at a structural step.
-///
-/// What they *cannot ask* is not what they may *name*: the refusal reads the operand's
-/// declared encoding out of the same record the bound came from
-/// ([`crate::buffer::ParamStorage::dtype`]) rather than from a stand-in, and stays silent
-/// about the encoding where the record cannot attribute one to that offset.
-///
-/// `param_operand` is whether the graph called this operand a parameter's storage (the
-/// flag the step carried); only then is the record asked, for the reason
-/// [`assert_host_reads_fit`] gives.
+/// The same question asked by a structural host step (Expand / Narrow / Transpose / Concat), which
+/// reads one f32 lane per element but knows only its operands' byte offsets and element counts —
+/// not their declared encodings ([`assert_host_reads_fit`]'s `Shape`s come from a `HostOpDesc`
+/// these steps do not carry). The encoding half — a raw `U8`/`I8`/`BF16` parameter, or one declared
+/// wider than a lane — these steps cannot ask, because a descriptor here carries no operand
+/// encoding; where such an operand reaches a route that does carry its shape,
+/// `lower::assert_host_route_stageable` and [`assert_host_reads_fit`] refuse it, and none has been
+/// established at a structural step.
 fn assert_read_fits(
     arena: &Arena,
     op: mahbot_rlx_ir::OpKind,
@@ -115,10 +76,7 @@ fn assert_read_fits(
     }
 }
 
-/// The structural host steps' slot-half bound. Pure, so the arm that reports an
-/// *unattributable* encoding — the record's `dtype` is `None` where two parameters'
-/// storages reach one offset — is reachable by a check that needs no device:
-/// `an_unattributable_encoding_is_refused`.
+/// The structural host steps' slot-half bound. `an_unattributable_encoding_is_refused`.
 fn judge_structural_read(
     op: mahbot_rlx_ir::OpKind,
     off: usize,
@@ -151,8 +109,8 @@ pub fn run_host_op_with_cache(
         queue,
         size_bytes: 0,
     };
-    // Packed staging: sharded Kitten arenas would otherwise D2H multi-GiB
-    // contiguous spans between far-apart operands on every HostOp.
+    // Packed staging: sharded Kitten arenas would otherwise D2H multi-GiB contiguous spans between
+    // far-apart operands on every HostOp.
     mahbot_rlx_gpu_host::run_host_op_packed_cached(&mut a, desc, cache);
 }
 
@@ -205,9 +163,8 @@ fn store_f32_out(
     if data.is_empty() {
         return;
     }
-    // Defer H2D when a mirror is active — Expand→HostOp/BufferCopy(host) stay
-    // on the CPU. Device-reading steps (GPU BufferCopy, Gather, MatMul, …)
-    // flush first via `run.rs`. Opt out with `RLX_WGPU_HOST_EAGER_H2D=1`.
+    // Defer H2D when a mirror is active — Expand→HostOp/BufferCopy(host) stay on the CPU.
+    // Device-reading steps (GPU BufferCopy, Gather, MatMul, …) flush first via `run.rs`.
     let defer = cache.is_some() && !mahbot_rlx_ir::env::flag("RLX_WGPU_HOST_EAGER_H2D");
     if !defer {
         write_bytes_range_chunked(
@@ -222,10 +179,6 @@ fn store_f32_out(
     }
 }
 
-/// Host Concat for tensors that cannot share one wgpu storage bind window
-/// (e.g. a 0.5 GiB Concat input at arena offset 0 and an output near 8 GiB on
-/// a sharded F5 DiT arena). Reads each input separately so the span need not
-/// be contiguous.
 pub fn run_concat_host(
     arena: &Arena,
     device: &wgpu::Device,
@@ -290,8 +243,6 @@ pub fn run_concat_host_cached(
     );
 }
 
-/// Write selected Concat pieces into `dst` at the given axis starts. When
-/// `clear` is false, leaves other columns untouched (GPU already filled them).
 pub fn run_concat_host_pieces(
     arena: &Arena,
     device: &wgpu::Device,
@@ -406,8 +357,6 @@ pub fn run_concat_host_pieces_cached(
     }
 }
 
-/// `queue.write_buffer` can fail or truncate on very large payloads (Metal
-/// staging). Write in ≤64 MiB chunks.
 fn write_bytes_range_chunked(arena: &Arena, queue: &wgpu::Queue, byte_off: usize, data: &[u8]) {
     const CHUNK: usize = 64 * 1024 * 1024;
     let mut off = 0;
@@ -422,8 +371,6 @@ fn write_bytes_range_chunked(arena: &Arena, queue: &wgpu::Queue, byte_off: usize
     }
 }
 
-/// Host Expand (broadcast) — used when the GPU path cannot cover the full
-/// output on a sharded arena.
 pub fn run_expand_host(
     arena: &Arena,
     device: &wgpu::Device,
@@ -460,12 +407,9 @@ pub fn run_expand_host_cached(
 ) {
     let rank = out_dims.len();
     assert_eq!(in_dims.len(), rank);
-    // `.max(1)` is for RANK 0 — a scalar has no dims but one element. It must
-    // not be applied to a rank>0 shape carrying a zero extent, which has no
-    // elements at all: the old unconditional `.max(1)` turned `[0, 4]` into one
-    // element and the indexing loop below then evaluated `rem % 0`. That is
-    // unreachable on Metal (Expand is native there) but live on Vulkan/DX12,
-    // which host-stage it — caught by running this suite on Linux/lavapipe.
+    // `.max(1)` is for RANK 0 — a scalar has no dims but one element. It must not be applied to a
+    // rank>0 shape carrying a zero extent, which has no elements at all: the old unconditional
+    // `.max(1)` turned `[0, 4]` into one element and the indexing loop below then evaluated `rem % 0`.
     let elems = |dims: &[u32]| -> usize {
         if dims.is_empty() {
             1
@@ -476,8 +420,6 @@ pub fn run_expand_host_cached(
     let in_elems = elems(in_dims);
     let out_elems = elems(out_dims);
     if out_elems == 0 {
-        // Nothing to write. Returning early leaves every other tensor in the
-        // arena untouched, which is what an empty output means.
         return;
     }
     assert_read_fits(
@@ -518,8 +460,6 @@ pub fn run_expand_host_cached(
     store_f32_out(arena, device, queue, out_byte_off, out, cache.take());
 }
 
-/// Host transpose for a virtual arena. Read and write only the operand spans,
-/// avoiding a multi-gigabyte contiguous staging allocation between shards.
 pub fn run_transpose_host(
     arena: &Arena,
     device: &wgpu::Device,
@@ -595,8 +535,6 @@ pub fn run_transpose_host_cached(
     store_f32_out(arena, device, queue, out_byte_off, out, cache.take());
 }
 
-/// Host Narrow for virtual arenas. It stages the source tensor independently
-/// and writes each selected row directly to the destination slot.
 #[allow(clippy::too_many_arguments)]
 pub fn run_narrow_host(
     arena: &Arena,
@@ -684,9 +622,6 @@ pub fn run_narrow_host_cached(
 mod tests {
     use super::*;
 
-    /// The refusal for an operand whose encoding the record cannot attribute — two
-    /// parameters' storages reach the offset — is emitted by one branch, reached only from
-    /// the structural host steps' net. Executed here without a device.
     #[test]
     fn an_unattributable_encoding_is_refused() {
         let caught = std::panic::catch_unwind(|| {

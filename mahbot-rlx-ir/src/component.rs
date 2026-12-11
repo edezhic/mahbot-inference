@@ -3,10 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Unified model component — one object drives specialization, compile cache, and binding.
-//!
-//! Mirrors Slang “shader components”: the same granularity selects **what to specialize**
-//! (dims, dispatch, compilation mode) and **how host code binds** (via `BindingManifest`
-//! after specialize). Works across eager, lazy, and AOT pipelines while keeping HIR/MIR/LIR.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};

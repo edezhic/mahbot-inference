@@ -40,15 +40,7 @@ pub struct Qwen3DecodeLayerStage {
     pub layer_idx: usize,
     pub kv_out: Arc<Mutex<Vec<mahbot_rlx_ir::HirNodeId>>>,
     pub qk_out: Option<Arc<Mutex<Vec<mahbot_rlx_ir::HirNodeId>>>>,
-    /// Residual-stream tap: when set, this layer's **input** hidden state (the
-    /// residual before `input_layernorm`) is pushed here.
-    ///
-    /// This is what Eagle-style drafters — EAGLE3, DFlash, DSpark — consume:
-    /// they read the target's residual stream at a few chosen depths and fuse
-    /// them instead of running their own embedding. Tapping the input rather
-    /// than the output is deliberate; layer `i`'s input is layer `i-1`'s
-    /// output, and the drafter checkpoints index by the layer whose input they
-    /// want (llama.cpp's `res->t_layer_inp[il] = inpL`).
+    /// Residual-stream tap: when set, this layer's **input** hidden state (the residual before `input_layernorm`) is pushed here.
     pub tap_out: Option<Arc<Mutex<Vec<mahbot_rlx_ir::HirNodeId>>>>,
 }
 
@@ -129,22 +121,14 @@ impl BlockStage for Qwen3DecodeLayerStage {
         // Tokens a step decodes: 1, or a speculative check's several.
         let tokens = spec.hidden_shape.dim(1).unwrap_static();
 
-        // Decode is weight-read-bandwidth bound (batch=1 GEMV): storing the
-        // projection weights F16-resident halves the bytes read per token.
-        // Opt-in `RLX_QWEN3_F16_WEIGHTS`; norms/biases stay F32.
+        // Decode is weight-read-bandwidth bound (batch=1 GEMV): storing the projection weights F16-resident halves the bytes read per token.
         let w_dt = if mahbot_rlx_ir::env::flag("RLX_QWEN3_F16_WEIGHTS") {
             mahbot_rlx_ir::DType::F16
         } else {
             mahbot_rlx_ir::DType::F32
         };
         let in_ln_g = ctx.load_param(&format!("{lp}.input_layernorm.weight"), false)?;
-        // Projections route through `resolve_linear`: a packed `WeightSource`
-        // (K-quant GGUF) yields a fused `DequantMatMul` over the U8 blob (no F32
-        // weight residency — the low-memory packed decode path); an F32 source
-        // falls back to a dense `mm`, byte-identical to the default runner.
-        // Fused QKV (opt-in `RLX_QWEN3_FUSED_QKV`, packed only): one DequantMatMul
-        // over the concatenated q/k/v weights instead of 3 GEMVs → 2 fewer kernel
-        // dispatches per layer. `None` on dense/non-packed → per-key path below.
+        // Projections route through `resolve_linear`: a packed `WeightSource` (K-quant GGUF) yields a fused `DequantMatMul` over the U8 blob (no F32 weight residency — the low-memory packed decode path); an F32 source falls back to a dense `mm`, byte-identical to the default runner.
         let use_fused_qkv = mahbot_rlx_ir::env::flag("RLX_QWEN3_FUSED_QKV");
         let qkv_fused = if use_fused_qkv {
             Some(ctx.resolve_linear_fused(
@@ -218,8 +202,7 @@ impl BlockStage for Qwen3DecodeLayerStage {
         use crate::context::FusedProj;
         let (mut q, mut k, mut v) = match &qkv_fused {
             Some(FusedProj::Fused { weight, dims }) => {
-                // One GEMV → [.., Σ out], then narrow_-split into q ‖ k ‖ v (the
-                // combined weight rows are stacked in that order).
+                // One GEMV → [.., Σ out], then narrow_-split into q ‖ k ‖ v (the combined weight rows are stacked in that order).
                 let qkv = weight.emit(&mut gb, normed_in);
                 let la = gb.shape(qkv).rank() - 1;
                 let q = gb.narrow_(qkv, la, 0, dims[0]);
@@ -276,10 +259,7 @@ impl BlockStage for Qwen3DecodeLayerStage {
         let q_rope = gb.rope(q_rope_in, decode.cos, decode.sin, dh);
         let k_rope = gb.rope(k_rope_in, decode.cos, decode.sin, dh);
 
-        // F16-resident KV cache (opt-in `RLX_QWEN3_F16_KV`): store K/V half-sized
-        // so decode attention reads half the KV bytes. Q, softmax accumulation,
-        // and the attention output stay F32 (`sdpa_decode_m1_f16kv`). `past_k/v`
-        // are declared F16 to match (see the decode graph builder).
+        // F16-resident KV cache (opt-in `RLX_QWEN3_F16_KV`): store K/V half-sized so decode attention reads half the KV bytes.
         let (k_rope, v) = if mahbot_rlx_ir::env::flag("RLX_QWEN3_F16_KV") {
             (
                 gb.cast(k_rope, mahbot_rlx_ir::DType::F16),
@@ -289,21 +269,13 @@ impl BlockStage for Qwen3DecodeLayerStage {
             (k_rope, v)
         };
 
-        // Grow the K/V cache by one row — in place when the flow declared the
-        // cache contract, by `concat` otherwise. The decision lives in
-        // `blocks::kv_cache` so that every family shares it with the
-        // `kv_spare_rows` the flow used to shape the cache.
+        // Grow the K/V cache by one row — in place when the flow declared the cache contract, by `concat` otherwise.
         let new_k = append_kv_row(&mut gb, past_k, k_rope, 1, decode.past_len);
         let new_v = append_kv_row(&mut gb, past_v, v, 1, decode.past_len);
         self.kv_out.lock().expect("kv out").push(new_k);
         self.kv_out.lock().expect("kv out").push(new_v);
 
-        // GQA-native (opt-in `RLX_QWEN3_GQA_NATIVE`): the SDPA kernels index K/V
-        // by shared kv head internally, so pass the un-expanded nkv-head K/V and
-        // skip `repeat_kv`'s Expand — which writes 2× the KV that attention then
-        // reads (~75MB) vs ~30MB reading the base KV in place (shared-head
-        // re-reads hit L2). Measured FASTER on decode: ~11.4→10.4ms wait,
-        // 82→89 tok/s, token-identical (M4 Pro).
+        // GQA-native (opt-in `RLX_QWEN3_GQA_NATIVE`): the SDPA kernels index K/V by shared kv head internally, so pass the un-expanded nkv-head K/V and skip `repeat_kv`'s Expand — which writes 2× the KV that attention then reads (~75MB) vs ~30MB reading the base KV in place (shared-head re-reads hit L2).
         let (k_attn, v_attn) = if mahbot_rlx_ir::env::flag("RLX_QWEN3_GQA_NATIVE") {
             (new_k, new_v)
         } else {
@@ -323,8 +295,7 @@ impl BlockStage for Qwen3DecodeLayerStage {
                 .mask
                 .ok_or_else(|| anyhow::anyhow!("custom mask requested but not bound"))?;
             if tokens > 1 {
-                // Several tokens (a speculative check): each query its own
-                // row, `mask` an additive `[batch, heads, tokens, keys]` bias.
+                // Several tokens (a speculative check): each query its own row, `mask` an additive `[batch, heads, tokens, keys]` bias.
                 gb.attention_bias(q_rope, k_attn, v_attn, mask, nh, dh, attn_shape)
             } else {
                 gb.attention(q_rope, k_attn, v_attn, mask, nh, dh, attn_shape)

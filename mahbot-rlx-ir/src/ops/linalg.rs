@@ -2,8 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Linear-algebra builders: matmul, dequant, fused
-//! matmul+bias+activation (plan #53).
+//! Linear-algebra builders: matmul, dequant, fused matmul+bias+activation.
 
 use crate::op::Activation;
 use crate::quant::{QuantScheme, ScaleLayout, ScaledFormat};
@@ -15,13 +14,6 @@ impl Graph {
         self.push(Op::MatMul, vec![lhs, rhs], out_shape, None)
     }
 
-    /// Dynamically quantize `x` (logical `[rows, cols]`, blocks along the last
-    /// axis) to low-precision `fmt` codes plus a scale tensor, per `layout`.
-    /// Returns `(codes, scale)`: `codes` is `DType::U8` with `x`'s shape;
-    /// `scale`'s shape/dtype follow the layout (`[1]` f32 for per-tensor,
-    /// `[rows, cols/block]` u8 for block layouts). The building block of
-    /// [`scaled_matmul`](Self::scaled_matmul); `fmt` may be any
-    /// [`ScaledFormat`], including a parameterized [`ScaledFormat::Custom`].
     pub fn scaled_quantize(
         &mut self,
         x: NodeId,
@@ -60,12 +52,6 @@ impl Graph {
     }
 
     /// Native low-precision GEMM (TN: `lhs [m,k] · rhs [n,k]ᵀ → [m,n]` f32).
-    /// Both operands are dynamically quantized to `fmt`/`layout` and fed
-    /// straight into the scaled matmul with f32 accumulation — no hand-wiring of
-    /// [`Op::ScaledQuantScale`]/[`Op::ScaledQuantize`]. `rhs` must already be
-    /// K-last (`[n, k]`); transpose a `[k, n]` weight first. `fmt` may be any
-    /// [`ScaledFormat`], including a parameterized [`ScaledFormat::Custom`]
-    /// (e.g. `ScaledFormat::custom(3, 0)` for `f4e3m0`).
     pub fn scaled_matmul(
         &mut self,
         lhs: NodeId,

@@ -9,8 +9,7 @@
 // output element and walks *every* declared tap, letting the
 // `(o + pad − k·dil) % stride` test drop the ones that do not land: at stride
 // `s` it pays the index arithmetic of all `k` taps to keep `k/s` of them. On the
-// decoder's `k = 2·s` forms that is half the walk thrown away, and it is what the
-// six real forms read it by.
+// decoder's `k = 2·s` forms that is half the walk thrown away.
 //
 // Two things change here. The taps that land are walked and no others: for
 // output position `ow` only `kx = r + s·m` lands, with `r = (ow + pad) mod s`,
@@ -55,11 +54,6 @@
 // in `kernels/mod.rs`, whose `conv_transpose2d_tiled_grid` is the one place they
 // become this kernel's dispatch and whose own test keeps the two copies equal.
 //
-// Adapted from the stand's device-against-host probe for this operation: the same
-// tiling, panel staging and register tile, carried from that probe's three
-// buffers to the arena's single binding, with the family it is proven for written
-// down rather than assumed.
-
 struct Params {
     n: u32, c_in: u32, c_out: u32,
     d: u32, h: u32, w: u32,

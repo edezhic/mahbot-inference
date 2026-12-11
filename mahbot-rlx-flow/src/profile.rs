@@ -6,7 +6,7 @@
 
 use mahbot_rlx_ir::hir::FusionPolicy;
 
-/// Tier-1 compile configuration. Built from the Rust presets below.
+/// Tier-1 compile configuration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompileProfile {
     pub fusion: FusionProfile,

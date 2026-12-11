@@ -2,12 +2,10 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! glibc's `hypot` (`sysdeps/ieee754/dbl-64/e_hypot.c`, the non-FMA kernel x86-64
-//! builds) and the complex `cexp` / `csqrt` (`math/s_cexp_template.c`,
-//! `s_csqrt_template.c`, generic: no contraction), on this crate's `exp`, `sin`,
-//! `cos`. Complex values are `(re, im)`.
+//! glibc's `hypot` (the non-FMA kernel x86-64 builds) and the complex `cexp` /
+//! `csqrt` (generic: no contraction). Complex values are `(re, im)`.
 
-/// glibc `scalbn(x, n)`.
+/// `scalbn(x, n)`.
 fn scalbn(x: f64, n: i32) -> f64 {
     let mut y = x;
     let mut n = n;
@@ -48,8 +46,7 @@ fn hypot_kernel(ax: f64, ay: f64) -> f64 {
     h
 }
 
-/// The kernel as gcc builds it where `__FP_FAST_FMA` is defined (aarch64):
-/// `√(2y·x + (x−y)²)` or `√(x² + y²)`, one fused step each.
+/// The kernel where `__FP_FAST_FMA` is defined (aarch64): one fused step.
 fn hypot_kernel_fma(ax: f64, ay: f64) -> f64 {
     let t1 = ay + ay;
     let t2 = ax - ay;
@@ -60,12 +57,12 @@ fn hypot_kernel_fma(ax: f64, ay: f64) -> f64 {
     }
 }
 
-/// glibc `hypot(x, y)`.
+/// `hypot(x, y)`.
 pub fn hypot(x: f64, y: f64) -> f64 {
     hypot_impl::<false>(x, y)
 }
 
-/// `hypot`; `FMA`: glibc's aarch64 build (the `__FP_FAST_FMA` kernel).
+/// `hypot`; `FMA`: the `__FP_FAST_FMA` kernel.
 pub(crate) fn hypot_impl<const FMA: bool>(x: f64, y: f64) -> f64 {
     let hypot_kernel = if FMA { hypot_kernel_fma } else { hypot_kernel };
     const SCALE: f64 = f64::from_bits(0x1a70_0000_0000_0000); // 0x1p-600
@@ -99,7 +96,6 @@ pub(crate) fn hypot_impl<const FMA: bool>(x: f64, y: f64) -> f64 {
     hypot_kernel(ax, ay)
 }
 
-/// glibc `cexp(re + i·im)`.
 pub fn cexp(re: f64, im: f64) -> (f64, f64) {
     let rfin = re.is_finite();
     let ifin = im.is_finite();
@@ -156,7 +152,6 @@ pub fn cexp(re: f64, im: f64) -> (f64, f64) {
     (f64::NAN, if im == 0.0 { im } else { f64::NAN })
 }
 
-/// glibc `csqrt(re + i·im)`.
 pub fn csqrt(re: f64, im: f64) -> (f64, f64) {
     let (rcls_finite, icls_finite) = (re.is_finite(), im.is_finite());
     if !rcls_finite || !icls_finite {

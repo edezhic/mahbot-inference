@@ -2,13 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The CPU attention-block fusion (`Thunk::FusedAttnBlock`) reimplements RoPE
-//! inline. It must honor the RoPE *pairing style* (NeoX rotate-half vs GPT-J
-//! interleaved) captured from the fused `Op::Rope`, otherwise a GPT-J model
-//! would be silently rotated NeoX-style by the fused path. This is a standalone
-//! integration test (its own process) so it can toggle `RLX_FUSE_ATTN_THRESHOLD`
-//! to compare the fused kernel against the unfused base RoPE kernel without
-//! racing the lib tests.
+//! The CPU attention-block fusion (`Thunk::FusedAttnBlock`) reimplements RoPE inline.
 
 use mahbot_rlx_cpu::arena::Arena;
 use mahbot_rlx_cpu::thunk::{Thunk, compile_thunks, execute_thunks};
@@ -21,8 +15,6 @@ const D: usize = 8;
 const NH: usize = 2;
 const DH: usize = 4;
 
-/// QKV proj → narrow×3 → RoPE(style)×2 → causal attention → out proj.
-/// The single QKV matmul + narrows are what trigger the `FusedAttnBlock` fusion.
 fn build(style: RopeStyle) -> Graph {
     let f = DType::F32;
     let half = DH / 2;
@@ -70,7 +62,6 @@ fn leaf(name: &str, n: usize) -> Vec<f32> {
 }
 
 fn run(g: &Graph, threshold: &str, want_fused: bool) -> Vec<f32> {
-    // Decided at compile time; this test owns its process so the env is safe.
     mahbot_rlx_ir::env::set("RLX_FUSE_ATTN_THRESHOLD", threshold);
     let plan = mahbot_rlx_compile::memory::plan_memory(g);
     let mut arena = Arena::from_plan(plan);
@@ -89,8 +80,6 @@ fn run(g: &Graph, threshold: &str, want_fused: bool) -> Vec<f32> {
             Op::Input { name } => name.clone(),
             _ => continue,
         };
-        // Real rope tables for cos/sin so the rotation is non-trivial (small
-        // random sin would make every pairing ≈ identity → styles indistinct).
         let data = if name == "cos" || name == "sin" {
             let mut t = vec![0f32; S * half];
             for pos in 0..S {
@@ -136,8 +125,6 @@ fn fused_attn_block_honors_rope_style() {
         "fused GPT-J attention diverged from unfused base kernel: max_abs={max_abs}"
     );
 
-    // Non-vacuous: the fused path must actually apply GPT-J pairing, i.e. differ
-    // from NeoX on the same weights.
     let g_neox = build(RopeStyle::NeoX);
     let fused_neox = run(&g_neox, "64", true);
     mahbot_rlx_ir::env::remove("RLX_FUSE_ATTN_THRESHOLD");

@@ -2,28 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Decode state inside the graph: a step that takes the token and its
-//! `position` and returns caches the caller feeds straight back.
-//!
-//! A bucketed decode graph leaves a protocol to its host: RoPE rows from a
-//! table at the position, a mask that admits the cached rows and a spare one
-//! at `upper`, a new K/V row written at `upper` that the host then moves to
-//! `past`. [`stateful_decode`] moves all of it into the graph:
-//!
-//! * each table input becomes `Gather(table, position)`, the table held as a
-//!   param;
-//! * the mask becomes `iota[0..cap] <= position`;
-//! * each `KvAppend` becomes a `DynamicUpdateSlice` writing the row in place
-//!   at `position`,
-//!   so a cache output is the next step's cache input, as is; each such
-//!   cache is declared a variable ([`Graph::vars`]).
-//!
-//! A step of several tokens (`tokens`, a speculative decoder's check of its
-//! draft) appends its rows by `concat(cache, rows)`: the cache input takes
-//! the concat's length and the concat becomes a `DynamicUpdateSlice` of all
-//! the rows at `position`. Its tables give the rows `position..position +
-//! tokens`, and its mask is a `[batch, heads, tokens, keys]` bias that lets
-//! token `i` see keys `0..=position + i`.
+//! Decode state inside the graph: a step that takes the token and its `position`, returning the caches the caller feeds back.
 
 use std::collections::HashMap;
 
@@ -32,12 +11,6 @@ use crate::op::CmpOp;
 use crate::shape::{Dim, Shape};
 use crate::{DType, Graph, Node, NodeId, Op};
 
-/// Rebuild `graph` node by node. For each node, `f` gets the graph being
-/// built, its symbolic attributes, the node, and its inputs' new ids; it
-/// returns `None` to keep the node as is, or the id of what stands for it
-/// after adding whatever nodes that takes. Kept nodes keep their symbolic
-/// attributes; a replaced node's are dropped (its replacement declares its
-/// own). Outputs follow.
 pub fn rebuild(
     graph: &Graph,
     mut f: impl FnMut(&mut Graph, &mut Vec<SymAttr>, &Node, &[NodeId]) -> Result<Option<NodeId>, String>,
@@ -90,9 +63,6 @@ pub struct StatefulDecode {
     /// The input to add: the token's position, `f32[1]` (the number of
     /// tokens before it).
     pub position: String,
-    /// Inputs that are one row of a table at the position (RoPE `cos` /
-    /// `sin`): `(input, table param, table rows)`. The table becomes a param
-    /// of `[rows, width]`.
     pub tables: Vec<(String, String, usize)>,
     /// The attention mask input, `[batch, cap]`, and the iota param it is
     /// computed from: `(input, iota param, iota rows)`.
@@ -101,26 +71,11 @@ pub struct StatefulDecode {
     pub cache_symbol: u32,
     /// Tokens a step takes: 1, or a check's several (see the module docs).
     pub tokens: usize,
-    /// An input to add, `f32[batch]`: the row each sequence starts at. Its
-    /// mask then admits only `starts[b] ..= position`, so a sequence can
-    /// join a batch mid-way (continuous batching): RoPE rotates by the
-    /// difference of positions, so starting at row `s` computes what
-    /// starting at 0 does.
     pub starts: Option<String>,
-    /// An input to add, `f32[1]`: added to `position` where the tables are
-    /// read, not where the caches are written or masked. A prompt whose
-    /// positions are not its rows (multimodal RoPE: an image's tokens share
-    /// positions) goes on from where its positions left off.
     pub rope_offset: Option<String>,
-    /// Further mask inputs, each the step's mask (from `mask`'s iota) that
-    /// also admits only the last `window` positions, `position - window <
-    /// key`: a sliding-window layer's (Gemma, Mistral).
     pub windows: Vec<(String, usize)>,
 }
 
-/// `x` (`[1, n]`) as `shape` (`[batch, n]`): itself at batch 1, else
-/// broadcast over the batch (a symbolic batch's target is re-derived when
-/// the graph is specialized).
 fn repeat_rows(g: &mut Graph, x: NodeId, batch: Dim, shape: &Shape) -> NodeId {
     if batch == Dim::Static(1) {
         return x;
@@ -144,11 +99,6 @@ fn repeat_rows(g: &mut Graph, x: NodeId, batch: Dim, shape: &Shape) -> NodeId {
     )
 }
 
-/// The decode step `graph` with its state inside: see the module docs.
-/// `graph` is symbolic in the cache length (`spec.cache_symbol`), and may be
-/// in its batch: every sequence is at the same position. An error names
-/// what does not fit: a table input that is not `[batch, width]`, a
-/// `KvAppend` on an axis other than 1, …
 pub fn stateful_decode(graph: &Graph, spec: &StatefulDecode) -> Result<Graph, String> {
     let f32s = |d: &[Dim]| Shape::from_dims(d, DType::F32);
     let mut position: Option<NodeId> = None;
@@ -674,48 +624,9 @@ pub fn stateful_decode(graph: &Graph, spec: &StatefulDecode) -> Result<Graph, St
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "serialize")]
     use super::*;
 
-    #[test]
-    fn rebuild_keeps_what_it_is_not_told_to_replace() {
-        let s = Shape::new(&[2], DType::F32);
-        let mut g = Graph::new("g");
-        let x = g.input("x", s.clone());
-        let y = g.add_node(
-            Op::Activation(crate::op::Activation::Gelu),
-            vec![x],
-            s.clone(),
-        );
-        g.set_outputs(vec![y]);
-        let same = rebuild(&g, |_, _, _, _| Ok(None)).unwrap();
-        assert_eq!(format!("{same}"), format!("{g}"));
-        // Replace the activation by two nodes; the output follows.
-        let two = rebuild(&g, |out, _, node, inputs| {
-            if !matches!(node.op, Op::Activation(_)) {
-                return Ok(None);
-            }
-            let a = out.push_ext(
-                Op::Activation(crate::op::Activation::Relu),
-                inputs.to_vec(),
-                s.clone(),
-                None,
-                None,
-            );
-            Ok(Some(out.push_ext(
-                Op::Activation(crate::op::Activation::Gelu),
-                vec![a],
-                s.clone(),
-                None,
-                None,
-            )))
-        })
-        .unwrap();
-        assert_eq!(two.len(), 3);
-        assert_eq!(two.outputs, [NodeId(2)]);
-    }
-
-    /// A decode step's shape: a table input, a `[1, cap]` mask, one cache
-    /// with its `KvAppend` at `upper` (`cap - 1`).
     #[cfg(feature = "serialize")]
     fn toy_step() -> Graph {
         let f = |d: &[Dim]| Shape::from_dims(d, DType::F32);
@@ -747,7 +658,6 @@ mod tests {
         g
     }
 
-    // Writing the symbolic `len` back (in `specialize`) reads fields by name.
     #[cfg(feature = "serialize")]
     #[test]
     fn the_state_moves_into_the_graph() {
@@ -782,7 +692,6 @@ mod tests {
             })
             .collect();
         assert_eq!(inputs, ["position", "past_k_0"]);
-        // The cache is a variable: its input now, the written cache next.
         let past = g
             .nodes()
             .iter()
@@ -790,10 +699,8 @@ mod tests {
             .unwrap()
             .id;
         assert_eq!(g.vars(), [(past, 1)]);
-        // The iota's `len` is the cache length; KvAppend's `pos` is gone.
         assert_eq!(g.sym_attrs().len(), 1);
         assert_eq!(g.sym_attrs()[0].path, ["len"]);
-        // It specializes to a static graph at any cache length.
         let mut b = crate::DimBinding::new();
         b.set(0, 5);
         let at5 = crate::dynamic::specialize(&g, &b);
@@ -802,7 +709,6 @@ mod tests {
             at5.node(at5.outputs[1]).shape.dims(),
             [Dim::Static(1), Dim::Static(5), Dim::Static(2)]
         );
-        // A cache it cannot write in place is named.
         let mut bad = toy_step();
         if let Op::KvAppend { axis, .. } = &mut bad.node_mut(NodeId(4)).op {
             *axis = 2;

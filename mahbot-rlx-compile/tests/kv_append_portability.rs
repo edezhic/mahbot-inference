@@ -2,24 +2,15 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! `Op::KvAppend` must be emittable by a PORTABLE model.
-//!
-//! It is implemented natively on CPU and wgpu; a backend that does not claim
-//! it takes the lowering. Without the lowering a graph containing it could not
-//! run on such a backend at all — so a model crate would stay on `Concat`
-//! everywhere, including the devices with the fast path.
-//!
-//! Carbon-500M decode spent 36.9% of GPU time in that concat (112 dispatches,
-//! 4 per layer across 28 layers), which is as much as every matmul combined and
-//! grows with context while the real work is one row.
+//! `Op::KvAppend` must stay emittable by a PORTABLE model: an unclaiming backend
+//! takes the lowering, and even a native one must lower it when the output cannot
+//! alias the cache. `cargo test -p mahbot-rlx-compile --features hand-run --test
+//! kv_append_portability`
 
 use mahbot_rlx_ir::{DType, Graph, Op, OpKind, Shape};
 
 const F: DType = DType::F32;
 
-/// `[1, seq_cap, width]` with `axis = 1` — nothing precedes the axis, so the
-/// `[..pos+1]` output is a contiguous prefix and CAN alias the cache. This is
-/// the layout the native row write is valid for.
 fn kv_graph(pos: usize) -> Graph {
     let mut g = Graph::new("kv_portable");
     let cache = g.input("cache", Shape::new(&[1, 8, 4], F));
@@ -33,8 +24,8 @@ fn kv_graph(pos: usize) -> Graph {
     g
 }
 
-/// `[1, heads, seq_cap, dim]` with `axis = 2` — `heads > 1` precedes the axis,
-/// so the prefix is strided and cannot alias the cache at any offset.
+/// `[1, heads, seq_cap, dim]` with `axis = 2`: `heads > 1` precedes the axis, so the
+/// prefix is strided and cannot alias the cache at any offset.
 fn kv_graph_strided(pos: usize) -> Graph {
     let mut g = Graph::new("kv_strided");
     let cache = g.input("cache", Shape::new(&[1, 2, 8, 4], F));
@@ -48,73 +39,38 @@ fn kv_graph_strided(pos: usize) -> Graph {
     g
 }
 
-/// A backend that does NOT claim `KvAppend` must receive a graph it can run.
+/// Whether the native append survives for a backend claiming `KvAppend` and for one
+/// that does not. NOT `&[]` for the latter: `legalize_for_backend` reads an empty list
+/// as "no restriction", so it must name the ops the fallback needs.
 #[test]
-fn a_backend_without_kv_append_gets_it_lowered_away() {
-    for pos in [0usize, 1, 5] {
-        // A backend whose `supported_ops` omits KvAppend. NOT `&[]` —
-        // `legalize_for_backend` treats an
-        // empty list as "no restriction", so passing it means "supports
-        // everything" and the lowering never fires. The list must name the ops
-        // the fallback needs.
-        let lowered = mahbot_rlx_compile::rewrite::rewrite_for_backend(
-            kv_graph(pos),
-            &[OpKind::Input, OpKind::Narrow, OpKind::Concat],
-        );
-        assert!(
-            !lowered
-                .nodes()
-                .iter()
-                .any(|n| matches!(n.op, Op::KvAppend { .. })),
-            "pos={pos}: KvAppend survived for a backend that cannot run it"
-        );
-    }
-}
-
-/// A backend that DOES claim it must keep the native single-row write — the
-/// whole point is that it avoids the O(context) copy.
-#[test]
-fn a_backend_with_kv_append_keeps_it() {
-    // A backend that claims it (cpu, wgpu).
-    let kept = mahbot_rlx_compile::rewrite::rewrite_for_backend(
-        kv_graph(5),
-        &[
-            OpKind::Input,
-            OpKind::Narrow,
-            OpKind::Concat,
-            OpKind::KvAppend,
-        ],
-    );
-    assert!(
-        kept.nodes()
-            .iter()
-            .any(|n| matches!(n.op, Op::KvAppend { .. })),
-        "a native backend lost its O(1) KV append to the fallback"
-    );
-}
-
-/// A native backend must ALSO lose `KvAppend` when the output cannot alias the
-/// cache — capability is not enough, the shape has to permit it.
-///
-/// `[1, heads, seq, dim]` with `axis = 2` is the layout most attention code
-/// reaches for, and it is exactly the one the fast path cannot serve: the
-/// `[..pos+1]` prefix of a heads-strided buffer is not a contiguous range, so a
-/// row write into the aliased slot returns the wrong rows. Correctness first —
-/// the concat is slower but right.
-#[test]
-fn a_native_backend_still_lowers_a_non_aliasable_shape() {
-    let supported = [
+fn kv_append_survives_only_where_it_is_both_claimed_and_aliasable() {
+    let primitives = [OpKind::Input, OpKind::Narrow, OpKind::Concat];
+    let native = [
         OpKind::Input,
-        OpKind::Concat,
         OpKind::Narrow,
+        OpKind::Concat,
         OpKind::KvAppend,
     ];
-    for pos in [1usize, 3] {
-        let g = mahbot_rlx_compile::rewrite::rewrite_for_backend(kv_graph_strided(pos), &supported);
+    let kept = |g: Graph, supported: &[OpKind]| {
+        mahbot_rlx_compile::rewrite::rewrite_for_backend(g, supported)
+            .nodes()
+            .iter()
+            .any(|n| matches!(n.op, Op::KvAppend { .. }))
+    };
+
+    for pos in [0usize, 1, 5] {
         assert!(
-            !g.nodes()
-                .iter()
-                .any(|n| matches!(n.op, Op::KvAppend { .. })),
+            !kept(kv_graph(pos), &primitives),
+            "pos={pos}: KvAppend survived for a backend that cannot run it"
+        );
+        assert!(
+            kept(kv_graph(pos), &native),
+            "pos={pos}: a native backend lost its O(1) KV append to the fallback"
+        );
+    }
+    for pos in [1usize, 3] {
+        assert!(
+            !kept(kv_graph_strided(pos), &native),
             "pos={pos}: a strided-prefix KvAppend survived on a native backend — \
              its output would alias a buffer whose prefix is not contiguous"
         );

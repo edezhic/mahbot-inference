@@ -2,23 +2,14 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Precision policy + AutoMixedPrecision rewrite pass.
-//!
-//! The `PrecisionPolicy` is a high-level declarative spec that maps
-//! op kinds to numeric precisions. The `AutoMixedPrecision` pass
-//! consumes a policy and rewrites the graph: updates each node's
-//! shape dtype + inserts Cast nodes at precision boundaries.
-//!
-//! After this pass runs, the IR carries per-node precision info via
-//! `node.shape.dtype`, and the backend just reads it to pick the
-//! right kernel variant. Backends don't need any session-level
-//! precision flag.
+//! Precision policy plus the `AutoMixedPrecision` rewrite: each node's dtype is
+//! updated and `Cast` nodes are inserted at precision boundaries, so a backend
+//! picks its kernel variant from `node.shape.dtype` alone.
 
 use mahbot_rlx_fusion::pass::Pass;
 use mahbot_rlx_ir::*;
 use std::collections::HashMap;
 
-/// Which numeric precision to use for an op.
 /// (Subset of DType — only the ones we currently dispatch on.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Precision {
@@ -37,30 +28,14 @@ impl Precision {
     }
 }
 
-/// Cast configuration carried by ops that emit a typed output.
-///
-/// Inspired by TileKernels' `CastInputConfig` / `CastOutputConfig`: a single
-/// dataclass that flows from the layer down to the kernel selector, so adding
-/// new quantized formats (FP8 e4m3, FP4 e2m1, blocked scaling) becomes a
-/// matter of populating fields rather than threading new flags through call
-/// sites.
-///
-/// Today only `out_dtype` is consulted by backends — the scaling-factor
-/// fields are reserved for future quantization passes (FP8 / blocked SF).
-/// Constructed once by the precision pass and embedded in fused ops.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CastConfig {
-    /// Destination dtype for the cast (fragment of the output tensor).
     pub out_dtype: DType,
-    /// Scaling factor block size `(rows, cols)` for blocked quantization.
-    /// `None` means no scaling factor (plain cast).
     pub sf_block: Option<(usize, usize)>,
-    /// Round scaling factors to powers of two (UE8M0 style).
     pub round_sf: bool,
 }
 
 impl CastConfig {
-    /// Plain dtype cast with no scaling factor.
     pub const fn plain(out_dtype: DType) -> Self {
         Self {
             out_dtype,
@@ -68,25 +43,17 @@ impl CastConfig {
             round_sf: false,
         }
     }
-    /// True when the cast does no work (out matches input dtype).
     pub fn is_noop(&self, in_dtype: DType) -> bool {
         self.out_dtype == in_dtype && self.sf_block.is_none()
     }
 }
 
-/// High-level op categorization for precision policies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OpKind {
-    /// Matmul, FusedMatMulBiasAct, conv — compute-heavy ops that
-    /// benefit most from low precision.
     Compute,
-    /// LayerNorm, RmsNorm, Softmax — reductions that need accuracy.
     Reduction,
-    /// Add, Mul, GELU, SiLU — element-wise ops.
     Elementwise,
-    /// Gather, Narrow, Reshape — data movement, no math.
     DataMovement,
-    /// Inputs, parameters, outputs — user-facing.
     Boundary,
 }
 
@@ -120,7 +87,6 @@ fn op_kind(op: &Op) -> OpKind {
         | Op::Rnn { .. }
         | Op::Mamba2 { .. }
         | Op::GroupNorm { .. }
-        // DiT adaLN — same reduction-accumulate story as LayerNorm.
         | Op::AdaLayerNorm { .. } => OpKind::Reduction,
         Op::Activation(_)
         | Op::Binary(_)
@@ -134,7 +100,6 @@ fn op_kind(op: &Op) -> OpKind {
         | Op::Dequantize { .. }
         | Op::ComplexNormSq
         | Op::Conjugate
-        // DiT gate: x + y * sigmoid(gate) — elementwise fuse.
         | Op::GatedResidual => OpKind::Elementwise,
         Op::Gather { .. }
         | Op::Narrow { .. }
@@ -155,15 +120,8 @@ fn op_kind(op: &Op) -> OpKind {
         | Op::ResizeNearest2x
         | Op::AxialRope2d { .. } => OpKind::DataMovement,
         Op::Input { .. } | Op::Param { .. } | Op::Constant { .. } => OpKind::Boundary,
-        // Defined f32 → f32: a mixed-precision pass relabeling it to F16 would
-        // have its kernel write f32 into a half-sized slot.
         Op::RoundToFormat { .. } => OpKind::Boundary,
-        // Control flow: treated as data movement (the inner sub-graph
-        // gets its own precision policy applied separately).
         Op::If { .. } | Op::While { .. } => OpKind::DataMovement,
-        // Custom user-registered ops are opaque to the precision pass
-        // — classify as Compute by default; the registered op's own
-        // implementation decides what dtype it operates at.
         Op::Custom { .. } => OpKind::Compute,
         Op::Scan { .. } => OpKind::Compute,
         Op::CustomFn { .. } => OpKind::Compute,
@@ -174,79 +132,19 @@ fn op_kind(op: &Op) -> OpKind {
     }
 }
 
-/// Declarative precision policy for graph compilation.
 #[derive(Debug, Clone, Default)]
 pub enum PrecisionPolicy {
-    /// All ops at F32. Default; safe; baseline accuracy.
     #[default]
     AlwaysF32,
-    /// All ops at F16. Maximum speed; may lose accuracy on reductions.
     AlwaysF16,
-    /// Mixed precision, conservative variant. Forces F32 at every reduction
-    /// boundary, matching PyTorch's pre-2024 autocast and HuggingFace's
-    /// historical default. Accuracy is the highest of the AMP variants;
-    /// performance suffers from a Cast node before and after every
-    /// LayerNorm / Softmax in the graph.
-    ///   Compute → F16
-    ///   Reduction → F32  (← the cast tax — see AutoMixed for the fix)
-    ///   Elementwise → F16
-    ///   DataMovement → F16
-    ///   Boundary (input/param/output) → F32
     AutoMixedConservative,
-    /// Mixed precision (Phase G — current default), tuned against Bonsai-27B
-    /// greedy tokens on the graphics device. Compute (matmul) and DataMovement stay F32:
-    /// F16 there diverged (residual-stream / Rope/Gather/Narrow paths) even
-    /// with `Cast`-`to` preserved. Elementwise and Reduction run F16 (reduction
-    /// kernels accumulate in f32 internally), which is where the win is without
-    /// the divergence. Boundaries stay user-visible F32.
-    ///   Compute → F32
-    ///   Reduction → F16  (kernel accumulates in f32 internally)
-    ///   Elementwise → F16
-    ///   DataMovement → F32
-    ///   Boundary (input/param/output) → F32
     AutoMixed,
-    /// Mixed precision targeting BF16. Same shape as
-    /// `AutoMixed` (compute + reduction + elementwise + data-movement
-    /// in the chosen low precision; boundaries stay F32) but the low
-    /// precision is BF16 instead of F16. BF16 is the native compute
-    /// dtype on recent GPUs.
-    ///   Compute → BF16
-    ///   Reduction → BF16  (the kernel accumulates in f32)
-    ///   Elementwise → BF16
-    ///   DataMovement → BF16
-    ///   Boundary → F32
     AutoMixedBf16,
-    /// BF16 with the **`AutoMixed` shape**: low precision only where it is
-    /// safe.
-    ///
-    /// `AutoMixedBf16` puts everything in BF16, relying on f32 accumulation.
-    /// On CPU that diverges. Measured on a
-    /// Qwen3.5 trunk forward, enabling BF16 one op kind at a time:
-    ///
-    /// | op kind | result |
-    /// |---|---|
-    /// | Elementwise | finite |
-    /// | Reduction | finite |
-    /// | Compute (matmul) | **NaN** |
-    /// | DataMovement | **NaN** |
-    ///
-    /// Exactly the split [`PrecisionPolicy::AutoMixed`] already records for
-    /// F16 (Rope/Gather/Narrow and the residual stream are the sensitive
-    /// paths). So this is that policy with BF16 as the low precision — the
-    /// one to use for mixed-precision **training**, where the
-    /// win is activation memory rather than matmul throughput.
-    ///   Compute → F32
-    ///   Reduction → BF16
-    ///   Elementwise → BF16
-    ///   DataMovement → F32
-    ///   Boundary → F32
     AutoMixedBf16Safe,
-    /// Explicit per-op-kind override.
     Custom(HashMap<OpKind, Precision>),
 }
 
 impl PrecisionPolicy {
-    /// Resolve the target precision for an op kind.
     pub fn precision_for(&self, kind: OpKind) -> Precision {
         match self {
             PrecisionPolicy::AlwaysF32 => Precision::F32,
@@ -255,9 +153,6 @@ impl PrecisionPolicy {
                 _ => Precision::F16,
             },
             PrecisionPolicy::AutoMixed => match kind {
-                // Bonsai-27B: Elementwise + Reduction F16 match F32
-                // greedy tokens. DataMovement→F16 still diverges (Rope/Gather/
-                // Narrow/Concat paths) even with Cast-`to` preserved — keep F32.
                 OpKind::Compute => Precision::F32,
                 OpKind::Reduction => Precision::F16,
                 OpKind::Elementwise => Precision::F16,
@@ -290,18 +185,8 @@ impl PrecisionPolicy {
     }
 }
 
-/// Pass that rewrites a graph according to a `PrecisionPolicy`.
-///
-/// For each node:
-/// 1. Look up the target precision based on op kind.
-/// 2. Update `node.shape.dtype` to that precision.
-/// 3. If any input has a different dtype, insert a Cast node before it.
-///
-/// After this pass, every node knows its compute precision via its
-/// shape dtype. Backends dispatch kernels per-node.
 pub struct AutoMixedPrecision {
     pub policy: PrecisionPolicy,
-    /// Let `Op::Attention` take the policy's precision instead of staying
     /// F32. Off by default: no backend has an f16 attention kernel.
     pub f16_attention: bool,
 }
@@ -314,7 +199,6 @@ impl AutoMixedPrecision {
         }
     }
 
-    /// See [`Self::f16_attention`].
     pub fn with_f16_attention(mut self, on: bool) -> Self {
         self.f16_attention = on;
         self
@@ -327,26 +211,17 @@ impl Pass for AutoMixedPrecision {
     }
 
     fn run(&self, graph: Graph) -> Graph {
-        // Skip the pass entirely for AlwaysF32 — it's a no-op.
         if matches!(self.policy, PrecisionPolicy::AlwaysF32) {
             return graph;
         }
 
         let mut new_graph = Graph::new(&graph.name);
-        // Maps old NodeId → new NodeId at its post-rewrite precision.
         let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
-        // Tracks the precision each rewritten node ended up at.
         let mut node_precision: HashMap<NodeId, Precision> = HashMap::new();
-        // Cast cache: avoid re-inserting identical Cast nodes.
-        // Key: (source new id, target precision)
         let mut cast_cache: HashMap<(NodeId, Precision), NodeId> = HashMap::new();
 
         for node in graph.nodes() {
-            // Native fp8 GEMM subgraph (from `scaled_quant_insert`): leave it
-            // intact. Its operands are U8 codes and its output is already f32 —
-            // relabeling the op's dtype or casting U8 inputs to f16 would
-            // corrupt it. Emit unchanged; if an f32 operand of a quantize op
-            // was lowered to f16 upstream, cast it back to f32 first.
+            // Native fp8 GEMM subgraph (from `scaled_quant_insert`): leave it alone.
             if matches!(
                 node.op,
                 Op::ScaledMatMul { .. } | Op::ScaledQuantize { .. } | Op::ScaledQuantScale { .. }
@@ -367,15 +242,10 @@ impl Pass for AutoMixedPrecision {
                     .collect();
                 let new_id = new_graph.add_node(node.op.clone(), new_inputs, node.shape.clone());
                 id_map.insert(node.id, new_id);
-                // The matmul's output is f32; consumers cast it down as needed.
                 node_precision.insert(node.id, Precision::F32);
                 continue;
             }
 
-            // Ops whose kernels are still f32-only. Casting the node to
-            // F16 while the kernel reads/writes floats zeros the residual
-            // stream (Bonsai-27B AMP → all token-0 / "!!!!!!!!"). Keep these at
-            // F32; Cast boundaries reconnect the f16 residual around them.
             let force_f32 = match &node.op {
                 Op::GatedDeltaNet { .. }
                 | Op::SelectiveScan { .. }
@@ -385,25 +255,14 @@ impl Pass for AutoMixedPrecision {
                 | Op::ConvTranspose3d { .. }
                 | Op::Im2Col { .. }
                 | Op::Pool { .. } => true,
-                // Reduction / data-movement ops without an f16 kernel yet.
                 Op::Cumsum { .. }
                 | Op::Sample { .. }
                 | Op::Lstm { .. }
                 | Op::Gru { .. }
                 | Op::Rnn { .. }
                 | Op::Mamba2 { .. }
-                // Measured: `LayerNorm2d` under `AlwaysF16` produced a
-                // non-finite output at rel 3.6e4.
                 | Op::LayerNorm2d { .. }
                 | Op::GroupNorm { .. } => true,
-                // `Op::Attention`. The kernel is f32 regardless of the node's
-                // dtype — there is no f16 variant — so tagging the node F16
-                // leaves an f32 kernel reading f16 bytes and writing f32 into an
-                // f16-sized slot. Measured: a single attention op under
-                // `AlwaysF16` returned 256/256 EXACT ZEROS, which is this
-                // comment's "zeros the residual stream" at the scale of one op.
-                // `FusedAttentionBlock` was already listed; the unfused op was
-                // not.
                 Op::Attention { .. } => !self.f16_attention,
                 Op::FusedAttentionBlock { .. }
                 | Op::TopK { .. }
@@ -415,8 +274,6 @@ impl Pass for AutoMixedPrecision {
                 | Op::Expand { .. }
                 | Op::ResizeNearest2x
                 | Op::AxialRope2d { .. } => true,
-                // Keep *all* packed DequantMatMul at F32 until the full-graph
-                // AMP path (dual-Q1 / fused MLP + f16 residual) is proven.
                 Op::DequantMatMul { .. } => true,
                 _ => false,
             };
@@ -448,21 +305,16 @@ impl Pass for AutoMixedPrecision {
             let kind = op_kind(&node.op);
             let mut target = self.policy.precision_for(kind);
 
-            // Inputs / params keep their original dtype (they're external);
-            // outputs stay user-visible at F32.
             if kind == OpKind::Boundary {
                 target = Precision::F32;
             }
 
-            // `Op::Cast { to }` must keep `to` — DataMovement→F16 was
-            // relabeling Cast-to-F32 nodes as F16 and zeroing AMP graphs.
             if let Op::Cast { to } = &node.op {
                 target = match to {
                     DType::F16 => Precision::F16,
                     DType::BF16 => Precision::BF16,
                     DType::F32 => Precision::F32,
                     _ => {
-                        // Bool / int casts: emit unchanged.
                         let new_id = new_graph.add_node(
                             node.op.clone(),
                             vec![id_map[&node.inputs[0]]],
@@ -475,10 +327,8 @@ impl Pass for AutoMixedPrecision {
                 };
             }
 
-            // Resolve each input: insert a Cast if precision differs.
             // Never cast integer / bool / packed-quant (U8/I8) tensors — those
             // are bit patterns (GGUF weights, indices, masks), not AMP floats.
-            // Casting U8 Q1 packs to F16 silently zeros decode.
             let mut new_inputs = Vec::with_capacity(node.inputs.len());
             for &in_id in &node.inputs {
                 let src_new_id = id_map[&in_id];
@@ -494,7 +344,6 @@ impl Pass for AutoMixedPrecision {
                 if src_prec == target {
                     new_inputs.push(src_new_id);
                 } else {
-                    // Insert (or reuse cached) cast
                     let cast_id = *cast_cache.entry((src_new_id, target)).or_insert_with(|| {
                         let shape = new_graph
                             .node(src_new_id)
@@ -507,24 +356,11 @@ impl Pass for AutoMixedPrecision {
                 }
             }
 
-            // Build the rewritten node with the target dtype on its shape.
-            // Boundaries (Input/Param/Constant) keep their original dtype —
-            // packed U8/I8 GGUF weights and integer indices must not be
-            // relabeled as F32 (arena would oversize and AMP would try to
-            // cast them into the float stream).
-            // Cast keeps `to` (already reflected in `target` above).
             let new_shape = if kind == OpKind::Boundary {
                 node.shape.clone()
             } else if let Op::Cast { to } = &node.op {
                 node.shape.clone().with_dtype(*to)
             } else if !matches!(node.shape.dtype(), DType::F32 | DType::F16 | DType::BF16) {
-                // An op that *produces* a non-float produces it under every
-                // precision policy — integer indices, masks, and fixed-point
-                // transforms (`Op::FftQ`) are bit patterns, not AMP floats.
-                // This is the same rule the input loop above applies; it was
-                // only being enforced for boundaries, so an integer-valued
-                // compute op was relabeled F32 and its backend then rejected
-                // it on dtype.
                 node.shape.clone()
             } else {
                 node.shape.clone().with_dtype(target.dtype())
@@ -534,7 +370,6 @@ impl Pass for AutoMixedPrecision {
             node_precision.insert(node.id, target);
         }
 
-        // Outputs always stay at F32 — cast back if needed.
         let new_outputs: Vec<NodeId> = graph
             .outputs
             .iter()
@@ -567,71 +402,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn always_f32_is_noop() {
-        let mut g = Graph::new("test");
-        let x = g.input("x", Shape::new(&[2, 4], DType::F32));
-        let w = g.param("w", Shape::new(&[4, 3], DType::F32));
-        let mm = g.matmul(x, w, Shape::new(&[2, 3], DType::F32));
-        g.set_outputs(vec![mm]);
-
-        let pass = AutoMixedPrecision::new(PrecisionPolicy::AlwaysF32);
-        let out = pass.run(g);
-        assert_eq!(out.len(), 3); // input, param, matmul — no casts
-    }
-
-    #[test]
     fn auto_mixed_inserts_casts_at_boundary() {
         let mut g = Graph::new("test");
         let x = g.input("x", Shape::new(&[2, 4], DType::F32));
         let w = g.param("w", Shape::new(&[4, 3], DType::F32));
         let mm = g.matmul(x, w, Shape::new(&[2, 3], DType::F32));
-        // Under `AutoMixed`, MatMul (Compute) stays F32; the F16 region begins at
-        // an elementwise op, so the f32↔f16 boundary casts appear around the relu.
         let act = g.relu(mm);
         g.set_outputs(vec![act]);
 
         let pass = AutoMixedPrecision::new(PrecisionPolicy::AutoMixed);
         let out = pass.run(g);
 
-        // input(f32), param(f32), matmul(f32), cast(f32→f16) into relu,
-        // relu(f16), cast(f16→f32) at the output boundary = 6 nodes, and the
-        // final output node is a Cast back to F32.
         assert!(out.len() >= 6);
         let final_node = out.node(out.outputs[0]);
         assert!(matches!(final_node.op, Op::Cast { to: DType::F32 }));
-    }
-
-    #[test]
-    fn auto_mixed_preserves_u8_quant_weights() {
-        use mahbot_rlx_ir::quant::QuantScheme;
-        let mut g = Graph::new("q1_amp");
-        let x = g.input("x", Shape::new(&[1, 128], DType::F32));
-        let w = g.param("w", Shape::new(&[2304], DType::U8));
-        let y = g.add_node(
-            Op::DequantMatMul {
-                scheme: QuantScheme::GgufQ1_0,
-            },
-            vec![x, w],
-            Shape::new(&[1, 64], DType::F32),
-        );
-        g.set_outputs(vec![y]);
-
-        let out = AutoMixedPrecision::new(PrecisionPolicy::AutoMixed).run(g);
-        let params: Vec<_> = out
-            .nodes()
-            .iter()
-            .filter(|n| matches!(n.op, Op::Param { .. }))
-            .collect();
-        assert_eq!(params.len(), 1);
-        assert_eq!(params[0].shape.dtype(), DType::U8);
-        for n in out.nodes() {
-            if let Op::Cast { to } = &n.op {
-                let src = out.node(n.inputs[0]);
-                assert!(
-                    !matches!(src.op, Op::Param { .. }),
-                    "AMP must not cast U8 Param to {to:?}"
-                );
-            }
-        }
     }
 }

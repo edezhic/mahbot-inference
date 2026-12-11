@@ -3,18 +3,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Qwen2-VL window-attention token reorder helpers.
-//!
-//! Matches llama.cpp `ggml_get_rows` on a 2-D matrix after packing `merge_sq`
-//! spatial tokens into the feature axis. Sequence length stays `n_pos`; only
-//! the `n_pos / merge_sq` window groups are permuted.
 
 use super::{HirGraphExt, HirMut, HirNodeId};
 
-/// Permute window groups before window-attention blocks.
-///
-/// Input `x`: `[batch, n_pos, n_embd]`  
-/// `inv_window_idx`: `[n_win]` with `n_win = n_pos / merge_sq`  
-/// Output: `[batch, n_pos, n_embd]`
 pub fn window_token_gather_bsn(
     g: &mut HirMut,
     x: HirNodeId,
@@ -34,11 +25,6 @@ pub fn window_token_gather_bsn(
     g.reshape_(grouped, vec![batch as i64, n_pos as i64, n_embd as i64])
 }
 
-/// Restore window order after the spatial merger MLP.
-///
-/// Input `x`: `[batch, n_out, n_embd]` (or equivalent 2-D `[n_out, n_embd]`)  
-/// `window_idx`: `[n_out]`  
-/// Output: `[batch, n_out, n_embd]`
 pub fn window_token_scatter_bsn(
     g: &mut HirMut,
     x: HirNodeId,

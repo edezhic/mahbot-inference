@@ -2,36 +2,12 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! pocketfft's 1-D transforms (`scipy/_lib/pocketfft` @ `9367142`, the header SciPy
-//! 1.17.1 and torch build `scipy.fft` / `torch.fft` from) in Rust, operation for
-//! operation as clang compiles them on macOS arm64 (`-ffp-contract=on`):
-//!
-//! * an FMA exactly where clang fuses — a `x ± a*b` written in **one scalar
-//!   expression**, the left product first (`a*b + c*d` → `fma(a, b, c*d)`). The
-//!   `cmplx` operators are separate functions, so complex expressions
-//!   (`t0 + t1*twr`) are never fused; compound `x += a*b` is, `x += a*b + c*d` is
-//!   fused inside the right-hand side only;
-//! * the FFTPACK passes (radix 2, 3, 4, 5, 7, 8, 11 and generic for complex; 2, 3, 4,
-//!   5 and generic for real), Bluestein for lengths with a large prime factor, the
-//!   plan choice by `cost_guess`, and the two-table twiddles (`sincos_2pibyn`,
-//!   computed in `f64` and rounded to `T`);
-//! * pocketfft's signed zeros (`akf[0]*T0(0)`, `T0(0)*c[0]` as padding).
-//!
-//! Two choices decide the rounding, and [`Options`] selects both:
-//!
-//! * [`Contraction`]: whether `x ± a*b` is fused as clang `-ffp-contract=on`
-//!   compiles it (SciPy/torch on macOS arm64), or rounded twice (an x86-64 baseline
-//!   build without FMA);
-//! * [`Twiddles`]: how each `cos(a)`, `sin(a)` pair is evaluated: one merged
-//!   `__sincos_stret` call (what clang emits on Darwin), or separate libm calls.
-//!
-//! Measured: SciPy 1.17.1 on macOS arm64 is `Contraction::Clang` +
-//! `Twiddles::AppleSinCos` (every `tests/vectors` output bit-identical); with
-//! separate `sin` / `cos` 286 outputs differ.
+//! pocketfft's 1-D transforms (`9367142`), operation for operation as clang
+//! `-ffp-contract=on` compiles them: an FMA exactly where a `x ± a*b` is written
+//! in one scalar expression. [`Options`] selects contraction and twiddles.
 
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
-/// The scalar types pocketfft is instantiated for here.
 pub trait Real:
     Copy
     + PartialEq
@@ -43,14 +19,14 @@ pub trait Real:
     + Neg<Output = Self>
     + std::fmt::Debug
 {
-    /// Whether `fma` fuses (also decides the twiddle products' rounding).
+    /// Whether `fma` fuses; also decides the twiddle products' rounding.
     const FUSED: bool = true;
-    /// `self*b + c` where the reference fuses it.
     fn fma(self, b: Self, c: Self) -> Self;
     fn of(x: f64) -> Self;
     const ZERO: Self;
     const ONE: Self;
 }
+
 impl Real for f64 {
     #[inline(always)]
     fn fma(self, b: f64, c: f64) -> f64 {
@@ -63,6 +39,7 @@ impl Real for f64 {
     const ZERO: f64 = 0.0;
     const ONE: f64 = 1.0;
 }
+
 impl Real for f32 {
     #[inline(always)]
     fn fma(self, b: f32, c: f32) -> f32 {
@@ -76,7 +53,6 @@ impl Real for f32 {
     const ONE: f32 = 1.0;
 }
 
-/// `T` with every contraction rounded twice: `fma(a, b, c)` is `a*b + c`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[repr(transparent)]
 pub struct NoFma<T>(pub T);
@@ -103,6 +79,7 @@ impl<T: Real> Neg for NoFma<T> {
         NoFma(-self.0)
     }
 }
+
 impl<T: Real> Real for NoFma<T> {
     const FUSED: bool = false;
     #[inline(always)]
@@ -117,7 +94,6 @@ impl<T: Real> Real for NoFma<T> {
     const ONE: Self = NoFma(T::ONE);
 }
 
-/// `cmplx<T>`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Cx<T> {
     pub r: T,
@@ -137,15 +113,13 @@ impl<T: Real> Cx<T> {
     fn sub(self, o: Cx<T>) -> Cx<T> {
         Cx::new(self.r - o.r, self.i - o.i)
     }
-    /// `cmplx * T` (not fused: a separate operator).
     #[inline(always)]
     fn scale(self, s: T) -> Cx<T> {
         Cx::new(self.r * s, self.i * s)
     }
 }
 
-/// `special_mul<fwd>(v1, v2)`: `v1 · conj(v2)` (fwd) or `v1 · v2`, each component one
-/// fused expression.
+/// `v1 · conj(v2)` (fwd) or `v1 · v2`, each component fused.
 #[inline(always)]
 fn smul<T: Real>(fwd: bool, v1: Cx<T>, v2: Cx<T>) -> Cx<T> {
     if fwd {
@@ -154,12 +128,12 @@ fn smul<T: Real>(fwd: bool, v1: Cx<T>, v2: Cx<T>) -> Cx<T> {
         Cx::new(v1.r.fma(v2.r, -(v1.i * v2.i)), v1.r.fma(v2.i, v1.i * v2.r))
     }
 }
-/// `PM(a, b, c, d)`: `(c + d, c - d)`.
+
 #[inline(always)]
 fn pm<T: Real>(c: Cx<T>, d: Cx<T>) -> (Cx<T>, Cx<T>) {
     (c.add(d), c.sub(d))
 }
-/// `ROTX90<fwd>`.
+
 #[inline(always)]
 fn rotx90<T: Real>(fwd: bool, a: Cx<T>) -> Cx<T> {
     if fwd {
@@ -169,38 +143,27 @@ fn rotx90<T: Real>(fwd: bool, a: Cx<T>) -> Cx<T> {
     }
 }
 
-// ── twiddles ──────────────────────────────────────────────────────────────────
-
-/// How the twiddles' `cos(a)`, `sin(a)` pairs are evaluated (in `f64`, then
-/// rounded to `T`). The two disagree in the last bit for a few angles because
-/// neither Apple's `sin`/`cos` nor its `__sincos_stret` is correctly rounded.
+/// How the twiddles' `cos(a)`, `sin(a)` pairs are evaluated; the two disagree in
+/// the last bit for a few angles.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Twiddles {
-    /// What a clang `-O3` build does on this target: [`Twiddles::AppleSinCos`] on
-    /// macOS, [`Twiddles::Separate`] elsewhere.
+    /// [`Twiddles::AppleSinCos`] on macOS, [`Twiddles::Separate`] elsewhere.
     #[default]
     Platform,
-    /// One `__sincos_stret` call per angle, as clang merges `cos`+`sin` on Darwin
-    /// (SciPy's and torch's macOS wheels). Only macOS has it; on other targets this
-    /// is [`Twiddles::Separate`], which can differ in the last bit.
+    /// One `__sincos_stret` call per angle, as clang merges `cos`+`sin` on Darwin.
     AppleSinCos,
-    /// Separate `cos` and `sin` calls: Apple's libm, or glibc's (Linux, and its
-    /// pure-Rust port in [`mahbot_rlx_libm`]).
+    /// Separate `cos` and `sin` calls: Apple's libm, or glibc's.
     Separate,
-    /// The Linux x86-64 SciPy build's twiddles on every host: separate calls to
-    /// glibc's `cos` / `sin` (mahbot-rlx-libm's ports) and the x87 `long double` angle.
-    /// The choice for results that must be identical on every platform and device.
+    /// The Linux x86-64 wheel's twiddles on every host: glibc's `cos` / `sin`.
     Linux,
 }
 
 impl Twiddles {
-    /// Whether this choice reproduces its reference on the current target.
     pub fn exact_here(self) -> bool {
         !matches!(self, Twiddles::AppleSinCos) || cfg!(target_os = "macos")
     }
     fn merged(self) -> bool {
         match self {
-            // the platform's reference
             Twiddles::Platform => mahbot_rlx_libm::platform::macos_reference(),
             Twiddles::AppleSinCos => cfg!(target_os = "macos"),
             Twiddles::Separate | Twiddles::Linux => false,
@@ -208,24 +171,18 @@ impl Twiddles {
     }
 }
 
-/// Whether `x ± a*b` is fused.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Contraction {
-    /// What SciPy's wheel for this target does: [`Contraction::Clang`] on Apple
-    /// targets, [`Contraction::None`] elsewhere — the Linux x86-64 wheel (the Linux
-    /// reference) is an SSE2 baseline build: `pypocketfft*.so` contains no FMA
-    /// instruction.
+    /// [`Contraction::Clang`] on Apple targets, [`Contraction::None`] elsewhere.
     #[default]
     Platform,
-    /// Exactly where clang `-ffp-contract=on` fuses: one scalar expression, the
-    /// left product first (SciPy/torch builds on arm64, and on x86-64 with FMA).
+    /// Exactly where clang `-ffp-contract=on` fuses: one scalar expression.
     Clang,
     /// Never: every product rounded (an x86-64 SSE2 baseline build).
     None,
 }
 
 impl Contraction {
-    /// Whether this choice fuses on the current target.
     pub fn fused(self) -> bool {
         match self {
             Contraction::Platform => mahbot_rlx_libm::platform::apple_reference(),
@@ -235,7 +192,6 @@ impl Contraction {
     }
 }
 
-/// The rounding of a transform.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Options {
     pub contraction: Contraction,
@@ -243,10 +199,7 @@ pub struct Options {
 }
 
 impl Options {
-    /// `scipy.fft` / `torch.fft` (CPU) on macOS arm64, measured bit-identical
-    /// — with the `libm` feature: `AppleSinCos` twiddles call Apple's
-    /// `__sincos_stret`; without it they are the pure-Rust `sin`/`cos`, the
-    /// same as [`Twiddles::Separate`].
+    /// `scipy.fft` / `torch.fft` (CPU) on macOS arm64, measured bit-identical.
     pub const SCIPY_MACOS_ARM64: Options = Options {
         contraction: Contraction::Clang,
         twiddles: Twiddles::AppleSinCos,
@@ -258,7 +211,6 @@ impl Options {
     };
 }
 
-/// `(cos a, sin a)`.
 #[inline(never)]
 fn cos_sin(a: f64, merged: bool, linux: bool) -> (f64, f64) {
     if linux {
@@ -267,8 +219,6 @@ fn cos_sin(a: f64, merged: bool, linux: bool) -> (f64, f64) {
             mahbot_rlx_libm::sin(std::hint::black_box(a)),
         );
     }
-    // Apple's merged `__sincos_stret` (the macOS scipy twiddles) with
-    // mahbot-rlx-libm's `libm` feature; the Rust ports otherwise.
     if merged {
         let (s, c) = mahbot_rlx_libm::reference::sincos(a);
         return (c, s);
@@ -279,7 +229,6 @@ fn cos_sin(a: f64, merged: bool, linux: bool) -> (f64, f64) {
     )
 }
 
-/// `sincos_2pibyn<T>::calc(x, n, ang)` (in `f64`).
 fn calc(x: usize, n: usize, ang: f64, merged: bool, linux: bool) -> Cx<f64> {
     let mut x = x << 3;
     let c = |v: usize| cos_sin(v as f64 * ang, merged, linux);
@@ -319,7 +268,7 @@ fn calc(x: usize, n: usize, ang: f64, merged: bool, linux: bool) -> Cx<f64> {
     }
 }
 
-/// `sincos_2pibyn<T>`: `e^{2πi·k/n}` from two tables of `f64` values.
+/// `e^{2πi·k/n}` from two tables.
 struct SinCos2PiByN {
     n: usize,
     mask: usize,
@@ -332,7 +281,6 @@ impl SinCos2PiByN {
     fn new(n: usize, tw: Twiddles) -> Self {
         let merged = tw.merged();
         let linux = tw == Twiddles::Linux;
-        // Thigh(0.25L*pi/n): long double is double on Apple arm64, x87 on x86-64 Linux
         let ang = if linux {
             crate::x87::quarter_pi_over_as(n, true)
         } else {
@@ -380,8 +328,6 @@ impl SinCos2PiByN {
     }
 }
 
-// ── util ──────────────────────────────────────────────────────────────────────
-
 fn largest_prime_factor(mut n: usize) -> usize {
     let mut res = 1;
     while n & 1 == 0 {
@@ -424,7 +370,6 @@ fn cost_guess(mut n: usize) -> f64 {
     result * ni as f64
 }
 
-/// `util::good_size_cmplx`: the smallest 2·3·5·7·11-smooth number `≥ n`.
 pub fn good_size_cmplx(n: usize) -> usize {
     if n <= 12 {
         return n;
@@ -464,7 +409,6 @@ pub fn good_size_cmplx(n: usize) -> usize {
     bestfac
 }
 
-/// `util::good_size_real`: the smallest 2·3·5-smooth number `≥ n`.
 pub fn good_size_real(n: usize) -> usize {
     if n <= 6 {
         return n;
@@ -496,9 +440,6 @@ pub fn good_size_real(n: usize) -> usize {
     bestfac
 }
 
-// ── complex FFTPACK (cfftp) ───────────────────────────────────────────────────
-
-/// A long-double literal as `T0(…L)` converts it on arm64 (via `double`).
 #[inline(always)]
 fn lit<T: Real>(x: f64) -> T {
     T::of(x)
@@ -525,7 +466,6 @@ impl<T: Real> Cfftp<T> {
         if length == 1 {
             return p;
         }
-        // factorize
         let mut len = length;
         let mut f = Vec::new();
         while len & 7 == 0 {
@@ -553,7 +493,6 @@ impl<T: Real> Cfftp<T> {
         if len > 1 {
             f.push(len);
         }
-        // twiddles
         let tw = SinCos2PiByN::new(length, tw);
         let mut l1 = 1;
         for &ip in &f {
@@ -586,7 +525,6 @@ impl<T: Real> Cfftp<T> {
         self.length == 0
     }
 
-    /// `exec(c, fct, fwd)`.
     pub fn exec(&self, c: &mut [Cx<T>], fct: T, fwd: bool) {
         let n = self.length;
         if n == 1 {
@@ -706,9 +644,7 @@ fn pass4<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<T
     }
 }
 
-/// `y1*a ± y2*b ± …` as clang contracts it: the first two products as
-/// `fma(y1, a, ±(y2*b))`, each further one `fma(±yk, v, acc)`. `terms[0]`'s sign is
-/// the unary sign on its coefficient.
+/// `y1*a ± y2*b ± …` as clang contracts it.
 #[inline(always)]
 fn signed_chain<T: Real>(terms: &[(T, T)]) -> T {
     let (c0, v0) = terms[0];
@@ -735,7 +671,6 @@ fn pass5<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<T
             let (t1, t4) = pm(cc_(i, 1, k), cc_(i, 4, k));
             let (t2, t3) = pm(cc_(i, 2, k), cc_(i, 3, k));
             ch[chi(i, k, 0)] = Cx::new(t0.r + t1.r + t2.r, t0.i + t1.i + t2.i);
-            // (u1, u2, twar, twbr, twai, ±twbi): the sign is the binary ± in the source
             for (u1, u2, twar, twbr, twai, twbi) in [
                 (1, 4, tw1r, tw2r, tw1i, tw2i),
                 (2, 3, tw2r, tw1r, tw2i, -tw1i),
@@ -814,6 +749,7 @@ fn rotx45<T: Real>(fwd: bool, a: Cx<T>) -> Cx<T> {
         Cx::new(h * (a.r - a.i), h * (a.i + a.r))
     }
 }
+
 fn rotx135<T: Real>(fwd: bool, a: Cx<T>) -> Cx<T> {
     let h: T = lit(std::f64::consts::FRAC_1_SQRT_2);
     if fwd {
@@ -945,7 +881,6 @@ fn pass11<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<
                 t1.i + t2.i + t3.i + t4.i + t5.i + t6.i,
             );
             for (u1, u2, x, y) in steps {
-                // complex operators: never fused
                 let ca = t1
                     .add(t2.scale(x[0]))
                     .add(t3.scale(x[1]))
@@ -981,7 +916,6 @@ fn pass11<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<
     }
 }
 
-/// `passg`: a generic odd prime factor; the result is left in `cc`.
 #[allow(clippy::too_many_arguments)]
 fn passg<T: Real>(
     fwd: bool,
@@ -1089,7 +1023,6 @@ fn passg<T: Real>(
         l += 1;
         lc -= 1;
     }
-    // shuffling and twiddling
     if ido == 1 {
         let (mut j, mut jc) = (1, ip - 1);
         while j < ipph {
@@ -1122,8 +1055,6 @@ fn passg<T: Real>(
     }
 }
 
-// ── real FFTPACK (rfftp) ──────────────────────────────────────────────────────
-
 struct RFact<T> {
     fct: usize,
     tw: Vec<T>,
@@ -1135,7 +1066,7 @@ pub struct Rfftp<T> {
     fact: Vec<RFact<T>>,
 }
 
-/// `MULPM(a, b, c, d, e, f)`: `a = c*e + d*f`, `b = c*f - d*e`, each fused.
+/// `a = c*e + d*f`, `b = c*f - d*e`, each fused.
 #[inline(always)]
 fn mulpm<T: Real>(c: T, d: T, e: T, f: T) -> (T, T) {
     (c.fma(e, d * f), c.fma(f, -(d * e)))
@@ -1203,8 +1134,6 @@ impl<T: Real> Rfftp<T> {
                     tws[ic] = t.r;
                     tws[ic + 1] = -t.i;
                     i += 2;
-                    // pocketfft decrements an unsigned `ic` past 0 on the last step; it is
-                    // never read after, so wrap as C does instead of panicking in debug.
                     ic = ic.wrapping_sub(2);
                 }
             }
@@ -1221,7 +1150,6 @@ impl<T: Real> Rfftp<T> {
         self.length == 0
     }
 
-    /// `exec(c, fct, r2hc)`.
     pub fn exec(&self, c: &mut [T], fct: T, r2hc: bool) {
         let n = self.length;
         if n == 1 {
@@ -1277,7 +1205,6 @@ impl<T: Real> Rfftp<T> {
                 l1 *= ip;
             }
         }
-        // copy_and_norm
         if !in_c {
             if fct != T::ONE {
                 for i in 0..n {
@@ -1346,7 +1273,6 @@ fn radf3<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
             let ic = ido - i;
             let (dr2, di2) = mulpm(w(0, i - 2), w(0, i - 1), cc_(i - 1, k, 1), cc_(i, k, 1));
             let (dr3, di3) = mulpm(w(1, i - 2), w(1, i - 1), cc_(i - 1, k, 2), cc_(i, k, 2));
-            // REARRANGE(dr2, di2, dr3, di3)
             let (t1, t2, t3, t4) = (dr2 + dr3, dr3 - dr2, di2 + di3, di2 - di3);
             let (dr2, di2, dr3, di3) = (t1, t3, t4, t2);
             ch[chi(i - 1, 0, k)] = cc_(i - 1, k, 0) + dr2;
@@ -1464,14 +1390,11 @@ fn radf5<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
             ch[chi(i, 4, k)] = ti4 + ti3;
             ch[chi(ic, 3, k)] = ti4 - ti3;
             i += 2;
-            // pocketfft decrements an unsigned `ic` past 0 on the last step; it is
-            // never read after, so wrap as C does instead of panicking in debug.
             ic = ic.wrapping_sub(2);
         }
     }
 }
 
-/// `radfg`: a generic odd factor; the result is left in `cc`.
 #[allow(clippy::too_many_arguments)]
 fn radfg<T: Real>(
     ido: usize,
@@ -1522,7 +1445,6 @@ fn radfg<T: Real>(
     let (mut j, mut jc) = (1, ip - 1);
     while j < ipph {
         for k in 0..l1 {
-            // MPINPLACE(C1(0,k,jc), C1(0,k,j))
             let (a, b) = (cc[c1i(0, k, jc)], cc[c1i(0, k, j)]);
             cc[c1i(0, k, jc)] = a - b;
             cc[c1i(0, k, j)] = a + b;
@@ -1719,8 +1641,6 @@ fn radb3<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
             ch[chi(i, k, 2)] = a;
             ch[chi(i - 1, k, 2)] = b;
             i += 2;
-            // pocketfft decrements an unsigned `ic` past 0 on the last step; it is
-            // never read after, so wrap as C does instead of panicking in debug.
             ic = ic.wrapping_sub(2);
         }
     }
@@ -1852,8 +1772,7 @@ fn radb5<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
                 ch[chi(i - 1, k, q)] = b;
             }
             i += 2;
-            // pocketfft decrements an unsigned `ic` past 0 on the last step; it is
-            // never read after, so wrap as C does instead of panicking in debug.
+            // pocketfft decrements `ic` past 0 on the last step; wrap as C does.
             ic = ic.wrapping_sub(2);
         }
     }
@@ -2033,8 +1952,6 @@ fn radbg<T: Real>(
     }
 }
 
-// ── Bluestein ────────────────────────────────────────────────────────────────
-
 pub struct FftBlue<T> {
     n: usize,
     n2: usize,
@@ -2125,7 +2042,6 @@ impl<T: Real> FftBlue<T> {
             }
         } else {
             tmp[0] = Cx::new(c[0], c[0] * T::ZERO);
-            // std::copy_n(c+1, n-1, &tmp[1].r)
             for k in 0..n - 1 {
                 let z = &mut tmp[1 + k / 2];
                 if k % 2 == 0 {
@@ -2150,9 +2066,6 @@ impl<T: Real> FftBlue<T> {
     }
 }
 
-// ── plans ─────────────────────────────────────────────────────────────────────
-
-/// `pocketfft_c<T>`.
 pub enum PlanC<T> {
     Pack(Cfftp<T>),
     Blue(FftBlue<T>),
@@ -2185,7 +2098,6 @@ impl<T: Real> PlanC<T> {
     }
 }
 
-/// `pocketfft_r<T>`.
 pub enum PlanR<T> {
     Pack(Rfftp<T>),
     Blue(FftBlue<T>),
@@ -2218,20 +2130,20 @@ impl<T: Real> PlanR<T> {
     }
 }
 
-// ── the 1-D entry points (`general_r2c` / `general_c2r` / `c2c`) ──────────────
-
-/// `T` as [`NoFma<T>`] and back (`repr(transparent)`, so a copy).
+/// `T` as [`NoFma<T>`] and back (a copy).
 fn wrap<T: Real>(x: &[T]) -> Vec<NoFma<T>> {
     x.iter().map(|&v| NoFma(v)).collect()
 }
+
 fn wrap_c<T: Real>(x: &[Cx<T>]) -> Vec<Cx<NoFma<T>>> {
     x.iter().map(|c| Cx::new(NoFma(c.r), NoFma(c.i))).collect()
 }
+
 fn unwrap_c<T: Real>(x: Vec<Cx<NoFma<T>>>) -> Vec<Cx<T>> {
     x.into_iter().map(|c| Cx::new(c.r.0, c.i.0)).collect()
 }
 
-/// `pocketfft::r2c` of `x.len()` reals → `n/2 + 1` complex, scaled by `fct`.
+/// `x.len()` reals → `n/2 + 1` complex, scaled by `fct`.
 pub fn r2c<T: Real>(x: &[T], forward: bool, fct: T, opt: Options) -> Vec<Cx<T>> {
     match opt.contraction.fused() {
         true => r2c_in(x, forward, fct, opt.twiddles),
@@ -2239,7 +2151,7 @@ pub fn r2c<T: Real>(x: &[T], forward: bool, fct: T, opt: Options) -> Vec<Cx<T>> 
     }
 }
 
-/// `pocketfft::c2r`: `n/2 + 1` complex → `n` reals, scaled by `fct`.
+/// `n/2 + 1` complex → `n` reals, scaled by `fct`.
 pub fn c2r<T: Real>(x: &[Cx<T>], n: usize, forward: bool, fct: T, opt: Options) -> Vec<T> {
     match opt.contraction.fused() {
         true => c2r_in(x, n, forward, fct, opt.twiddles),
@@ -2250,7 +2162,6 @@ pub fn c2r<T: Real>(x: &[Cx<T>], n: usize, forward: bool, fct: T, opt: Options) 
     }
 }
 
-/// `pocketfft::c2c` of `x.len()` complex values, scaled by `fct`.
 pub fn c2c<T: Real>(x: &[Cx<T>], forward: bool, fct: T, opt: Options) -> Vec<Cx<T>> {
     match opt.contraction.fused() {
         true => c2c_in(x, forward, fct, opt.twiddles),
@@ -2298,8 +2209,6 @@ fn c2c_in<T: Real>(x: &[Cx<T>], forward: bool, fct: T, tw: Twiddles) -> Vec<Cx<T
     c
 }
 
-/// A reusable complex plan of one length under one [`Options`] (twiddles built
-/// once; `exec` is `&self`, so one plan serves many rows and threads).
 pub enum C2cPlan<T> {
     Fused(PlanC<T>),
     Unfused(PlanC<NoFma<T>>),
@@ -2313,7 +2222,6 @@ impl<T: Real> C2cPlan<T> {
         }
     }
 
-    /// In place: `c ← fct · DFT±(c)` (`forward` is the `e^{-2πi…}` sign).
     pub fn exec(&self, c: &mut [Cx<T>], forward: bool, fct: T) {
         match self {
             C2cPlan::Fused(p) => p.exec(c, fct, forward),
@@ -2328,11 +2236,6 @@ impl<T: Real> C2cPlan<T> {
     }
 }
 
-// ── plan export (for lowering the transform into another IR) ─────────────────
-
-/// One complex pass of a [`Cfftp`] plan: factor `ip` at stride `l1`, inner length
-/// `ido`. `tw[(j-1)*(ido-1) + i-1]` is pass twiddle `WA(j-1, i)`; `tws` (factors
-/// above 11 only) the generic pass's `csarr`.
 #[derive(Clone, Debug)]
 pub struct PassSpec<T> {
     pub ip: usize,
@@ -2342,8 +2245,6 @@ pub struct PassSpec<T> {
     pub tws: Vec<Cx<T>>,
 }
 
-/// A complex plan as data: the passes in execution order, or Bluestein around an
-/// inner plan of length `n2` (`bk` the chirp, `bkf` its scaled transform).
 #[derive(Clone, Debug)]
 pub enum C2cSpec<T> {
     Pack(Vec<PassSpec<T>>),
@@ -2391,7 +2292,7 @@ impl<T: Real> PlanC<T> {
 }
 
 impl<T: Real> C2cPlan<T> {
-    /// The plan's passes and constants, rounded exactly as `exec` uses them.
+    /// The plan's passes and constants.
     pub fn spec(&self) -> C2cSpec<T> {
         fn un<T: Real>(v: &[Cx<NoFma<T>>]) -> Vec<Cx<T>> {
             v.iter().map(|c| Cx::new(c.r.0, c.i.0)).collect()

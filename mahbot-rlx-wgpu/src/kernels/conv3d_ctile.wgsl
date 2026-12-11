@@ -86,11 +86,9 @@ fn conv_act(v: f32) -> f32 {
     return rlx_activation_apply(params.act - 1u, v);
 }
 
-// Four, measured. Eight accumulators doubles the reuse per loaded input and
-// is worse: against the same scalar control in one process, four channels per
-// thread is 4.18x and eight is 2.49x. Register pressure costs more occupancy
-// than the extra reuse buys — the same trade that ruled out wider tiles on the
-// Metal backend.
+// Four channels a thread. Register pressure costs more occupancy than the
+// extra reuse of eight accumulators buys — the same trade that ruled out wider
+// tiles on the Metal backend.
 const CO_TILE: u32 = 4u;
 
 @compute @workgroup_size(64)
@@ -355,10 +353,7 @@ fn conv3d_ctile_w4(
 // vec4s per position: each input load feeds eight multiply-adds — half the
 // input traffic of `conv3d_ctile_w4`, whose four-channel tiles re-read every
 // input voxel once per tile. Same taps-then-channels order per output, so
-// the same sums. Measured on MindGrab (M4 Pro): 1.85 → 1.25 s of convs.
-// Sixteen channels × two positions was no faster, weights staged in
-// workgroup memory ten times slower, and a mask-free path for taps inside
-// the volume made no difference.
+// the same sums.
 @compute @workgroup_size(64)
 fn conv3d_ctile_w4c8(
     @builtin(global_invocation_id) gid: vec3<u32>,
@@ -519,10 +514,9 @@ fn conv3d_ctile_w4c8(
 //     workgroup rather than once a thread;
 //   * a row's six inputs are read once and feed all three of its taps.
 //
-// 2.5-8× `conv3d_ctile_w4c8` on FastSurfer's layers (71 → 71 channels over
-// 16 × 256² is 134 → 29 ms on an M4 Pro in Chrome). Each output still sums
-// its channels in order, but channel-major then tap rather than tap-major,
-// so sums differ from the other kernels' in the last bits.
+// Each output still sums its channels in order, but channel-major then tap
+// rather than tap-major, so sums differ from the other kernels' in the last
+// bits.
 var<workgroup> k3_w: array<vec4<f32>, 144>; // [8 channels][9 taps][2 vec4]
 
 @compute @workgroup_size(64)

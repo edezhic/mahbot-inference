@@ -3,9 +3,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! `dequant_host_fallback` pins a dequant matmul's activation input, because a
-//! deferred host flush reads it after later GPU ops ran. It must pin *that*
-//! tensor, not everything upstream of it: pinning every ancestor left a packed
-//! Qwen3-1.7B prefill with no reused slot at all (2.8 GB at 297 tokens).
+//! deferred host flush reads it after later GPU ops ran — *that* tensor, not
+//! everything upstream. `cargo test -p mahbot-rlx-compile --features hand-run
+//! --test dequant_input_pin`
 
 use mahbot_rlx_compile::memory::{
     BufferSlot, MemoryPlan, MemoryPlanOptions, plan_memory_with_options,
@@ -17,7 +17,6 @@ fn overlaps(a: &BufferSlot, b: &BufferSlot) -> bool {
     a.offset < b.offset + b.size && b.offset < a.offset + a.size
 }
 
-/// Nodes scheduled after `after` whose slot shares bytes with `id`'s.
 fn later_sharers(plan: &MemoryPlan, id: NodeId, after: NodeId) -> Vec<NodeId> {
     let start = plan.schedule.iter().position(|&n| n == after).unwrap();
     let slot = &plan.assignments[&id];

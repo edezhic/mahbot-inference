@@ -3,20 +3,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Shared `Op::Scan` host-fallback plumbing for GPU backends.
-//!
-//! Backends compile a scan node into a [`ScanHostDesc`] once (via
-//! [`scan_host_desc_from_node`] / [`rlx_scan_host_desc`]), then at run time
-//! stage arena bytes (unified memory, full D2H, or a rebated span) and call
-//! [`execute_scan_host_desc`]. Short Scans are preferentially unrolled by
-//! [`maybe_unroll_scans`] / [`rlx_maybe_unroll_scans`] so the body runs as
-//! ordinary device ops.
 
 use crate::thunk::{ScanBodyPlan, compile_scan_body, execute_scan_host};
 use mahbot_rlx_ir::{Graph, NodeId, Op};
 use std::sync::Arc;
 
-/// Compiled scan + outer-arena layout — the fields formerly duplicated as
-/// `Step::ScanHost` / `Thunk::ScanHost` across the backends.
 #[derive(Clone)]
 pub struct ScanHostDesc {
     pub plan: Arc<ScanBodyPlan>,
@@ -42,8 +33,7 @@ impl std::fmt::Debug for ScanHostDesc {
     }
 }
 
-/// Build a [`ScanHostDesc`] from an `Op::Scan` node. `byte_off` returns the
-/// outer-arena byte offset of a [`NodeId`] (init / bcast / xs / output).
+/// Build a [`ScanHostDesc`] from an `Op::Scan` node.
 pub fn scan_host_desc_from_node(
     graph: &Graph,
     node: &mahbot_rlx_ir::Node,
@@ -110,8 +100,7 @@ pub unsafe fn execute_scan_host_desc(base: *mut u8, desc: &ScanHostDesc) {
     }
 }
 
-/// Contiguous host span covering every region a scan touches, with offsets
-/// rebased to the span start. Used by wgpu (no host-mapped arena).
+/// Contiguous host span covering every region a scan touches, with offsets rebased to the span start.
 #[derive(Clone)]
 pub struct ScanHostSpan {
     pub lo: usize,
@@ -162,9 +151,8 @@ impl ScanHostSpan {
     }
 }
 
-/// Evaluate a single op (including nested-body ops like `Op::Scan`)
-/// via a one-op CPU graph + thunk executor. Used by GPU host-fallbacks for
-/// ops that are awkward to drive as raw `ScanHostDesc` layout.
+/// Evaluate a single op (including nested-body ops like `Op::Scan`) via a one-op CPU graph + thunk
+/// executor.
 pub fn eval_single_op_f32(
     op: &Op,
     out_shape: &mahbot_rlx_ir::Shape,
@@ -174,22 +162,11 @@ pub fn eval_single_op_f32(
         .num_elements()
         .unwrap_or(0)
         .max(out_shape.size_bytes().unwrap_or(0).div_ceil(4));
-    // Fast path: Kitten discrete wgpu packs ~1000 Binary/Activation HostOps per
-    // infer. Building a mini-graph + plan_memory + compile_thunks each time was
-    // the dominant cost (~17s hello). Direct kernels keep numerics identical.
+    // Fast path: Kitten discrete wgpu packs ~1000 Binary/Activation HostOps per infer.
     if let Some(y) = eval_elementwise_fast(op, out_shape, n, inputs) {
         return y;
     }
-    // wgpu (and HostOp packed staging) store every tensor as f32-uniform,
-    // including Bool masks as 0.0/1.0. Building the mini-graph with the IR's
-    // native Bool/I64 dtypes makes `plan_memory` allocate 1-byte Bool slots;
-    // `slice_mut` then returns `size/4` f32 lanes and
-    // `arena.slice_mut(out)[..num_elements]` panics
-    // (`range end index N out of range for slice of length N/4`).
-    //
-    // Wide dtypes (C64/C128/F64) keep their IR dtype so CPU thunks that read
-    // multi-lane elements still see the right layout; lane count is
-    // `size_bytes/4`.
+    // wgpu (and HostOp packed staging) store every tensor as f32-uniform, including Bool masks as 0.0/1.0.
     fn host_shape(sh: &mahbot_rlx_ir::Shape) -> mahbot_rlx_ir::Shape {
         match sh.dtype() {
             mahbot_rlx_ir::DType::C64 | mahbot_rlx_ir::DType::C128 | mahbot_rlx_ir::DType::F64 => {
@@ -234,16 +211,8 @@ pub fn eval_single_op_f32(
     arena.slice_mut(out)[..n].to_vec()
 }
 
-/// How element `i` of an `n`-element output reads an operand of `src_len`
-/// values declared as `src`: index `(i / rep) % len`.
-///
-/// A plain `i % src_len` is right only when the operand is a trailing slice of
-/// the output. A per-channel `[1,C,1]` against `[N,C,T]` needs the divisor, or
-/// the channel walks with time — which is what wgpu's host-op replay (every
-/// elementwise op on discrete NVIDIA) did to each per-channel operand. `None`
-/// when no single
-/// `(rep, len)` describes the broadcast; the caller then takes the
-/// thunk path, which broadcasts by shape.
+/// How element `i` of an `n`-element output reads an operand of `src_len` values declared as `src`:
+/// index `(i / rep) % len`.
 fn operand_index(
     out: &mahbot_rlx_ir::Shape,
     src: &mahbot_rlx_ir::Shape,
@@ -377,8 +346,7 @@ pub fn maybe_unroll_scans(graph: Graph, max_length: u32) -> Graph {
     mahbot_rlx_fusion::maybe_unroll_scans(graph, max_length)
 }
 
-/// Run `Op::Scan` against packed f32 host buffers (value-map paths). Packs `[init, bcasts…, xs…]` into a contiguous byte arena,
-/// executes [`execute_scan_host`], and returns the output floats.
+/// Run `Op::Scan` against packed f32 host buffers (value-map paths).
 #[allow(clippy::too_many_arguments)]
 pub fn run_scan_packed_f32(
     body: &Graph,
@@ -449,9 +417,6 @@ macro_rules! rlx_execute_scan_on_bytes {
 }
 
 /// Generic D2H → host-body → H2D staging for discrete-GPU f32 arenas.
-///
-/// Shared by Scan / HostOp / Spd host-fallbacks. `$on_host` receives
-/// `&mut [f32]` covering the full arena (`arena_size_bytes / 4` elems).
 #[macro_export]
 macro_rules! rlx_arena_stage_d2h {
     (
@@ -515,8 +480,6 @@ mod tests {
     use mahbot_rlx_ir::op::BinaryOp;
     use mahbot_rlx_ir::{DType, Op, Shape};
 
-    /// Broadcast by coordinates: right-align `src` under `out` and read index 0
-    /// on every size-1 axis. Independent of the `(rep, len)` arithmetic.
     fn read(out: &[usize], src: &[usize], vals: &[f32], i: usize) -> f32 {
         let pad = out.len() - src.len();
         let (mut rem, mut idx, mut stride) = (i, 0, 1);
@@ -558,8 +521,6 @@ mod tests {
         }
     }
 
-    /// Per-channel, trailing, scalar and non-contiguous operands, below and
-    /// above the 4096-element serial/parallel split.
     #[test]
     fn host_binary_broadcasts_by_shape_not_by_modulus() {
         for (out, src) in [
@@ -589,7 +550,7 @@ mod tests {
     }
 
     #[test]
-    fn host_where_and_fma_broadcast_by_shape() {
+    fn host_ops_broadcast_by_shape() {
         let out = [2usize, 3, 4];
         let ch = [1usize, 3, 1];
         let x = vals(24, 0.37);

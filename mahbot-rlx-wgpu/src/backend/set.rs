@@ -2,8 +2,6 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! `set` — extracted from the `backend` module for navigability (see `mod.rs`).
-
 #![allow(unused_imports)]
 
 use crate::buffer::{
@@ -48,30 +46,14 @@ use std::num::NonZeroU64;
 use super::*;
 
 impl WgpuExecutable {
-    /// Override RNG policy for in-graph random ops without recompiling.
     pub fn set_rng(&mut self, rng: mahbot_rlx_ir::RngOptions) {
         *self.rng.write().expect("rng lock") = rng;
     }
 
-    /// Hint the next `run` to process only the first `actual` rows
-    /// along the bucket axis (out of `upper`, the compile extent).
-    /// Honored when every Step is in the safe set. See PLAN L1.
     pub fn set_active_extent(&mut self, extent: Option<(usize, usize)>) {
         self.active_extent = extent;
     }
 
-    /// Un-arm the static-weight-pack skip: a param write makes every pack that
-    /// consumes it stale.
-    ///
-    /// Without this, `run(); set_param(w, ..); run()` keeps the FIRST run's
-    /// fused pack and the consuming GEMM silently computes with the old
-    /// weights — no error, just a wrong answer. That is the shape of every
-    /// weight-swap workload: a training step, a LoRA merge, quantisation
-    /// re-binding, a sweep harness reusing one executable across weight sets.
-    ///
-    /// Clearing the flag wholesale (rather than tracking which packs consume
-    /// `name`) costs one run's worth of re-packing and cannot be wrong. Weight
-    /// writes are rare next to inference steps.
     fn invalidate_static_weight_packs(&mut self) {
         self.static_once_done = false;
     }
@@ -98,15 +80,9 @@ impl WgpuExecutable {
         self.note_param_written(name, dev);
     }
 
-    /// Mark `name` as handed over, and settle the graph's upload once every parameter it
-    /// declares has been — the only signal a load leaves, since `set_param` arrives per
-    /// tensor and nothing marks the last one.
-    ///
-    /// Keyed by node so a parameter costs no allocation. It fires once per graph, not once
-    /// per write: a second write of a name already recorded settles no further, so a weight
-    /// swap pays nothing, and a graph whose parameters a caller skipped as already resident
-    /// never completes the set. What the settle is worth, and the cases that end an upload
-    /// without it, are [`crate::buffer::settle_uploads`]'s.
+    /// Mark `name` as handed over, and settle the graph's upload once every parameter it declares has
+    /// been — the only signal a load leaves, since `set_param` arrives per tensor and nothing marks the
+    /// last one. Keyed by node so a parameter costs no allocation.
     fn note_param_written(&mut self, name: &str, dev: &crate::device::WgpuDevice) {
         let Some(&id) = self.param_offsets.get(name) else {
             return;
@@ -116,37 +92,22 @@ impl WgpuExecutable {
         }
     }
 
-    /// Whether the cooperative host-activation mirror reads `name`: the source tensor each
-    /// mirrored activation's input carries ([`WgpuExecutable::coop_f16_host_activations`]).
     fn host_mirror_reads(&self, name: &str) -> bool {
         self.coop_f16_host_activations
             .iter()
             .any(|(_, _, src)| src == name)
     }
 
-    /// The bytes this executable keeps as a host copy of its parameters for the
-    /// cooperative host-activation mirror — zero wherever that route does not exist,
-    /// which is the observable form of the decision not to keep one.
     pub fn host_param_stash_bytes(&self) -> usize {
         self.stashed_params.values().map(|v| v.len() * 4).sum()
     }
 
-    /// Give this executable the parameter bytes `other` holds on the device.
-    ///
-    /// What moves is read off `other`'s arena and uploaded through the path its dtype
-    /// has: an f32 slot through [`Self::set_param`], so whatever the upload leaves beside
-    /// the bytes (the f16 mirror, the oscillation verdict, the stash a mirrored activation
-    /// reads) comes out as the parent's upload left it; a packed blob through
-    /// [`Self::set_param_bytes`]. A readback stages a buffer as wide as the parameter, so
-    /// one wider than the adapter's `max_buffer_size` cannot be copied at all — where the
-    /// 16 MiB stash this replaces skipped it in silence.
-    ///
-    /// Left alone: a name one of the two arenas cannot hold the parameter's own bytes for
-    /// (the parent never bound it, another storage tightened the bound, or this clone has
-    /// no slot for it); a bf16-packed weight, whose bytes are in a side buffer only its
-    /// own writer fills — a hole this copy inherits from the stash, which
-    /// [`Self::set_param_bf16_packed`] never fed either; and a parameter the shared weight
-    /// buffer already holds for this scope.
+    /// Give this executable the parameter bytes `other` holds on the device. Left alone: a name one of
+    /// the two arenas cannot hold the parameter's own bytes for (the parent never bound it, another
+    /// storage tightened the bound, or this clone has no slot for it); a bf16-packed weight, whose
+    /// bytes are in a side buffer only its own writer fills — a hole this copy inherits from the stash,
+    /// which [`Self::set_param_bf16_packed`] never fed either; and a parameter the shared weight buffer
+    /// already holds for this scope.
     pub(super) fn copy_params_from(&mut self, other: &Self) {
         let Some(dev) = wgpu_device() else {
             return;
@@ -161,14 +122,13 @@ impl WgpuExecutable {
             if other.arena.is_bf16_packed(src_id) || self.arena.is_bf16_packed(dst_id) {
                 continue;
             }
-            // What moves is the parameter's own storage — from its declared type and
-            // element count, not from the plan's f32 slot (a packed parameter holds one byte
-            // per element where the slot counts four, so a copy of the slot would run into
-            // the next one) and not from `param_storage`'s bound, which a second storage
-            // reaching the same offset tightens: an f32 read of a length that bound cut below
-            // a word would panic in the decode, and a shorter aligned one would copy a
-            // truncated parameter. A bound either side records that cannot hold the
-            // parameter's own bytes is refused rather than cut to fit.
+            // What moves is the parameter's own storage — from its declared type and element count, not from
+            // the plan's f32 slot (a packed parameter holds one byte per element where the slot counts four,
+            // so a copy of the slot would run into the next one) and not from `param_storage`'s bound, which a
+            // second storage reaching the same offset tightens: an f32 read of a length that bound cut below a
+            // word would panic in the decode, and a shorter aligned one would copy a truncated parameter. A
+            // bound either side records that cannot hold the parameter's own bytes is refused rather than cut
+            // to fit.
             let (Some((src_off, src_storage)), Some((_, dst_storage))) =
                 (other.param_storage(name), self.param_storage(name))
             else {
@@ -182,8 +142,8 @@ impl WgpuExecutable {
             if len == 0 || len > src_storage.bytes || len > dst_storage.bytes {
                 continue;
             }
-            // A mirrored name defeats the pool skip: its payload must be on the host,
-            // where the pool cannot put it.
+            // A mirrored name defeats the pool skip: its payload must be on the host, where the pool cannot
+            // put it.
             if !self.host_mirror_reads(name) && self.param_resident(name, len) {
                 continue;
             }
@@ -201,31 +161,21 @@ impl WgpuExecutable {
                 self.set_param_bytes(name, &bytes);
             }
         }
-        // The oscillation probe's verdict travels with the weights it was made about;
-        // without it the clone would take the cooperative route where its parent fell
-        // back to wide f32.
         self.coop_f16_vk_wide_b
             .clone_from(&other.coop_f16_vk_wide_b);
     }
 
-    /// Buffer an f32 param for the replay. The dirty mark is set here, with the
-    /// insert, so no further buffering path can land a param without it.
     fn buffer_pending_param(&mut self, name: &str, data: &[f32]) {
         self.pending_params.insert(name.to_string(), data.to_vec());
         self.pending_params_dirty = true;
     }
 
-    /// [`buffer_pending_param`](Self::buffer_pending_param) for packed bytes.
     fn buffer_pending_param_bytes(&mut self, name: &str, data: &[u8]) {
         self.pending_param_bytes
             .insert(name.to_string(), data.to_vec());
         self.pending_params_dirty = true;
     }
 
-    /// Upload raw bytes for a Param. The bytes land tight-packed at
-    /// the param's slot offset — no f32 round-trip. Used for quantized
-    /// weights (int8 / int4) where the kernel reads the byte stream
-    /// via `bitcast<u32>` from the f32-typed arena.
     pub fn set_param_bytes(&mut self, name: &str, data: &[u8]) {
         self.invalidate_static_weight_packs();
         if self.unresolved.is_some() {
@@ -236,18 +186,12 @@ impl WgpuExecutable {
         if let Some(&id) = self.param_offsets.get(name)
             && self.arena.has(id)
         {
-            // Chunked + shard-safe (weight buffer or arena). Large F5 tiles
-            // truncated on a single `queue.write_buffer` under Metal/wgpu.
             self.arena
                 .write_bytes_range(&dev.queue, self.arena.offset(id), data);
         }
         self.note_param_written(name, dev);
     }
 
-    /// Where a partial write, or a residency question about one, finds `name`: the offset
-    /// its storage starts at (weight-buffer-tagged where it is parked) and the storage's own
-    /// record. `None` when the schedule is still unresolved, the parameter is not in it, or
-    /// no arena recorded the parameter's storage.
     fn param_storage(&self, name: &str) -> Option<(usize, crate::buffer::ParamStorage)> {
         if self.unresolved.is_some() {
             return None;
@@ -260,24 +204,12 @@ impl WgpuExecutable {
         Some((base, self.arena.param_storage_at(base)?))
     }
 
-    /// Upload one piece of a raw-bytes Param, `byte_offset` bytes into its storage —
-    /// what a caller that never holds the whole parameter writes it with. Returns
-    /// `false` when this graph cannot take a piece: it is still waiting to resolve its
-    /// shapes (a dynamic schedule replays its parameters when it resolves), no such
-    /// parameter is in this schedule, the parameter's storage is not on record, or the
-    /// piece runs past it.
-    ///
-    /// Both the bound and the completion test are the parameter's *storage* bytes, not the
-    /// plan's f32 slot: a packed U8/I8 parameter holds one byte per element where the slot
-    /// counts four, so a bound taken from the slot would admit a piece four times the
-    /// parameter's length — written past its end into whatever the weight buffer placed
-    /// next — and a completion test against it would never fire.
-    ///
-    /// Only the piece that completes the parameter claims it for the scope
-    /// (`Arena::write_bytes_recording`), and completion is the pieces' *coverage* of the
-    /// storage, not the piece that carries its last byte: a caller that stops between pieces,
-    /// or writes them out of storage order, leaves the next compile uploading all of them
-    /// rather than skipping a parameter that is only partly there.
+    /// Upload one piece of a raw-bytes Param, `byte_offset` bytes into its storage — what a caller that
+    /// never holds the whole parameter writes it with. Both the bound and the completion test are the
+    /// parameter's *storage* bytes, not the plan's f32 slot: a packed U8/I8 parameter holds one byte
+    /// per element where the slot counts four, so a bound taken from the slot would admit a piece four
+    /// times the parameter's length — written past its end into whatever the weight buffer placed next
+    /// — and a completion test against it would never fire.
     pub fn set_param_range(&mut self, name: &str, byte_offset: usize, data: &[u8]) -> bool {
         let Some((base, storage)) = self.param_storage(name) else {
             return false;
@@ -302,13 +234,12 @@ impl WgpuExecutable {
         true
     }
 
-    /// Whether `[lo, hi)` — offsets into the parameter's storage, not into the arena —
-    /// closes the coverage of the parameter whose storage starts at `base` and is `bytes`
-    /// long, whatever order its pieces arrived in: the union of what this executable has
-    /// written for it must be `[0, bytes)` before it may be claimed. Completion is a property
-    /// of the pieces rather than of which one carries the storage's last byte, so a walk that
-    /// reads the pieces in file order cannot claim a parameter whose earlier piece never
-    /// landed. The ranges are dropped once they have claimed it.
+    /// Whether `[lo, hi)` — offsets into the parameter's storage, not into the arena — closes the
+    /// coverage of the parameter whose storage starts at `base` and is `bytes` long, whatever order its
+    /// pieces arrived in: the union of what this executable has written for it must be `[0, bytes)`
+    /// before it may be claimed. Completion is a property of the pieces rather than of which one
+    /// carries the storage's last byte, so a walk that reads the pieces in file order cannot claim a
+    /// parameter whose earlier piece never landed.
     fn range_complete(&mut self, base: usize, bytes: usize, lo: usize, hi: usize) -> bool {
         let ranges = self.range_coverage.entry(base).or_default();
         ranges.push((lo, hi));
@@ -327,13 +258,11 @@ impl WgpuExecutable {
         true
     }
 
-    /// Whether `name`'s bytes were already put there by another compile of this scope, so a
-    /// caller holding a copy only to hand it over may drop it instead of uploading. `len` is
-    /// the parameter's storage length in bytes, the same figure [`Self::set_param_range`]
-    /// measures completion against; a length the parameter does not have answers `false`,
-    /// which costs the caller the upload rather than refusing it. Only a parameter parked in
-    /// the shared weight buffer can answer yes; one that lives in the activation arena has no
-    /// slot to check.
+    /// Whether `name`'s bytes were already put there by another compile of this scope, so a caller
+    /// holding a copy only to hand it over may drop it instead of uploading. `len` is the parameter's
+    /// storage length in bytes, the same figure [`Self::set_param_range`] measures completion against;
+    /// a length the parameter does not have answers `false`, which costs the caller the upload rather
+    /// than refusing it.
     pub fn param_resident(&self, name: &str, len: usize) -> bool {
         let Some((off, storage)) = self.param_storage(name) else {
             return false;
@@ -343,12 +272,6 @@ impl WgpuExecutable {
             && self.arena.weight_write_resident(off)
     }
 
-    /// Upload a raw BF16 weight byte stream (`ne*2` bytes, native LE) for a
-    /// param the compiled arena stores PACKED in `bf16_weight_buffer`. Returns
-    /// `true` iff handled here (param is packed) — no host bf16→f32 widen and
-    /// no ne*4 arena write. Returns `false` (caller falls back to the f32-widen
-    /// path) when the graph is still unresolved or the param is not packed.
-    /// The `Arena::write_f32` mirror covers the deferred-replay case.
     pub fn set_param_bf16_packed(&mut self, name: &str, data: &[u8]) -> bool {
         self.invalidate_static_weight_packs();
         if self.unresolved.is_some() {
@@ -367,11 +290,6 @@ impl WgpuExecutable {
         }
     }
 
-    /// Register a *prefix* feed: after each run, the whole prefix of graph output
-    /// `output_index` is folded into the device-resident input `handle_name` (see
-    /// [`Self::bind_gpu_handle`]). Answers whether this executable can bind that
-    /// name — the same question [`Self::bind_gpu_handle`] asks, so a name that
-    /// can be bound can be registered.
     pub fn set_gpu_handle_feed(&mut self, handle_name: &str, output_index: usize) -> bool {
         if !self.can_bind_gpu_handle(handle_name) {
             return false;
@@ -381,12 +299,9 @@ impl WgpuExecutable {
         true
     }
 
-    /// Adopt `other`'s weight buffer instead of keeping our own copy: one GPU
-    /// copy of the packed weights then backs both executables (decode rungs,
-    /// prefill and decode). Only when both park exactly the same params at the
-    /// same offsets — executables compiled from one param set. Arena-resident
-    /// params are not touched; the caller sets those as usual. `other` must
-    /// already hold its weights. Returns false (upload normally) otherwise.
+    /// Adopt `other`'s weight buffer instead of keeping our own copy: one GPU copy of the packed
+    /// weights then backs both executables (decode rungs, prefill and decode). `other` must already
+    /// hold its weights.
     pub fn share_weights_from(&mut self, other: &Self) -> bool {
         if self.unresolved.is_some() || other.unresolved.is_some() {
             return false;
@@ -433,10 +348,6 @@ impl WgpuExecutable {
         true
     }
 
-    /// Copy the named inputs' device contents aside, on the GPU, so
-    /// [`Self::restore_inputs`] can put them back: the recurrent state a
-    /// multi-token step updates in place, kept for when only part of the step
-    /// is to stand. Replaces an earlier save. False for an unknown input.
     pub fn save_inputs(&mut self, names: &[&str]) -> bool {
         if self.unresolved.is_some() || self.arena.is_sharded() {
             return false;
@@ -481,8 +392,6 @@ impl WgpuExecutable {
         true
     }
 
-    /// Put back the inputs [`Self::save_inputs`] copied aside. False when
-    /// nothing was saved.
     pub fn restore_inputs(&mut self) -> bool {
         let Some((buf, spans)) = self.saved_inputs.as_ref() else {
             return false;
@@ -504,8 +413,6 @@ impl WgpuExecutable {
         true
     }
 
-    /// Mark an already-staged graph input as device-resident so subsequent
-    /// `run` calls skip host re-upload (ORT-style I/O binding for constants).
     pub fn prepare_resident_gpu_handle(&mut self, name: &str) -> bool {
         if !self.can_bind_gpu_handle(name) {
             return false;
@@ -515,9 +422,6 @@ impl WgpuExecutable {
         true
     }
 
-    /// See `mahbot_rlx_runtime::ExecutableGraph::write_gpu_handle_rows` for the contract. The
-    /// write is bounded by `arena_span_range`, the same address and the same extent the
-    /// reads use.
     pub fn write_gpu_handle_rows(
         &mut self,
         name: &str,
@@ -539,8 +443,6 @@ impl WgpuExecutable {
         };
         self.arena
             .write_bytes_range(&dev.queue, off, bytemuck::cast_slice(rows));
-        // Rows in the arena are what the read family resolves, and an emptied host
-        // mirror is what stops `stage_gpu_handle_inputs` writing over them.
         self.prepare_resident_gpu_handle(name)
     }
 }

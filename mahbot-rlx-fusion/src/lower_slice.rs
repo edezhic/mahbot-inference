@@ -2,18 +2,11 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Lower `Op::Slice` (strided slice) to primitives. Semantic oracle for a
-//! backend that does not claim `OpKind::Slice`:
-//! - `step == 1`  → `narrow` (contiguous).
-//! - `step == -1` → `reverse(narrow(window))`.
-//! - otherwise    → `gather` with a constant `i64` index `[start + j*step]`.
-
 use crate::pass::Pass;
 use mahbot_rlx_ir::infer::GraphExt;
 use mahbot_rlx_ir::*;
 use std::collections::HashMap;
 
-/// Decompose one `Op::Slice` (input `x` already remapped) to primitives.
 pub fn lower_slice(
     g: &mut Graph,
     x: NodeId,
@@ -26,13 +19,11 @@ pub fn lower_slice(
         return g.narrow_(x, axis, start, len);
     }
     if step == -1 {
-        // Reversed contiguous window: indices [start-(len-1) .. start].
         let lo = start - (len - 1);
         let win = g.narrow_(x, axis, lo, len);
         let shape = g.shape(win).clone();
         return g.add_node(Op::Reverse { axes: vec![axis] }, vec![win], shape);
     }
-    // General stride: gather with a constant i64 index tensor.
     let idx: Vec<i64> = (0..len).map(|j| start as i64 + j as i64 * step).collect();
     let data: Vec<u8> = idx.iter().flat_map(|v| v.to_le_bytes()).collect();
     let idx_node = g.add_node(
@@ -43,12 +34,9 @@ pub fn lower_slice(
     g.gather_(x, idx_node, axis)
 }
 
-/// Rewrite every `Op::Slice` node into primitives.
 pub struct LowerSlice;
 
 impl Pass for LowerSlice {
-    // Lifted from the scan `run` already performs: without these kinds
-    // the pass rebuilds the graph node-for-node and returns it unchanged.
     fn trigger_kinds(&self) -> &[OpKind] {
         &[OpKind::Slice]
     }

@@ -3,17 +3,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! NEON intrinsic wrappers (plan #85).
-//!
-//! Thin typed wrappers around `std::arch::aarch64::*`. No algorithm
-//! logic lives here; this is the dictionary of "what NEON ops do
-//! we use" so kernels can be read as algorithms.
 
 #![cfg(target_arch = "aarch64")]
 
 use std::arch::aarch64::*;
 
-/// 4-lane f32 vector. Aliasing makes the kernel signatures more
-/// compact than carrying `float32x4_t` everywhere.
+/// 4-lane f32 vector. Aliasing makes the kernel signatures more compact than carrying `float32x4_t`
+/// everywhere.
 pub type F32x4 = float32x4_t;
 
 #[inline(always)]
@@ -67,8 +63,6 @@ pub unsafe fn hsum(v: F32x4) -> f32 {
 }
 
 /// Strided f32 dot product over `len` elements via 4-wide FMA chain.
-/// `lhs_stride` and `rhs_stride` are in elements (not bytes).
-/// Tail handled scalar.
 #[inline(always)]
 pub unsafe fn strided_dot_f32(
     lhs: *const f32,
@@ -120,7 +114,6 @@ mod tests {
     fn strided_dot_matches_scalar() {
         let a = [1.0f32, 99.0, 2.0, 99.0, 3.0, 99.0, 4.0, 99.0];
         let b = [4.0f32, 99.0, 3.0, 99.0, 2.0, 99.0, 1.0, 99.0];
-        // Stride 2 picks every other element.
         let scalar = 1.0 * 4.0 + 2.0 * 3.0 + 3.0 * 2.0 + 4.0 * 1.0;
         let vec = unsafe { strided_dot_f32(a.as_ptr(), 2, b.as_ptr(), 2, 4) };
         assert!((scalar - vec).abs() < 1e-5);

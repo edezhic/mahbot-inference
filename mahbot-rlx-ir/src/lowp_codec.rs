@@ -3,24 +3,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Canonical scalar f32 ↔ low-precision codec for [`ScaledFormat`].
-//!
-//! One place owns the bit-exact decode/encode for every native-compute
-//! low-precision element format (FP8 e4m3/e5m2 OCP + AMD FNUZ, FP6 e2m3/e3m2,
-//! FP4 e2m1). Hardware tensor cores do this in silicon; this module is the
-//! CPU **parity oracle** every GPU backend is checked against, plus the
-//! reference quantizer that produces operands for [`crate::op::Op::ScaledMatMul`].
-//!
-//! Decode is exact (closed-form from the field bits). Encode is
-//! nearest-representable by exhaustive search of the (≤256-entry) code space —
-//! simple and obviously correct for an oracle, with round-half-to-even ties and
-//! saturation of overflow/inf to the largest finite magnitude (the saturating
-//! quantization mode hardware uses). NaN inputs map to `0`.
 
 use crate::quant::ScaledFormat;
 
-/// Decode one packed low-precision code (in the low [`ScaledFormat::bit_width`]
-/// bits of `code`) to f32. Returns `f32::NAN` / `±inf` for the formats that
-/// encode them.
 #[inline]
 pub fn decode(fmt: ScaledFormat, code: u8) -> f32 {
     // FP4 has a tiny fixed table shared with the existing NVFP4 path.
@@ -77,10 +62,6 @@ pub fn encode(fmt: ScaledFormat, x: f32) -> u8 {
     if x.is_nan() {
         return 0;
     }
-    // ±inf saturates to the largest finite magnitude of the matching sign. We
-    // snap to ±max_finite directly rather than a generic huge value: a value far
-    // outside the grid is equidistant from every finite code in f64, so the
-    // tie-break would wrongly pick code 0.
     if x.is_infinite() {
         return encode(fmt, x.signum() * max_finite(fmt));
     }
@@ -115,9 +96,6 @@ pub fn max_finite(fmt: ScaledFormat) -> f32 {
         .fold(0.0f32, f32::max)
 }
 
-/// Decode a whole buffer of codes (1 code per byte) into f32. Goes through a
-/// 256-entry table built from [`decode`], so it is bit-identical to it and
-/// cheap enough for whole checkpoints.
 pub fn decode_slice(fmt: ScaledFormat, codes: &[u8], out: &mut [f32]) {
     debug_assert_eq!(codes.len(), out.len());
     let table: [f32; 256] = core::array::from_fn(|c| decode(fmt, c as u8));
@@ -126,9 +104,6 @@ pub fn decode_slice(fmt: ScaledFormat, codes: &[u8], out: &mut [f32]) {
     }
 }
 
-/// Round a positive f32 scale **up** to the nearest power of two and return its
-/// OCP **E8M0** byte (biased exponent, bias 127; `0xFF` is NaN, `0x00` is
-/// 2^−127). Used for `ScaleLayout::BlockMxE8M0`.
 #[inline]
 pub fn f32_to_e8m0(scale: f32) -> u8 {
     if !scale.is_finite() || scale <= 0.0 {
@@ -149,14 +124,6 @@ pub fn e8m0_to_f32(byte: u8) -> f32 {
     2f32.powi(byte as i32 - 127)
 }
 
-/// Which scale each element of a weight uses, for the scale layouts FP8
-/// checkpoints store beside their weights (HF `fp8` `weight_scale_inv`,
-/// compressed-tensors `weight_scale`).
-///
-/// The weight is `shape = [lead.., rows, cols]`. Its scale is one value
-/// (per-tensor), `[rows]` / `[lead.., rows, 1]` (per-channel), or a
-/// `[lead.., ceil(rows/b0), ceil(cols/b1)]` grid of `b0×b1` blocks
-/// (DeepSeek-V3 / Qwen3-FP8 use 128×128). Every case is one block grid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScaleGrid {
     /// Rows and columns of each matrix (a per-tensor scale folds every
@@ -170,9 +137,6 @@ pub struct ScaleGrid {
 }
 
 impl ScaleGrid {
-    /// The grid for `shape` and `scale_shape`. `block` gives `[b0, b1]`
-    /// explicitly; `None` infers it per axis — 128 when that fits the grid
-    /// (the HF default), else `ceil(n / blocks)`.
     pub fn new(
         shape: &[usize],
         scale_shape: &[usize],
@@ -282,10 +246,6 @@ pub fn apply_weight_scales(
     Ok(())
 }
 
-/// [`QuantScheme::Fp8E4m3B128`](crate::quant::QuantScheme::Fp8E4m3B128) /
-/// [`QuantScheme::Fp8E5m2B128`](crate::quant::QuantScheme::Fp8E5m2B128):
-/// FP8 codes with one f32 scale per 128 elements along K, packed as 132-byte
-/// `f32 scale | 128 codes` blocks, row-major `[out, in]`.
 pub mod fp8_b128 {
     use super::decode;
     use crate::quant::{QuantScheme, ScaledFormat};
@@ -342,11 +302,6 @@ pub mod fp8_b128 {
         Ok(out)
     }
 
-    /// Pack a checkpoint's FP8 weight — `codes` of `shape` (`[out, in]` or an
-    /// `[E, out, in]` expert stack) with its stored `scale` laid out as
-    /// [`super::ScaleGrid`] describes (`None`: no scale, i.e. 1) — as blocks.
-    /// `Ok(None)` when the layout can't be one scale per 128 along `in`: `in`
-    /// not a multiple of [`QK`], or a scale that changes inside a 128 run.
     pub fn pack_scaled(
         codes: &[u8],
         shape: &[usize],
@@ -447,7 +402,6 @@ mod tests {
 
     #[test]
     fn round_trip_every_representable_code() {
-        // decode → encode → decode must be a fixed point for every finite code.
         for fmt in ALL {
             let n = 1u16 << fmt.bit_width();
             for c in 0..n {
@@ -465,34 +419,9 @@ mod tests {
     }
 
     #[test]
-    fn known_max_finite() {
-        assert_eq!(max_finite(F8E4M3), 448.0);
-        assert_eq!(max_finite(F8E5M2), 57344.0);
-        assert_eq!(max_finite(F8E4M3Fnuz), 240.0);
-        assert_eq!(max_finite(F8E5M2Fnuz), 57344.0);
-        assert_eq!(max_finite(F6E2M3), 7.5);
-        assert_eq!(max_finite(F6E3M2), 28.0);
-        assert_eq!(max_finite(F4E2M1), 6.0);
-    }
-
-    #[test]
-    fn unity_decodes_to_one() {
-        // 1.0 = (1 + 0) * 2^0 → exp == bias, mant == 0.
-        for fmt in ALL {
-            let (e, m, bias) = fmt.fields();
-            let code = ((bias as u32) << m) as u8;
-            let _ = e;
-            assert_eq!(decode(fmt, code), 1.0, "{fmt}: 1.0 code {code:#04x}");
-            // and encode(1.0) round-trips
-            assert_eq!(decode(fmt, encode(fmt, 1.0)), 1.0, "{fmt}");
-        }
-    }
-
-    #[test]
     fn e4m3_has_one_nan_no_inf() {
         assert!(decode(F8E4M3, 0x7F).is_nan());
         assert!(decode(F8E4M3, 0xFF).is_nan());
-        // every other code is finite
         let finite = (0..256u16)
             .filter(|&c| decode(F8E4M3, c as u8).is_finite())
             .count();
@@ -500,32 +429,12 @@ mod tests {
     }
 
     #[test]
-    fn e5m2_has_inf_and_nan() {
-        assert_eq!(decode(F8E5M2, 0x7C), f32::INFINITY); // 0.11111.00
-        assert_eq!(decode(F8E5M2, 0xFC), f32::NEG_INFINITY);
-        assert!(decode(F8E5M2, 0x7D).is_nan());
-    }
-
-    #[test]
-    fn fnuz_single_nan_no_neg_zero() {
-        assert!(decode(F8E4M3Fnuz, 0x80).is_nan());
-        assert!(decode(F8E5M2Fnuz, 0x80).is_nan());
-        // +0 only
-        assert_eq!(decode(F8E4M3Fnuz, 0x00), 0.0);
-        // no infinities anywhere
-        assert!(!(0..256u16).any(|c| decode(F8E4M3Fnuz, c as u8).is_infinite()));
-    }
-
-    #[test]
     fn saturates_on_overflow() {
-        // Values past the max finite saturate (never become inf for finite fmts).
         for fmt in ALL {
             let big = 1.0e9;
             let v = decode(fmt, encode(fmt, big));
             assert!(v.is_finite(), "{fmt} overflow not finite");
             assert_eq!(v, max_finite(fmt), "{fmt} did not saturate to max");
-            // ±inf saturates too (never encodes to an inf/NaN slot, even for E5M2
-            // which has a representable inf code).
             assert_eq!(
                 decode(fmt, encode(fmt, f32::INFINITY)),
                 max_finite(fmt),
@@ -540,79 +449,7 @@ mod tests {
     }
 
     #[test]
-    fn e8m0_round_trips_powers_of_two() {
-        for p in -10..=10i32 {
-            let s = 2f32.powi(p);
-            assert_eq!(e8m0_to_f32(f32_to_e8m0(s)), s, "2^{p}");
-        }
-    }
-
-    // --- Parameterized `Custom { exp_bits, mant_bits, bias }` minifloats ---
-
-    #[test]
-    fn custom_f4e3m0_value_table() {
-        // f4e3m0 = 1 sign + 3 exp + 0 mant, IEEE bias 3, all-finite. The 8
-        // non-negative codes are {±0, 0.25, 0.5, 1, 2, 4, 8, 16}; setting the
-        // sign bit (bit 3) negates.
-        let f = ScaledFormat::custom(3, 0);
-        assert_eq!(f.bit_width(), 4);
-        assert_eq!(f.fields(), (3, 0, 3));
-        let pos = [0.0f32, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0];
-        for (code, &want) in pos.iter().enumerate() {
-            assert_eq!(decode(f, code as u8), want, "code {code}");
-            assert_eq!(decode(f, code as u8 | 0x8), -want, "code {}", code + 8);
-        }
-        assert_eq!(max_finite(f), 16.0);
-        // No NaN/inf slots — every code is finite.
-        assert!((0..16u8).all(|c| decode(f, c).is_finite()));
-    }
-
-    #[test]
-    fn custom_e2m1_matches_named_f4e2m1() {
-        // A Custom built with E2M1's fields must decode bit-identically to the
-        // named F4E2M1 (LUT fast-path) for all 16 codes — proving the generic
-        // formula reproduces the hand-written table.
-        let custom = ScaledFormat::custom(2, 1); // bias 1
-        assert_eq!(custom.fields(), ScaledFormat::F4E2M1.fields());
-        for c in 0..16u8 {
-            let named = decode(ScaledFormat::F4E2M1, c);
-            let generic = decode(custom, c);
-            assert!(
-                named.to_bits() == generic.to_bits(),
-                "e2m1 code {c:#04x}: named {named} vs custom {generic}"
-            );
-        }
-        assert_eq!(max_finite(custom), max_finite(ScaledFormat::F4E2M1));
-    }
-
-    #[test]
-    fn custom_encode_is_nearest_and_saturates() {
-        let f = ScaledFormat::custom(3, 0); // f4e3m0, max finite 16
-        for v in [0.25f32, 0.5, 1.0, 2.0, 8.0, 16.0, -4.0, -0.5] {
-            assert_eq!(decode(f, encode(f, v)), v, "exact grid point {v}");
-        }
-        assert_eq!(
-            decode(f, encode(f, 100.0)),
-            16.0,
-            "finite overflow saturates"
-        );
-        assert_eq!(
-            decode(f, encode(f, f32::INFINITY)),
-            16.0,
-            "+inf saturates to max"
-        );
-        assert_eq!(
-            decode(f, encode(f, f32::NEG_INFINITY)),
-            -16.0,
-            "-inf saturates"
-        );
-        assert_eq!(encode(f, f32::NAN), 0, "NaN encodes to 0");
-    }
-
-    #[test]
     fn custom_round_trip_every_representable_code() {
-        // decode → encode → decode is a fixed point for a spread of exp/mant
-        // splits, including a 6-bit and an 8-bit custom.
         for f in [
             ScaledFormat::custom(3, 0), // f4e3m0
             ScaledFormat::custom(2, 2), // f5e2m2

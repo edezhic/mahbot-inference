@@ -319,20 +319,6 @@ pub(crate) fn exec_welch_peaks(t: &Thunk, base: *mut u8) {
 }
 
 /// Execute a batched 1D FFT in the f64 2N-real-block layout.
-/// Each "row" is `2N` f64 elements: first `N` real, then `N` imag.
-/// The `outer` rows are independent and processed sequentially.
-///
-/// Both forward and inverse use the same Cooley-Tukey radix-2 DIT
-/// kernel — only the twiddle-factor sign differs. Power-of-2 only
-/// (the IR builder rejects non-power-of-2 sizes at graph-build time).
-/// Batched 1D FFT on the f64 2N-real-block layout. Public so other
-/// backend crates can invoke this as a host fallback against a
-/// unified-memory arena (sync, hand the arena pointer over as `base`,
-/// restart). Self-contained — no mahbot-rlx-cpu state required.
-///
-/// Safety: `base + src` and `base + dst` must be valid for the
-/// `outer * 2 * n_complex * sizeof::<f64>()` byte range and stay
-/// alive for the duration of the call.
 pub unsafe fn execute_fft1d_f64(
     src: usize,
     dst: usize,
@@ -465,34 +451,28 @@ pub unsafe fn execute_fft_butterfly_stage_f32(
 }
 
 /// f32 mirror of `execute_fft1d_f64`. Same public-host-fallback role.
-/// native FFT batch loop: rayon-parallelize rows unless `RLX_FFT_CPU_PARALLEL`
-/// is `0`/`off`/`false`. Default on.
 pub(crate) fn cpu_fft_parallel_enabled() -> bool {
     !mahbot_rlx_ir::env::var("RLX_FFT_CPU_PARALLEL").is_some_and(|v| {
         v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
     })
 }
 
-/// Radix-4 CPU FFT for pure powers of four unless `RLX_FFT_RADIX4` is
-/// `0`/`off`/`false`. Default on.
+/// Radix-4 CPU FFT for pure powers of four unless `RLX_FFT_RADIX4` is `0`/`off`/`false`.
 pub(crate) fn cpu_fft_radix4_enabled() -> bool {
     !mahbot_rlx_ir::env::var("RLX_FFT_RADIX4").is_some_and(|v| {
         v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
     })
 }
 
-/// Arena base pointer wrapper that is `Send`/`Sync` so the FFT batch loop can
-/// hand it to rayon workers. Safe because every row `o` reads and writes a
-/// disjoint `row_elems`-wide slice of the arena (`src`/`dst` are either equal or
-/// non-overlapping regions), so concurrent rows never touch the same bytes.
+/// Arena base pointer wrapper that is `Send`/`Sync` so the FFT batch loop can hand it to rayon workers.
 #[derive(Clone, Copy)]
 pub(crate) struct FftArenaPtr(*mut u8);
 // SAFETY: see FftArenaPtr doc — per-row slices are disjoint.
 unsafe impl Send for FftArenaPtr {}
 unsafe impl Sync for FftArenaPtr {}
 impl FftArenaPtr {
-    /// Take by `self` so closures capture the whole (Send/Sync) wrapper rather
-    /// than the bare `*mut u8` field (edition-2021 disjoint closure capture).
+    /// Take by `self` so closures capture the whole (Send/Sync) wrapper rather than the bare `*mut u8`
+    /// field (edition-2021 disjoint closure capture).
     #[inline]
     fn ptr(self) -> *mut u8 {
         self.0
@@ -500,30 +480,9 @@ impl FftArenaPtr {
 }
 
 /// `Op::FftQ` against an arena, by byte offset.
-///
-/// Free-standing and public so the GPU backend can reach it: wgpu runs it on a
-/// readback, the same host-fallback pattern it already uses for the FFT variants
-/// it has no kernel for. WGSL has no 64-bit integers, which the Q30 twiddle products
-/// need, so a native wgpu kernel would have to emulate them.
-///
-/// # Safety
-///
-/// `base + src` and `base + dst` must each address `outer * 2 * n_complex`
-/// readable/writable `i32`s.
-/// Largest integer f32 represents exactly.
 const FFT_Q_F32_EXACT_INT: i64 = 1 << 24;
 
-/// `Op::FftQ` against a staged span from an arena that stores integer tensors
-/// as f32 *values* — wgpu.
-///
-/// Converts f32->i32, transforms, converts back. Lives here rather than in
-/// `mahbot-rlx-gpu-host` because that crate owns staging, not compute — and because
-/// the conversions parallelize exactly like the transform does. On a 256x1024
-/// batch they are over a million elements each way, which is not a rounding
-/// error next to the FFT itself.
-///
-/// Exact while every value stays inside f32's exact-integer range; past that it
-/// errors rather than dropping low bits.
+/// `Op::FftQ` against a staged span from an arena that stores integer tensors as f32 *values* — wgpu.
 #[allow(clippy::too_many_arguments)]
 pub fn fft1d_q32_f32_valued(
     host: &mut [u8],
@@ -537,14 +496,13 @@ pub fn fft1d_q32_f32_valued(
 ) -> Result<(), String> {
     use rayon::prelude::*;
     let elems = outer * 2 * n_complex;
-    // Same break-even shape as the transform: below this, dispatch costs more
-    // than the conversion saves.
+    // Same break-even shape as the transform: below this, dispatch costs more than the conversion saves.
     let parallel = elems >= (1 << 15) && cpu_fft_parallel_enabled();
 
     let src = &host[src_elem * 4..(src_elem + elems) * 4];
     let mut work = vec![0i32; elems];
-    // Byte-wise rather than a cast: the staged buffer carries no alignment
-    // guarantee, and mahbot-rlx-cpu deliberately has no bytemuck dependency.
+    // Byte-wise rather than a cast: the staged buffer carries no alignment guarantee, and mahbot-rlx-cpu
+    // deliberately has no bytemuck dependency.
     let convert_in = |(slot, b): (&mut i32, &[u8])| -> Result<(), String> {
         let v = f32::from_le_bytes(b.try_into().unwrap());
         if !v.is_finite() || f64::from(v).abs() >= FFT_Q_F32_EXACT_INT as f64 {
@@ -561,12 +519,8 @@ pub fn fft1d_q32_f32_valued(
             .zip(src.par_chunks_exact(4))
             .try_for_each(convert_in)?;
     } else {
-        // `as_chunks` would hand the closure `&[u8; 4]`, but `convert_in` is
-        // shared with the rayon arm above and rayon has no const-size
-        // `par_as_chunks`. Keep both arms feeding the same `&[u8]` signature.
-        // `unknown_lints` first: the clippy lint itself only exists from 1.100,
-        // and every older toolchain rejects the bare name under the workspace's
-        // `-D unknown-lints`.
+        // `as_chunks` would hand the closure `&[u8; 4]`, but `convert_in` is shared with the rayon arm above
+        // and rayon has no const-size `par_as_chunks`.
         #[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
         work.iter_mut()
             .zip(src.chunks_exact(4))
@@ -599,16 +553,6 @@ pub fn fft1d_q32_f32_valued(
 }
 
 /// `fft1d_q32_block` with the batch fanned out across rows.
-///
-/// Rows of a block transform are independent and share only the plan's
-/// read-only twiddles, so this is **bit-identical** to the serial loop — not an
-/// approximation traded for speed.
-///
-/// Gated exactly like the f32 path: rayon dispatch costs more than it saves on
-/// small batches. Without this the fixed-point kernel was the only FFT variant
-/// running single-threaded, which made it look ~4x slower than f32 at
-/// 256x1024 when the arithmetic itself is within a few percent.
-/// `RLX_FFT_CPU_PARALLEL=0` forces serial.
 pub fn fft1d_q32_block_parallel(
     data: &mut [i32],
     outer: usize,
@@ -704,8 +648,8 @@ pub unsafe fn execute_fft1d_f32(
     let scale = norm.output_scale(n_complex, inverse) as f32;
     let is_pow2 = n_complex.is_power_of_two();
     let use_naive = !is_pow2 && n_complex <= 16;
-    // Pure powers of four take the radix-4 path (fewer stages); `RLX_FFT_RADIX4=0`
-    // forces radix-2 (A/B benchmarking). n<16 stays radix-2 (win negligible).
+    // Pure powers of four take the radix-4 path (fewer stages); `RLX_FFT_RADIX4=0` forces radix-2 (A/B
+    // benchmarking).
     let use_radix4 = is_pow2 && n_complex >= 16 && is_pow4(n_complex) && cpu_fft_radix4_enabled();
     let scratch_template = if is_pow2 || use_naive {
         BluesteinScratchF32::empty()
@@ -713,8 +657,8 @@ pub unsafe fn execute_fft1d_f32(
         BluesteinScratchF32::build(n_complex, inverse)
     };
 
-    // One independent FFT per row. Writes to `re`/`im` scratch then to the row's
-    // arena slice; safe to run rows concurrently (see FftArenaPtr).
+    // One independent FFT per row. Writes to `re`/`im` scratch then to the row's arena slice; safe to run
+    // rows concurrently (see FftArenaPtr).
     let run_row = |bp: *mut u8,
                    re: &mut [f32],
                    im: &mut [f32],
@@ -743,13 +687,8 @@ pub unsafe fn execute_fft1d_f32(
         d[n_complex..].copy_from_slice(im);
     };
 
-    // Rows are independent — parallelize across the batch once there's enough
-    // work to amortize rayon's dispatch overhead. `for_each_init` builds the
-    // re/im scratch and a scratch-template clone once per worker, not per row.
-    // `RLX_FFT_CPU_PARALLEL=0` forces serial (A/B benchmarking / escape hatch).
-    // Threshold: measured break-even is ~outer·n ≈ 2^15 (bench_fft_cpu_parallel);
-    // below it rayon dispatch dominates and parallel regresses (e.g. 0.5× at
-    // n=256 batch=16), so gate on both a row floor and total work.
+    // Rows are independent — parallelize across the batch once there's enough work to amortize rayon's
+    // dispatch overhead.
     let parallel = outer >= 8
         && (outer as u64) * (n_complex as u64) >= (1 << 15)
         && cpu_fft_parallel_enabled();
@@ -943,10 +882,7 @@ pub unsafe fn execute_fft1d(
     }
 }
 
-/// f32 in-place radix-2 DIT Cooley-Tukey. Structurally identical to
-/// the f64 path; twiddle recurrence is kept in f64 so accumulated
-/// rotation drift doesn't dominate the per-stage error budget at
-/// larger N.
+/// f32 in-place radix-2 DIT Cooley-Tukey.
 pub(crate) fn fft_radix2_inplace_f32(re: &mut [f32], im: &mut [f32], inverse: bool) {
     let n = re.len();
     debug_assert_eq!(im.len(), n);
@@ -1005,18 +941,14 @@ pub(crate) fn fft_radix2_inplace_f32(re: &mut [f32], im: &mut [f32], inverse: bo
     }
 }
 
-/// True for a *pure* power of four (log2 even): 4, 16, 64, 256, 1024, 4096, …
-/// These take the radix-4 path; other pow-2 sizes (2·4^k) stay on radix-2.
+/// True for a *pure* power of four (log2 even): 4, 16, 64, 256, 1024, 4096, … These take the radix-4
+/// path; other pow-2 sizes (2·4^k) stay on radix-2.
 #[inline]
 pub(crate) fn is_pow4(n: usize) -> bool {
     n.is_power_of_two() && n.trailing_zeros().is_multiple_of(2)
 }
 
 /// In-place radix-4 DIT FFT on split (re, im) f32 arrays for `n = 4^m`.
-/// Half the stages of radix-2 (log4 vs log2) → half the array sweeps and
-/// twiddle-recurrence iterations, a per-row win that compounds with the
-/// rayon batch parallelism. Twiddles run in f64 (as in the radix-2 path).
-/// Forward ω = exp(-2πi/n); inverse ω = exp(+2πi/n), no 1/N scale.
 pub(crate) fn fft_radix4_inplace_f32(re: &mut [f32], im: &mut [f32], inverse: bool) {
     let n = re.len();
     debug_assert_eq!(im.len(), n);
@@ -1041,7 +973,6 @@ pub(crate) fn fft_radix4_inplace_f32(re: &mut [f32], im: &mut [f32], inverse: bo
     }
 
     // `-j` multiply for the odd radix-4 outputs (sign flips for inverse).
-    // forward: (-j)(a+bi) = b - ai ; inverse: (+j)(a+bi) = -b + ai.
     let jsign = if inverse { 1.0_f32 } else { -1.0_f32 };
     let tw_sign = if inverse { 1.0_f64 } else { -1.0_f64 };
 
@@ -1083,8 +1014,7 @@ pub(crate) fn fft_radix4_inplace_f32(re: &mut [f32], im: &mut [f32], inverse: bo
                 let t2_im = b_im + d_im;
                 let t3_re = b_re - d_re;
                 let t3_im = b_im - d_im;
-                // Forward: X[i1] = t1 + (-j·t3), X[i3] = t1 - (-j·t3), where
-                // (-j·t3) = (t3_im, -t3_re). jsign=-1 forward / +1 inverse.
+                // Forward: X[i1] = t1 + (-j·t3), X[i3] = t1 - (-j·t3), where (-j·t3) = (t3_im, -t3_re).
                 let jt3_re = -jsign * t3_im;
                 let jt3_im = jsign * t3_re;
 
@@ -1108,9 +1038,7 @@ pub(crate) fn fft_radix4_inplace_f32(re: &mut [f32], im: &mut [f32], inverse: bo
     }
 }
 
-/// In-place radix-2 DIT Cooley-Tukey FFT on split (real, imag) f64
-/// arrays. `n = re.len() = im.len()` must be a power of two. Forward
-/// uses ω = exp(-2πi/n); inverse uses ω = exp(+2πi/n) (no 1/N scale).
+/// In-place radix-2 DIT Cooley-Tukey FFT on split (real, imag) f64 arrays.
 pub(crate) fn fft_radix2_inplace_f64(re: &mut [f64], im: &mut [f64], inverse: bool) {
     let n = re.len();
     debug_assert_eq!(im.len(), n);
@@ -1171,19 +1099,14 @@ pub(crate) fn fft_radix2_inplace_f64(re: &mut [f64], im: &mut [f64], inverse: bo
 }
 
 /// Pre-computed chirp + filter-spectrum for one (N, direction) pair.
-/// Built once per call to `execute_fft1d_f64` and reused across rows
-/// when `outer > 1` — the chirp and FFT(b) don't depend on the input.
 #[derive(Clone)]
 pub(crate) struct BluesteinScratchF64 {
     /// Power-of-two convolution length, ≥ 2N - 1.
     m: usize,
-    /// `w[k] = exp(sign · iπ · k² / N)` for k=0..N, where sign matches
-    /// the requested direction. Forward chirp on the way in, output
-    /// chirp on the way out.
+    /// `w[k] = exp(sign · iπ · k² / N)` for k=0..N, where sign matches the requested direction.
     w_re: Vec<f64>,
     w_im: Vec<f64>,
     /// FFT of the embedded filter `b[k] = conj(w[|k|])` in length-M.
-    /// Doesn't depend on the input — precomputed once.
     bf_re: Vec<f64>,
     bf_im: Vec<f64>,
     /// Workspace reused per row (avoids per-row allocation).
@@ -1205,16 +1128,15 @@ impl BluesteinScratchF64 {
     }
 
     fn build(n: usize, inverse: bool) -> Self {
-        // M = next power of two ≥ 2N - 1 keeps the inner FFT on the
-        // fast radix-2 path. For N=1 fall back to M=1 (no-op convolution).
+        // M = next power of two ≥ 2N - 1 keeps the inner FFT on the fast radix-2 path.
         let m = if n <= 1 {
             1
         } else {
             (2 * n - 1).next_power_of_two()
         };
 
-        // Chirp arg reduced via k² mod 2N — without this, large N
-        // bleeds precision into the trig call (n² grows quadratically).
+        // Chirp arg reduced via k² mod 2N — without this, large N bleeds precision into the trig call (n²
+        // grows quadratically).
         let mod_2n = (2 * n) as u64;
         let sign = if inverse { 1.0_f64 } else { -1.0_f64 };
         let mut w_re = vec![0.0_f64; n];
@@ -1226,8 +1148,8 @@ impl BluesteinScratchF64 {
             w_im[k] = ref_sin(theta);
         }
 
-        // Embed b[k] = conj(w[|k|]) into length M with the negative
-        // indices wrapping to the tail: b[-j] → B[M-j] for j=1..N-1.
+        // Embed b[k] = conj(w[|k|]) into length M with the negative indices wrapping to the tail: b[-j] →
+        // B[M-j] for j=1..N-1.
         let mut bf_re = vec![0.0_f64; m];
         let mut bf_im = vec![0.0_f64; m];
         if n > 0 {
@@ -1298,14 +1220,7 @@ pub(crate) fn fft_naive_inplace_f32(re: &mut [f32], im: &mut [f32], inverse: boo
     im.copy_from_slice(&out_im);
 }
 
-/// Bluestein (chirp-z) FFT for arbitrary N. Identity used:
-///   `n·k = (n² + k² - (k-n)²) / 2`
-/// which lets the DFT be written as a linear convolution sandwiched
-/// between two chirp multiplies:
-///   `X[k] = w[k] · ((x·w) ⊛ conj(w))[k]`   where `w[n] = exp(±iπ·n²/N)`.
-/// The convolution is computed via a length-M radix-2 FFT (M ≥ 2N-1).
-/// Both directions stay unnormalized to match the radix-2 path, so the
-/// chain rule keeps working without scaling.
+/// Bluestein (chirp-z) FFT for arbitrary N.
 pub(crate) fn fft_bluestein_inplace_f64(
     re: &mut [f64],
     im: &mut [f64],
@@ -1343,8 +1258,8 @@ pub(crate) fn fft_bluestein_inplace_f64(
         s.ai[k] = ar * bi + ai * br;
     }
 
-    // Inverse FFT — radix-2 here is the unnormalized inverse, so we
-    // divide by M to recover the true circular convolution.
+    // Inverse FFT — radix-2 here is the unnormalized inverse, so we divide by M to recover the true
+    // circular convolution.
     fft_radix2_inplace_f64(&mut s.ar, &mut s.ai, true);
     let inv_m = 1.0 / (m as f64);
 
@@ -1357,12 +1272,7 @@ pub(crate) fn fft_bluestein_inplace_f64(
     }
 }
 
-/// f32 mirror of `BluesteinScratchF64`. Chirp is computed in f64 for
-/// precision (same justification as the radix-2 f32 path: twiddles in
-/// f64, butterflies in f32). The actual conv buffers are f32.
-///
-/// `Clone` lets each rayon worker own a copy (read-only `w`/`bf` tables plus
-/// its own `ar`/`ai` convolution workspace) when the batch loop is parallel.
+/// f32 mirror of `BluesteinScratchF64`.
 #[derive(Clone)]
 pub(crate) struct BluesteinScratchF32 {
     m: usize,
@@ -1479,14 +1389,11 @@ pub(crate) fn fft_bluestein_inplace_f32(
 }
 
 /// `Op::Fft` with [`mahbot_rlx_ir::FftAlgo::PocketFft`]: each row through
-/// `mahbot_rlx_pocketfft::engine` (pocketfft's passes, the requested contraction and
-/// twiddles), one plan shared by every row. The normalization is pocketfft's `fct`
-/// (the [`mahbot_rlx_ir::FftNorm`] scale rounded to the element type), applied inside the
-/// transform as `scipy.fft` does. Layouts as the native kernels: F32/F64 the 2N
-/// real block, C64 interleaved f32 pairs.
+/// `mahbot_rlx_pocketfft::engine` (pocketfft's passes, the requested contraction and twiddles), one
+/// plan shared by every row.
 ///
 /// # Safety
-/// As [`execute_fft1d_f64`]: `base + src` / `base + dst` valid for `outer` rows.
+/// As `execute_fft1d_f64`: `base + src` / `base + dst` valid for `outer` rows.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn execute_fft1d_pocketfft(
     src: usize,
@@ -1520,8 +1427,8 @@ pub unsafe fn execute_fft1d_pocketfft(
             mahbot_rlx_ir::FftTwiddles::Linux => Twiddles::Linux,
         },
     };
-    // `FftNorm::output_scale`, spelled as pocketfft's `norm_fct` (`ldbl_t`)
-    // `Linux` twiddles pair with the x87 `long double` on every host
+    // `FftNorm::output_scale`, spelled as pocketfft's `norm_fct` (`ldbl_t`) `Linux` twiddles pair with the
+    // x87 `long double` on every host
     let x87 = if opt.twiddles == Twiddles::Linux {
         Some(true)
     } else {
@@ -1538,8 +1445,6 @@ pub unsafe fn execute_fft1d_pocketfft(
     };
     let n = n_complex;
     /// One row: read `n` complex values, transform, write them back.
-    /// Plans are pure functions of `(T, n, opt)`: built once per process (a few
-    /// dozen live at most; the cache resets past 64 entries).
     fn plan<T: Real + Send + Sync + 'static>(n: usize, opt: Options) -> std::sync::Arc<C2cPlan<T>> {
         use std::any::{Any, TypeId};
         use std::collections::HashMap;
@@ -1630,10 +1535,12 @@ pub unsafe fn execute_fft1d_pocketfft(
 fn ref_cos(x: f64) -> f64 {
     mahbot_rlx_libm::cos(x)
 }
+
 #[inline(always)]
 fn ref_sin(x: f64) -> f64 {
     mahbot_rlx_libm::sin(x)
 }
+
 #[inline(always)]
 fn ref_sincosf(x: f32) -> (f32, f32) {
     mahbot_rlx_libm::sincosf(x)

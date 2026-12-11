@@ -2,14 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! **Convs and norms on a striped arena run on the GPU, with the same
-//! numbers.** An arena past one storage binding is striped; an op whose
-//! input and output lie in different stripes used to run on the host. The
-//! conv3d and group-norm kernels now bind the output as its own window
-//! (`kernels::two_window_kernel`), so a MeshNet-shaped stack — convs with
-//! folded activations, an instance norm, the fused argmax head — gives
-//! exactly what it gives unstriped. Process-global switches: one test.
-
+mod common;
 use mahbot_rlx_ir::{DType, Graph, Op, Shape};
 use mahbot_rlx_wgpu::backend::WgpuExecutable;
 
@@ -21,8 +14,7 @@ fn ramp(n: usize, seed: usize) -> Vec<f32> {
 
 #[test]
 fn striped_convs_and_norms_match_unstriped() {
-    if mahbot_rlx_ir::env::skip_unless_device("wgpu", true, mahbot_rlx_wgpu::is_available()) {
-        eprintln!("no wgpu adapter — skipping");
+    if common::no_device() {
         return;
     }
     let (c, dims) = (6, [24, 40, 40]);
@@ -51,7 +43,6 @@ fn striped_convs_and_norms_match_unstriped() {
                 vol.clone(),
             );
             if l == 1 {
-                // an instance norm over the volume, as MindGrab's
                 let r = g.reshape(y, vec![1, c as i64, per as i64, 1], flat.clone());
                 let (gm, bt) = (g.input("gamma", sh(&[c])), g.input("beta", sh(&[c])));
                 let n = g.group_norm(r, gm, bt, c, 1e-5);
@@ -85,17 +76,12 @@ fn striped_convs_and_norms_match_unstriped() {
         .map(|(k, v)| (k.as_str(), v.as_slice()))
         .collect();
     let run = || WgpuExecutable::compile(build()).run(&ins);
-
     let whole = run();
-    // ~0.9 MiB tensors in 2 MiB stripes (1 MiB of each for staging): no two
-    // share a stripe with room to spare, so every op's input and output split
     mahbot_rlx_ir::env::set("RLX_WGPU_SHARD_CAP_MIB", "2");
     mahbot_rlx_ir::env::set("RLX_WGPU_SHARD_STAGE_MIB", "1");
     mahbot_rlx_ir::env::set("RLX_WGPU_ALLOW_SHARD", "1");
     mahbot_rlx_ir::env::set("RLX_WGPU_STRIPE_VERBOSE", "1");
     let striped = run();
-    // nothing waits on the host (the browser refuses a graph that would):
-    // the weights staged between stripes are GPU copies too
     assert!(
         !WgpuExecutable::compile(build()).blocks_on_host(),
         "striped graph blocks on the host"
@@ -103,15 +89,12 @@ fn striped_convs_and_norms_match_unstriped() {
     mahbot_rlx_ir::env::set("RLX_WGPU_NO_TWO_WINDOW", "1");
     let hosted = run();
     mahbot_rlx_ir::env::clear_overrides();
-
     assert_eq!(striped[0], whole[0], "labels: striped vs whole");
     assert_eq!(striped[1], whole[1], "features: striped vs whole");
-    // and the host path it replaces is close, not equal (other sums)
     let worst = hosted[1]
         .iter()
         .zip(&whole[1])
         .map(|(a, b)| (a - b).abs())
         .fold(0f32, f32::max);
-    eprintln!("  hosted vs whole: max |Δ| {worst:e}");
     assert!(worst < 1e-3);
 }

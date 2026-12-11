@@ -3,21 +3,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Host-side GGUF `Op::DequantMatMul` for wgpu arenas (CPU dequant fallback).
-//!
-//! Thin adapter over [`mahbot_rlx_gpu_host`]. Prefer [`crate::gguf_gpu`] when arena
-//! planning reserves dequant scratch.
 
 use crate::buffer::Arena;
 use crate::host_stage::WgpuArena;
 
 use mahbot_rlx_ir::quant::QuantScheme;
 
-/// `scheme` → kernel id, from the shared GGUF table.
 pub fn gguf_scheme_id(scheme: QuantScheme) -> u32 {
     mahbot_rlx_gpu_host::gguf_scheme_id(scheme)
 }
 
-/// Inverse of [`gguf_scheme_id`].
 pub fn scheme_from_id(scheme_id: u32) -> QuantScheme {
     mahbot_rlx_gpu_host::scheme_from_id(scheme_id)
 }
@@ -52,7 +47,6 @@ pub fn run_dequant_matmul_gguf(
     );
 }
 
-/// Fused GGUF dequant grouped matmul on the host (MoE expert stacks).
 pub fn run_dequant_grouped_matmul_gguf(
     arena: &Arena,
     device: &wgpu::Device,
@@ -122,7 +116,6 @@ pub fn run_dequant_matmul_mlx(
     );
 }
 
-/// MLX-affine MoE grouped matmul on the host (packed expert stacks).
 #[allow(clippy::too_many_arguments)]
 pub fn run_dequant_grouped_matmul_mlx(
     arena: &Arena,

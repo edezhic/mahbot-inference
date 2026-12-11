@@ -6,7 +6,7 @@
 
 use mahbot_rlx_ir::{HirNodeId, Shape};
 
-/// Output of a block stage. Model authors see shape + opaque id only.
+/// Output of a block stage.
 #[derive(Debug, Clone)]
 pub struct FlowValue {
     pub(crate) id: HirNodeId,

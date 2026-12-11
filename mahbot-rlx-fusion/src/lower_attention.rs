@@ -4,26 +4,6 @@
 
 //! `Op::Attention` → matmul / softmax / elementwise, for a backend without an
 //! attention kernel.
-//!
-//! Mirrors the CPU kernel step for step, so a lowered graph computes what the
-//! fused op computes there:
-//!
-//! 1. `scores = q · kᵀ · scale` per head, `scale` defaulting to `head_dim^-½`;
-//! 2. `MaskKind::Custom` — a `[batch, k_seq]` key mask: keys with value `< 0.5`
-//!    get score `-1e9` (replaced, not added);
-//! 3. `MaskKind::Bias` — a `[batch, heads, q_seq, k_seq]` tensor is added;
-//! 4. `Causal` / `SlidingWindow(w)` — query `i` sits at absolute position
-//!    `k_seq − q_seq + i` (a decode step's query is the newest row), and keys
-//!    past it (or more than `w` before it) get `-1e9`;
-//! 5. logit soft-cap `c · tanh(s / c)` when set — after masking, as there;
-//! 6. softmax over keys, `· v`.
-//!
-//! Layouts: rank-3 `[B, S, H·D]`, rank-2 `[S, H·D]`, and rank-4 either
-//! `[B, H, S, D]` or `[B, S, H, D]` — told apart, as the CPU kernel does, by
-//! which axis equals `num_heads`. K/V may carry fewer heads (GQA); query head
-//! `h` reads KV head `h / (heads / kv_heads)`. "Replace with −1e9" is computed
-//! as `s·(1−drop) + drop·(−1e9)` with a 0/1 `drop`, which is exact for finite
-//! scores and needs no boolean tensors.
 
 use crate::pass::Pass;
 use mahbot_rlx_ir::infer::GraphExt;
@@ -31,12 +11,10 @@ use mahbot_rlx_ir::op::MaskKind;
 use mahbot_rlx_ir::*;
 use std::collections::HashMap;
 
-/// The CPU kernel's masked score (`RuntimeConfig::attn_mask_neg_inf`).
 const MASKED: f32 = -1e9;
 /// The CPU kernel's key-mask threshold (`mask_binary_threshold`).
 const KEEP_THRESHOLD: f32 = 0.5;
 
-/// `Op::Attention` → primitive ops (see the module docs).
 pub struct LowerAttention;
 
 impl Pass for LowerAttention {
@@ -100,16 +78,11 @@ struct Spec {
     softcap: Option<f32>,
 }
 
-/// How a Q/K/V tensor lays out its axes.
 #[derive(Clone, Copy, PartialEq)]
 enum Layout {
-    /// `[S, H·D]`
     Rank2,
-    /// `[B, S, H·D]`
     Rank3,
-    /// `[B, H, S, D]`
     Bhsd,
-    /// `[B, S, H, D]`
     Bshd,
 }
 
@@ -130,7 +103,6 @@ fn layout_of(d: &[usize], heads: usize) -> Layout {
     }
 }
 
-/// `(batch, seq)` of a tensor in `layout`.
 fn batch_seq(d: &[usize], layout: Layout) -> (usize, usize) {
     match layout {
         Layout::Rank2 => (1, d[0]),
@@ -139,7 +111,6 @@ fn batch_seq(d: &[usize], layout: Layout) -> (usize, usize) {
     }
 }
 
-/// Bring `x` to `[B, H, S, D]` with `h` heads of width `dh`.
 fn to_bhsd(
     g: &mut Graph,
     x: NodeId,
@@ -160,8 +131,6 @@ fn to_bhsd(
     }
 }
 
-/// Repeat KV heads so `[B, kv, S, D]` becomes `[B, kv·group, S, D]`, head `h`
-/// reading KV head `h / group`.
 fn repeat_heads(
     g: &mut Graph,
     x: NodeId,
@@ -214,7 +183,6 @@ fn scalar(g: &mut Graph, v: f32, like: NodeId) -> NodeId {
     expand(g, c, &target)
 }
 
-/// `s · (1 − drop) + drop · MASKED`, `drop` broadcast to `s`'s shape.
 fn replace_masked(g: &mut Graph, s: NodeId, drop: NodeId) -> NodeId {
     let target = dims(g, s);
     let drop = expand(g, drop, &target);
@@ -226,7 +194,6 @@ fn replace_masked(g: &mut Graph, s: NodeId, drop: NodeId) -> NodeId {
     g.add(kept, masked)
 }
 
-/// Constant `[1, 1, q_seq, k_seq]` 0/1 drop pattern for a positional mask.
 fn positional_drop(g: &mut Graph, q_seq: usize, k_seq: usize, mask: MaskKind) -> Option<NodeId> {
     let window = match mask {
         MaskKind::Causal => None,
@@ -260,7 +227,6 @@ fn lower_one(g: &mut Graph, inputs: &[NodeId], out_shape: &Shape, spec: Spec) ->
     let kv_heads = (k_numel / (b.max(1) * k_seq.max(1) * spec.head_dim.max(1))).max(1);
     let group = (spec.heads / kv_heads).max(1);
     let kv_layout = match layout {
-        // A rank-4 K/V with fewer heads keeps its own axis order.
         Layout::Bhsd | Layout::Bshd => layout_of(&kd, kv_heads),
         other => other,
     };
@@ -323,7 +289,6 @@ fn lower_one(g: &mut Graph, inputs: &[NodeId], out_shape: &Shape, spec: Spec) ->
 mod tests {
     use super::*;
 
-    /// Run `graph` on the CPU backend with named f32 inputs; first output.
     fn run_cpu(graph: &Graph, feeds: &[(&str, &[f32])]) -> Vec<f32> {
         let plan = mahbot_rlx_compile::memory::plan_memory(graph);
         let mut arena = mahbot_rlx_cpu::arena::Arena::from_plan(plan);
@@ -355,8 +320,6 @@ mod tests {
             .collect()
     }
 
-    /// The fused op on the CPU kernel vs the lowered graph on the same CPU
-    /// backend. `q_dims` / `kv_dims` pick the layout.
     fn check(
         q_dims: &[usize],
         kv_dims: &[usize],
@@ -418,7 +381,6 @@ mod tests {
     fn lowered_matches_the_cpu_kernel() {
         check(&[1, 4, 16], &[1, 4, 16], 2, 8, MaskKind::None, None);
         check(&[1, 4, 16], &[1, 4, 16], 2, 8, MaskKind::Causal, None);
-        // decode step against a longer cache, GQA 4 query heads / 2 kv heads
         check(&[1, 1, 32], &[1, 6, 16], 4, 8, MaskKind::Causal, None);
         check(
             &[1, 5, 8],
@@ -436,7 +398,6 @@ mod tests {
             MaskKind::Custom,
             Some(vec![1., 1., 0., 1., 0., 0.]),
         );
-        // rank-4 [B, H, S, D]
         check(&[1, 2, 3, 8], &[1, 2, 3, 8], 2, 8, MaskKind::Causal, None);
     }
 }

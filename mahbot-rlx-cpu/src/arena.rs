@@ -4,32 +4,22 @@
 
 //! Arena allocator — ONE allocation, zero per-call overhead.
 //!
-//! The memory planner computes the total arena size and per-buffer offsets
-//! at compile time. At runtime, the arena is allocated once and slices
-//! are handed out by offset. Between forward calls, just reset the
-//! generation counter — no deallocation, no reallocation.
+//! The buffer is over-aligned so every slot start is aligned for `f32`/`f64` slices; a poisoned arena reads
+//! NaN until written, so an unwritten slot cannot pass for a zero.
 
 use mahbot_rlx_compile::memory::MemoryPlan;
 use mahbot_rlx_ir::NodeId;
 use mahbot_rlx_ir::bytes::AlignedBytes;
 
 /// Pre-allocated memory arena for graph execution.
-///
-/// The backing store is [`AlignedBytes`], not `Vec<u8>`: slots are handed out
-/// as `&[f32]` / `&[f64]`, and `Vec<u8>` only promises alignment 1. Aligning
-/// the planner's *offsets* to 64 does nothing for that — an aligned offset
-/// from an unaligned base is still an unaligned address. `AlignedBytes` pins
-/// the base at 64 bytes, so `base + offset` is genuinely aligned and the
-/// reinterprets below are sound rather than allocator luck.
 #[derive(Clone)]
 pub struct Arena {
     buf: Store,
     plan: MemoryPlan,
 }
 
-/// The arena's bytes: a heap buffer, or a page-aligned mapping whose large
-/// weight slots may be shared with other executables
-/// ([`crate::shared_params`]).
+/// The arena's bytes: a heap buffer, or a page-aligned mapping whose large weight slots may be shared
+/// with other executables ([`crate::shared_params`]).
 enum Store {
     Heap(AlignedBytes),
     Mapped(crate::shared_params::MappedArena),
@@ -46,8 +36,8 @@ impl Store {
                     0,
                     "offset {offset} misaligned"
                 );
-                // SAFETY: the mapping is page-aligned, `offset` is aligned for
-                // `T` (asserted), the range is in bounds, `T: LeBytes`.
+                // SAFETY: the mapping is page-aligned, `offset` is aligned for `T` (asserted), the range is in bounds,
+                // `T: LeBytes`.
                 unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast(), len_bytes / T::SIZE) }
             }
         }
@@ -130,24 +120,9 @@ impl Arena {
         Self::from_plan_filled(plan, mahbot_rlx_ir::env::flag("RLX_POISON_ARENA"))
     }
 
-    /// [`Self::from_plan`] with the fill spelled out. `poison` fills every
-    /// byte with `0xFF` — NaN as f32/f64, −1 as integers — instead of zero.
-    ///
-    /// A zeroed arena makes a slot that nothing wrote look like a plausible
-    /// result — an unfed input, a constant a harness forgot to write, an op
-    /// that runs as a no-op. Poisoned, it reads NaN. Also exposes a kernel that
-    /// reads its own output before writing it (accumulating into it, say).
-    /// The CPU executable re-applies the fill at its per-run scratch reset;
-    /// GPU host fallbacks (`mahbot-rlx-gpu-host`) use their own buffers and are not
-    /// covered.
+    /// [`Self::from_plan`] with the fill spelled out.
     pub fn from_plan_filled(plan: MemoryPlan, poison: bool) -> Self {
-        // A mapping rather than a heap buffer. The arena is the largest thing a processor
-        // call allocates — one synthesis call builds six of them — and this platform does
-        // not return a freed large heap block to the process's physical footprint, so a
-        // heap arena's high-water stays charged for the rest of the run while a mapping is
-        // handed back on drop. That is what makes a call's residency the graphs it is
-        // running rather than every graph it has built, which is the rule the stand's
-        // resting column prices. A platform without `mmap` keeps the heap buffer.
+        // A mapping rather than a heap buffer.
         if let Some(mut mapped) = crate::shared_params::MappedArena::new(plan.arena_size) {
             if poison {
                 mapped.as_mut_slice().fill(0xFF);
@@ -167,13 +142,8 @@ impl Arena {
         }
     }
 
-    /// [`Self::from_plan`] whose `shared` slots — `(name, bytes, offset)`, each offset
-    /// page-aligned — are backed by the `scope`'s shared copy of that weight
-    /// ([`crate::shared_params`]). Returns the arena and, per shared slot, whether its values
-    /// were already there: `Some(true)` another executable made and wrote the copy, `Some(false)`
-    /// this one must write it, and `None` the slot stayed private because it could not be
-    /// mapped. `None` for the pair when the platform cannot make the mapping at all; the caller
-    /// then builds a plain arena.
+    /// [`Self::from_plan`] whose `shared` slots — `(name, bytes, offset)`, each offset page-aligned — are
+    /// backed by the `scope`'s shared copy of that weight ([`crate::shared_params`]).
     pub fn from_plan_shared(
         plan: MemoryPlan,
         scope: &str,
@@ -185,8 +155,8 @@ impl Arena {
         }
         let mut present = Vec::with_capacity(shared.len());
         for (name, nbytes, offset) in shared {
-            // `None` is a slot that could not be mapped and stays private (and is uploaded):
-            // it is not a shared slot, so nothing may be recorded about its residency.
+            // `None` is a slot that could not be mapped and stays private (and is uploaded): it is not a shared
+            // slot, so nothing may be recorded about its residency.
             present.push(m.map_shared(scope, name, *nbytes, *offset));
         }
         Some((
@@ -204,8 +174,6 @@ impl Arena {
     }
 
     /// Record that a shared weight mapped into this arena at `shared` holds its bytes now.
-    /// Answers `false` for an arena that is not mapped or an offset no shared object backs —
-    /// a slot whose mapping failed is private, so nothing may be recorded about it.
     pub fn mark_shared_written(&mut self, shared: usize) -> bool {
         match &mut self.buf {
             Store::Mapped(m) => m.mark_written(shared),
@@ -214,9 +182,6 @@ impl Arena {
     }
 
     /// Get a mutable f32 slice for a node's buffer.
-    ///
-    /// # Panics
-    /// Panics if the node has no buffer assignment.
     pub fn slice_mut(&mut self, id: NodeId) -> &mut [f32] {
         let slot = self
             .plan
@@ -224,8 +189,6 @@ impl Arena {
             .get(&id)
             .unwrap_or_else(|| panic!("no buffer for {id}"));
         // 64-aligned base + a planner-aligned offset ⇒ f32-aligned address.
-        // `slice_of_mut` re-checks the offset and panics rather than handing
-        // back a misaligned `&mut [f32]`.
         self.buf.slice_of_mut::<f32>(slot.offset, slot.size)
     }
 
@@ -240,10 +203,6 @@ impl Arena {
     }
 
     /// Get a mutable f64 slice for a node's buffer.
-    ///
-    /// # Panics
-    /// Panics if the node has no buffer assignment, or if the slot's
-    /// byte size is not 8-aligned.
     pub fn slice_mut_f64(&mut self, id: NodeId) -> &mut [f64] {
         let slot = self
             .plan
@@ -281,7 +240,6 @@ impl Arena {
     }
 
     /// Get a raw pointer + length for a node's buffer.
-    /// SAFETY: caller must ensure no aliasing writes to the same buffer.
     pub fn raw_ptr(&self, id: NodeId) -> (*mut f32, usize) {
         let slot = self
             .plan
@@ -294,9 +252,8 @@ impl Arena {
             "raw_ptr: slot offset {} is not 4-aligned",
             slot.offset
         );
-        // SAFETY: the arena base is 64-byte aligned and `offset` is 4-aligned
-        // (asserted), so the result is a valid, f32-aligned pointer into the
-        // allocation. Aliasing is the caller's obligation, as documented.
+        // SAFETY: the arena base is 64-byte aligned and `offset` is 4-aligned (asserted), so the result is a
+        // valid, f32-aligned pointer into the allocation.
         let ptr = unsafe { self.buf.as_ptr().add(slot.offset) as *mut f32 };
         (ptr, slot.size / 4)
     }
@@ -342,74 +299,31 @@ mod tests {
     use mahbot_rlx_compile::memory::BufferSlot;
     use std::collections::HashMap;
 
-    #[test]
-    fn arena_slice_access() {
-        let plan = MemoryPlan {
-            arena_size: 1024,
-            assignments: {
-                let mut m = HashMap::new();
-                m.insert(
-                    NodeId(0),
-                    BufferSlot {
-                        offset: 0,
-                        size: 256,
-                    },
-                );
-                m.insert(
-                    NodeId(1),
-                    BufferSlot {
-                        offset: 256,
-                        size: 512,
-                    },
-                );
-                m
-            },
-            schedule: vec![NodeId(0), NodeId(1)],
+    fn plan(arena_size: usize, slots: &[(u32, usize, usize)]) -> MemoryPlan {
+        MemoryPlan {
+            arena_size,
+            assignments: slots
+                .iter()
+                .map(|&(id, offset, size)| (NodeId(id), BufferSlot { offset, size }))
+                .collect::<HashMap<_, _>>(),
+            schedule: slots.iter().map(|&(id, ..)| NodeId(id)).collect(),
             in_place: Default::default(),
-        };
-
-        let mut arena = Arena::from_plan(plan);
-        let s0 = arena.slice_mut(NodeId(0));
-        assert_eq!(s0.len(), 64); // 256 bytes / 4 bytes per f32
-        s0[0] = 42.0;
-
-        let s1 = arena.slice_mut(NodeId(1));
-        assert_eq!(s1.len(), 128); // 512 / 4
-
-        // s0's data persists
-        let s0_read = arena.slice(NodeId(0));
-        assert_eq!(s0_read[0], 42.0);
+        }
     }
 
-    /// The arena hands out `&[f32]` / `&[f64]` views of its byte store, so the
-    /// base must be over-aligned. A `Vec<u8>` base (alignment 1 by contract)
-    /// made those reinterprets UB no matter how the planner aligned offsets.
     #[test]
-    fn arena_base_is_over_aligned_for_typed_slices() {
-        let plan = MemoryPlan {
-            arena_size: 1024,
-            assignments: {
-                let mut m = HashMap::new();
-                m.insert(
-                    NodeId(0),
-                    BufferSlot {
-                        offset: 0,
-                        size: 64,
-                    },
-                );
-                m.insert(
-                    NodeId(1),
-                    BufferSlot {
-                        offset: 64,
-                        size: 64,
-                    },
-                );
-                m
-            },
-            schedule: vec![NodeId(0), NodeId(1)],
-            in_place: Default::default(),
-        };
-        let arena = Arena::from_plan(plan);
+    fn slices_are_the_plan_s_slots() {
+        let mut arena = Arena::from_plan(plan(1024, &[(0, 0, 256), (1, 256, 512)]));
+        let s0 = arena.slice_mut(NodeId(0));
+        assert_eq!(s0.len(), 64, "256 bytes of f32");
+        s0[0] = 42.0;
+        assert_eq!(arena.slice_mut(NodeId(1)).len(), 128, "512 bytes of f32");
+        assert_eq!(arena.slice(NodeId(0))[0], 42.0);
+    }
+
+    #[test]
+    fn the_arena_base_is_over_aligned_for_typed_slices() {
+        let arena = Arena::from_plan(plan(1024, &[(0, 0, 64), (1, 64, 64)]));
         assert_eq!(arena.raw_buf().as_ptr() as usize % 64, 0);
         for id in [NodeId(0), NodeId(1)] {
             assert_eq!(arena.slice(id).as_ptr() as usize % align_of::<f32>(), 0);
@@ -418,28 +332,13 @@ mod tests {
     }
 
     #[test]
-    fn poisoned_arena_reads_nan_until_written() {
-        let plan = MemoryPlan {
-            arena_size: 128,
-            assignments: {
-                let mut m = HashMap::new();
-                m.insert(
-                    NodeId(0),
-                    BufferSlot {
-                        offset: 0,
-                        size: 64,
-                    },
-                );
-                m
-            },
-            schedule: vec![NodeId(0)],
-            in_place: Default::default(),
-        };
-        let mut arena = Arena::from_plan_filled(plan.clone(), true);
+    fn a_poisoned_arena_reads_nan_until_written() {
+        let p = plan(128, &[(0, 0, 64)]);
+        let mut arena = Arena::from_plan_filled(p.clone(), true);
         assert!(arena.slice(NodeId(0)).iter().all(|v| v.is_nan()));
         arena.slice_mut(NodeId(0))[3] = 1.5;
         assert_eq!(arena.slice(NodeId(0))[3], 1.5);
-        let clean = Arena::from_plan_filled(plan, false);
+        let clean = Arena::from_plan_filled(p, false);
         assert!(clean.slice(NodeId(0)).iter().all(|&v| v == 0.0));
     }
 }
