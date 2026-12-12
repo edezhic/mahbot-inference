@@ -121,6 +121,10 @@ required-features = ["bench"]
 # routine run while `cargo test --features hand-run --test <name>` still selects it.
 
 [[test]]
+name = "descriptor_budget"
+required-features = ["hand-run"]
+
+[[test]]
 name = "hand_run_gpu"
 required-features = ["hand-run"]
 

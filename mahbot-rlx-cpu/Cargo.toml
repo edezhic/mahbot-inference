@@ -55,7 +55,8 @@ rayon = "1.10"
 strum_macros = "0.28"
 
 [target.'cfg(unix)'.dependencies]
-# Shared-memory weight pages across executables (`shared_params`).
+# The pool's weight pages: one file per scope, mapped into every executable of that scope
+# (`shared_params`).
 libc = "0.2"
 
 [lints]
