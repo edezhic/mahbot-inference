@@ -118,8 +118,10 @@ pub const CONV3D_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/conv3d.wgs
 pub const CONV3D_CTILE_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/conv3d_ctile.wgsl"));
 pub const CONV3D_CTILE_SPLIT_WGSL: &str =
     include_str!(concat!(env!("OUT_DIR"), "/conv3d_ctile_split.wgsl"));
+/// The `Params` layout is shared with `copy.wgsl` so one Rust struct feeds both kernels; this
+/// shader reads `n`/`in_off`/`out_off` and is only ever fed one row.
 pub const COPY_TWO_WINDOW_WGSL: &str = r#"
-struct Params { n: u32, in_off: u32, out_off: u32, _p0: u32, _p1: u32, _p2: u32, _p3: u32, _p4: u32, };
+struct Params { n: u32, in_off: u32, out_off: u32, _rows: u32, _in_stride: u32, _out_stride: u32, _p0: u32, _p1: u32, };
 @group(0) @binding(0) var<storage, read_write> arena: array<f32>;
 @group(0) @binding(1) var<uniform> params: Params;
 @group(0) @binding(2) var<storage, read_write> dst: array<f32>;
@@ -848,11 +850,13 @@ pub struct CopyParams {
     pub n: u32,
     pub in_off: u32,
     pub out_off: u32,
+    /// 1 for a single contiguous copy.
+    pub rows: u32,
+    /// f32 words between rows.
+    pub in_stride: u32,
+    pub out_stride: u32,
     pub _p0: u32,
     pub _p1: u32,
-    pub _p2: u32,
-    pub _p3: u32,
-    pub _p4: u32,
 }
 
 /// Uniform layout for the slab → arena move (`copy_from_slab.wgsl`). 16 bytes. The offsets are f32

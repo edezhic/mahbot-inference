@@ -96,6 +96,7 @@ impl WgpuExecutable {
             nbytes,
             base,
             size,
+            super::RowMove::SINGLE,
             "mahbot-rlx-wgpu kv_feed_copy",
         );
     }

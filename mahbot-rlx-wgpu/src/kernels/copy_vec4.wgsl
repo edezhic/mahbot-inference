@@ -8,7 +8,9 @@
 // Taken at encode time only when `n % 4 == 0` and both window offsets are
 // 16 B aligned (f32-word offsets divisible by 4; the window base is 256 B
 // aligned). Anything else keeps `copy.wgsl`'s scalar form, including a
-// dispatch past the adapter's `max_compute_workgroups_per_dimension`.
+// dispatch past the adapter's `max_compute_workgroups_per_dimension`. A row
+// move (`rows > 1`) needs, on top of that, both row strides whole 16 B
+// vectors: its `>> 2u` is only taken when they are.
 //
 // A separate module from `copy.wgsl` because a vector load needs the arena
 // bound as `array<vec4<f32>>` while the scalar fallback indexes
@@ -23,11 +25,11 @@ struct Params {
     n: u32,
     in_off: u32,
     out_off: u32,
+    rows: u32,
+    in_stride: u32,
+    out_stride: u32,
     _p0: u32,
     _p1: u32,
-    _p2: u32,
-    _p3: u32,
-    _p4: u32,
 };
 
 @group(0) @binding(0) var<storage, read_write> arena: array<vec4<f32>>;
@@ -35,6 +37,13 @@ struct Params {
 
 @compute @workgroup_size(64)
 fn copy_vec4(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (params.rows > 1u) {
+        if (gid.y >= params.rows || gid.x * 4u >= params.n) { return; }
+        let src = (params.in_off + gid.y * params.in_stride) >> 2u;
+        let dst = (params.out_off + gid.y * params.out_stride) >> 2u;
+        arena[dst + gid.x] = arena[src + gid.x];
+        return;
+    }
     // Active extent scales `n` at run time. Guard the vector's *start*, as
     // the scalar kernel guards its element: a vector that starts inside the
     // scaled prefix moves all four of its lanes, so the last one may carry up

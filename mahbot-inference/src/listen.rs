@@ -1489,6 +1489,7 @@ impl Lanes {
             )
             .ok_or_else(|| anyhow!("the lane feeder refused a step"))?;
         let ms = t.ms();
+        crate::lanes::note_pass(live);
         let share = ms / live as f64;
         let vocab = self.vocab;
         for slot in 0..lanes {

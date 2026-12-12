@@ -43,6 +43,7 @@ use mahbot_rlx_ir::{Graph, NodeId, Op};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU64;
 
+use super::run::copy_route_for;
 use super::*;
 
 impl WgpuExecutable {
@@ -90,6 +91,22 @@ impl WgpuExecutable {
     #[doc(hidden)]
     pub fn test_step_names(&self) -> Vec<&'static str> {
         self.schedule.iter().map(step_name).collect()
+    }
+
+    /// Test hook: the route each copy step takes on this executable's arena, in schedule order —
+    /// `"device"`, `"host"` or `"skip"`. Geometry only: it passes no deferred host write.
+    #[doc(hidden)]
+    pub fn test_copy_routes(&self, device: &wgpu::Device) -> Vec<&'static str> {
+        self.schedule
+            .iter()
+            .filter_map(|step| {
+                copy_route_for(step, &self.arena, device, false).map(|route| match route {
+                    CopyRoute::Skip => "skip",
+                    CopyRoute::Device { .. } => "device",
+                    CopyRoute::Host => "host",
+                })
+            })
+            .collect()
     }
 
     #[doc(hidden)]

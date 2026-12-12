@@ -87,6 +87,31 @@ pub(crate) fn host_io(step: &Step) -> HostIo {
                 bytes: u64::from(*bytes),
             }],
         },
+        Step::BufferCopyRows {
+            src_byte_off,
+            dst_byte_off,
+            bytes,
+            rows,
+            src_stride,
+            dst_stride,
+        } => {
+            // The row move runs on the host only to batch its device copies — it never reads back —
+            // and its regions are stated here so the two copy kinds cannot drift: without them the
+            // step would report unknown I/O and get a spurious solo batch in the host summary.
+            let span = |stride: u32| {
+                u64::from(rows.saturating_sub(1)) * u64::from(stride) + u64::from(*bytes)
+            };
+            HostIo::Known {
+                reads: vec![Region {
+                    off: *src_byte_off,
+                    bytes: span(*src_stride),
+                }],
+                writes: vec![Region {
+                    off: *dst_byte_off,
+                    bytes: span(*dst_stride),
+                }],
+            }
+        }
         _ => HostIo::Unknown,
     }
 }

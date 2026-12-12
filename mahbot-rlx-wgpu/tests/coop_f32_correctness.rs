@@ -25,10 +25,7 @@ fn require_coop_f32_test() -> bool {
     let forced = mahbot_rlx_ir::env::flag("RLX_WGPU_FORCE_COOP_F32");
     let discrete = mahbot_rlx_wgpu::device::coop_discrete_backend()
         && mahbot_rlx_wgpu::device::coop_f32_8x8_supported();
-    if dev.backend != wgpu::Backend::Metal && !forced && !discrete {
-        return false;
-    }
-    true
+    dev.backend == wgpu::Backend::Metal || forced || discrete
 }
 
 #[test]

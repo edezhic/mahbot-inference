@@ -90,6 +90,28 @@ pub fn assert_run_report_off() {
     );
 }
 
+pub fn assert_lane_take_unswitched() {
+    let named: Vec<String> = std::env::vars_os()
+        .filter(|(key, _)| key.to_string_lossy().starts_with("RLX_"))
+        .map(|(key, value)| format!("{}={}", key.to_string_lossy(), value.to_string_lossy()))
+        .collect();
+    assert!(
+        named.is_empty(),
+        "the process environment names RLX switches ({named:?}); a lane take must be unswitched"
+    );
+    for key in [
+        "RLX_WGPU_HOST_BUFFER_COPY",
+        "RLX_WGPU_ONE_OP_PER_PASS",
+        "RLX_WGPU_DBG_COUNTERS",
+        "RLX_BENCH_DISPATCH_ONLY",
+    ] {
+        assert!(
+            !mahbot_rlx_ir::env::flag(key),
+            "{key} is overridden in code; a lane take must be unswitched"
+        );
+    }
+}
+
 pub fn assert_tail_group_shipped() {
     assert!(
         std::env::var_os("MAHBOT_TAIL_GROUP").is_none(),

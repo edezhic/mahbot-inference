@@ -10,6 +10,9 @@ const F: DType = DType::F32;
 const W: usize = 8;
 const ROWS_A: usize = 4;
 const ROWS_B: usize = 2;
+/// The whole-cache append's outer indices (decode lanes) and its cache's row capacity.
+const LANES: usize = 3;
+const CAP: usize = 4;
 
 fn two_caches() -> Graph {
     let mut g = Graph::new("kv_row_residency");
@@ -540,13 +543,9 @@ fn a_resident_write_lands_in_the_rows_the_slot_holds_and_nowhere_else() {
     );
 }
 
-#[test]
-fn a_whole_cache_append_writes_every_outer_rows_own_row() {
-    if skip() {
-        return;
-    }
-    const LANES: usize = 3;
-    const CAP: usize = 4;
+/// The whole-cache append: `LANES` outer indices of one cache, each with a single row landing at
+/// `pos = CAP` — the batched decode's per-pass append.
+fn whole_cache_append() -> WgpuExecutable {
     let mut g = Graph::new("kv_append_whole_cache");
     let cache_shape = Shape::new(&[LANES, CAP + 1, W], F);
     let cache = g.input("cache", cache_shape.clone());
@@ -557,23 +556,116 @@ fn a_whole_cache_append_writes_every_outer_rows_own_row() {
         cache_shape,
     );
     g.set_outputs(vec![out]);
-    let mut exe = WgpuExecutable::compile(g);
-    assert_eq!(
-        exe.test_step_names(),
-        vec!["buffer_copy"; LANES],
-        "the whole-cache append left the native per-outer lowering"
-    );
-    let host: Vec<f32> = (0..LANES * (CAP + 1) * W).map(|i| i as f32).collect();
-    let row_in: Vec<f32> = (0..LANES * W).map(|i| 900.0 + i as f32).collect();
-    let got = exe.run(&[("cache", &host), ("row", &row_in)]);
-    assert_eq!(got.len(), 1, "the graph has one output");
-    let mut want = host.clone();
+    WgpuExecutable::compile(g)
+}
+
+/// The cache an append over `host` must leave behind: every outer index's own row at `pos = CAP`.
+fn appended(host: &[f32], row_in: &[f32]) -> Vec<f32> {
+    let mut want = host.to_vec();
     for lane in 0..LANES {
         let dst = (lane * (CAP + 1) + CAP) * W;
         want[dst..dst + W].copy_from_slice(&row_in[lane * W..(lane + 1) * W]);
     }
+    want
+}
+
+fn whole_cache_append_inputs() -> (Vec<f32>, Vec<f32>) {
+    let host: Vec<f32> = (0..LANES * (CAP + 1) * W).map(|i| i as f32).collect();
+    let row_in: Vec<f32> = (0..LANES * W).map(|i| 900.0 + i as f32).collect();
+    (host, row_in)
+}
+
+#[test]
+fn a_whole_cache_append_writes_every_outer_rows_own_row() {
+    if skip() {
+        return;
+    }
+    let mut exe = whole_cache_append();
+    assert_eq!(
+        exe.test_step_names(),
+        vec!["buffer_copy_rows"],
+        "a whole-cache append is one row-move step, not one copy step per outer index"
+    );
+    let wgpu = mahbot_rlx_wgpu::device::wgpu_device().expect("wgpu device");
+    assert_eq!(
+        exe.test_copy_routes(&wgpu.device),
+        vec!["device"],
+        "the append took the host route on an arena that binds both operands: the device arm is \
+         the one this test measures"
+    );
+    let (host, row_in) = whole_cache_append_inputs();
+    let got = exe.run(&[("cache", &host), ("row", &row_in)]);
+    assert_eq!(got.len(), 1, "the graph has one output");
+    assert_eq!(
+        got[0],
+        appended(&host, &row_in),
+        "the append did not write one row per outer index"
+    );
+}
+
+/// The forced host route stands in for the sharded arena's arm, which this host cannot reach: the
+/// row move batches its device copies there instead of dispatching one row kernel.
+#[test]
+fn a_whole_cache_append_on_the_host_route_writes_every_outer_rows_own_row() {
+    if skip() {
+        return;
+    }
+    let force_host = mahbot_rlx_ir::env::scoped("RLX_WGPU_HOST_BUFFER_COPY", "1");
+    let mut exe = whole_cache_append();
+    let wgpu = mahbot_rlx_wgpu::device::wgpu_device().expect("wgpu device");
+    assert_eq!(
+        exe.test_copy_routes(&wgpu.device),
+        vec!["host"],
+        "the scoped switch did not reach the route: this run would measure the device arm"
+    );
+    let (host, row_in) = whole_cache_append_inputs();
+    let got = exe.run(&[("cache", &host), ("row", &row_in)]);
+    drop(force_host);
+    assert_eq!(got.len(), 1, "the graph has one output");
+    assert_eq!(
+        got[0],
+        appended(&host, &row_in),
+        "the host row move read back and wrote only some of the rows — it is one device-side \
+         batch, never a round trip"
+    );
+}
+
+/// The row move's scalar arm: a 24-byte row (`W_ODD = 6` floats) is not a whole number of `vec4`
+/// groups, so the aligned geometry `W = 8` uses never reaches this branch of `copy.wgsl`.
+#[test]
+fn a_whole_cache_append_of_rows_that_are_not_whole_vectors_writes_every_outer_rows_own_row() {
+    const W_ODD: usize = 6;
+    if skip() {
+        return;
+    }
+    let mut g = Graph::new("kv_append_whole_cache_odd_rows");
+    let cache_shape = Shape::new(&[LANES, CAP + 1, W_ODD], F);
+    let cache = g.input("cache", cache_shape.clone());
+    let row = g.input("row", Shape::new(&[LANES, 1, W_ODD], F));
+    let out = g.add_node(
+        Op::KvAppend { axis: 1, pos: CAP },
+        vec![cache, row],
+        cache_shape,
+    );
+    g.set_outputs(vec![out]);
+    let mut exe = WgpuExecutable::compile(g);
+    assert_eq!(
+        exe.test_step_names(),
+        vec!["buffer_copy_rows"],
+        "a whole-cache append is one row-move step, not one copy step per outer index"
+    );
+    let host: Vec<f32> = (0..LANES * (CAP + 1) * W_ODD).map(|i| i as f32).collect();
+    let row_in: Vec<f32> = (0..LANES * W_ODD).map(|i| 900.0 + i as f32).collect();
+    let mut want = host.clone();
+    for lane in 0..LANES {
+        let dst = (lane * (CAP + 1) + CAP) * W_ODD;
+        want[dst..dst + W_ODD].copy_from_slice(&row_in[lane * W_ODD..(lane + 1) * W_ODD]);
+    }
+    let got = exe.run(&[("cache", &host), ("row", &row_in)]);
+    assert_eq!(got.len(), 1, "the graph has one output");
     assert_eq!(
         got[0], want,
-        "the append did not write one row per outer index"
+        "the scalar row move wrote only some of the rows: a row of {W_ODD} floats is 24 B, so the \
+         kernel takes `gid.y` per row and strides both operands by whole rows"
     );
 }

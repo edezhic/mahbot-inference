@@ -2056,7 +2056,7 @@ impl Arena {
         moves: &[(usize, usize, usize)],
     ) {
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("mahbot-rlx-wgpu kv row feed"),
+            label: Some("mahbot-rlx-wgpu row move"),
         });
         let mut any = false;
         for &(src_off, dst_off, bytes) in moves {

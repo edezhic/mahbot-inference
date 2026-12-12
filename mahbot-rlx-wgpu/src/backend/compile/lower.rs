@@ -4273,15 +4273,41 @@ fn compile_static_with(
                 let stride = cache.shape.dim(*axis).unwrap_static() * inner_bytes;
                 let base = arena.offset(node.id);
                 let src = arena.offset(node.inputs[1]);
-                for j in 0..outer {
-                    let dst = kv_row_dst(base + j * stride, *pos, inner_bytes);
-                    let src_off = src + j * inner_bytes;
-                    if src_off != dst {
-                        schedule.push(Step::BufferCopy {
-                            src_byte_off: src_off as u64,
+                let dst = kv_row_dst(base, *pos, inner_bytes);
+                // One row move per append when the outer extent and one row's grid each fit a grid
+                // dimension and the strides fit the step's `u32` fields. The single-row append (the
+                // planner may place it on the cache's own scratch row, emitting nothing) and the
+                // census baseline (`RLX_WGPU_PER_ROW_KV_APPEND=1`) keep the per-row form.
+                let words = (inner_bytes / 4) as u64;
+                if outer > 1
+                    && outer <= max_wg as usize
+                    && words <= u64::from(MOVE_WORKGROUP) * u64::from(max_wg)
+                    && stride <= u32::MAX as usize
+                    && !mahbot_rlx_ir::env::flag("RLX_WGPU_PER_ROW_KV_APPEND")
+                {
+                    // Rows `inner_bytes` apart into rows `stride` apart, so the move is a no-op only
+                    // when the two geometries agree and it starts where it lands.
+                    if src != dst || inner_bytes != stride {
+                        schedule.push(Step::BufferCopyRows {
+                            src_byte_off: src as u64,
                             dst_byte_off: dst as u64,
                             bytes: inner_bytes as u32,
+                            rows: outer as u32,
+                            src_stride: inner_bytes as u32,
+                            dst_stride: stride as u32,
                         });
+                    }
+                } else {
+                    for j in 0..outer {
+                        let dst = kv_row_dst(base + j * stride, *pos, inner_bytes);
+                        let src_off = src + j * inner_bytes;
+                        if src_off != dst {
+                            schedule.push(Step::BufferCopy {
+                                src_byte_off: src_off as u64,
+                                dst_byte_off: dst as u64,
+                                bytes: inner_bytes as u32,
+                            });
+                        }
                     }
                 }
             }
@@ -11429,7 +11455,7 @@ fn compile_static_with(
         saved_inputs: None,
         gpu_handle_resident: HashSet::new(),
         kv_row_feeds: HashMap::new(),
-        kv_feed_staging: None,
+        copy_staging: None,
         pending_read_indices: None,
         rng,
         static_once_steps,

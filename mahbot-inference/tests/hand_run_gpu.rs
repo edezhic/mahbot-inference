@@ -13,6 +13,8 @@ mod body_qk;
 mod ced_tagger;
 #[path = "hand_run/gpu/lane_decode.rs"]
 mod lane_decode;
+#[path = "hand_run/gpu/lane_pass_census.rs"]
+mod lane_pass_census;
 #[path = "hand_run/gpu/plane_rebuild.rs"]
 mod plane_rebuild;
 #[path = "hand_run/gpu/product_checks.rs"]

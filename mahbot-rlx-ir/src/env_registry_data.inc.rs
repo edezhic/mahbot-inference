@@ -1453,6 +1453,15 @@
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
+        name: "RLX_WGPU_PER_ROW_KV_APPEND",
+        group: "wgpu",
+        summary: "Emit one copy step per outer row for a whole-cache KV append (the pre-row-move lowering; a measurement baseline)",
+        kind: EnvKind::Bool,
+        stability: EnvStability::Bisect,
+        aliases: &[],
+        layer: EnvLayer::Backend("wgpu"),
+    },
+    EnvVarEntry {
         name: "RLX_WGPU_PRINT_LIMITS",
         group: "wgpu",
         summary: "Print the adapter's reported limits at startup",

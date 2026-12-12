@@ -189,7 +189,8 @@ fn warn_unknown_once() {
     if DONE.swap(true, Ordering::Relaxed) || !flag_or("RLX_ENV_WARN_UNKNOWN", true) {
         return;
     }
-    for (name, near) in crate::env_registry::unknown_vars(std::env::vars().map(|(k, _)| k)) {
+    let names = std::env::vars_os().map(|(k, _)| k.to_string_lossy().into_owned());
+    for (name, near) in crate::env_registry::unknown_vars(names) {
         match near {
             Some(near) => {
                 eprintln!("rlx: {name} is not a variable rlx reads; did you mean {near}?")

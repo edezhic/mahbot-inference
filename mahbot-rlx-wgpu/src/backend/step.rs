@@ -20,6 +20,7 @@ use crate::kernels::{
     WelchPeaksGpuParams, WhereParams,
 };
 
+use super::RowMove;
 use super::attention_route::BAND_MASK_KIND;
 use super::helpers::{MatmulCompute, MatmulQkvKind};
 
@@ -258,6 +259,16 @@ pub(crate) enum Step {
         src_byte_off: u64,
         dst_byte_off: u64,
         bytes: u32,
+    },
+    /// A row move: `rows` rows of `bytes` each, `src_stride`/`dst_stride` bytes apart, in one
+    /// step — one dispatch over a bind window, or a batched device copy when none covers them.
+    BufferCopyRows {
+        src_byte_off: u64,
+        dst_byte_off: u64,
+        bytes: u32,
+        rows: u32,
+        src_stride: u32,
+        dst_stride: u32,
     },
     Copy {
         params: CopyParams,
@@ -787,7 +798,70 @@ impl ConcatManyParams {
     }
 }
 
+/// A copy step's operands: `bytes` of one row at `src`, `row` rows of them at `dst`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CopyGeometry {
+    pub src: u64,
+    pub dst: u64,
+    pub bytes: u64,
+    pub row: RowMove,
+}
+
+impl CopyGeometry {
+    /// `(src, dst, span)`: the furthest byte either operand touches, measured from whichever of the
+    /// two starts further out — the window a route must fit, not what one row moves.
+    pub(crate) fn extent(self) -> (u64, u64, u64) {
+        let spread = u64::from(self.row.rows.saturating_sub(1));
+        let src_end = self.src + spread * u64::from(self.row.src_stride) + self.bytes;
+        let dst_end = self.dst + spread * u64::from(self.row.dst_stride) + self.bytes;
+        (
+            self.src,
+            self.dst,
+            src_end.max(dst_end) - self.src.max(self.dst),
+        )
+    }
+
+    /// The destination start of each row, in order — the mirror entries a row move overwrites.
+    pub(crate) fn dst_rows(self) -> impl Iterator<Item = u64> {
+        (0..u64::from(self.row.rows)).map(move |r| self.dst + r * u64::from(self.row.dst_stride))
+    }
+}
+
 impl Step {
+    /// The geometry of either copy kind, or `None` for every other step.
+    pub(crate) fn copy_geometry(&self) -> Option<CopyGeometry> {
+        match *self {
+            Step::BufferCopy {
+                src_byte_off,
+                dst_byte_off,
+                bytes,
+            } => Some(CopyGeometry {
+                src: src_byte_off,
+                dst: dst_byte_off,
+                bytes: u64::from(bytes),
+                row: RowMove::SINGLE,
+            }),
+            Step::BufferCopyRows {
+                src_byte_off,
+                dst_byte_off,
+                bytes,
+                rows,
+                src_stride,
+                dst_stride,
+            } => Some(CopyGeometry {
+                src: src_byte_off,
+                dst: dst_byte_off,
+                bytes: u64::from(bytes),
+                row: RowMove {
+                    rows,
+                    src_stride,
+                    dst_stride,
+                },
+            }),
+            _ => None,
+        }
+    }
+
     pub fn safe_for_active_extent(&self) -> bool {
         match self {
             Step::Binary { .. }
@@ -864,7 +938,8 @@ impl Step {
             | Step::RoundToFormat { .. }
             | Step::DoubleSingle { .. }
             | Step::ScatterAdd { .. }
-            | Step::BufferCopy { .. } => true,
+            | Step::BufferCopy { .. }
+            | Step::BufferCopyRows { .. } => true,
             Step::FftHost { .. }
             | Step::FftQHost { .. }
             | Step::ScanHost { .. }
@@ -970,6 +1045,7 @@ pub(crate) fn step_name(step: &Step) -> &'static str {
         Step::RngNormalHost { .. } => "rng_normal_host",
         Step::RngUniformHost { .. } => "rng_uniform_host",
         Step::BufferCopy { .. } => "buffer_copy",
+        Step::BufferCopyRows { .. } => "buffer_copy_rows",
         Step::Copy { .. } => "copy",
         Step::Cast { .. } => "cast",
         Step::ComplexCast { .. } => "complex_cast",
@@ -1131,7 +1207,8 @@ pub(crate) fn step_runs_on_host(step: &Step) -> bool {
         | Step::Im2ColHost { .. }
         | Step::RngNormalHost { .. }
         | Step::RngUniformHost { .. }
-        | Step::BufferCopy { .. } => true,
+        | Step::BufferCopy { .. }
+        | Step::BufferCopyRows { .. } => true,
         _ => false,
     }
 }
@@ -1144,7 +1221,7 @@ pub(crate) fn step_runs_on_host(step: &Step) -> bool {
 pub(crate) fn step_may_join_batch(step: &Step) -> bool {
     matches!(
         step,
-        Step::DequantMatmulGguf { .. } | Step::BufferCopy { .. }
+        Step::DequantMatmulGguf { .. } | Step::BufferCopy { .. } | Step::BufferCopyRows { .. }
     )
 }
 
@@ -1165,10 +1242,9 @@ pub(crate) fn step_needs_pass_flush(step: &Step, prev: &Step) -> bool {
             kind: MatmulQkvKind::CoopF16Vk,
             ..
         } => matches!(prev, Step::Unary { .. } | Step::CastF32ToF16 { .. }),
-        // Discrete Vulkan/DX12: `BufferCopy` is in the `prev` list because a *joined* copy is dispatched
-        // work in the run's batch (in a pass of its own), so this arm now decides for it: it keeps
-        // elementwise work in a pass of its own after the copy, where the copy's own command buffer used
-        // to put it there.
+        // Discrete Vulkan/DX12: a copy is dispatched work in the run's batch, so this arm keeps
+        // elementwise work in a pass of its own after either copy kind, where the copy's own command
+        // buffer used to put it there.
         Step::Binary { .. }
         | Step::SnakeBeta { .. }
         | Step::Unary { .. }
@@ -1183,6 +1259,7 @@ pub(crate) fn step_needs_pass_flush(step: &Step, prev: &Step) -> bool {
                 Step::Matmul { .. }
                     | Step::MatmulQkv { .. }
                     | Step::BufferCopy { .. }
+                    | Step::BufferCopyRows { .. }
                     | Step::Gather { .. }
                     | Step::GatherPacked { .. }
                     | Step::Frames { .. }

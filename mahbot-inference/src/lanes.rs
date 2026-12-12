@@ -21,6 +21,10 @@ pub const PRICE_CEILING: f64 = 0.05;
 
 const ARENA_MIB: f64 = 14.0;
 
+// **Frozen at the pre-change take**, not re-derived: batching is priced to save 3.4 of a six-lane
+// pass's decode, i.e. a lane pass costs 43 % of the same tokens read one at a time (21.5 ms per
+// audio-second against 49.6). Re-deriving it after the append collapse would newly admit recordings
+// of a couple of minutes, which would then allocate the whole lane budget.
 const PASS_RATIO: f64 = 3.4;
 
 const DECODE_MS_PER_AUDIO_S: f64 = 49.6;
@@ -84,6 +88,28 @@ pub(crate) fn note_batch() {
 }
 
 static BATCHES: AtomicU64 = AtomicU64::new(0);
+
+/// **Passes run, and the tokens they advanced**, so a take can state the occupancy a pass actually
+/// reached instead of assuming it: a pass that advanced four lanes is dearer per token than the
+/// six-lane one `PASS_RATIO` was taken at. `passes()` counts lane steps, the ragged row feed
+/// included; `tokens()` the live lanes each advanced, one per lane per step.
+#[doc(hidden)]
+pub fn passes() -> u64 {
+    PASSES.load(Ordering::Relaxed)
+}
+
+#[doc(hidden)]
+pub fn tokens() -> u64 {
+    TOKENS.load(Ordering::Relaxed)
+}
+
+pub(crate) fn note_pass(advanced: usize) {
+    PASSES.fetch_add(1, Ordering::Relaxed);
+    TOKENS.fetch_add(advanced as u64, Ordering::Relaxed);
+}
+
+static PASSES: AtomicU64 = AtomicU64::new(0);
+static TOKENS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn resolved() -> Result<(bool, bool)> {
     resolved_of(std::env::var_os("MAHBOT_LANES"))

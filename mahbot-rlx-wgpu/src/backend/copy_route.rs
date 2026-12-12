@@ -2,7 +2,8 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Where a `Step::BufferCopy` runs, as a pure function of its offsets, byte count and the arena.
+//! Where a copy step runs, as a pure function of its offsets, byte count and the arena — the
+//! contiguous `Step::BufferCopy` and the row-move `Step::BufferCopyRows` alike.
 
 const WINDOW_ALIGN: u64 = 256;
 

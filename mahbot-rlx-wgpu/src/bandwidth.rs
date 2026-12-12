@@ -152,11 +152,11 @@ fn measure(dev: &crate::device::WgpuDevice) -> Result<StreamCeiling, CeilingFail
                 n,
                 in_off: half * n,
                 out_off: (1 - half) * n,
+                rows: 1,
+                in_stride: 0,
+                out_stride: 0,
                 _p0: 0,
                 _p1: 0,
-                _p2: 0,
-                _p3: 0,
-                _p4: 0,
             };
             bind(&copy.bgl, &[&buf, &uniform(bytemuck::bytes_of(&p))])
         })

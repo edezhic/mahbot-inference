@@ -643,10 +643,10 @@ pub struct WgpuExecutable {
     /// Resident-KV row feeds: handle name -> graph output index. See
     /// `register_kv_row_feed`.
     kv_row_feeds: HashMap<String, usize>,
-    /// Bounce buffer for `feed_kv_row` — WebGPU refuses same-buffer copies, so
-    /// the arena row goes arena -> here -> arena. Cached and grown on demand
-    /// rather than allocated per feed (28 layers x every token otherwise).
-    kv_feed_staging: Option<wgpu::Buffer>,
+    /// Bounce buffer for device-side row moves — WebGPU refuses same-buffer copies, so a row goes
+    /// arena -> here -> arena. `feed_kv_row` and a `BufferCopyRows` step both use it; cached and
+    /// grown on demand rather than allocated per move (28 layers x every token otherwise).
+    copy_staging: Option<wgpu::Buffer>,
     pending_read_indices: Option<Vec<usize>>,
     /// Runtime-mutable RNG policy for [`Step::RngNormalHost`] / [`Step::RngUniformHost`].
     rng: std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
@@ -1031,7 +1031,7 @@ impl WgpuExecutable {
             saved_inputs: None,
             gpu_handle_resident: HashSet::new(),
             kv_row_feeds: HashMap::new(),
-            kv_feed_staging: None,
+            copy_staging: None,
             pending_read_indices: None,
             rng,
             static_once_steps: HashSet::new(),
@@ -1703,6 +1703,23 @@ pub(crate) fn move_workgroups(elems: u32) -> u32 {
     (elems / 4).div_ceil(MOVE_WORKGROUP)
 }
 
+/// How a copy step's rows sit: `rows` rows of one dispatch, `src_stride`/`dst_stride` bytes apart.
+/// [`RowMove::SINGLE`] is the plain contiguous move — one row, whose strides no kernel reads.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RowMove {
+    pub rows: u32,
+    pub src_stride: u32,
+    pub dst_stride: u32,
+}
+
+impl RowMove {
+    pub(crate) const SINGLE: Self = Self {
+        rows: 1,
+        src_stride: 0,
+        dst_stride: 0,
+    };
+}
+
 /// One `vec4<f32>` move per thread is a pure 16 B lane copy, so it is only legal when the
 /// contiguous span is whole vectors and both ends are 16 B aligned. The offsets here are f32-word
 /// offsets from a bind-window base that is 256 B aligned, so "word offset divisible by 4" is
@@ -1732,14 +1749,16 @@ pub(crate) fn encode_arena_copy(
     nbytes: u64,
     base: u64,
     size: u64,
+    row: RowMove,
     label: &str,
 ) {
-    let (ck, bg, vec4, elems) = prepare_arena_copy(dev, arena, src, dst, nbytes, base, size, label);
+    let (ck, bg, vec4, elems) =
+        prepare_arena_copy(dev, arena, src, dst, nbytes, base, size, row, label);
     let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
         label: Some(label),
         ..Default::default()
     });
-    encode_arena_copy_into_pass(ck, &bg, vec4, elems, &mut pass);
+    encode_arena_copy_into_pass(ck, &bg, vec4, elems, row.rows, &mut pass);
 }
 
 pub(crate) fn encode_arena_copy_into_pass(
@@ -1747,12 +1766,24 @@ pub(crate) fn encode_arena_copy_into_pass(
     bg: &wgpu::BindGroup,
     vec4: bool,
     elems: u32,
+    rows: u32,
     pass: &mut wgpu::ComputePass<'_>,
 ) {
     pass.set_pipeline(&ck.pipeline);
     pass.set_bind_group(0, bg, &[]);
     if vec4 {
         note_vec4_move();
+    }
+    if rows > 1 {
+        // The row axis is `gid.y`, so neither the flat grid nor its `ngs.x` fold applies: one row's
+        // units take `gid.x` and the rows take `gid.y`.
+        let x = if vec4 {
+            move_workgroups(elems)
+        } else {
+            elems.div_ceil(MOVE_WORKGROUP)
+        };
+        pass.dispatch_workgroups(x.max(1), rows, 1);
+    } else if vec4 {
         pass.dispatch_workgroups(move_workgroups(elems), 1, 1);
     } else {
         let (gx, gy, gz) = dispatch_dims(elems, MOVE_WORKGROUP);
@@ -1768,25 +1799,52 @@ pub(crate) fn prepare_arena_copy(
     nbytes: u64,
     base: u64,
     size: u64,
+    row: RowMove,
     label: &str,
 ) -> (&'static Kernel, wgpu::BindGroup, bool, u32) {
     let elems = (nbytes / 4) as u32;
     let in_off = (src.saturating_sub(base) / 4) as u32;
     let out_off = (dst.saturating_sub(base) / 4) as u32;
+    let max_wg = dev.device.limits().max_compute_workgroups_per_dimension;
+    // The vec4 kernel shifts each row's f32-word offset right by 2 to reach vector indices, so
+    // every row it touches has to land on a whole vector: both strides and both row starts 16 B
+    // aligned. One row's grid must also fit one dimension, since the rows themselves take `gid.y`.
+    // `RowMove::SINGLE`'s strides are zero, so the stride rule covers the contiguous move too.
     let vec4 = vec4_move_ok(elems, in_off, out_off)
-        && vec4_flat_grid_ok(
-            elems,
-            dev.device.limits().max_compute_workgroups_per_dimension,
+        && vec4_flat_grid_ok(elems, max_wg)
+        && row.src_stride.is_multiple_of(16)
+        && row.dst_stride.is_multiple_of(16);
+    if row.rows > 1 {
+        // Both axes of a row move's dispatch are bounded: one row's grid takes `gid.x` (the scalar
+        // kernel only — the vec4 gate already required it) and the rows take `gid.y`.
+        let row_wg = elems.div_ceil(MOVE_WORKGROUP);
+        debug_assert!(
+            row.rows <= max_wg && (vec4 || row_wg <= max_wg),
+            "a row move of {elems} words takes {} rows on gid.y and {row_wg} workgroups on gid.x, \
+             past this adapter's {max_wg} per dimension: the lowering emits a row move only for a \
+             row whose grid fits",
+            row.rows
         );
+    }
+    // The uniform carries the strides in f32 words, so a stride that is not a whole word would
+    // truncate and copy the wrong rows. `Op::KvAppend`'s rows are whole f32s; the host arm asserts
+    // the same through `copy_within_device_batch`'s alignment check, and this is a release assert
+    // for the same reason.
+    assert!(
+        row.src_stride.is_multiple_of(4) && row.dst_stride.is_multiple_of(4),
+        "a row move's strides are whole words in the uniform ({} and {} bytes)",
+        row.src_stride,
+        row.dst_stride
+    );
     let p = crate::kernels::CopyParams {
         n: elems,
         in_off,
         out_off,
+        rows: row.rows,
+        in_stride: row.src_stride / 4,
+        out_stride: row.dst_stride / 4,
         _p0: 0,
         _p1: 0,
-        _p2: 0,
-        _p3: 0,
-        _p4: 0,
     };
     let ck = if vec4 {
         crate::kernels::copy_vec4_kernel(&dev.device)

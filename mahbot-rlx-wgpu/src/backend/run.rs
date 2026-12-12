@@ -123,35 +123,18 @@ impl WgpuExecutable {
     /// the one [`buffer_copy_route`] call the run path makes for a copy**: the batch boundary asks it
     /// (through [`CopyRoute::joins_batch`]) and the host arm routes by it, both from the same run state
     /// — so the boundary and the arm cannot disagree, which is what makes a join safe to take.
-    /// `deferred_writes` is the mirror's own answer, so a copy with a pending host write can never
-    /// answer `Device`: the host route is the one that reads the mirror, and joining a call that could
-    /// reach it would run host work with an encoder carried.
     fn buffer_copy_route_now(
         &self,
         step: &Step,
         host_cache: &mahbot_rlx_gpu_host::HostTensorCache,
         dev: &crate::device::WgpuDevice,
     ) -> Option<CopyRoute> {
-        let Step::BufferCopy {
-            src_byte_off,
-            dst_byte_off,
-            bytes,
-        } = step
-        else {
-            return None;
-        };
-        Some(buffer_copy_route(&CopyRouteInputs {
-            src: *src_byte_off,
-            dst: *dst_byte_off,
-            nbytes: *bytes as u64,
-            arena_size: self.arena.size as u64,
-            max_binding: dev.device.limits().max_storage_buffer_binding_size,
-            shard_size: self.arena.shard_size as u64,
-            weight_operand: crate::buffer::is_weight_off(*src_byte_off as usize)
-                || crate::buffer::is_weight_off(*dst_byte_off as usize),
-            deferred_writes: host_cache.has_deferred_writes(),
-            force_host: mahbot_rlx_ir::env::flag("RLX_WGPU_HOST_BUFFER_COPY"),
-        }))
+        copy_route_for(
+            step,
+            &self.arena,
+            &dev.device,
+            host_cache.has_deferred_writes(),
+        )
     }
 
     fn joined_copy_window(
@@ -178,6 +161,7 @@ impl WgpuExecutable {
         nbytes: u64,
         base: u64,
         size: u64,
+        row: RowMove,
     ) {
         super::encode_arena_copy(
             dev,
@@ -188,6 +172,7 @@ impl WgpuExecutable {
             nbytes,
             base,
             size,
+            row,
             "mahbot-rlx-wgpu arena_copy",
         );
     }
@@ -218,6 +203,17 @@ impl WgpuExecutable {
         row_elems: usize,
     ) -> bool {
         self.kv_feed(src_row, src_seq_cap, dst_rows, dst_seq_cap, row_elems)
+    }
+
+    /// [`Self::copy_staging`], grown to hold `bytes` and reused across moves.
+    fn row_staging(&mut self, dev: &crate::device::WgpuDevice, bytes: u64) -> &wgpu::Buffer {
+        let staging = self
+            .copy_staging
+            .get_or_insert_with(|| create_row_staging(dev, bytes));
+        if staging.size() < bytes {
+            *staging = create_row_staging(dev, bytes);
+        }
+        staging
     }
 
     fn kv_feed(
@@ -273,29 +269,14 @@ impl WgpuExecutable {
         let bytes = row_elems * std::mem::size_of::<f32>();
         let carry = moves.iter().filter(|m| !m.no_op).count();
         if carry > 0 {
-            let staging = self.kv_feed_staging.get_or_insert_with(|| {
-                dev.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("mahbot-rlx-wgpu kv feed staging"),
-                    size: bytes as u64,
-                    usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                })
-            });
-            if staging.size() < bytes as u64 {
-                *staging = dev.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("mahbot-rlx-wgpu kv feed staging"),
-                    size: bytes as u64,
-                    usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-            }
+            let staging = self.row_staging(dev, bytes as u64).clone();
             let batch: Vec<(usize, usize, usize)> = moves
                 .iter()
                 .filter(|m| !m.no_op)
                 .map(|m| (m.src_off, m.dst_off, bytes))
                 .collect();
             self.arena
-                .copy_within_device_batch(&dev.device, &dev.queue, staging, &batch);
+                .copy_within_device_batch(&dev.device, &dev.queue, &staging, &batch);
         }
         for name in self.kv_row_feeds.keys() {
             let name = name.clone();
@@ -478,17 +459,16 @@ impl WgpuExecutable {
     }
 
     fn buffer_copy_is_gpu_only(&self, step: &Step) -> bool {
-        let Step::BufferCopy {
-            src_byte_off,
-            dst_byte_off,
-            bytes,
-        } = *step
+        let Some((src_byte_off, dst_byte_off, nbytes)) = step.copy_geometry().map(|c| c.extent())
         else {
             return false;
         };
-        if weight_to_act_copy(src_byte_off, dst_byte_off)
-            || buffer_copy_two_windows(&self.arena, src_byte_off, dst_byte_off, u64::from(bytes))
-                .is_some()
+        // The weight and two-window routes answer for a contiguous copy only; a row move's device
+        // route is the single window over its extent.
+        if !matches!(step, Step::BufferCopyRows { .. })
+            && (weight_to_act_copy(src_byte_off, dst_byte_off)
+                || buffer_copy_two_windows(&self.arena, src_byte_off, dst_byte_off, nbytes)
+                    .is_some())
         {
             return true;
         }
@@ -497,25 +477,26 @@ impl WgpuExecutable {
                 &self.arena,
                 src_byte_off,
                 dst_byte_off,
-                u64::from(bytes),
+                nbytes,
                 dev.device.limits().max_storage_buffer_binding_size,
             )
             .is_some()
         })
     }
 
+    /// True when the schedule holds a step whose host arm reads the arena back to the CPU — a host
+    /// op, or a copy no route can bind. The row move's host arm is one batched device copy and does
+    /// not count.
     pub fn blocks_on_host(&self) -> bool {
         if mahbot_rlx_ir::env::flag("RLX_WGPU_STRIPE_VERBOSE") {
             for s in &self.schedule {
-                if let Step::BufferCopy {
-                    src_byte_off,
-                    dst_byte_off,
-                    bytes,
-                } = *s
+                if let Some((src_byte_off, dst_byte_off, bytes)) =
+                    s.copy_geometry().map(|c| c.extent())
                     && !self.buffer_copy_is_gpu_only(s)
                 {
                     eprintln!(
-                        "[mahbot-rlx-wgpu] host buffer_copy {src_byte_off:#x} -> {dst_byte_off:#x} ({bytes} B), sharded {} shard {}",
+                        "[mahbot-rlx-wgpu] host {} {src_byte_off:#x} -> {dst_byte_off:#x} ({bytes} B), sharded {} shard {}",
+                        step_name(s),
                         self.arena.is_sharded(),
                         self.arena.shard_size
                     );
@@ -525,7 +506,8 @@ impl WgpuExecutable {
         self.schedule.iter().any(|s| {
             (super::step_runs_on_host(s)
                 && !gguf_step_is_gpu_only(s, self.active_extent, self.dequant_slab)
-                && !self.buffer_copy_is_gpu_only(s))
+                && !self.buffer_copy_is_gpu_only(s)
+                && !matches!(s, Step::BufferCopyRows { .. }))
                 || super::step_is_tail_host(s)
         })
     }
@@ -876,7 +858,7 @@ impl WgpuExecutable {
                         dev.queue
                             .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
                     }
-                    Step::BufferCopy { .. } => {}
+                    Step::BufferCopy { .. } | Step::BufferCopyRows { .. } => {}
                     Step::ElementwiseRegion { params } => {
                         let mut p = *params;
                         p.len = scale(p.len);
@@ -2060,26 +2042,30 @@ impl WgpuExecutable {
                                 }
                                 break;
                             }
-                            Step::BufferCopy {
-                                src_byte_off,
-                                dst_byte_off,
-                                bytes,
-                            } => {
+                            Step::BufferCopy { .. } | Step::BufferCopyRows { .. } => {
                                 let (base, size) = self
                                     .joined_copy_window(step, one_op_per_pass, &host_cache, dev)
                                     .expect("a joined copy has a device window");
+                                let copy = step.copy_geometry().expect("this arm is a copy step");
+                                let (src, dst, bytes) = (copy.src, copy.dst, copy.bytes);
+                                let row = copy.row;
                                 let (ck, bg, vec4, elems) = super::prepare_arena_copy(
                                     dev,
                                     &self.arena,
-                                    *src_byte_off,
-                                    *dst_byte_off,
-                                    *bytes as u64,
+                                    src,
+                                    dst,
+                                    bytes,
                                     base,
                                     size,
+                                    row,
                                     "mahbot-rlx-wgpu arena_copy",
                                 );
-                                super::encode_arena_copy_into_pass(ck, &bg, vec4, elems, &mut pass);
-                                host_cache.invalidate(*dst_byte_off as usize);
+                                super::encode_arena_copy_into_pass(
+                                    ck, &bg, vec4, elems, row.rows, &mut pass,
+                                );
+                                for dst in copy.dst_rows() {
+                                    host_cache.invalidate(dst as usize);
+                                }
                                 // A copy carries no bound lane: lowering pushed no bind group for it, so it must not advance
                                 // `gpu_bi` the way a dispatched step's tail does.
                                 step_i += 1;
@@ -3315,22 +3301,14 @@ impl WgpuExecutable {
                 if let Some(step) = self.schedule.get(step_i)
                     && let Some((base, size)) =
                         self.joined_copy_window(step, one_op_per_pass, &host_cache, dev)
-                    && let Step::BufferCopy {
-                        src_byte_off,
-                        dst_byte_off,
-                        bytes,
-                    } = step
+                    && let Some(copy) = step.copy_geometry()
                 {
                     self.encode_arena_copy_dispatch(
-                        dev,
-                        &mut enc,
-                        *src_byte_off,
-                        *dst_byte_off,
-                        *bytes as u64,
-                        base,
-                        size,
+                        dev, &mut enc, copy.src, copy.dst, copy.bytes, base, size, copy.row,
                     );
-                    host_cache.invalidate(*dst_byte_off as usize);
+                    for dst in copy.dst_rows() {
+                        host_cache.invalidate(dst as usize);
+                    }
                     step_i += 1;
                     pass_dispatched = true;
                     enc_steps += 1;
@@ -3569,6 +3547,41 @@ impl WgpuExecutable {
                 let _ = dev.device.poll(wgpu::PollType::wait_indefinitely());
             }
             match &self.schedule[step_i] {
+                // A row move never reads back: one batched device move, the same
+                // `copy_buffer_to_buffer` primitive the KV row feed uses, so a window no route can
+                // bind still costs one submission and no round trip. The mirror needs nothing from
+                // this arm — the step bypasses the cache, so the pre-`match` flush has already
+                // landed any deferred write and the shared tail clears every mirror entry.
+                Step::BufferCopyRows {
+                    src_byte_off,
+                    dst_byte_off,
+                    bytes,
+                    rows,
+                    src_stride,
+                    dst_stride,
+                } => {
+                    assert!(
+                        bypasses_host_cache,
+                        "BufferCopyRows was made cache-aware, so the shared tail no longer clears \
+                         the mirror entries its row move overwrites"
+                    );
+                    // Copied out so the schedule borrow ends before the staging buffer is taken.
+                    let (src_byte_off, dst_byte_off) = (*src_byte_off, *dst_byte_off);
+                    let (bytes, rows) = (*bytes, *rows as usize);
+                    let (src_stride, dst_stride) = (u64::from(*src_stride), u64::from(*dst_stride));
+                    let batch: Vec<(usize, usize, usize)> = (0..rows)
+                        .map(|r| {
+                            (
+                                (src_byte_off + r as u64 * src_stride) as usize,
+                                (dst_byte_off + r as u64 * dst_stride) as usize,
+                                bytes as usize,
+                            )
+                        })
+                        .collect();
+                    let staging = self.row_staging(dev, bytes as u64).clone();
+                    self.arena
+                        .copy_within_device_batch(&dev.device, &dev.queue, &staging, &batch);
+                }
                 Step::BufferCopy {
                     src_byte_off,
                     dst_byte_off,
@@ -3699,7 +3712,14 @@ impl WgpuExecutable {
                                     label: Some("mahbot-rlx-wgpu arena_copy"),
                                 });
                         self.encode_arena_copy_dispatch(
-                            dev, &mut enc, src, dst, nbytes, base, size,
+                            dev,
+                            &mut enc,
+                            src,
+                            dst,
+                            nbytes,
+                            base,
+                            size,
+                            RowMove::SINGLE,
                         );
                         crate::backend::note_device_submit();
                         dev.queue.submit(std::iter::once(enc.finish()));
@@ -4812,6 +4832,30 @@ fn deliver_deferred(
     host_cache.flush_to_device(&mut a);
 }
 
+/// The route a copy `step` takes on `arena` and the current switches, or `None` for every other
+/// step kind. `deferred_writes` is the mirror's own answer, so a copy with a pending host write can
+/// never answer [`CopyRoute::Device`].
+pub(crate) fn copy_route_for(
+    step: &Step,
+    arena: &crate::buffer::Arena,
+    device: &wgpu::Device,
+    deferred_writes: bool,
+) -> Option<CopyRoute> {
+    let (src, dst, nbytes) = step.copy_geometry()?.extent();
+    Some(buffer_copy_route(&CopyRouteInputs {
+        src,
+        dst,
+        nbytes,
+        arena_size: arena.size as u64,
+        max_binding: device.limits().max_storage_buffer_binding_size,
+        shard_size: arena.shard_size as u64,
+        weight_operand: crate::buffer::is_weight_off(src as usize)
+            || crate::buffer::is_weight_off(dst as usize),
+        deferred_writes,
+        force_host: mahbot_rlx_ir::env::flag("RLX_WGPU_HOST_BUFFER_COPY"),
+    }))
+}
+
 fn clear_mirror(
     host_cache: &mut mahbot_rlx_gpu_host::HostTensorCache,
     arena: &Arena,
@@ -4890,6 +4934,17 @@ fn wgpu_rng_dispatch(
     host_cache.invalidate(dst as usize);
 }
 
+/// The staging buffer a device-side row move bounces through: `copy_buffer_to_buffer` cannot copy
+/// within one buffer, so each row lands here and is copied back out.
+fn create_row_staging(dev: &crate::device::WgpuDevice, bytes: u64) -> wgpu::Buffer {
+    dev.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("mahbot-rlx-wgpu row staging"),
+        size: bytes,
+        usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
 /// A `DequantMatmulGguf` step that will take the scratch-free fused GEMV — the same condition the
 /// executor uses to pick it — rather than a path that reads the arena back to the CPU. Copied by
 /// `copy` with the destination its own binding ([`crate::kernels::two_window_kernel`]) —
@@ -4939,11 +4994,11 @@ fn encode_two_window_copy(
         n: elems,
         in_off: ((src - w0.0) / 4) as u32,
         out_off: ((dst - w1.0) / 4) as u32,
+        rows: 1,
+        in_stride: 0,
+        out_stride: 0,
         _p0: 0,
         _p1: 0,
-        _p2: 0,
-        _p3: 0,
-        _p4: 0,
     };
     let ck = crate::kernels::two_window_kernel(&dev.device, "copy");
     let u = dev.device.create_buffer(&wgpu::BufferDescriptor {

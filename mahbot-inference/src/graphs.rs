@@ -2938,6 +2938,8 @@ impl Runner {
         )
     }
 
+    /// One lane pass, then the ragged row feed that lands each lane's new row at its own cursor:
+    /// the append writes the plane's scratch row, so the same rows move twice per pass.
     pub fn run_resident_lanes(
         &mut self,
         inputs: &[(String, Vec<f32>)],

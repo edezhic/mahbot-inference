@@ -255,6 +255,7 @@ fn the_long_recording_reads_the_same_with_and_without_lanes() {
         price.per_ms()
     );
 
+    let (passes, tokens) = (lanes::passes(), lanes::tokens());
     let before = lanes::batches();
     let with = support::with_switch("MAHBOT_LANES", "1", || {
         transcriber.transcribe_file(&recording)
@@ -276,6 +277,12 @@ fn the_long_recording_reads_the_same_with_and_without_lanes() {
         "the second lane call in one process ran no batch"
     );
     let batched = lanes::batches();
+    let passes = lanes::passes() - passes;
+    let tokens = lanes::tokens() - tokens;
+    eprintln!(
+        "lane occupancy: {tokens} tokens in {passes} passes = {:.2} tokens/pass over two calls",
+        tokens as f64 / passes.max(1) as f64
+    );
     let without = support::with_switch("MAHBOT_LANES", "0", || {
         transcriber.transcribe_file(&recording)
     })

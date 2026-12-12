@@ -2,20 +2,20 @@
 
 | row | cold | warm | resting system | resting GPU | peak system | peak GPU |
 |---|---|---|---|---|---|---|
-| recognition 10s | 1.53s | 880.2ms | 116.3MiB | 1.70GiB | 98.0MiB | 1.84GiB |
-| recognition 30s | 3.33s | 2.76s | 147.1MiB | 1.75GiB | 167.5MiB | 1.78GiB |
-| recognition 318s | 21.41s | 20.84s | 208.8MiB | 1.85GiB | 211.4MiB | 2.07GiB |
-| synthesis 25 chars | 1.30s | 845.7ms | 332.6MiB | 1.25GiB | 338.0MiB | 1.49GiB |
-| synthesis 129 chars | 3.64s | 3.28s | 331.3MiB | 1.50GiB | 343.4MiB | 1.55GiB |
-| wake background 1s | 192.2ms | 248µs | 38.1MiB | 448.3MiB | 40.5MiB | 490.4MiB |
-| wake active 1s | 290.5ms | 75.5ms | 46.1MiB | 459.4MiB | 42.8MiB | 491.3MiB |
+| recognition 10s | 1.57s | 964.2ms | 141.5MiB | 1.70GiB | 103.0MiB | 1.79GiB |
+| recognition 30s | 3.63s | 2.99s | 205.0MiB | 1.75GiB | 217.8MiB | 1.78GiB |
+| recognition 318s | 21.67s | 20.89s | 228.3MiB | 1.85GiB | 228.7MiB | 2.08GiB |
+| synthesis 25 chars | 1.28s | 835.7ms | 334.0MiB | 1.25GiB | 355.9MiB | 1.48GiB |
+| synthesis 129 chars | 3.78s | 3.50s | 332.7MiB | 1.50GiB | 355.2MiB | 1.59GiB |
+| wake background 1s | 200.8ms | 251µs | 39.9MiB | 448.3MiB | 40.5MiB | 492.4MiB |
+| wake active 1s | 301.5ms | 75.6ms | 47.9MiB | 459.4MiB | 44.0MiB | 492.3MiB |
 
-_Measured 2026-12-09 10:23 UTC._
+_Measured 2026-12-12 18:21 UTC._
 - machine: arm64 · Apple M3 Pro
 - device: Apple M3 Pro (Metal)
 - profile: release
-- load: 3.04 · 4.18 · 4.60 (1m · 5m · 15m)
-- code: 99e56067 tree-sha256 2e45e438f06d0e9c (SHA-256 of the tree's content, not a difference from the commit: every file git tracks or lists as untracked and not ignored is read (ignored build output is not; a path the worktree no longer holds is not part of the tree); in Rust sources comments are stripped (literals respected), `#[cfg(test)]` and `#[cfg(all(test, ...))]` items are cut, and whitespace outside literals is collapsed; `*.md`, `tests`, `tests.rs` and writer temporaries are left out; an unreadable file leaves the digest unavailable)
+- load: 3.22 · 4.97 · 6.31 (1m · 5m · 15m)
+- code: c27b12b tree-sha256 0cb348aa16a78f4c (SHA-256 of the tree's content, not a difference from the commit: every file git tracks or lists as untracked and not ignored is read (ignored build output is not; a path the worktree no longer holds is not part of the tree); in Rust sources comments are stripped (literals respected), `#[cfg(test)]` and `#[cfg(all(test, ...))]` items are cut, and whitespace outside literals is collapsed; `*.md`, `tests`, `tests.rs` and writer temporaries are left out; an unreadable file leaves the digest unavailable)
 - command: cargo run --release -p mahbot-inference
 - memory: footprint
 - models: `/Users/Shared/MahBot/models`
