@@ -2,20 +2,20 @@
 
 | row | cold | warm | resting system | peak system |
 |---|---|---|---|---|
-| recognition 10s | 2.48s | 1.75s | 279.0MiB | 470.8MiB |
-| recognition 30s | 6.15s | 5.73s | 514.3MiB | 750.1MiB |
-| recognition 318s | 58.27s | 56.82s | 579.5MiB | 1.24GiB |
-| synthesis 25 chars | 1.70s | 1.30s | 824.5MiB | 1.26GiB |
-| synthesis 129 chars | 5.11s | 4.41s | 1.41GiB | 3.04GiB |
-| wake background 1s | 141.4ms | 250µs | 27.6MiB | 27.6MiB |
-| wake active 1s | 369.0ms | 224.9ms | 103.9MiB | 104.6MiB |
+| recognition 10s | 2.26s | 1.69s | 321.1MiB | 548.4MiB |
+| recognition 30s | 5.86s | 5.38s | 545.8MiB | 826.1MiB |
+| recognition 318s | 52.66s | 51.73s | 684.5MiB | 1.54GiB |
+| synthesis 25 chars | 1.75s | 1.36s | 818.8MiB | 1.25GiB |
+| synthesis 129 chars | 4.95s | 4.51s | 1.41GiB | 3.04GiB |
+| wake background 1s | 146.4ms | 247µs | 27.8MiB | 27.8MiB |
+| wake active 1s | 410.8ms | 251.9ms | 103.9MiB | 104.6MiB |
 
-_Measured 2026-12-11 08:45 UTC._
+_Measured 2026-12-12 02:46 UTC._
 - machine: arm64 · Apple M3 Pro
 - device: cpu (MAHBOT_DEVICE=cpu)
 - profile: release
-- load: 5.64 · 6.28 · 6.77 (1m · 5m · 15m)
-- code: 8d6c09f tree-sha256 461d0216b4b98e64 (SHA-256 of the tree's content, not a difference from the commit: every file git tracks or lists as untracked and not ignored is read (ignored build output is not; a path the worktree no longer holds is not part of the tree); in Rust sources comments are stripped (literals respected), `#[cfg(test)]` and `#[cfg(all(test, ...))]` items are cut, and whitespace outside literals is collapsed; `*.md`, `tests`, `tests.rs` and writer temporaries are left out; an unreadable file leaves the digest unavailable)
+- load: 7.02 · 5.94 · 5.83 (1m · 5m · 15m)
+- code: 2b37515 tree-sha256 7010f7868cba4a89 (SHA-256 of the tree's content, not a difference from the commit: every file git tracks or lists as untracked and not ignored is read (ignored build output is not; a path the worktree no longer holds is not part of the tree); in Rust sources comments are stripped (literals respected), `#[cfg(test)]` and `#[cfg(all(test, ...))]` items are cut, and whitespace outside literals is collapsed; `*.md`, `tests`, `tests.rs` and writer temporaries are left out; an unreadable file leaves the digest unavailable)
 - command: MAHBOT_DEVICE=cpu cargo run --release -p mahbot-inference
 - run form: RLX_DEQUANT_CACHE=0
 - pool: 5 workers

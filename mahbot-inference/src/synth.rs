@@ -343,7 +343,7 @@ impl Synthesis {
             self.prefill = None;
             let t = Stopwatch::start();
             let compiled = crate::report::compiled("tts-prefill", || {
-                graphs::body_new_rows_head_chain(self.pair.body.clone(), prompt_rows, 0, true)
+                graphs::body_new_rows_head_chain(self.pair.body.clone(), prompt_rows, 1, 0, true)
             })?;
             self.build_ms += t.ms();
             self.prefill = Some((prompt_rows, compiled));

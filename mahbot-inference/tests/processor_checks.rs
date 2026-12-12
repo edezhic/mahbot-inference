@@ -8,7 +8,8 @@
 //! check takes the process alone for its whole body (`support::solo`).
 
 use mahbot_inference::ced::{CED_MODEL, Tagger};
-use mahbot_inference::loader::Role;
+use mahbot_inference::graphs;
+use mahbot_inference::loader::{Head, Role};
 use mahbot_inference::synth::{SAMPLE_RATE, Synthesis};
 use mahbot_inference::transcribe::Transcriber;
 use mahbot_inference::{host, listen, reference, report, stand};
@@ -17,6 +18,13 @@ mod support;
 
 /// The stand's `recognition.typical` row: the pinned recording's first thirty seconds.
 const ROW_SECONDS: usize = 30;
+
+/// A prompt pass carrying this many pieces: the shipped group, so the check reads as what it is —
+/// one pass, several pieces.
+const GROUP: usize = listen::PROMPT_GROUP;
+
+/// A rung's prompt rows: 512 frames of the pinned recording, the size its cut produces most.
+const GROUP_ROWS: usize = 79;
 
 /// A handful is what a sigmoid head does at the top of a clear class; a half weight read as f32
 /// lanes put hundreds there. The pinned window reads 0 of 527 here.
@@ -227,4 +235,87 @@ fn the_processor_renders_the_request_and_hears_it_back() {
             );
         });
     });
+}
+
+/// A prompt pass carrying several pieces reads every one of them exactly as the pass that carries it
+/// alone: keys, values and logits come out bit for bit the same, so a reading cannot depend on how
+/// many pieces shared the pass or on whether a group had to shrink.
+#[test]
+#[ignore = "needs the installed model tree; run by hand"]
+fn a_prompt_pass_carries_several_pieces_without_moving_a_row() {
+    let _alone = support::force_processor("the processor's grouped prompt pass");
+    let Some((dir, body, sound)) = support::pair_paths(Role::Recognition, &[]) else {
+        return;
+    };
+    let pair = support::open_pair(&dir, body, sound);
+    let cfg = pair.body.config().clone();
+    let vocab = match cfg.head {
+        Head::Separate { vocab, .. } | Head::Tied { vocab, .. } => vocab,
+    };
+    // A block per piece, each different: the same rows for every piece would hide a piece's keys
+    // landing at another piece's offset, and the same last row would hide the head's narrow picking
+    // the wrong piece.
+    let block = |piece: usize| -> Vec<f32> {
+        (0..GROUP_ROWS * cfg.d)
+            .map(|i| ((i as f32) * 0.0007 - 0.31 + piece as f32 * 1.7).sin() * 0.25)
+            .collect()
+    };
+    let blocks: Vec<Vec<f32>> = (0..GROUP).map(block).collect();
+    let (cos, sin) = host::rope_tables_at(0, GROUP_ROWS, cfg.head_dim, cfg.rope_base as f64);
+    let (cos, sin): (Vec<f32>, Vec<f32>) = (
+        cos.iter().map(|v| *v as f32).collect(),
+        sin.iter().map(|v| *v as f32).collect(),
+    );
+    let inputs = |x: Vec<f32>| {
+        vec![
+            ("x".to_string(), x),
+            ("cos".to_string(), cos.clone()),
+            ("sin".to_string(), sin.clone()),
+        ]
+    };
+
+    let alone = graphs::body_new_rows_head_chain(pair.body.clone(), GROUP_ROWS, 1, 0, true)
+        .expect("the one-piece prompt graph builds");
+    let mut alone = graphs::Compiled::new(alone).expect("the one-piece prompt graph compiles");
+    let singles: Vec<Vec<Vec<f32>>> = blocks
+        .iter()
+        .map(|block| alone.run(&inputs(block.clone())))
+        .collect();
+    assert_eq!(singles[0].len(), 4, "hidden, keys, values and logits");
+    let per_kv = cfg.layers * GROUP_ROWS * cfg.kv_heads * cfg.head_dim;
+    assert_eq!(singles[0][1].len(), per_kv, "one piece's keys");
+
+    // Every size a call can carry, a shrunk group included: the reading may not depend on it.
+    for pieces in 2..=GROUP {
+        let several: Vec<f32> = blocks[..pieces].concat();
+        let shared =
+            graphs::body_new_rows_head_chain(pair.body.clone(), GROUP_ROWS, pieces, 0, true)
+                .expect("the grouped prompt graph builds");
+        let mut shared = graphs::Compiled::new(shared).expect("the grouped prompt graph compiles");
+        let group = shared.run(&inputs(several));
+
+        assert_eq!(group.len(), 4, "hidden, keys, values and logits");
+        assert_eq!(group[1].len(), pieces * per_kv, "every piece's keys");
+        for piece in 0..pieces {
+            let single = &singles[piece];
+            for (what, one, many) in [
+                ("keys", &single[1], &group[1]),
+                ("values", &single[2], &group[2]),
+            ] {
+                let got = &many[piece * per_kv..(piece + 1) * per_kv];
+                assert!(
+                    one.iter().zip(got).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "piece {piece} of {pieces} read different {what} in a shared pass"
+                );
+            }
+            let logits = &group[3][piece * vocab..(piece + 1) * vocab];
+            assert!(
+                single[3][..vocab]
+                    .iter()
+                    .zip(logits)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "piece {piece} of {pieces} read different logits in a shared pass"
+            );
+        }
+    }
 }

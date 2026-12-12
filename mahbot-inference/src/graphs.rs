@@ -579,6 +579,11 @@ pub fn compile_encoder(built: BuiltModel) -> Result<Compiled> {
 pub struct BodyStateStage {
     pub model: Arc<Model>,
     pub m: usize,
+    /// Pieces sharing this pass: the `m` rows are `group` pieces of `m / group` rows each, each with
+    /// its own attention and its own last-row logits, and every weight multiply sees all `m` rows at
+    /// once — one dequantised image of the weight for the whole group. One is a single piece, and
+    /// that path is the graph it always was.
+    pub group: usize,
     pub prefix: usize,
     pub layers: std::ops::Range<usize>,
     pub masked: bool,
@@ -621,6 +626,16 @@ impl LayerStage for BodyStateStage {
         let model = &self.model;
         let cfg = model.config().clone();
         let (m, pre) = (self.m, self.prefix);
+        let pieces = self.group;
+        assert!(
+            pieces > 0 && m % pieces == 0,
+            "{m} rows do not divide into {pieces} pieces"
+        );
+        assert!(
+            pieces == 1 || !(self.masked || self.plane_cache || self.row_first || self.packed_feed),
+            "a group of pieces is a prompt pass, not a masked, cached or row-first one"
+        );
+        let seq = m / pieces;
         assert!(
             !self.plane_cache || (self.masked && self.row_first),
             "a plane cache needs a mask and the row-first layout \
@@ -641,8 +656,8 @@ impl LayerStage for BodyStateStage {
         let out_rows = m;
 
         let (cos, sin) = (
-            emit::h(ctx).input("cos", Shape::new(&[m, hd / 2], DType::F32)),
-            emit::h(ctx).input("sin", Shape::new(&[m, hd / 2], DType::F32)),
+            emit::h(ctx).input("cos", Shape::new(&[seq, hd / 2], DType::F32)),
+            emit::h(ctx).input("sin", Shape::new(&[seq, hd / 2], DType::F32)),
         );
         let mask = self.masked.then(|| {
             let dims: [usize; 2] = if self.lane_cache {
@@ -738,8 +753,8 @@ impl LayerStage for BodyStateStage {
                 ),
             };
 
-            let q3 = vec![1, m as i64, (nh * hd) as i64];
-            let kv3 = vec![1, m as i64, hkv as i64];
+            let q3 = vec![pieces as i64, seq as i64, (nh * hd) as i64];
+            let kv3 = vec![pieces as i64, seq as i64, hkv as i64];
             let r = emit::reshape(ctx, q.hir_id(), &[(m * nh) as i64, hd as i64]);
             let g = emit::f32_param(ctx, model, &format!("{p}.attn_q_norm.weight"), &[hd])?;
             let r = emit::rms_norm(ctx, r, g, eps, &[m * nh, hd]);
@@ -766,9 +781,9 @@ impl LayerStage for BodyStateStage {
                 )
             } else {
                 (
-                    head_major(ctx, q, m, nh, hd),
-                    head_major(ctx, k, m, nkv, hd),
-                    head_major(ctx, v, m, nkv, hd),
+                    head_major(ctx, q, pieces, seq, nh, hd),
+                    head_major(ctx, k, pieces, seq, nkv, hd),
+                    head_major(ctx, v, pieces, seq, nkv, hd),
                 )
             };
             let rows = plane_in.as_ref().map(|_| {
@@ -829,7 +844,7 @@ impl LayerStage for BodyStateStage {
             } else if plane_in.is_some() {
                 Shape::new(&[1, m, nh, hd], DType::F32)
             } else {
-                Shape::new(&[1, nh, m, hd], DType::F32)
+                Shape::new(&[pieces, nh, seq, hd], DType::F32)
             };
             let a = if let Some(mk) = mask {
                 emit::h(ctx).attention(q4, k_all, v_all, mk, nh, hd, sh)
@@ -880,6 +895,9 @@ impl LayerStage for BodyStateStage {
             if let Some((k_row, v_row)) = rows {
                 k_next.push(k_row);
                 v_next.push(v_row);
+            } else if pieces > 1 {
+                k_next.push(kv_pieces(ctx, k4, pieces, seq, nkv, hd));
+                v_next.push(kv_pieces(ctx, v4, pieces, seq, nkv, hd));
             } else {
                 k_next.push(kv_tail(ctx, k4, 0, out_rows, nkv, hd));
                 v_next.push(kv_tail(ctx, v4, 0, out_rows, nkv, hd));
@@ -898,6 +916,16 @@ impl LayerStage for BodyStateStage {
                     &FlowValue::new(*id, Shape::new(&[m, hkv], DType::F32)),
                 );
             }
+        } else if pieces > 1 {
+            // A piece's keys are one contiguous block of rows: `[pieces, layers, seq, hkv]`.
+            let k = emit::h(ctx).concat_(k_next, 1);
+            let v = emit::h(ctx).concat_(v_next, 1);
+            let dims = [pieces as i64, layers as i64, seq as i64, hkv as i64];
+            let shape = Shape::new(&[pieces, layers, seq, hkv], DType::F32);
+            let k = emit::reshape(ctx, k, &dims);
+            let v = emit::reshape(ctx, v, &dims);
+            ctx.publish_side_output("kpre", &FlowValue::new(k, shape.clone()));
+            ctx.publish_side_output("vpre", &FlowValue::new(v, shape));
         } else {
             let packed = self.packed_feed && out_rows > 1;
             let kv_shape = if packed {
@@ -943,20 +971,36 @@ impl LayerStage for BodyStateStage {
                 Head::Separate { name, vocab } => (name, vocab),
                 Head::Tied { table, vocab } => (table, vocab),
             };
-            let last_only = m > 1 && !self.plane_cache;
-            let (xh, hs, out_rows) = if last_only {
-                (
-                    emit::narrow(ctx, x, 0, m - 1, 1),
-                    Shape::new(&[1, d], DType::F32),
-                    1,
-                )
+            let (out, out_rows) = if pieces > 1 {
+                // One row of logits per piece, each through a multiply of its own: the head is the
+                // one place a greedy choice could flip, so no two pieces share a multiply here.
+                let mut rows: Vec<HirNodeId> = Vec::with_capacity(pieces);
+                for piece in 0..pieces {
+                    let row = emit::narrow(ctx, x, 0, piece * seq + seq - 1, 1);
+                    let one = emit::linear(
+                        ctx,
+                        &FlowValue::new(row, Shape::new(&[1, d], DType::F32)),
+                        name,
+                    )?;
+                    rows.push(one.hir_id());
+                }
+                (emit::h(ctx).concat_(rows, 0), pieces)
             } else {
-                (x, Shape::new(&[m, d], DType::F32), m)
+                let last_only = m > 1 && !self.plane_cache;
+                let (xh, hs) = if last_only {
+                    (
+                        emit::narrow(ctx, x, 0, m - 1, 1),
+                        Shape::new(&[1, d], DType::F32),
+                    )
+                } else {
+                    (x, Shape::new(&[m, d], DType::F32))
+                };
+                let out = emit::linear(ctx, &FlowValue::new(xh, hs), name)?;
+                (out.hir_id(), if last_only { 1 } else { m })
             };
-            let out = emit::linear(ctx, &FlowValue::new(xh, hs), name)?;
             ctx.publish_side_output(
                 "logits",
-                &FlowValue::new(out.hir_id(), Shape::new(&[out_rows, vocab], DType::F32)),
+                &FlowValue::new(out, Shape::new(&[out_rows, vocab], DType::F32)),
             );
         }
         Ok((
@@ -1013,21 +1057,27 @@ fn fuse_layer_projections(
     Ok((fuse, gate_up))
 }
 
+/// A prompt's rows through the body with the head on the last row of each piece: the recognition
+/// prompt pass (`pieces` in one pass) and synthesis's talker prompt (`pieces` 1) both come from
+/// here, and the graph carries `pieces` blocks of `rows` rows each.
 pub fn body_new_rows_head_chain(
     model: Arc<Model>,
-    m: usize,
+    rows: usize,
+    pieces: usize,
     prefix: usize,
     head: bool,
 ) -> Result<BuiltModel> {
     let cfg = model.config().clone();
+    let m = rows * pieces;
     let mut weights = LoaderWeights::new(model.clone());
     let (fuse, fused_gate_up) = fuse_layer_projections(&mut weights, cfg.layers)?;
-    let flow = ModelFlow::new(format!("body_rows_{m}_p{prefix}_h{head}"))
+    let flow = ModelFlow::new(format!("body_rows_{rows}x{pieces}_p{prefix}_h{head}"))
         .with_profile(profile())
         .input("x", Shape::new(&[m, cfg.d], DType::F32))
         .layer_stage(BodyStateStage {
             model,
             m,
+            group: pieces,
             prefix,
             layers: 0..cfg.layers,
             masked: false,
@@ -1092,6 +1142,7 @@ fn body_planes_graph(
         .layer_stage(BodyStateStage {
             model,
             m: rows,
+            group: 1,
             prefix: capacity,
             layers: 0..cfg.layers,
             masked: true,
@@ -2086,9 +2137,9 @@ fn wave_block(
     let v = emit::reshape(ctx, v, &[1, m as i64, hkv as i64]);
     let q = emit::h(ctx).rope(q, cos, sin, head_dim);
     let k = emit::h(ctx).rope(k, cos, sin, head_dim);
-    let q4 = head_major(ctx, q, m, heads, head_dim);
-    let k4 = head_major(ctx, k, m, heads, head_dim);
-    let v4 = head_major(ctx, v, m, heads, head_dim);
+    let q4 = head_major(ctx, q, 1, m, heads, head_dim);
+    let k4 = head_major(ctx, k, 1, m, heads, head_dim);
+    let v4 = head_major(ctx, v, 1, m, heads, head_dim);
     let (k_all, v_all) = match kv_in {
         Some((kp, vp)) => {
             let kpq = kv_prefix(ctx, kp, layer, prefix, heads, head_dim);
@@ -2143,17 +2194,25 @@ fn wave_block(
     Ok((out, kt, vt))
 }
 
+/// `[pieces, rows, heads * hd]` → `[pieces, heads, rows, hd]`, the layout the attention op reads: one
+/// piece is `[1, heads, rows, hd]`, several are a batch of them, so a piece's keys are only ever its
+/// own.
 fn head_major(
     ctx: &mut FlowCtx<'_>,
     x: HirNodeId,
+    pieces: usize,
     rows: usize,
     heads: usize,
     hd: usize,
 ) -> HirNodeId {
-    if rows == 1 {
+    if pieces == 1 && rows == 1 {
         return emit::reshape(ctx, x, &[1, heads as i64, rows as i64, hd as i64]);
     }
-    let r = emit::reshape(ctx, x, &[1, rows as i64, heads as i64, hd as i64]);
+    let r = emit::reshape(
+        ctx,
+        x,
+        &[pieces as i64, rows as i64, heads as i64, hd as i64],
+    );
     emit::h(ctx).transpose_(r, vec![0, 2, 1, 3])
 }
 
@@ -2181,6 +2240,20 @@ fn kv_tail(
     let s = emit::narrow(ctx, x, 2, start, len);
     let s = emit::h(ctx).transpose_(s, vec![0, 2, 1, 3]);
     emit::reshape(ctx, s, &[1, 1, len as i64, (heads * hd) as i64])
+}
+
+/// A group's keys or values, `[pieces, heads, rows, hd]` → `[pieces, rows, heads * hd]`, so each
+/// piece's rows come out as one contiguous block of the publish.
+fn kv_pieces(
+    ctx: &mut FlowCtx<'_>,
+    x: HirNodeId,
+    pieces: usize,
+    rows: usize,
+    heads: usize,
+    hd: usize,
+) -> HirNodeId {
+    let s = emit::h(ctx).transpose_(x, vec![0, 2, 1, 3]);
+    emit::reshape(ctx, s, &[pieces as i64, rows as i64, (heads * hd) as i64])
 }
 
 pub struct QuantDecodeStage {

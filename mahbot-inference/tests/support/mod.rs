@@ -38,6 +38,7 @@ pub fn body_graph(
             .layer_stage(graphs::BodyStateStage {
                 model: pair.body.clone(),
                 m: rows,
+                group: 1,
                 prefix: 0,
                 layers: 0..layers,
                 masked: false,

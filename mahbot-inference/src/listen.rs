@@ -2,13 +2,14 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Listening: mel front end, the encoder tail in groups, and the rung ladder that decodes a recording in pieces.
+//! Listening: mel front end, the encoder tail in groups, the rung ladder that decodes a recording in
+//! pieces, and the prompt pass that several pieces share.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use anyhow::{Context as _, Result, anyhow, bail};
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
 
 use crate::graphs::{self, Compiled};
 use crate::host;
@@ -206,9 +207,7 @@ impl Front {
 }
 
 struct Rung {
-    pair: Arc<Pair>,
     front: RungFront,
-    prefill: Mutex<Option<Arc<Mutex<Compiled>>>>,
     decode: Arc<Shared>,
     tokens: usize,
 }
@@ -223,6 +222,33 @@ enum RungFront {
 // derives it, so retuning the aim without the capacity fails there.
 pub const RUNG_CAPACITY: usize = 160;
 
+// Four: the pieces one prompt pass carries. A pass runs the body's weights once per call whatever its
+// row count, so part of it is cost several pieces can share — a larger share of a short pass than of
+// a long one, because a few rows do not saturate the multiply. Measured on an M3 Pro (11 cores,
+// Accelerate BLAS, one-minute load 3.5-8.2 across the takes), a pass costs 325, 378, 403 and 417 ms
+// at 47, 63, 79 and 95 prompt rows, and four pieces cost 2.42, 2.84 and 3.25 of those passes at 63,
+// 79 and 95 rows — 1.65x, 1.41x and 1.23x — with three pieces at 47 rows at 1.71x and two at 79 at
+// 1.16-1.43x across takes. Four is where the gain and the transient meet: the transient grows with
+// the group — four pieces hold four pieces' rows — and eight were not measured. Four is also the
+// tail group's default size (`MAHBOT_TAIL_GROUP` moves it over 3..=8), so a full tail group's pieces
+// share one pass; a rung the front end reads one piece at a time still batches through the caller's
+// buffer, which is why it has one.
+//
+// The recording, alternating the tree before and after: a prompt pass is 0.37, 0.43 and 0.41 of the
+// 10 s, 30 s and 318 s recognition rows' warm arms taken a piece at a time, and 0.31-0.37, 0.37 and
+// 0.33-0.39 of them once four pieces share it. The pinned long recording's passes come out 1.39x
+// faster: its warm arm 58.99 and 54.33 s against 47.59 and 51.41 s, the 30 s row 6.73 and 5.84 s
+// against 5.08 and 5.41 s, the 10 s row 1.94 and 1.95 s against 1.75 and 1.82 s. The per-rung
+// figures are medians of 8, 16 and 6 passes, and their spread across this machine's other load is
+// 0.76-1.9 of the median — one take's ratio is worth nothing here, a rung's medians are what is
+// quoted; the shares are one take each, the machine at load 3.5-8.2 throughout.
+//
+// It holds four pieces' key/value rows — 18 to 22 MiB each by rung — until the last of them has been
+// decoded: a fixed ~90 MiB whatever the recording, and because freed pages are not returned the long
+// row's peak footprint carries one such transient per rung that batches (1.23 → 1.65 GiB measured,
+// resting 512 → 755 MiB).
+pub const PROMPT_GROUP: usize = 4;
+
 impl Rung {
     fn build(pair: &Arc<Pair>, frames: usize, sizes: &[usize]) -> Result<Self> {
         let front = if sizes == [1] {
@@ -231,25 +257,10 @@ impl Rung {
             RungFront::Grouped(GroupFront::build(pair, frames, sizes)?)
         };
         Ok(Self {
-            pair: Arc::clone(pair),
             front,
-            prefill: Mutex::new(None),
             decode: shared_decode(pair)?,
             tokens: graphs::asr_tokens(frames),
         })
-    }
-
-    fn prefill(&self) -> Result<Arc<Mutex<Compiled>>> {
-        let mut guard = self.prefill.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(prefill) = guard.as_ref() {
-            return Ok(Arc::clone(prefill));
-        }
-        let prefill = Arc::new(Mutex::new(prefill_graph(
-            &self.pair,
-            prompt_len(self.tokens, 0),
-        )?));
-        *guard = Some(Arc::clone(&prefill));
-        Ok(prefill)
     }
 }
 
@@ -689,6 +700,12 @@ pub(crate) struct Clip<'a> {
     front: Option<Front>,
     shared: Option<Rung>,
     decode: Option<Arc<Shared>>,
+    /// The prompt graph this clip has built, one per number of pieces it carries: a group of pieces
+    /// is a graph of its own, and a group that shrinks to one piece is today's graph.
+    prompt_graphs: BTreeMap<usize, Arc<Mutex<Compiled>>>,
+    /// Set when a group's graph would not build: a rung that cannot group then reads its pieces one
+    /// at a time instead of retrying the build once per group.
+    prompt_refused: bool,
     cfg: Config,
     frames: usize,
     tokens: usize,
@@ -699,9 +716,9 @@ pub(crate) struct Clip<'a> {
     owed_ms: f64,
 }
 
-fn prefill_graph(pair: &Arc<Pair>, prompt_rows: usize) -> Result<Compiled> {
+fn prefill_graph(pair: &Arc<Pair>, prompt_rows: usize, pieces: usize) -> Result<Compiled> {
     crate::report::compiled("prefill", || {
-        graphs::body_new_rows_head_chain(pair.body.clone(), prompt_rows, 0, true)
+        graphs::body_new_rows_head_chain(pair.body.clone(), prompt_rows, pieces, 0, true)
     })
     .context("prompt build")
 }
@@ -741,6 +758,8 @@ impl<'a> Clip<'a> {
             front: None,
             decode: Some(decode),
             shared: Some(rung),
+            prompt_graphs: BTreeMap::new(),
+            prompt_refused: false,
             cfg,
             frames,
             tokens,
@@ -786,6 +805,8 @@ impl<'a> Clip<'a> {
             front: Some(front),
             decode: None,
             shared: None,
+            prompt_graphs: BTreeMap::new(),
+            prompt_refused: false,
             cfg,
             frames,
             tokens,
@@ -804,13 +825,34 @@ impl<'a> Clip<'a> {
             .ok_or_else(|| anyhow!("a one-chunk pass answered no walk"))
     }
 
+    /// One front pass and one prompt pass over `chunks`, at most `PROMPT_GROUP` of them: the prompt
+    /// pass carries no more in one call.
     pub(crate) fn run_group(&mut self, chunks: Vec<(Vec<f32>, usize)>) -> Result<Vec<Walk>> {
         let (windows, budgets): (Vec<Vec<f32>>, Vec<usize>) = chunks.into_iter().unzip();
         let (projected, front_ms) = self.front_pass(windows)?;
-        let mut walks = Vec::with_capacity(budgets.len());
-        debug_assert_eq!(projected.len(), budgets.len(), "one projection per chunk");
-        for (rows, budget) in projected.into_iter().zip(budgets) {
-            walks.push(self.walk(rows, budget, front_ms)?);
+        let pieces: Vec<Piece> = projected
+            .into_iter()
+            .zip(budgets)
+            .map(|(projected, budget)| Piece {
+                projected,
+                budget,
+                front_ms,
+            })
+            .collect();
+        self.read(pieces)
+    }
+
+    /// Reads pieces whose projections are already in hand — at most [`PROMPT_GROUP`] of them, one
+    /// prompt group: they share one pass over the weights where the device and the memory allow it,
+    /// then each is decoded on its own.
+    pub(crate) fn read(&mut self, pieces: Vec<Piece>) -> Result<Vec<Walk>> {
+        let rows: Vec<&[f32]> = pieces
+            .iter()
+            .map(|piece| piece.projected.as_slice())
+            .collect();
+        let mut walks = Vec::with_capacity(pieces.len());
+        for (seed, piece) in self.seed_pieces(&rows)?.into_iter().zip(&pieces) {
+            walks.push(self.decode(seed, piece.budget.max(1), piece.front_ms)?);
         }
         Ok(walks)
     }
@@ -864,19 +906,25 @@ impl<'a> Clip<'a> {
         budget: usize,
         front_ms: f64,
     ) -> Result<Walk> {
-        let prefill = self.seed(projected)?;
+        let prefill = self.seed(&projected)?;
         self.decode(prefill, budget.max(1), front_ms)
     }
 
-    fn seed(&mut self, projected: Vec<f32>) -> Result<Prefill> {
-        let cfg = self.cfg.clone();
-        let vocab = match cfg.head {
-            Head::Separate { vocab, .. } | Head::Tied { vocab, .. } => vocab,
-        };
-        let prompt_rows = prompt_len(self.tokens, self.declaration.len());
-        let mut build_ms = std::mem::take(&mut self.owed_ms);
+    /// One piece's prompt pass, which is the pass it always was.
+    fn seed(&mut self, projected: &[f32]) -> Result<Prefill> {
+        let (graph, build) = self.prefill(1)?;
+        Ok(self
+            .seed_one_pass(&graph, &[projected], build)?
+            .pop()
+            .expect("one piece, one seed"))
+    }
 
-        let mut prompt = vec![0f32; prompt_rows * cfg.d];
+    /// The prompt rows of `pieces` pieces in one buffer: each piece's block is the same text and
+    /// declaration rows with its own projected rows, so one gather of the token table serves them
+    /// all.
+    fn prompt(&self, pieces: &[&[f32]]) -> Result<Vec<f32>> {
+        let rows = prompt_len(self.tokens, self.declaration.len());
+        let d = self.cfg.d;
         let mut text_ids: Vec<(usize, usize)> = Vec::new();
         for (i, id) in ASR_HEAD_IDS.iter().enumerate() {
             text_ids.push((i, *id));
@@ -895,77 +943,179 @@ impl<'a> Clip<'a> {
             text_ids.push((tag_at + i, *id));
         }
         let picks: Vec<(usize, usize)> = text_ids.iter().map(|(_, id)| (0, *id)).collect();
-        let rows = self
+        let rows_of = self
             .pair
             .body
-            .table_rows_f32("token_embd.weight", &picks, cfg.d)
+            .table_rows_f32("token_embd.weight", &picks, d)
             .with_context(|| "reading prompt embeddings")?;
-        for ((at, _), row) in text_ids.iter().zip(rows) {
-            prompt[at * cfg.d..(at + 1) * cfg.d].copy_from_slice(&row);
-        }
-        for a in 0..self.tokens {
-            let at = ASR_HEAD_IDS.len() + ASR_TEXT_IDS.len() + a;
-            prompt[at * cfg.d..(at + 1) * cfg.d]
-                .copy_from_slice(&projected[a * cfg.d..(a + 1) * cfg.d]);
-        }
 
-        let (cos, sin) = host::rope_tables_at(0, prompt_rows, cfg.head_dim, cfg.rope_base as f64);
+        let mut prompt = vec![0f32; rows * pieces.len() * d];
+        for (piece, projected) in pieces.iter().enumerate() {
+            let base = piece * rows * d;
+            for ((at, _), row) in text_ids.iter().zip(&rows_of) {
+                prompt[base + at * d..base + (at + 1) * d].copy_from_slice(row);
+            }
+            let audio = ASR_HEAD_IDS.len() + ASR_TEXT_IDS.len();
+            for a in 0..self.tokens {
+                let at = base + (audio + a) * d;
+                prompt[at..at + d].copy_from_slice(&projected[a * d..(a + 1) * d]);
+            }
+        }
+        Ok(prompt)
+    }
+
+    /// One prompt graph per number of pieces: a group's graph is the same body over `pieces` blocks
+    /// of prompt rows, and one piece's is the graph it always was. The cache lives on the `Clip`,
+    /// which a transcription makes for itself, so a rung that both groups and falls back builds both
+    /// graphs on every call — the group size costs build time in the warm column as well as the cold
+    /// one.
+    fn prefill(&mut self, pieces: usize) -> Result<(Arc<Mutex<Compiled>>, f64)> {
+        let t = report::Stopwatch::start();
+        if let Some(graph) = self.prompt_graphs.get(&pieces) {
+            return Ok((Arc::clone(graph), t.ms()));
+        }
+        let rows = prompt_len(self.tokens, self.declaration.len());
+        let graph = Arc::new(Mutex::new(prefill_graph(&self.pair, rows, pieces)?));
+        self.prompt_graphs.insert(pieces, Arc::clone(&graph));
+        Ok((graph, t.ms()))
+    }
+
+    /// Whether `pieces` pieces share one prompt pass here: on the processor, two or more of them,
+    /// above the machine's free-memory floor, and with no group build already refused. Decided before
+    /// the pass starts, so a refused group's pieces are read one at a time.
+    fn groups(&self, pieces: usize) -> bool {
+        pieces > 1 && !self.prompt_refused && !crate::device::on_gpu() && had_room()
+    }
+
+    fn seed_pieces(&mut self, pieces: &[&[f32]]) -> Result<Vec<Prefill>> {
+        if pieces.len() > PROMPT_GROUP {
+            bail!(
+                "a prompt group is at most {PROMPT_GROUP} pieces, not {}",
+                pieces.len()
+            );
+        }
+        // Admission is the build: a group whose graph cannot be built is refused here, before a
+        // prompt row is computed, and its pieces are then read one at a time. A failure after this
+        // point belongs to the run: it takes the whole group's prefills with it rather than re-reading
+        // rows already computed.
+        let graph = if self.groups(pieces.len()) {
+            match self.prefill(pieces.len()) {
+                Ok(graph) => Some(graph),
+                Err(error) => {
+                    eprintln!(
+                        "prompt: {error:#} — reading the {} pieces one at a time",
+                        pieces.len()
+                    );
+                    self.prompt_refused = true;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        match graph {
+            Some((graph, build)) => self.seed_one_pass(&graph, pieces, build),
+            None => pieces.iter().map(|rows| self.seed(rows)).collect(),
+        }
+    }
+
+    /// One pass over the model's weights carrying every piece in `pieces`. Each weight multiply sees
+    /// all the pieces' rows at once, so the group pays the tiled route's widening of the packed
+    /// weight once instead of once a piece, while attention and the head stay per piece: a piece's
+    /// keys are only ever its own rows, and each piece's logits come from a multiply of their own, so
+    /// no piece's summation order moves.
+    ///
+    /// Verified exactly: at the rung the long recording's cut produces most, every piece's keys,
+    /// values and logits are bit for bit what a pass carrying it alone answers, at every group size a
+    /// call can carry — 2, 3 and 4, a shrunk group included
+    /// (`a_prompt_pass_carries_several_pieces_without_moving_a_row`) — so a reading cannot depend on
+    /// how many pieces shared the pass or on whether a group had to shrink. What makes that hold: the
+    /// tiled route picks its tiles and stripes from the weight's shape, the row count entering only a
+    /// scratch clamp that does not bind at these sizes, so the group changes the multiply's `m` and
+    /// nothing else. Inferred from that: that another vendor's BLAS keeps a row's dot product
+    /// independent of how many rows it is asked for — this one does, which is the whole of why the
+    /// group's answer is its pieces' answers.
+    ///
+    /// The one place a group does change the arithmetic is attention's kernel, not its maths: the
+    /// processor takes its sequential path only for a batch of one at 32 rows or fewer, so at the
+    /// 31-row rung a piece read alone and the same piece inside a group of four run different kernels
+    /// and may differ in their last digits. Nothing here depends on that: the long recording's only
+    /// such rung carries a single piece, and every pinned digest held. The pass's time is shared
+    /// evenly across the pieces; the build is charged to the first.
+    fn seed_one_pass(
+        &mut self,
+        graph: &Arc<Mutex<Compiled>>,
+        pieces: &[&[f32]],
+        build: f64,
+    ) -> Result<Vec<Prefill>> {
+        let group = pieces.len();
+        let vocab = match self.cfg.head {
+            Head::Separate { vocab, .. } | Head::Tied { vocab, .. } => vocab,
+        };
+        let rows = prompt_len(self.tokens, self.declaration.len());
+        let mut build_ms = std::mem::take(&mut self.owed_ms);
+        build_ms += build;
+
+        let prompt = self.prompt(pieces)?;
+        let (cos, sin) =
+            host::rope_tables_at(0, rows, self.cfg.head_dim, self.cfg.rope_base as f64);
         let inputs = vec![
             ("x".into(), prompt),
             ("cos".into(), cos.iter().map(|v| *v as f32).collect()),
             ("sin".into(), sin.iter().map(|v| *v as f32).collect()),
         ];
-        let (p, prefill_ms) = match &self.shared {
-            Some(rung) => {
-                let t = report::Stopwatch::start();
-                let prefill = rung.prefill()?;
-                build_ms += t.ms();
-                let t = report::Stopwatch::start();
-                let out = prefill
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .run(&inputs);
-                (out, t.ms())
-            }
-            None => {
-                let mut prefill = {
-                    let t = report::Stopwatch::start();
-                    let prefill = prefill_graph(&self.pair, prompt_rows)?;
-                    build_ms += t.ms();
-                    prefill
-                };
-                let t = report::Stopwatch::start();
-                let p = prefill.run(&inputs);
-                let ms = t.ms();
-                drop(prefill);
-                (p, ms)
-            }
-        };
+        let t = report::Stopwatch::start();
+        let p = graph.lock().unwrap_or_else(|e| e.into_inner()).run(&inputs);
+        let pass_ms = t.ms();
+
         let mut outputs = p.into_iter();
         let _hidden = outputs.next();
-        let k = outputs
+        let mut k = outputs
             .next()
             .ok_or_else(|| anyhow!("the prompt prefill answered no K rows"))?;
-        let v = outputs
+        let mut v = outputs
             .next()
             .ok_or_else(|| anyhow!("the prompt prefill answered no V rows"))?;
         let logits = outputs
             .next()
             .ok_or_else(|| anyhow!("the prompt prefill answered no logits"))?;
-        let logits = logits.get(..vocab).ok_or_else(|| {
-            anyhow!(
-                "the prompt prefill answered {} logits, not the vocabulary's {vocab}",
-                logits.len()
-            )
-        })?;
-        Ok(Prefill {
-            next: argmax(logits) as usize,
-            rows: prompt_rows,
-            k,
-            v,
-            prefill_ms,
-            build_ms,
-        })
+        // The graph is built for `group` pieces of `rows` rows, so a mismatch is a shape regression:
+        // an error, not a panic, because a daemon must not die on one.
+        let per = self.cfg.layers * rows * self.hkv;
+        ensure!(
+            k.len() == group * per && v.len() == group * per,
+            "the prompt prefill answered {} keys and {} values for {group} pieces of {rows} rows, \
+             not {} of each",
+            k.len(),
+            v.len(),
+            group * per
+        );
+        ensure!(
+            logits.len() == group * vocab,
+            "the prompt prefill answered {} logits for {group} pieces of {vocab}",
+            logits.len()
+        );
+        let mut seeds = Vec::with_capacity(group);
+        for piece in 0..group {
+            // One piece hands its rows over; a group copies each block out, which is the price of a
+            // pass that carries several pieces.
+            let (k_piece, v_piece) = if group == 1 {
+                (std::mem::take(&mut k), std::mem::take(&mut v))
+            } else {
+                let at = piece * per..(piece + 1) * per;
+                (k[at.clone()].to_vec(), v[at].to_vec())
+            };
+            seeds.push(Prefill {
+                next: argmax(&logits[piece * vocab..(piece + 1) * vocab]) as usize,
+                rows,
+                k: k_piece,
+                v: v_piece,
+                prefill_ms: pass_ms / group as f64,
+                build_ms: 0.0,
+            });
+        }
+        seeds[0].build_ms = build_ms;
+        Ok(seeds)
     }
 
     fn decode(&mut self, prefill: Prefill, max_new: usize, front_ms: f64) -> Result<Walk> {
@@ -1260,7 +1410,7 @@ impl Lanes {
     }
 
     fn admit(&mut self, clip: &mut Clip<'_>, slot: usize, at: usize, piece: Piece) -> Result<()> {
-        let prefill = clip.seed(piece.projected)?;
+        let prefill = clip.seed(&piece.projected)?;
         self.graph.runner.seed_lane_planes(
             self.cfg.layers,
             self.capacity,

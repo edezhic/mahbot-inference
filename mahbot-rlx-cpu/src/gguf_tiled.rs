@@ -5,6 +5,9 @@
 //! prompt prefill and an audio encoder run.
 //!
 //! A stripe count is chosen to keep every worker's f32 image under `MAX_SCRATCH_BYTES`.
+//!
+//! Two costs, one per call and one per row: widening the packed weight and streaming it into the
+//! BLAS is what a call pays whatever its row count, and the multiply is what it pays per row.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
