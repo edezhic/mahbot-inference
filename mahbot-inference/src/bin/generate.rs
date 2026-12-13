@@ -1,0 +1,94 @@
+// RLX — versatile ML compiler + runtime.
+// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! The product's one call: the text as arguments, and what the model produced on stdout.
+//!
+//! `mahbot-generate [--seed N] [--max N] [--] <text…>` — greedy unless a seed is given, in which
+//! case the call samples with the file's own temperature, top-k and repetition penalty. A bare `--`
+//! ends the flags, so a prompt may begin with a dash.
+
+use anyhow::{Result, anyhow, bail};
+use mahbot_inference::generate::{Generator, Mode, check_request};
+
+fn main() {
+    let args = match parse() {
+        Ok(args) => args,
+        Err(error) => {
+            eprintln!("mahbot-generate: {error:#}");
+            std::process::exit(2);
+        }
+    };
+    if let Err(error) = run(args) {
+        eprintln!("mahbot-generate: {error:#}");
+        std::process::exit(1);
+    }
+}
+
+struct Args {
+    text: String,
+    max: usize,
+    mode: Mode,
+}
+
+fn parse() -> Result<Args> {
+    let mut seed: Option<u64> = None;
+    let mut max = 128usize;
+    let mut words: Vec<String> = Vec::new();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--seed" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--seed takes a number"))?;
+                seed = Some(
+                    value
+                        .parse()
+                        .map_err(|_| anyhow!("--seed takes a number, not `{value}`"))?,
+                );
+            }
+            "--max" => {
+                let value = args.next().ok_or_else(|| anyhow!("--max takes a number"))?;
+                max = value
+                    .parse()
+                    .map_err(|_| anyhow!("--max takes a number, not `{value}`"))?;
+            }
+            "--" => {
+                words.extend(args.by_ref());
+            }
+            _ if arg.starts_with("--") => {
+                bail!("`{arg}` is not a flag this program knows: --seed, --max, or -- to end them")
+            }
+            _ => words.push(arg),
+        }
+    }
+    Ok(Args {
+        text: words.join(" "),
+        max,
+        mode: match seed {
+            Some(seed) => Mode::Sample { seed },
+            None => Mode::Greedy,
+        },
+    })
+}
+
+fn run(args: Args) -> Result<()> {
+    // The refusal comes before the open: a call that cannot be made must not cost a model.
+    check_request(&args.text, args.max)?;
+    let mut generator = Generator::open()?;
+    let answer = generator.generate(&args.text, args.max, args.mode)?;
+    println!("{}", answer.text);
+    if answer.at_bound {
+        let produced = answer.tokens.len();
+        match produced < args.max {
+            true => eprintln!(
+                "mahbot-generate: the answer ran to its {produced}-token bound, the {} asked for \
+                 reduced to fit the context",
+                args.max
+            ),
+            false => eprintln!("mahbot-generate: the answer ran to its {produced}-token bound"),
+        }
+    }
+    Ok(())
+}

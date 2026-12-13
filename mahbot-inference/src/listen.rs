@@ -544,16 +544,6 @@ fn split_windows(projected: Vec<f32>, batch: usize) -> Result<Vec<Vec<f32>>> {
         .collect())
 }
 
-pub(crate) fn argmax(v: &[f32]) -> u32 {
-    let mut best = (f32::NEG_INFINITY, 0u32);
-    for (i, x) in v.iter().enumerate() {
-        if *x > best.0 {
-            best = (*x, i as u32);
-        }
-    }
-    best.1
-}
-
 pub fn mean_pool(values: &[f32], rows: usize, dim: usize) -> Result<Vec<f32>> {
     if rows == 0 || dim == 0 {
         return Err(anyhow!("mean pool over {rows} rows of width {dim}"));
@@ -1067,7 +1057,7 @@ impl<'a> Clip<'a> {
 
         let prompt = self.prompt(pieces)?;
         let (cos, sin) =
-            host::rope_tables_at(0, rows, self.cfg.head_dim, self.cfg.rope_base as f64);
+            host::rope_tables_at(0, rows, self.cfg.head_dim, self.cfg.rope_base as f64, &[]);
         let inputs = vec![
             ("x".into(), prompt),
             ("cos".into(), cos.iter().map(|v| *v as f32).collect()),
@@ -1115,7 +1105,7 @@ impl<'a> Clip<'a> {
                 (k[at.clone()].to_vec(), v[at].to_vec())
             };
             seeds.push(Prefill {
-                next: argmax(&logits[piece * vocab..(piece + 1) * vocab]) as usize,
+                next: host::argmax(&logits[piece * vocab..(piece + 1) * vocab]),
                 rows,
                 k: k_piece,
                 v: v_piece,
@@ -1220,7 +1210,8 @@ impl<'a> Clip<'a> {
                 .with_context(|| format!("reading token {next}"))?;
             let hidden = row.remove(0);
             let row_read_ms = t_row.ms();
-            let (cos, sin) = host::rope_tables_at(written, 1, cfg.head_dim, cfg.rope_base as f64);
+            let (cos, sin) =
+                host::rope_tables_at(written, 1, cfg.head_dim, cfg.rope_base as f64, &[]);
             let cos: Vec<f32> = cos.iter().map(|v| *v as f32).collect();
             let sin: Vec<f32> = sin.iter().map(|v| *v as f32).collect();
             let t = report::Stopwatch::start();
@@ -1242,7 +1233,7 @@ impl<'a> Clip<'a> {
                 .ok_or_else(|| anyhow!("resident feeder refused at {written}"))?;
             decode_times.push(t.ms() + row_read_ms);
             generated.push(next);
-            next = argmax(&o[0][..vocab]) as usize;
+            next = host::argmax(&o[0][..vocab]);
             mask[written] = 1.0;
             written += 1;
             if written == capacity && !is_asr_eos(next) && generated.len() < max_new {
@@ -1579,7 +1570,8 @@ impl Lanes {
         let mut cos = vec![0f32; lanes * (hd / 2)];
         let mut sin = vec![0f32; lanes * (hd / 2)];
         for slot in 0..lanes {
-            let (c, s) = host::rope_tables_at(self.written[slot], 1, hd, self.cfg.rope_base as f64);
+            let (c, s) =
+                host::rope_tables_at(self.written[slot], 1, hd, self.cfg.rope_base as f64, &[]);
             for i in 0..hd / 2 {
                 cos[slot * (hd / 2) + i] = c[i] as f32;
                 sin[slot * (hd / 2) + i] = s[i] as f32;
@@ -1610,7 +1602,7 @@ impl Lanes {
             let Some(lane) = self.live[slot].as_mut() else {
                 continue;
             };
-            let next = argmax(&o[0][slot * vocab..(slot + 1) * vocab]) as usize;
+            let next = host::argmax(&o[0][slot * vocab..(slot + 1) * vocab]);
             lane.start.generated.push(lane.start.next);
             lane.start.decode_times.push(share);
             lane.start.next = next;

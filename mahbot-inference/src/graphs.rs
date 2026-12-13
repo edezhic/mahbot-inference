@@ -14,7 +14,7 @@ use mahbot_rlx_ir::op::{Activation, MaskKind, PadMode};
 use mahbot_rlx_ir::{DType, HirNodeId, Op, Shape};
 
 use crate::emit::{self, LoaderWeights, PairWeights};
-use crate::loader::{Head, Model, Pair};
+use crate::loader::{Head, Lfm3Config, Lfm3Layer, Model, Pair};
 use crate::readahead;
 use crate::report::Stopwatch;
 
@@ -1158,6 +1158,42 @@ fn body_planes_graph(
     flow.build(&mut weights).map_err(Into::into)
 }
 
+/// The generation family's prompt pass: the whole prompt's rows, every layer's keys and values, and
+/// the convolution layers' state blocks, from which the decode graph is seeded.
+pub fn lfm3_prompt(model: Arc<Model>, rows: usize) -> Result<BuiltModel> {
+    let mut weights = LoaderWeights::new(model.clone());
+    let flow = ModelFlow::new(format!("lfm3_prompt_{rows}"))
+        .with_profile(profile())
+        .input("x", Shape::new(&[rows, model.lfm3().d], DType::F32))
+        .layer_stage(Lfm3Stage {
+            plan: Lfm3Plan::of(model.lfm3())?,
+            model,
+            rows,
+            pass: Lfm3Pass::Prompt,
+            capacity: 0,
+        })
+        .output("hidden");
+    flow.build(&mut weights).map_err(Into::into)
+}
+
+/// One decode step: a single row against the resident key/value planes and state blocks, publishing
+/// the row and block each plane and block takes next.
+pub fn lfm3_step(model: Arc<Model>, capacity: usize) -> Result<BuiltModel> {
+    let mut weights = LoaderWeights::new(model.clone());
+    let flow = ModelFlow::new(format!("lfm3_step_{capacity}"))
+        .with_profile(profile())
+        .input("x", Shape::new(&[1, model.lfm3().d], DType::F32))
+        .layer_stage(Lfm3Stage {
+            plan: Lfm3Plan::of(model.lfm3())?,
+            model,
+            rows: 1,
+            pass: Lfm3Pass::Step,
+            capacity,
+        })
+        .output("hidden");
+    flow.build(&mut weights).map_err(Into::into)
+}
+
 pub const CACHE_BUCKET: usize = 128;
 
 pub fn plane_feed_moves(layers: usize) -> usize {
@@ -1193,6 +1229,399 @@ fn plane_name(kind: &str, l: usize) -> String {
 
 fn plane_names(l: usize) -> [String; 2] {
     [plane_name("k", l), plane_name("v", l)]
+}
+
+/// Which pass a [`Lfm3Stage`] emits: the prompt, whose rows are the whole prompt and whose keys stay
+/// in the graph, or one decode step, whose single row lands on the resident key/value planes and
+/// state blocks the caller feeds back.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Lfm3Pass {
+    Prompt,
+    Step,
+}
+
+/// The generation family's stack. Every layer is a norm, a mixer (attention or short convolution), a
+/// post-mixer norm on the branch and a residual, then the same shape again around a gated
+/// feed-forward; the head is the embedding table, preceded by its own norm.
+pub struct Lfm3Stage {
+    pub model: Arc<Model>,
+    /// The one derivation of where each layer publishes and which plane or block it owns.
+    pub plan: Lfm3Plan,
+    /// Prompt rows, or 1 for a decode step.
+    pub rows: usize,
+    pub pass: Lfm3Pass,
+    /// Rows each resident key/value plane holds, the append's scratch row on top of them.
+    pub capacity: usize,
+}
+
+/// The mask one decode step reads: every key before the current position, the append's scratch row
+/// for the current one, and — on a windowed layer — nothing older than the window. The plane row the
+/// step will be copied onto still holds the previous pass's key, so it is masked out rather than read.
+pub fn lfm3_step_mask(pos: usize, capacity: usize, window: Option<usize>) -> Vec<f32> {
+    let mut mask = resident_mask(pos, capacity);
+    if let Some(window) = window {
+        mask[..pos.saturating_sub(window)].fill(0.0);
+    }
+    mask
+}
+
+/// The whole layout of a pass's outputs: output 0 is the hidden rows, output 1 the logits, then the
+/// side outputs this plan names in order, each layer's own among them.
+pub struct Lfm3Plan {
+    pub logits: usize,
+    pub layers: Vec<Lfm3Sides>,
+    /// The side outputs the pass publishes after the logits, in output order.
+    pub side_outputs: Vec<String>,
+    pub planes: usize,
+    pub blocks: usize,
+    /// The width one attention layer's keys occupy.
+    pub hkv: usize,
+    /// The elements one convolution layer's state block holds.
+    pub state_elems: usize,
+}
+
+/// One layer's place in a pass's outputs and the plane or block the resident cache holds for it,
+/// with the layer's own parameters: the emitter reads this and never the file's kinds again.
+pub enum Lfm3Sides {
+    Attention {
+        kv_heads: usize,
+        windowed: bool,
+        k: usize,
+        v: usize,
+        plane: usize,
+    },
+    ShortConv {
+        state: usize,
+        block: usize,
+    },
+}
+
+impl Lfm3Plan {
+    /// The one derivation of the layout, refused when the file's attention layers disagree on the
+    /// width of a key row: the resident planes hold one width, so a file that declares two is not
+    /// something this cache can serve.
+    pub fn of(cfg: &Lfm3Config) -> Result<Self> {
+        let mut layers = Vec::with_capacity(cfg.kinds.len());
+        let mut side_outputs = Vec::new();
+        // The sides begin after the hidden rows and the logits.
+        let (mut at, mut planes, mut blocks) = (2, 0, 0);
+        let mut hkv: Option<usize> = None;
+        for (i, kind) in cfg.kinds.iter().enumerate() {
+            match *kind {
+                Lfm3Layer::Attention { kv_heads, windowed } => {
+                    let width = kv_heads * cfg.head_dim;
+                    match hkv {
+                        Some(held) if held != width => bail!(
+                            "layer {i} declares a {width}-element key row where an earlier \
+                             attention layer declared {held}: the resident planes hold one width"
+                        ),
+                        _ => hkv = Some(width),
+                    }
+                    layers.push(Lfm3Sides::Attention {
+                        kv_heads,
+                        windowed,
+                        k: at,
+                        v: at + 1,
+                        plane: planes,
+                    });
+                    side_outputs.push(format!("knew{i}"));
+                    side_outputs.push(format!("vnew{i}"));
+                    (at, planes) = (at + 2, planes + 1);
+                }
+                Lfm3Layer::ShortConv => {
+                    layers.push(Lfm3Sides::ShortConv {
+                        state: at,
+                        block: blocks,
+                    });
+                    side_outputs.push(format!("snext{i}"));
+                    (at, blocks) = (at + 1, blocks + 1);
+                }
+            }
+        }
+        Ok(Self {
+            logits: 1,
+            layers,
+            side_outputs,
+            planes,
+            blocks,
+            hkv: hkv.unwrap_or(0),
+            state_elems: cfg.conv_width.saturating_sub(1) * cfg.d,
+        })
+    }
+}
+
+/// The short convolution of width `w` over `rows` rows of `full`, whose first `w - 1` rows are the
+/// state it kept: `y[t][c] = sum_k w[c][k] * full[t + k][c]`, the causal convolution with the
+/// padding the state supplies.
+fn short_conv(
+    ctx: &mut FlowCtx<'_>,
+    full: HirNodeId,
+    weight: HirNodeId,
+    width: usize,
+    rows: usize,
+    d: usize,
+) -> Result<HirNodeId> {
+    let mut y: Option<HirNodeId> = None;
+    for k in 0..width {
+        let row = emit::narrow(ctx, full, 0, k, rows);
+        // The kernel's file layout is `[channel][tap]`, so one tap is a column of the weight.
+        let slice = emit::narrow(ctx, weight, 1, k, 1);
+        let slice = emit::reshape(ctx, slice, &[1, d as i64]);
+        let tap = emit::expand(ctx, slice, &[rows, d]);
+        let term = emit::mul(ctx, row, tap);
+        y = Some(match y {
+            Some(acc) => emit::add(ctx, acc, term),
+            None => term,
+        });
+    }
+    y.ok_or_else(|| anyhow!("the short convolution's width {width} leaves no tap to sum"))
+}
+
+impl LayerStage for Lfm3Stage {
+    fn name(&self) -> &str {
+        "lfm3"
+    }
+
+    fn emit_layer(
+        &self,
+        ctx: &mut FlowCtx<'_>,
+        input: FlowValue,
+    ) -> Result<(FlowValue, StageArtifacts)> {
+        let model = &self.model;
+        let cfg = model.lfm3();
+        let (d, nh, hd) = (cfg.d, cfg.heads, cfg.head_dim);
+        let (rows, step) = (self.rows, self.pass == Lfm3Pass::Step);
+        let eps = cfg.eps;
+        let half = cfg.rope_dim / 2;
+        let (w, ffn) = (cfg.conv_width, cfg.ffn);
+        let hidden = Shape::new(&[rows, d], DType::F32);
+        let row = |x: HirNodeId| FlowValue::new(x, hidden.clone());
+
+        // A prompt's tables are fixed and baked in; a step's move with the position, so they are
+        // inputs. Which divisors a class divides by is the config's to say, in one place.
+        let table = |ctx: &mut FlowCtx<'_>, windowed: bool| -> (HirNodeId, HirNodeId) {
+            let class = if windowed { "swa" } else { "full" };
+            if step {
+                let shape = Shape::new(&[1, half], DType::F32);
+                (
+                    emit::h(ctx).input(format!("cos_{class}"), shape.clone()),
+                    emit::h(ctx).input(format!("sin_{class}"), shape),
+                )
+            } else {
+                let (base, divisors) = cfg.rotation(windowed);
+                let (cos, sin) =
+                    crate::host::rope_tables_at(0, rows, cfg.rope_dim, base, &divisors);
+                let to_f32 = |table: Vec<f64>| table.into_iter().map(|v| v as f32).collect();
+                (
+                    emit::synth_param(ctx, &format!("cos_{class}"), to_f32(cos), &[rows, half]),
+                    emit::synth_param(ctx, &format!("sin_{class}"), to_f32(sin), &[rows, half]),
+                )
+            }
+        };
+        let (cos_full, sin_full) = table(ctx, false);
+        let (cos_swa, sin_swa) = table(ctx, true);
+        let masks = step.then(|| {
+            let shape = Shape::new(&[1, plane_rows(self.capacity, 1)], DType::F32);
+            (
+                emit::h(ctx).input("mask_global", shape.clone()),
+                emit::h(ctx).input("mask_window", shape),
+            )
+        });
+
+        let mut x = input.hir_id();
+        // One value per side output, in the plan's order; the plan names them when they are
+        // published, so the emitter and the feeds cannot disagree about which is which.
+        let mut sides: Vec<(HirNodeId, Shape)> = Vec::new();
+        for (i, place) in self.plan.layers.iter().enumerate() {
+            let p = format!("blk.{i}");
+            let gamma = emit::f32_param(ctx, model, &format!("{p}.attn_norm.weight"), &[d])?;
+            let h = emit::rms_norm(ctx, x, gamma, eps, &[rows, d]);
+            let y = match *place {
+                Lfm3Sides::Attention {
+                    kv_heads,
+                    windowed,
+                    plane,
+                    ..
+                } => {
+                    let hkv = kv_heads * hd;
+                    let (cos, sin) = if windowed {
+                        (cos_swa, sin_swa)
+                    } else {
+                        (cos_full, sin_full)
+                    };
+                    let q = emit::linear(ctx, &row(h), &format!("{p}.attn_q.weight"))?;
+                    let k = emit::linear(ctx, &row(h), &format!("{p}.attn_k.weight"))?;
+                    let v = emit::linear(ctx, &row(h), &format!("{p}.attn_v.weight"))?;
+                    let gate = emit::linear(ctx, &row(h), &format!("{p}.attn_gate.weight"))?;
+                    // A per-head norm before the rotation, on queries and keys alike.
+                    let norm = |ctx: &mut FlowCtx<'_>, x: &FlowValue, key: String, heads: usize| {
+                        let gamma = emit::f32_param(ctx, model, &key, &[hd])?;
+                        let r = emit::reshape(ctx, x.hir_id(), &[(rows * heads) as i64, hd as i64]);
+                        Ok::<HirNodeId, anyhow::Error>(emit::rms_norm(
+                            ctx,
+                            r,
+                            gamma,
+                            eps,
+                            &[rows * heads, hd],
+                        ))
+                    };
+                    let q = norm(ctx, &q, format!("{p}.attn_q_norm.weight"), nh)?;
+                    let k = norm(ctx, &k, format!("{p}.attn_k_norm.weight"), kv_heads)?;
+                    // The rotation and the attention both read the flat `[1, rows, heads * head_dim]`
+                    // spelling. A head-separated rank-four operand is ambiguous when the row count
+                    // equals the head count, and the processor resolves that ambiguity heads-first:
+                    // it would rotate and attend along the wrong axis, silently.
+                    let rotated = |ctx: &mut FlowCtx<'_>, x: HirNodeId, heads: usize| {
+                        let flat = emit::reshape(ctx, x, &[1, rows as i64, (heads * hd) as i64]);
+                        emit::h(ctx).rope_n(flat, cos, sin, hd, cfg.rope_dim)
+                    };
+                    let q = rotated(ctx, q, nh);
+                    let k = rotated(ctx, k, kv_heads);
+                    let v = emit::reshape(ctx, v.hir_id(), &[1, rows as i64, hkv as i64]);
+                    let (k_all, v_all) = if step {
+                        let shape = Shape::new(&[1, plane_rows(self.capacity, 1), hkv], DType::F32);
+                        let held = |ctx: &mut FlowCtx<'_>, class: &str| {
+                            emit::h(ctx).input(format!("{class}{plane}"), shape.clone())
+                        };
+                        let (kp, vp) = (held(ctx, "k"), held(ctx, "v"));
+                        let k_row = emit::reshape(ctx, k, &[1, 1, hkv as i64]);
+                        let v_row = emit::reshape(ctx, v, &[1, 1, hkv as i64]);
+                        (
+                            emit::h(ctx).kv_append(kp, k_row, 1, self.capacity),
+                            emit::h(ctx).kv_append(vp, v_row, 1, self.capacity),
+                        )
+                    } else {
+                        (k, v)
+                    };
+                    let shape = Shape::new(&[1, rows, nh * hd], DType::F32);
+                    let a = match masks {
+                        Some((global, windowed_mask)) => {
+                            let mask = if windowed { windowed_mask } else { global };
+                            emit::h(ctx).attention(q, k_all, v_all, mask, nh, hd, shape)
+                        }
+                        None => emit::h(ctx).attention_kind(
+                            q,
+                            k_all,
+                            v_all,
+                            nh,
+                            hd,
+                            if windowed {
+                                MaskKind::SlidingWindow(cfg.window)
+                            } else {
+                                MaskKind::Causal
+                            },
+                            shape,
+                        ),
+                    };
+                    // The gate is one value per query head, so it scales the head's answer and can
+                    // never be folded into the output projection.
+                    let g = emit::act(ctx, Activation::Sigmoid, gate.hir_id(), &[rows, nh]);
+                    let g = emit::reshape(ctx, g, &[rows as i64, nh as i64, 1]);
+                    let a = emit::reshape(ctx, a, &[rows as i64, nh as i64, hd as i64]);
+                    let a = emit::mul(ctx, a, g);
+                    let a = emit::reshape(ctx, a, &[rows as i64, (nh * hd) as i64]);
+                    let row_shape = Shape::new(&[rows, hkv], DType::F32);
+                    sides.push((
+                        emit::reshape(ctx, k, &[rows as i64, hkv as i64]),
+                        row_shape.clone(),
+                    ));
+                    sides.push((emit::reshape(ctx, v, &[rows as i64, hkv as i64]), row_shape));
+                    emit::linear(
+                        ctx,
+                        &FlowValue::new(a, Shape::new(&[rows, nh * hd], DType::F32)),
+                        &format!("{p}.attn_output.weight"),
+                    )?
+                    .hir_id()
+                }
+                Lfm3Sides::ShortConv { block, .. } => {
+                    let proj =
+                        emit::linear(ctx, &row(h), &format!("{p}.shortconv.in_proj.weight"))?;
+                    let gate = emit::narrow(ctx, proj.hir_id(), 1, 0, d);
+                    let scale = emit::narrow(ctx, proj.hir_id(), 1, d, d);
+                    let value = emit::narrow(ctx, proj.hir_id(), 1, 2 * d, d);
+                    let mixed = emit::mul(ctx, gate, value);
+                    let kept = match step {
+                        true => {
+                            let held = emit::h(ctx)
+                                .input(format!("s{block}"), Shape::new(&[w - 1, d], DType::F32));
+                            emit::h(ctx).concat_(vec![held, mixed], 0)
+                        }
+                        false => {
+                            let zero = emit::zeros(ctx, &[w - 1, d]);
+                            emit::h(ctx).concat_(vec![zero, mixed], 0)
+                        }
+                    };
+                    let kernel = emit::f32_param(
+                        ctx,
+                        model,
+                        &format!("{p}.shortconv.conv.weight"),
+                        &[d, w],
+                    )?;
+                    let y = short_conv(ctx, kept, kernel, w, rows, d)?;
+                    let y = emit::mul(ctx, y, scale);
+                    sides.push((
+                        emit::narrow(ctx, kept, 0, rows, w - 1),
+                        Shape::new(&[w - 1, d], DType::F32),
+                    ));
+                    emit::linear(ctx, &row(y), &format!("{p}.shortconv.out_proj.weight"))?.hir_id()
+                }
+            };
+            // The post-mixer norm is applied to the branch, before it joins the residual.
+            let gamma =
+                emit::f32_param(ctx, model, &format!("{p}.post_attention_norm.weight"), &[d])?;
+            let y = emit::rms_norm(ctx, y, gamma, eps, &[rows, d]);
+            x = emit::add(ctx, x, y);
+
+            let gamma = emit::f32_param(ctx, model, &format!("{p}.ffn_norm.weight"), &[d])?;
+            let h = emit::rms_norm(ctx, x, gamma, eps, &[rows, d]);
+            let up = emit::linear(ctx, &row(h), &format!("{p}.ffn_up.weight"))?;
+            let gate = emit::linear(ctx, &row(h), &format!("{p}.ffn_gate.weight"))?;
+            let act = emit::silu(ctx, gate.hir_id(), &[rows, ffn]);
+            let act = emit::mul(ctx, act, up.hir_id());
+            let down = emit::linear(
+                ctx,
+                &FlowValue::new(act, Shape::new(&[rows, ffn], DType::F32)),
+                &format!("{p}.ffn_down.weight"),
+            )?;
+            let gamma = emit::f32_param(ctx, model, &format!("{p}.post_ffw_norm.weight"), &[d])?;
+            let down = emit::rms_norm(ctx, down.hir_id(), gamma, eps, &[rows, d]);
+            x = emit::add(ctx, x, down);
+        }
+        // The head is the embedding table, and only the last row's logits are read.
+        let gamma = emit::f32_param(ctx, model, "output_norm.weight", &[d])?;
+        let last = emit::narrow(ctx, x, 0, rows - 1, 1);
+        let last = emit::rms_norm(ctx, last, gamma, eps, &[1, d]);
+        let table = match cfg.head {
+            Head::Tied { table, .. } | Head::Separate { name: table, .. } => table,
+        };
+        let logits = emit::linear(
+            ctx,
+            &FlowValue::new(last, Shape::new(&[1, d], DType::F32)),
+            table,
+        )?;
+
+        ctx.publish_side_output(
+            "logits",
+            &FlowValue::new(
+                logits.hir_id(),
+                Shape::new(&[1, cfg.head.vocab()], DType::F32),
+            ),
+        );
+        if self.plan.side_outputs.len() != sides.len() {
+            bail!(
+                "the plan names {} side outputs where the emitter produced {}",
+                self.plan.side_outputs.len(),
+                sides.len()
+            );
+        }
+        for (name, (id, shape)) in self.plan.side_outputs.iter().zip(sides) {
+            ctx.publish_side_output(name.clone(), &FlowValue::new(id, shape));
+        }
+        Ok((
+            FlowValue::new(x, hidden.clone()),
+            StageArtifacts::hidden_only(hidden),
+        ))
+    }
 }
 
 pub struct SpeakerStage {
@@ -1894,7 +2323,7 @@ impl LayerStage for CodePredictorFrameStage {
             } else {
                 emit::gather_rows(ctx, &table, ids[s - 2], (s - 2) * vocab)
             };
-            let (cos, sin) = crate::host::rope_tables_at(s, 1, head_dim, 1e6);
+            let (cos, sin) = crate::host::rope_tables_at(s, 1, head_dim, 1e6, &[]);
             let cos: Vec<f32> = cos.iter().map(|v| *v as f32).collect();
             let sin: Vec<f32> = sin.iter().map(|v| *v as f32).collect();
             let cos = f32_values(ctx, &[1, head_dim / 2], &cos);
@@ -2717,6 +3146,64 @@ impl Runner {
         self.session.bind_gpu_handle(name, &[])
     }
 
+    /// Point each attention layer's resident plane and each convolution layer's state block at the
+    /// side output the step publishes for it.
+    pub fn register_lfm3_feeds(&mut self, plan: &Lfm3Plan) -> Result<()> {
+        for sides in &plan.layers {
+            match *sides {
+                Lfm3Sides::Attention { k, v, plane, .. } => {
+                    for (class, at) in [("k", k), ("v", v)] {
+                        if !self
+                            .session
+                            .register_kv_row_feed(&plane_name(class, plane), at)
+                        {
+                            bail!("the resident {class}{plane} plane refused its row feed");
+                        }
+                    }
+                }
+                Lfm3Sides::ShortConv { state, block } => {
+                    if !self
+                        .session
+                        .register_state_feed(&format!("s{block}"), state)
+                    {
+                        bail!("the state block s{block} refused its feed");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Write the state blocks a prompt pass left, so the first step reads them. A block is one
+    /// logical row of the resident handle, and the plan states how wide it is.
+    pub fn write_lfm3_states(&mut self, plan: &Lfm3Plan, outs: &[Vec<f32>]) -> Result<()> {
+        for sides in &plan.layers {
+            if let Lfm3Sides::ShortConv { state, block } = *sides {
+                let name = format!("s{block}");
+                let held = &outs[state];
+                if held.len() != plan.state_elems {
+                    bail!(
+                        "the state block {name} publishes {} elements where the plan holds {}",
+                        held.len(),
+                        plan.state_elems
+                    );
+                }
+                if !self.bind_resident_input(&name) {
+                    bail!("the state block {name} has no resident handle");
+                }
+                if !self.write_resident_rows(&name, 0, plan.state_elems, held) {
+                    bail!("the state block {name} refused its first values");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Move each registered state block from the step's output into its resident handle.
+    pub fn feed_state(&mut self) -> bool {
+        self.session.feed_state()
+    }
+
     pub fn write_resident_rows(
         &mut self,
         name: &str,
@@ -2737,6 +3224,21 @@ impl Runner {
         k_rows: &[f32],
         v_rows: &[f32],
     ) -> Result<Vec<f32>> {
+        self.seed_cache_planes(layers, prompt_rows, hkv, k_rows, v_rows)?;
+        self.register_plane_feeds(layers)?;
+        Ok(resident_mask(prompt_rows, capacity))
+    }
+
+    /// Seed the planes with a prompt pass's keys and values. Which plane a layer owns is its own
+    /// layout's business, so the feeds are the caller's to register.
+    pub fn seed_cache_planes(
+        &mut self,
+        layers: usize,
+        prompt_rows: usize,
+        hkv: usize,
+        k_rows: &[f32],
+        v_rows: &[f32],
+    ) -> Result<()> {
         self.seed_planes(
             layers,
             0,
@@ -2745,9 +3247,7 @@ impl Runner {
             hkv,
             k_rows,
             v_rows,
-        )?;
-        self.register_plane_feeds(layers)?;
-        Ok(resident_mask(prompt_rows, capacity))
+        )
     }
 
     fn seed_planes(
@@ -3497,7 +3997,97 @@ pub fn stream_bytes(graph: &mahbot_rlx_ir::Graph) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{FRONT_WINDOW, front_lengths, windows};
+    use super::{
+        FRONT_WINDOW, Head, Lfm3Config, Lfm3Layer, Lfm3Plan, front_lengths, lfm3_step_mask, windows,
+    };
+
+    #[test]
+    fn a_decode_mask_reads_the_past_and_the_scratch_row_only() {
+        let causal = lfm3_step_mask(3, 8, None);
+        assert_eq!(
+            causal,
+            vec![1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            "every key before the position, the append's scratch row, and nothing else"
+        );
+        let windowed = lfm3_step_mask(7, 8, Some(2));
+        assert_eq!(
+            windowed,
+            vec![0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0],
+            "a windowed layer reaches back two keys, not to the start"
+        );
+        assert_eq!(
+            lfm3_step_mask(1, 8, Some(256)),
+            vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            "a window wider than the position reads from the start"
+        );
+    }
+
+    #[test]
+    fn the_plan_states_every_layer_and_refuses_mixed_key_widths() {
+        let config = |kinds| Lfm3Config {
+            d: 8,
+            ffn: 16,
+            heads: 2,
+            head_dim: 4,
+            eps: 1e-5,
+            rope_base: 1e6,
+            rope_base_swa: 1e4,
+            rope_dim: 4,
+            window: 4,
+            conv_width: 3,
+            head: Head::Tied {
+                table: "token_embd.weight",
+                vocab: 32,
+            },
+            kinds,
+            rope_freqs: Vec::new(),
+            sampling: crate::loader::Sampling::default(),
+        };
+        let plan = Lfm3Plan::of(&config(vec![
+            Lfm3Layer::ShortConv,
+            Lfm3Layer::Attention {
+                kv_heads: 2,
+                windowed: false,
+            },
+            Lfm3Layer::Attention {
+                kv_heads: 2,
+                windowed: true,
+            },
+        ]))
+        .expect("attention layers of one key width");
+        assert_eq!(
+            plan.side_outputs
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["snext0", "knew1", "vnew1", "knew2", "vnew2"],
+            "the sides follow the logits in layer order"
+        );
+        assert_eq!(
+            (plan.planes, plan.blocks, plan.hkv, plan.state_elems),
+            (2, 1, 8, 16),
+            "the planes, the blocks, the key row's width and the state block's size"
+        );
+        assert_eq!(
+            plan.logits + 1 + plan.side_outputs.len(),
+            7,
+            "every side the plan names is one output of the pass"
+        );
+        assert!(
+            Lfm3Plan::of(&config(vec![
+                Lfm3Layer::Attention {
+                    kv_heads: 1,
+                    windowed: false,
+                },
+                Lfm3Layer::Attention {
+                    kv_heads: 2,
+                    windowed: true,
+                },
+            ]))
+            .is_err(),
+            "two key widths cannot share one resident plane"
+        );
+    }
 
     #[test]
     fn the_row_tables_are_declared_by_the_packed_route_and_never_as_f32_images() {

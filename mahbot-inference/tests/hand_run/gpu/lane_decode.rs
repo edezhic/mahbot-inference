@@ -93,7 +93,7 @@ fn a_lane_reads_what_its_own_one_row_step_reads() {
             .remove(0)
     };
     let rope = |at: usize| -> (Vec<f32>, Vec<f32>) {
-        let (cos, sin) = host::rope_tables_at(at, 1, hd, cfg.rope_base as f64);
+        let (cos, sin) = host::rope_tables_at(at, 1, hd, cfg.rope_base as f64, &[]);
         (
             cos.iter().map(|v| *v as f32).collect(),
             sin.iter().map(|v| *v as f32).collect(),

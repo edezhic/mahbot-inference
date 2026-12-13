@@ -14,6 +14,7 @@ use crate::bench::DetectionStream;
 use crate::cold;
 use crate::corpus;
 use crate::enrolment;
+use crate::generate::{Answer, Generator};
 use crate::guard::{Bounds, Deadline};
 use crate::listen::{self, Listener};
 use crate::loader::{self, Pair, Role};
@@ -35,6 +36,11 @@ pub const SHORT_TEXT: &str = "Hello, how are you today?";
 pub const TYPICAL_TEXT: &str = "The weather this morning is quiet and cool, so I will walk down to \
      the harbour and watch the boats come in before the shops open.";
 pub const SYNTH_SEED: u64 = 1;
+
+/// The generation row's fixed shape: one short prompt, greedy, and a fixed number of decode steps,
+/// so its time is the time of a fixed amount of work rather than of where the answer happens to end.
+pub const GENERATION_PROMPT: &str = "What is 2 + 2?";
+pub const GENERATION_STEPS: usize = 128;
 
 pub const WAKE_OFFSET: usize = 16_000;
 
@@ -60,6 +66,10 @@ enum Surface {
     Listening {
         audio: Audio,
         witness: reference::WakeWitness,
+    },
+    Generation {
+        text: &'static str,
+        steps: usize,
     },
 }
 
@@ -99,7 +109,7 @@ struct Row {
     surface: Surface,
 }
 
-const ROWS: [Row; 7] = [
+const ROWS: [Row; 8] = [
     Row {
         name: "recognition.short",
         label: "recognition 10s",
@@ -158,6 +168,14 @@ const ROWS: [Row; 7] = [
             witness: reference::STAND_WAKE_ACTIVE,
         },
     },
+    Row {
+        name: "generation.greedy",
+        label: "generation 128 tokens",
+        surface: Surface::Generation {
+            text: GENERATION_PROMPT,
+            steps: GENERATION_STEPS,
+        },
+    },
 ];
 
 fn row(name: &str) -> Option<&'static Row> {
@@ -193,7 +211,91 @@ fn measure(row: &Row, bounds: Bounds, deadline: &Deadline) -> Result<Reading> {
             samples,
         } => synthesis(row, text, digest, samples, deadline),
         Surface::Listening { audio, witness } => listening(row, audio, witness, deadline),
+        Surface::Generation { text, steps } => generation(row, text, steps, deadline),
     }
+}
+
+fn generation(row: &Row, text: &str, steps: usize, deadline: &Deadline) -> Result<Reading> {
+    let cache = cold::Cache::over_models_root()?;
+    cache.evict()?;
+    let t = Stopwatch::start();
+    let mut generator = Generator::open()?;
+    deadline.beat();
+    let cold = generator.generate_steps(text, steps)?;
+    let cold_ms = t.ms();
+    deadline.beat();
+    // Both arms must answer the whole fixed step count: a short one measured less work than the
+    // row states, so it is a failed row and not a timing.
+    let answered = |arm: &str, answer: &Answer| -> Result<()> {
+        if answer.tokens.len() != steps {
+            bail!(
+                "the row asked for {steps} decode steps and the {arm} pass answered {} tokens",
+                answer.tokens.len()
+            );
+        }
+        Ok(())
+    };
+    answered("cold", &cold)?;
+    let opened = loader::take_opened();
+    let memory = report::Memory::take();
+    let held = cache.reading(opened)?;
+    let t = Stopwatch::start();
+    let warm = generator.generate_steps(text, steps)?;
+    let warm_ms = t.ms();
+    deadline.beat();
+    let re_read = warm_checked(row, &cache, &held)?;
+    cold_warm(row, cold.tokens == warm.tokens, "tokens");
+    answered("warm", &warm)?;
+    // Token by token against the pinned answer, on both devices: a difference is reported with where
+    // it is and what both tokens were, and is never a reason to fail the row.
+    let witness = reference::STAND_GENERATION_TOKENS;
+    let moved = reference::first_divergence(&warm.tokens, witness);
+    let text = reference::sha256_hex(warm.text.as_bytes());
+    let text_moved = text != reference::STAND_GENERATION_TEXT_SHA256;
+    let same = moved.is_none() && !text_moved;
+    let report = match moved {
+        Some(at) => format!(
+            "the answer moved at token {at}: {} against the pinned {} ({} tokens against {})",
+            warm.tokens
+                .get(at)
+                .map_or("none".to_string(), |t| t.to_string()),
+            witness
+                .get(at)
+                .map_or("none".to_string(), |t| t.to_string()),
+            warm.tokens.len(),
+            witness.len(),
+        ),
+        None if text_moved => format!(
+            "the text moved from its witness (sha256 {text} against {})",
+            reference::STAND_GENERATION_TEXT_SHA256
+        ),
+        None => String::new(),
+    };
+    let equal = compared(row, same, || report.clone());
+    // `compared` reports the graphics answer; the processor's is reported here, where it differs.
+    if equal.is_none() && !same {
+        eprintln!("stand: {}: {report}", row.name);
+    }
+    let mut detail = run::detail([
+        ("tokens", json!(warm.tokens.len())),
+        (
+            "digest",
+            json!(format!("{:016x}", reference::token_digest(&warm.tokens))),
+        ),
+        ("text", json!(text)),
+        ("warm_reread", json!(re_read)),
+    ]);
+    if let Some(at) = moved {
+        detail.insert("diverge".to_string(), json!(at));
+    }
+    pin(&mut detail, reference::STAND_GENERATION_TEXT_SHA256, equal);
+    Ok(Reading::new(
+        row.name,
+        cold_ms,
+        warm_ms,
+        memory.finish(),
+        detail,
+    ))
 }
 
 fn warm_checked(row: &Row, cache: &cold::Cache, held: &cold::Held) -> Result<usize> {

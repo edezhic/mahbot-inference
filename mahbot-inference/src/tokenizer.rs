@@ -106,6 +106,13 @@ impl Encoder {
         out
     }
 
+    /// The id a token's own bytes name, for a caller that has to place a special token the file
+    /// declares in its vocabulary rather than in its metadata: `encode` would split and merge the
+    /// same string into ordinary pieces.
+    pub fn id(&self, token: &str) -> Option<usize> {
+        self.ids.get(token).copied()
+    }
+
     fn encode_piece(&self, piece: &str) -> Vec<usize> {
         let mut word: Vec<String> = piece
             .as_bytes()

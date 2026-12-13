@@ -282,6 +282,52 @@ pub struct Lfm3Config {
     pub conv_width: usize,
     pub head: Head,
     pub kinds: Vec<Lfm3Layer>,
+    /// `rope_freqs.weight`: the divisors the rotation's angles are divided by, one per half-head
+    /// dimension. Empty when the file carries no table, which is every dimension rotating.
+    pub rope_freqs: Vec<f32>,
+    /// `general.sampling.*`, each `None` for a key the file does not state.
+    pub sampling: Sampling,
+}
+
+/// The sampling a file declares for itself: the sample mode reads these rather than constants, and
+/// greedy reads none of them.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Sampling {
+    pub temp: Option<f32>,
+    pub top_k: Option<usize>,
+    pub penalty_repeat: Option<f32>,
+}
+
+impl Sampling {
+    /// The three values the sample mode takes from the file, refused by name when one is absent.
+    pub fn resolved(self) -> Result<(f32, usize, f32)> {
+        let missing = |key: &str| {
+            anyhow!(
+                "the file declares no `general.sampling.{key}`, which the sample mode takes from it"
+            )
+        };
+        Ok((
+            self.temp.ok_or_else(|| missing("temp"))?,
+            self.top_k.ok_or_else(|| missing("top_k"))?,
+            self.penalty_repeat
+                .ok_or_else(|| missing("penalty_repeat"))?,
+        ))
+    }
+}
+
+impl Lfm3Config {
+    /// One rotation class: the full-attention layers divide their angles by the file's own
+    /// divisors at `rope_base`, the windowed ones rotate every dimension at `rope_base_swa`. The
+    /// prompt pass and the decode step both take it from here, so they cannot disagree.
+    pub fn rotation(&self, windowed: bool) -> (f64, Vec<f64>) {
+        match windowed {
+            true => (f64::from(self.rope_base_swa), Vec::new()),
+            false => (
+                f64::from(self.rope_base),
+                self.rope_freqs.iter().map(|f| f64::from(*f)).collect(),
+            ),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1345,7 +1391,29 @@ fn merge_lfm3(file: &GgufFile) -> Result<Lfm3Config> {
         conv_width: need_u32(file, "lfm3.shortconv.l_cache")?,
         head: head_of(file)?,
         kinds,
+        rope_freqs: rope_freqs(file)?,
+        sampling: Sampling {
+            temp: meta_f32(file, "general.sampling.temp"),
+            top_k: meta_u32(file, "general.sampling.top_k").map(|v| v as usize),
+            penalty_repeat: meta_f32(file, "general.sampling.penalty_repeat"),
+        },
     })
+}
+
+/// `rope_freqs.weight`, when the file carries one: the rotation divides each angle by its entry, so a
+/// divisor of 1e30 is a dimension the rotation leaves alone.
+fn rope_freqs(file: &GgufFile) -> Result<Vec<f32>> {
+    if file.get("rope_freqs.weight").is_none() {
+        return Ok(Vec::new());
+    }
+    let (values, dims) = file.dequant_f32("rope_freqs.weight")?;
+    if dims.len() != 1 {
+        bail!(
+            "`rope_freqs.weight` is rank {}, not the one row of divisors",
+            dims.len()
+        );
+    }
+    Ok(values)
 }
 
 /// Every declaration `merge_lfm3` read, held against the tensors the file actually carries.
@@ -1376,6 +1444,23 @@ fn check_lfm3_tensors(file: &GgufFile, c: &Lfm3Config) -> Result<()> {
     let d = c.d;
     want_shape(file, table, &[d, vocab])?;
     want_shape(file, "output_norm.weight", &[d])?;
+    // The rotation's width: the table has one divisor per half of it, and a rotation wider than a
+    // head would reach into the next head's lanes.
+    if !c.rope_dim.is_multiple_of(2) || c.rope_dim > c.head_dim {
+        bail!(
+            "`lfm3.rope.dimension_count` is {}, which is not an even width within the {} of a head",
+            c.rope_dim,
+            c.head_dim
+        );
+    }
+    if !c.rope_freqs.is_empty() && c.rope_freqs.len() != c.rope_dim / 2 {
+        bail!(
+            "`rope_freqs.weight` has {} divisors but `lfm3.rope.dimension_count` is {} — the table \
+             carries one per half",
+            c.rope_freqs.len(),
+            c.rope_dim
+        );
+    }
     // The token table is a skipped array, so it is counted where it sits rather than
     // materialised. A table wider than the head would address rows the head does not have.
     let tokens = file

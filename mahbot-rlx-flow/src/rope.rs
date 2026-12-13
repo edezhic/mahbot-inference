@@ -16,19 +16,6 @@ pub fn default_inv_freq(rope_theta: f64, head_dim: usize) -> Vec<f64> {
         .collect()
 }
 
-/// Apply baked GGUF `rope_freqs.weight` factors: `inv_freq[i] /= factors[i]`.
-pub fn inv_freq_with_factors(base: &[f64], factors: &[f32]) -> Vec<f64> {
-    assert_eq!(
-        base.len(),
-        factors.len(),
-        "rope_freqs.weight length must match head_dim/2"
-    );
-    base.iter()
-        .zip(factors.iter())
-        .map(|(f, ff)| f / *ff as f64)
-        .collect()
-}
-
 /// Llama 3 RoPE scaling parameters (HF `rope_scaling`, `rope_type=llama3`).
 #[derive(Debug, Clone, Copy)]
 pub struct Llama3Scaling {

@@ -349,8 +349,13 @@ impl Synthesis {
             self.prefill = Some((prompt_rows, compiled));
         }
         let prefill = &mut self.prefill.as_mut().expect("prompt graph").1;
-        let (cos, sin) =
-            host::rope_tables_at(0, prompt_rows, self.cfg.head_dim, self.cfg.rope_base as f64);
+        let (cos, sin) = host::rope_tables_at(
+            0,
+            prompt_rows,
+            self.cfg.head_dim,
+            self.cfg.rope_base as f64,
+            &[],
+        );
         let cos: Vec<f32> = cos.iter().map(|v| *v as f32).collect();
         let sin: Vec<f32> = sin.iter().map(|v| *v as f32).collect();
         let p = prefill.run_slices(&[("x", &prompt_x), ("cos", &cos), ("sin", &sin)]);
@@ -483,8 +488,13 @@ impl Synthesis {
                 for (v, s) in x.iter_mut().zip(&sum) {
                     *v += *s;
                 }
-                let (cos, sin) =
-                    host::rope_tables_at(written, 1, self.cfg.head_dim, self.cfg.rope_base as f64);
+                let (cos, sin) = host::rope_tables_at(
+                    written,
+                    1,
+                    self.cfg.head_dim,
+                    self.cfg.rope_base as f64,
+                    &[],
+                );
                 let cos: Vec<f32> = cos.iter().map(|v| *v as f32).collect();
                 let sin: Vec<f32> = sin.iter().map(|v| *v as f32).collect();
                 let body_o = body
@@ -649,7 +659,7 @@ impl Synthesis {
                     chunk[level * run_len + (f - a)] = flat[level * frames + f];
                 }
             }
-            let (cos, sin) = host::rope_tables_at(a, run_len, wave_hd, 1e4);
+            let (cos, sin) = host::rope_tables_at(a, run_len, wave_hd, 1e4, &[]);
             let cos: Vec<f32> = cos.iter().map(|v| *v as f32).collect();
             let sin: Vec<f32> = sin.iter().map(|v| *v as f32).collect();
             let mut inputs: Vec<(&str, &[f32])> = vec![

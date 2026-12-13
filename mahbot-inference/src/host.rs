@@ -8,14 +8,23 @@ use std::sync::Mutex;
 
 use anyhow::Result;
 
-pub fn rope_tables_at(from: usize, rows: usize, hd: usize, base: f64) -> (Vec<f64>, Vec<f64>) {
+/// The rotation's tables for `rows` positions from `from`, one row of `hd / 2` angles each: the
+/// angle is `p / (base^(2i/hd) * freqs[i])`, which is the reading under which a divisor of 1e30
+/// leaves a dimension unrotated. An empty `freqs` is every dimension rotating.
+pub fn rope_tables_at(
+    from: usize,
+    rows: usize,
+    hd: usize,
+    base: f64,
+    freqs: &[f64],
+) -> (Vec<f64>, Vec<f64>) {
     if hd / 2 == 0 || rows == 0 {
         return (Vec::new(), Vec::new());
     }
-    if from == 0 && rows <= ROPE_MEMO_ROWS {
+    if from == 0 && rows <= ROPE_MEMO_ROWS && freqs.is_empty() {
         return memo_prefix(rows, hd, base);
     }
-    angles(from, rows, hd, base)
+    angles(from, rows, hd, base, freqs)
 }
 
 /// The most rows the memo keeps for one `(base, head width)` pair. The longest prompt is 98
@@ -33,14 +42,15 @@ struct Prefix {
 /// rung or the row count alone would hand one path another's table, silently.
 static ROPE_MEMO: Mutex<Vec<Prefix>> = Mutex::new(Vec::new());
 
-fn angles(from: usize, rows: usize, hd: usize, base: f64) -> (Vec<f64>, Vec<f64>) {
+fn angles(from: usize, rows: usize, hd: usize, base: f64, freqs: &[f64]) -> (Vec<f64>, Vec<f64>) {
     let half = hd / 2;
     let mut cos = vec![0f64; rows * half];
     let mut sin = vec![0f64; rows * half];
     for r in 0..rows {
         let p = from + r;
         for i in 0..half {
-            let theta = p as f64 / base.powf(2.0 * i as f64 / hd as f64);
+            let divisor = freqs.get(i).copied().unwrap_or(1.0);
+            let theta = p as f64 / (base.powf(2.0 * i as f64 / hd as f64) * divisor);
             cos[r * half + i] = theta.cos();
             sin[r * half + i] = theta.sin();
         }
@@ -66,7 +76,7 @@ fn memo_prefix(rows: usize, hd: usize, base: f64) -> (Vec<f64>, Vec<f64>) {
     let cached = &mut memo[at];
     let have = cached.cos.len() / half;
     if have < rows {
-        let (cos, sin) = angles(have, rows - have, hd, base);
+        let (cos, sin) = angles(have, rows - have, hd, base, &[]);
         cached.cos.extend_from_slice(&cos);
         cached.sin.extend_from_slice(&sin);
     }
@@ -112,6 +122,18 @@ fn threefry2x32_20(c: (u32, u32), k: (u32, u32)) -> (u32, u32) {
         x1 = x1.wrapping_add(ks[(i + 2) % 3]).wrapping_add(i as u32 + 1);
     }
     (x0, x1)
+}
+
+/// The index of the largest value, the first of any tie and never a NaN: the one rule the product's
+/// greedy decoders pick a token by.
+pub fn argmax(values: &[f32]) -> usize {
+    let mut best = (f32::NEG_INFINITY, 0usize);
+    for (i, value) in values.iter().enumerate() {
+        if *value > best.0 {
+            best = (*value, i);
+        }
+    }
+    best.1
 }
 
 pub fn draw(logits: &[f32], top_k: usize, top_p: f32, temperature: f32, seed: u64) -> usize {
@@ -765,7 +787,7 @@ mod tests {
     fn the_rotary_memo_is_keyed_by_base_and_head_width() {
         let fresh = |from: usize, rows: usize, hd: usize, base: f64| {
             super::clear_rope_memo();
-            super::rope_tables_at(from, rows, hd, base)
+            super::rope_tables_at(from, rows, hd, base, &[])
         };
         let (long, other_base, other_hd, tail) = (
             fresh(0, 7, 8, 1e6),
@@ -774,33 +796,49 @@ mod tests {
             fresh(5, 2, 8, 1e6),
         );
         super::clear_rope_memo();
-        assert_eq!(super::rope_tables_at(0, 3, 8, 1e6).0.len(), 3 * 4);
+        assert_eq!(super::rope_tables_at(0, 3, 8, 1e6, &[]).0.len(), 3 * 4);
         assert_eq!(
-            super::rope_tables_at(0, 7, 8, 1e6),
+            super::rope_tables_at(0, 7, 8, 1e6, &[]),
             long,
             "the grown prefix"
         );
         assert_eq!(
-            super::rope_tables_at(0, 7, 8, 1e4),
+            super::rope_tables_at(0, 7, 8, 1e4, &[]),
             other_base,
             "the base is part of the key"
         );
         assert_eq!(
-            super::rope_tables_at(0, 7, 4, 1e6),
+            super::rope_tables_at(0, 7, 4, 1e6, &[]),
             other_hd,
             "the head width is part of the key"
         );
         assert_eq!(
-            super::rope_tables_at(5, 2, 8, 1e6),
+            super::rope_tables_at(5, 2, 8, 1e6, &[]),
             tail,
             "a non-zero start is not a prefix and is not memoised"
         );
-        let (cos, sin) = super::rope_tables_at(0, 2, 8, 1e6);
+        let (cos, sin) = super::rope_tables_at(0, 2, 8, 1e6, &[]);
         assert_eq!(
             (cos, sin),
             (long.0[..2 * 4].to_vec(), long.1[..2 * 4].to_vec()),
             "a shorter request is the entry's own first rows"
         );
         super::clear_rope_memo();
+    }
+
+    #[test]
+    fn a_frequency_divisor_leaves_a_dimension_unrotated() {
+        let ones = vec![1.0f64; 4];
+        assert_eq!(
+            super::rope_tables_at(0, 3, 8, 1e6, &ones),
+            super::rope_tables_at(0, 3, 8, 1e6, &[]),
+            "a table of ones is the unfactored rotation"
+        );
+        let (cos, sin) = super::rope_tables_at(0, 3, 8, 1e6, &[1.0, 1.0, 1e30, 1e30]);
+        assert_eq!((cos[2], sin[2], cos[3], sin[3]), (1.0, 0.0, 1.0, 0.0));
+        assert!(
+            sin[4] != 0.0 && sin[5] != 0.0,
+            "the lanes whose divisor is one still rotate"
+        );
     }
 }

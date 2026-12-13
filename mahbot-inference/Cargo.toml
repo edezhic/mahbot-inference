@@ -1,12 +1,14 @@
 # MahBot inference — the live model paths, end to end, and nothing else.
 #
 # The stand (`src/stand.rs`, the `mahbot-inference` binary) walks the product
-# shapes — recognition, synthesis and the wake word — and records how the models
-# do now. The same generation/encoding/decision code is exposed as a library
-# (`synth`, `listen`, `transcribe`, `wake`) so the wake-word bench can measure
-# recall, false reactions and false accepts per hour on this crate's own models,
-# and `transcription-corpus` measures the pinned real-audio corpus while
-# `transcription-accuracy` scores the pinned accuracy material against its reference texts.
+# shapes — recognition, synthesis, the wake word and generation — and records how
+# the models do now; `mahbot-generate` (`src/bin/generate.rs`) is that generation
+# call on its own, text in and text out. The same generation/encoding/decision
+# code is exposed as a library (`synth`, `listen`, `transcribe`, `wake`, `generate`)
+# so the wake-word bench can measure recall, false reactions and false accepts per
+# hour on this crate's own models, and `transcription-corpus` measures the pinned
+# real-audio corpus while `transcription-accuracy` scores the pinned accuracy
+# material against its reference texts.
 #
 # Every input lives at one fixed path per operating system (src/paths.rs); there
 # is no crate-relative default, no environment variable and no argument that names
@@ -22,7 +24,7 @@ authors.workspace      = true
 license.workspace      = true
 repository             = "https://github.com/edezhic/mahbot-rlx"
 documentation          = "https://docs.rs/mahbot-inference"
-# Four binaries: without this, a bare `cargo run -p mahbot-inference --features bench`
+# Five binaries: without this, a bare `cargo run -p mahbot-inference --features bench`
 # is ambiguous. The stand is the product entry point.
 default-run = "mahbot-inference"
 
@@ -47,6 +49,13 @@ required-features = ["bench"]
 name = "transcription-accuracy"
 path = "src/bin/transcription_accuracy.rs"
 required-features = ["bench"]
+
+# The generation program: the product's one call, text in and text out, against
+# the generation family's file. A product binary like the stand, not a bench instrument.
+[[bin]]
+name = "mahbot-generate"
+path = "src/bin/generate.rs"
+test = false
 
 # The corpus build: the one deliberate operation that renders the wake-word
 # bench's clips. Not a measurement, and never automatic.
@@ -150,4 +159,8 @@ required-features = ["hand-run"]
 
 [[test]]
 name = "transcript_accuracy"
+required-features = ["hand-run"]
+
+[[test]]
+name = "generation"
 required-features = ["hand-run"]

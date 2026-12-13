@@ -78,10 +78,43 @@ pub const STAND_WAKE_ACTIVE: WakeWitness = WakeWitness {
     scores: 0xd6e1_199d_5652_a159,
 };
 
+/// The generation row's witness: the token ids the graphics path answers for the row's fixed prompt,
+/// and the text they decode to. The ids are pinned whole so a divergence can be reported where it
+/// is; the text is pinned by its digest, because it carries the model's own narrow spaces.
+pub const STAND_GENERATION_TEXT_SHA256: &str =
+    "6bf4d207716f8cd6d522291e460ee7f2e83d39e32f6b736362eba2fa1c9fa094";
+
+pub const STAND_GENERATION_TOKENS: &[usize] = &[
+    597, 4695, 20589, 34, 496, 2992, 355, 229, 26, 1510, 229, 26, 8022, 969, 355, 267, 3547, 46917,
+    3451, 22, 440, 5141, 355, 229, 28, 22, 1978, 589, 794, 5291, 29976, 22, 1672, 1303, 5141, 34,
+    229, 28, 63908, 2083, 1252, 6119, 94557, 22, 124902, 26, 19546, 19, 19546, 26, 19546, 37,
+    19546, 28, 22, 124900, 124895, 2083, 1094, 310, 5141, 278, 3451, 34, 496, 2992, 355, 229, 26,
+    1510, 229, 26, 8022, 440, 5141, 355, 229, 28, 22, 1978, 589, 794, 1094, 374, 1022, 4666, 3639,
+    22, 5446, 3118, 278, 5141, 22, 124902, 26, 19546, 19, 19546, 26, 19546, 37, 19546, 28, 22,
+    124900, 124895, 597, 9632, 302, 229, 26, 309, 229, 26, 355, 7575, 28, 88050, 124900, 124895,
+    2083, 1094, 310, 5141, 278, 3451, 34, 496,
+];
+
+pub(crate) fn token_digest(tokens: &[usize]) -> u64 {
+    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+    for &token in tokens {
+        h = (h ^ token as u64).wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// Where two token lists first differ, or the shorter length when one is a prefix of the other.
+pub fn first_divergence(got: &[usize], pinned: &[usize]) -> Option<usize> {
+    got.iter()
+        .zip(pinned)
+        .position(|(a, b)| a != b)
+        .or((got.len() != pinned.len()).then(|| got.len().min(pinned.len())))
+}
+
 pub const SPEAK_TAIL_WORDS: usize = 4;
 pub const SPEAK_LONGER_BY_PERCENT: usize = 25;
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(bytes);
     crate::measurements::hex(&h.finalize())
