@@ -281,6 +281,7 @@ fn build_cpu_executable(
         handles: HashMap::new(),
         arena_handles: std::collections::HashSet::new(),
         kv_row_feeds: Vec::new(),
+        state_feeds: Vec::new(),
         active_extent: None,
         moe_resident: None,
         moe_resident_layers: None,
@@ -430,6 +431,8 @@ struct CpuExecutable {
     handles: HashMap<String, Vec<f32>>,
     arena_handles: std::collections::HashSet<String>,
     kv_row_feeds: Vec<(String, usize)>,
+    /// State blocks fed back after a step: handle, output.
+    state_feeds: Vec<(String, usize)>,
     active_extent: Option<(usize, usize)>,
     moe_resident: Option<std::sync::Arc<[bool]>>,
     moe_resident_layers: Option<std::sync::Arc<Vec<std::sync::Arc<[bool]>>>>,
@@ -710,6 +713,22 @@ impl CpuExecutable {
             }
         }
     }
+
+    /// Apply moves whose ranges were checked while they were read.
+    fn commit_moves(&mut self, moves: Vec<(String, usize, Vec<f32>)>) {
+        for (handle, at, block) in moves {
+            if let Some(mirror) = self.handles.get_mut(&handle)
+                && let Some(slot) = mirror.get_mut(at..at + block.len())
+            {
+                slot.copy_from_slice(&block);
+                if self.arena_handles.contains(&handle)
+                    && let Some(&id) = self.input_ids.get(&handle)
+                {
+                    self.write_input_elems(id, at, &block);
+                }
+            }
+        }
+    }
 }
 
 impl ExecutableGraph for CpuExecutable {
@@ -880,6 +899,17 @@ impl ExecutableGraph for CpuExecutable {
         self.read_handle(name)
     }
 
+    /// The processor's resident figure: its arena plus the host mirror of every handle, which is
+    /// what a resident plane costs here.
+    fn wgpu_arena_bytes(&self) -> Option<u64> {
+        let mirrors: usize = self
+            .handles
+            .values()
+            .map(|m| m.len() * std::mem::size_of::<f32>())
+            .sum();
+        Some((self.arena.size() + mirrors) as u64)
+    }
+
     fn read_gpu_handle_row(&self, name: &str, row: usize, row_inner: usize) -> Option<Vec<f32>> {
         let h = self.handles.get(name)?;
         let start = row.checked_mul(row_inner)?;
@@ -1025,18 +1055,59 @@ impl ExecutableGraph for CpuExecutable {
                 moves.push((handle.clone(), dst_start, row));
             }
         }
-        for (handle, dst_start, row) in moves {
-            if let Some(mirror) = self.handles.get_mut(&handle)
-                && let Some(slot) = mirror.get_mut(dst_start..dst_start + row.len())
-            {
-                slot.copy_from_slice(&row);
-                if self.arena_handles.contains(&handle)
-                    && let Some(&id) = self.input_ids.get(&handle)
-                {
-                    self.write_input_elems(id, dst_start, &row);
-                }
-            }
+        self.commit_moves(moves);
+        true
+    }
+
+    fn register_state_feed(&mut self, handle_name: &str, output_index: usize) -> bool {
+        let (Some(&in_id), Some(&out_id)) = (
+            self.input_ids.get(handle_name),
+            self.graph.outputs.get(output_index),
+        ) else {
+            return false;
+        };
+        if self.graph.node(in_id).shape != self.graph.node(out_id).shape {
+            return false;
         }
+        self.state_feeds.retain(|(h, _)| h != handle_name);
+        self.state_feeds
+            .push((handle_name.to_string(), output_index));
+        true
+    }
+
+    /// Copy each registered block into its handle: the host mirror always, and the arena slot too
+    /// when the handle is resident there. The block is the handle's own shape, so every lane's rows
+    /// move untouched.
+    fn feed_state(&mut self) -> bool {
+        if self.state_feeds.is_empty() {
+            return false;
+        }
+        let mut moves: Vec<(String, usize, Vec<f32>)> = Vec::with_capacity(self.state_feeds.len());
+        for (handle, out_idx) in &self.state_feeds {
+            let (Some(&out_id), Some(&in_id)) = (
+                self.graph.outputs.get(*out_idx),
+                self.input_ids.get(handle.as_str()),
+            ) else {
+                return false;
+            };
+            let Some(mirror) = self.handles.get(handle) else {
+                return false;
+            };
+            if !self.arena.has_buffer(out_id) || !self.arena.has_buffer(in_id) {
+                return false;
+            }
+            let Some(span) = self.graph.node(in_id).shape.num_elements() else {
+                return false;
+            };
+            if span == 0 || span > mirror.len() {
+                return false;
+            }
+            let Some(block) = self.read_node_elems(out_id, 0, span) else {
+                return false;
+            };
+            moves.push((handle.clone(), 0, block));
+        }
+        self.commit_moves(moves);
         true
     }
 

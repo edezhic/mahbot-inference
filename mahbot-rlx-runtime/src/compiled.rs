@@ -787,6 +787,16 @@ impl CompiledGraph {
         self.inner.prepare_resident_gpu_handle(name)
     }
 
+    /// Register a resident handle as the destination of a step's state block.
+    pub fn register_state_feed(&mut self, handle_name: &str, output_index: usize) -> bool {
+        self.inner.register_state_feed(handle_name, output_index)
+    }
+
+    /// Copy every registered state block into its resident handle.
+    pub fn feed_state(&mut self) -> bool {
+        self.inner.feed_state()
+    }
+
     /// Upload bound (non-resident) GPU handle mirrors into the arena.
     pub fn stage_bound_gpu_handles_to_arena(&mut self) -> bool {
         self.inner.stage_bound_gpu_handles_to_arena();

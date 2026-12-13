@@ -11455,6 +11455,7 @@ fn compile_static_with(
         saved_inputs: None,
         gpu_handle_resident: HashSet::new(),
         kv_row_feeds: HashMap::new(),
+        state_feeds: Vec::new(),
         copy_staging: None,
         pending_read_indices: None,
         rng,

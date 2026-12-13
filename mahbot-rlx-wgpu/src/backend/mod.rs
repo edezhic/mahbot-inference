@@ -643,6 +643,10 @@ pub struct WgpuExecutable {
     /// Resident-KV row feeds: handle name -> graph output index. See
     /// `register_kv_row_feed`.
     kv_row_feeds: HashMap<String, usize>,
+    /// State blocks fed back after a step: `(handle, graph output)` in registration order, so a
+    /// step's copies are submitted in the same order every time. A family of its own, so the
+    /// key/value feed's work is exactly what it was.
+    state_feeds: Vec<(String, usize)>,
     /// Bounce buffer for device-side row moves — WebGPU refuses same-buffer copies, so a row goes
     /// arena -> here -> arena. `feed_kv_row` and a `BufferCopyRows` step both use it; cached and
     /// grown on demand rather than allocated per move (28 layers x every token otherwise).
@@ -1031,6 +1035,7 @@ impl WgpuExecutable {
             saved_inputs: None,
             gpu_handle_resident: HashSet::new(),
             kv_row_feeds: HashMap::new(),
+            state_feeds: Vec::new(),
             copy_staging: None,
             pending_read_indices: None,
             rng,

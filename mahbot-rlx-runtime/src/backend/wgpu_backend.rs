@@ -161,6 +161,12 @@ impl ExecutableGraph for WgpuExecutableWrapper {
     fn prepare_resident_gpu_handle(&mut self, name: &str) -> bool {
         self.inner.prepare_resident_gpu_handle(name)
     }
+    fn register_state_feed(&mut self, handle_name: &str, output_index: usize) -> bool {
+        self.inner.register_state_feed(handle_name, output_index)
+    }
+    fn feed_state(&mut self) -> bool {
+        self.inner.feed_state()
+    }
     fn set_active_extent(&mut self, extent: Option<(usize, usize)>) {
         self.inner.set_active_extent(extent);
     }

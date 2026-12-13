@@ -1319,6 +1319,14 @@ impl Lane {
     }
 }
 
+/// The inputs a lane pass writes from the host every step. Every other input of the lane graph is a
+/// resident handle, which is what the batch's budget is made of.
+///
+/// This repeats what `graphs::body_lanes_chain_planes` decides, and the two must move together: a
+/// new host-written input left out of this list is counted as resident and inflates the budget by
+/// twice its bytes.
+const HOST_INPUTS: [&str; 4] = ["x", "cos", "sin", "mask"];
+
 pub(crate) struct Lanes {
     graph: Compiled,
     cfg: Config,
@@ -1329,6 +1337,7 @@ pub(crate) struct Lanes {
     mask: Vec<f32>,
     written: Vec<usize>,
     build_ms: f64,
+    budget_mib: f64,
 }
 
 impl Lanes {
@@ -1344,6 +1353,22 @@ impl Lanes {
         })?;
         let build_ms = t.ms();
         graph.runner.register_plane_feeds(cfg.layers)?;
+        // A resident handle is a graph input the pass does not write from the host: the planes, and
+        // any state family beside them. Read off the graph rather than a formula, so a layer that
+        // keeps state is counted too.
+        let resident: usize = graph
+            .runner
+            .graph
+            .nodes()
+            .iter()
+            .filter_map(|n| match &n.op {
+                mahbot_rlx_ir::Op::Input { name } if !HOST_INPUTS.contains(&name.as_str()) => {
+                    n.shape.num_elements()
+                }
+                _ => None,
+            })
+            .sum();
+        let budget_mib = lanes::processor_budget_mib(resident * std::mem::size_of::<f32>());
         Ok(Self {
             graph,
             cfg,
@@ -1354,6 +1379,7 @@ impl Lanes {
             mask: vec![0f32; lanes::LANES * (capacity + 1)],
             written: vec![0; lanes::LANES],
             build_ms,
+            budget_mib,
         })
     }
 
@@ -1685,7 +1711,7 @@ pub(crate) fn shared_lanes(pair: &Arc<Pair>, capacity: usize) -> Result<Arc<Shar
 /// [`crate::lanes::price`].
 ///
 /// A resident plane is held twice on the processor, so a batch there states a fixed budget
-/// ([`crate::lanes::processor_budget_mib`]) where the graphics device prices a row per millisecond.
+/// ([`SharedLanes::budget_mib`]) where the graphics device prices a row per millisecond.
 /// It is admitted on one rung filling the width, because that is the unit a batch is formed in — a
 /// recording whose pieces are spread thinner than that holds no batch and must not hold the planes —
 /// and on the multi-row multiply covering every packed matrix the decoder walks at the lane width,
@@ -1725,11 +1751,8 @@ pub(crate) fn processor_admission(pair: &Arc<Pair>, rungs: &[usize]) -> Result<S
     if packed == 0 {
         bail!("the body carries no packed matrix to share a read across");
     }
-    shared_lanes(pair, RUNG_CAPACITY)?;
-    Ok(format!(
-        "under a {:.0} MiB budget",
-        crate::lanes::processor_budget_mib(pair.body.config(), RUNG_CAPACITY)
-    ))
+    let lanes = shared_lanes(pair, RUNG_CAPACITY)?;
+    Ok(format!("under a {:.0} MiB budget", lanes.budget_mib()))
 }
 
 pub(crate) struct SharedLanes {
@@ -1742,6 +1765,13 @@ impl SharedLanes {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .capacity
+    }
+
+    pub(crate) fn budget_mib(&self) -> f64 {
+        self.lanes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .budget_mib
     }
 
     pub(crate) fn run(&self, clip: &mut Clip<'_>, pieces: Vec<Piece>) -> Result<Vec<Walk>> {

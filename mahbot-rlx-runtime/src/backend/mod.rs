@@ -469,6 +469,27 @@ pub trait ExecutableGraph: Send {
         false
     }
 
+    /// Register a resident handle as the destination of a step's state block: the step's
+    /// `output_index` output is the block the next step reads, and it must be shaped exactly like
+    /// the handle. A block is fixed-size — written whole every step, never grown — and its feed is
+    /// its own list, so the key/value planes pay nothing for it. The handle must exist on the
+    /// backend before the first feed — bound with its initial values, zeros included, or prepared
+    /// resident ([`Self::prepare_resident_gpu_handle`]) — and one that was never bound is refused.
+    /// This is the family a decode step uses; [`Self::set_gpu_handle_feed`] is the older
+    /// whole-tensor feed, which clamps the copy to an active row extent and leaves an empty host
+    /// mirror behind.
+    fn register_state_feed(&mut self, _handle_name: &str, _output_index: usize) -> bool {
+        false
+    }
+
+    /// Copy every registered state block into its resident handle. Each lane's rows move
+    /// untouched, since the block is the handle's own shape. Every move is checked before any
+    /// lands, so a refusal moves nothing — and a step with nothing registered answers `false`
+    /// rather than doing nothing quietly.
+    fn feed_state(&mut self) -> bool {
+        false
+    }
+
     /// Mark a graph input as a device-resident handle with no host mirror.
     fn prepare_resident_gpu_handle(&mut self, _name: &str) -> bool {
         false
@@ -631,6 +652,8 @@ pub trait ExecutableGraph: Send {
         None
     }
 
+    /// The backend's resident bytes: the arena's planned size on the graphics device, the arena
+    /// plus the host mirror of every handle on the processor, which keeps resident state twice.
     fn wgpu_arena_bytes(&self) -> Option<u64> {
         None
     }

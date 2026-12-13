@@ -205,6 +205,68 @@ impl WgpuExecutable {
         self.kv_feed(src_row, src_seq_cap, dst_rows, dst_seq_cap, row_elems)
     }
 
+    /// Register a resident handle as the destination of a step's state block, which must be the
+    /// handle's own shape.
+    pub fn register_state_feed(&mut self, handle_name: &str, output_index: usize) -> bool {
+        let (Some(&in_id), Some(&out_id)) = (
+            self.input_offsets.get(handle_name),
+            self.graph.outputs.get(output_index),
+        ) else {
+            return false;
+        };
+        if self.graph.node(in_id).shape != self.graph.node(out_id).shape {
+            return false;
+        }
+        self.state_feeds.retain(|(h, _)| h != handle_name);
+        self.state_feeds
+            .push((handle_name.to_string(), output_index));
+        true
+    }
+
+    /// Copy each registered block into its handle. The block is the handle's own shape, so every
+    /// lane's rows move untouched. Every range is checked before any copy is encoded.
+    pub fn feed_state(&mut self) -> bool {
+        let Some(dev) = crate::device::wgpu_device() else {
+            return false;
+        };
+        if self.state_feeds.is_empty() {
+            return false;
+        }
+        let mut batch: Vec<(usize, usize, usize)> = Vec::with_capacity(self.state_feeds.len());
+        for (name, out_idx) in &self.state_feeds {
+            let (Some(&out_id), Some(&in_id)) = (
+                self.graph.outputs.get(*out_idx),
+                self.input_offsets.get(name.as_str()),
+            ) else {
+                return false;
+            };
+            let held = self.gpu_handle_resident.contains(name)
+                || self.gpu_handles.get(name).is_some_and(|m| !m.is_empty());
+            if !held {
+                return false;
+            }
+            let Some(span) = self.graph.node(in_id).shape.num_elements() else {
+                return false;
+            };
+            let (Some((src_off, _)), Some((dst_off, _))) = (
+                self.arena_span_range(out_id, 0, span),
+                self.arena_span_range(in_id, 0, span),
+            ) else {
+                return false;
+            };
+            let Some(bytes) = span.checked_mul(std::mem::size_of::<f32>()) else {
+                return false;
+            };
+            batch.push((src_off, dst_off, bytes));
+        }
+        self.commit_copies(dev, &batch);
+        for (name, _) in &self.state_feeds {
+            self.gpu_handle_resident.insert(name.clone());
+            self.gpu_handles.insert(name.clone(), Vec::new());
+        }
+        true
+    }
+
     /// [`Self::copy_staging`], grown to hold `bytes` and reused across moves.
     fn row_staging(&mut self, dev: &crate::device::WgpuDevice, bytes: u64) -> &wgpu::Buffer {
         let staging = self
@@ -267,23 +329,26 @@ impl WgpuExecutable {
             }
         }
         let bytes = row_elems * std::mem::size_of::<f32>();
-        let carry = moves.iter().filter(|m| !m.no_op).count();
-        if carry > 0 {
-            let staging = self.row_staging(dev, bytes as u64).clone();
-            let batch: Vec<(usize, usize, usize)> = moves
-                .iter()
-                .filter(|m| !m.no_op)
-                .map(|m| (m.src_off, m.dst_off, bytes))
-                .collect();
-            self.arena
-                .copy_within_device_batch(&dev.device, &dev.queue, &staging, &batch);
-        }
+        let batch: Vec<(usize, usize, usize)> = moves
+            .iter()
+            .filter(|m| !m.no_op)
+            .map(|m| (m.src_off, m.dst_off, bytes))
+            .collect();
+        self.commit_copies(dev, &batch);
         for name in self.kv_row_feeds.keys() {
-            let name = name.clone();
             self.gpu_handle_resident.insert(name.clone());
-            self.gpu_handles.insert(name, Vec::new());
+            self.gpu_handles.insert(name.clone(), Vec::new());
         }
         true
+    }
+
+    /// Stage `batch` through the row staging buffer and issue it as one device-side copy pass.
+    fn commit_copies(&mut self, dev: &crate::device::WgpuDevice, batch: &[(usize, usize, usize)]) {
+        if let Some(bytes) = batch.iter().map(|m| m.2).max() {
+            let staging = self.row_staging(dev, bytes as u64).clone();
+            self.arena
+                .copy_within_device_batch(&dev.device, &dev.queue, &staging, batch);
+        }
     }
 
     pub fn step_kind_counts(&self) -> std::collections::BTreeMap<&'static str, usize> {

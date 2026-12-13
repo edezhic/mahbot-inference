@@ -28,8 +28,9 @@ cpu = ["dep:mahbot-rlx-cpu"]
 gpu = ["cpu", "dep:mahbot-rlx-wgpu"]
 # Targets gated behind this feature are the hand-run circle:
 # `cargo test -p mahbot-rlx-runtime --features hand-run --tests` runs them, a routine
-# `cargo test` does not build them.
-hand-run = []
+# `cargo test` does not build them. The circle is the device one, so it carries the GPU
+# backend: a check that exists to compare the two backends must not run one-legged.
+hand-run = ["gpu"]
 
 [dependencies]
 mahbot-rlx-ir = { workspace = true, features = ["serialize"] }
@@ -137,4 +138,8 @@ required-features = ["hand-run"]
 
 [[test]]
 name = "structural_parity"
+required-features = ["hand-run"]
+
+[[test]]
+name = "state_parity"
 required-features = ["hand-run"]
