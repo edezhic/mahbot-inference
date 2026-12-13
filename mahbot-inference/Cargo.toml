@@ -133,6 +133,10 @@ name = "host_width"
 required-features = ["hand-run"]
 
 [[test]]
+name = "model_admission"
+required-features = ["hand-run"]
+
+[[test]]
 name = "processor_checks"
 required-features = ["hand-run"]
 

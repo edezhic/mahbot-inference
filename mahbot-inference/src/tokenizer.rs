@@ -499,7 +499,7 @@ mod tests {
     #[cfg(feature = "hand-run")]
     mod models {
         use super::*;
-        use crate::loader::{Role, models_dir, open_file, pair_files};
+        use crate::loader::{LFM3_MODEL, Role, models_dir, open_file, pair_files};
 
         /// `qwen2`'s ids on both shipped vocabularies, which share a Qwen3 prefix.
         const SHIPPED: &[(&str, &[usize])] = &[
@@ -557,9 +557,7 @@ mod tests {
         /// here rather than skipping when it is absent or is not the file these ids came
         /// from.
         fn lfm3() -> GgufFile {
-            let path = models_dir()
-                .expect("the model root")
-                .join("LFM3-1.7B-Q8_0.gguf");
+            let path = models_dir().expect("the model root").join(LFM3_MODEL);
             let file = open_file(&path).unwrap_or_else(|e| panic!("{}: {e:#}", path.display()));
             assert_eq!(table_digest(&file, "tokenizer.ggml.tokens"), LFM3_TOKENS);
             assert_eq!(table_digest(&file, "tokenizer.ggml.merges"), LFM3_MERGES);

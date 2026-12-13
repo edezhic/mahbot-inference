@@ -336,6 +336,12 @@ impl MetaValue {
             _ => None,
         }
     }
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(v) => Some(*v),
+            _ => None,
+        }
+    }
     /// First element of an Array as `u32`, and a scalar as itself: GGUF writers
     /// encode some fields per-layer and others as one scalar.
     pub fn as_first_u32(&self) -> Option<u32> {

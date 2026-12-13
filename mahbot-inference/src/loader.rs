@@ -34,6 +34,11 @@ pub(crate) fn opened(path: &Path) {
     });
 }
 
+/// What a tensor is, by name and rank — a semantic label, not a storage decision: storage is the
+/// plan builder's, which may consult the class (the tagger reads `F16Linear` off it). So a class
+/// that names a role (the generation family's gate and post-norms) is still an ordinary weight,
+/// and a route that filters on `Class` must name every class it means to take rather than rely on
+/// `Linear2D` covering them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Class {
     Linear2D,
@@ -43,6 +48,10 @@ pub enum Class {
     Stacked,
     Conv,
     ConvTranspose1D,
+    ShortConvKernel,
+    AttentionGate,
+    PostAttentionNorm,
+    PostFfnNorm,
     Vector,
     Other,
 }
@@ -152,6 +161,14 @@ pub enum Head {
     Tied { table: &'static str, vocab: usize },
 }
 
+impl Head {
+    pub fn vocab(self) -> usize {
+        match self {
+            Head::Separate { vocab, .. } | Head::Tied { vocab, .. } => vocab,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub layers: usize,
@@ -237,6 +254,36 @@ impl CedConfig {
     }
 }
 
+/// One layer of the generation family (`lfm3`): the per-layer arrays say which, and a layer is
+/// one or the other — a zero key/value head count marks the short convolution.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Lfm3Layer {
+    Attention { kv_heads: usize, windowed: bool },
+    ShortConv,
+}
+
+/// The generation family's declarations: one file, no projector, a head tied to its embedding
+/// table, and a per-layer array in place of one head count for the whole stack. The layer count
+/// is `kinds.len()`: the arrays are the declaration, not a number beside them.
+#[derive(Clone, Debug)]
+pub struct Lfm3Config {
+    pub d: usize,
+    pub ffn: usize,
+    pub heads: usize,
+    pub head_dim: usize,
+    pub eps: f32,
+    /// Full attention's rotary base; the layers `windowed` marks rotate at `rope_base_swa`.
+    pub rope_base: f32,
+    pub rope_base_swa: f32,
+    pub rope_dim: usize,
+    /// The width `sliding_window_pattern` marks layers with.
+    pub window: usize,
+    /// `shortconv.l_cache`: the short convolution's kernel width.
+    pub conv_width: usize,
+    pub head: Head,
+    pub kinds: Vec<Lfm3Layer>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Role {
     Recognition,
@@ -276,6 +323,7 @@ pub struct Model {
     pub config: Option<Config>,
     pub clip: Option<ClipConfig>,
     pub ced: Option<CedConfig>,
+    pub lfm3: Option<Lfm3Config>,
     pub plans: Vec<Plan>,
     by_name: HashMap<String, usize>,
     source: OnceLock<(File, u64)>,
@@ -315,6 +363,118 @@ fn meta_str<'a>(file: &'a GgufFile, key: &str) -> Option<&'a str> {
     file.metadata.get(key).and_then(MetaValue::as_str)
 }
 
+// ── Declarations a file states about itself ──
+//
+// The `meta_*` readers above answer `None` for a key that is absent or of another type, which
+// is what an optional setting wants. A declaration a graph is sized from wants the opposite:
+// a missing key, or one of the wrong type, is a refusal that names the key.
+
+fn need_u32(file: &GgufFile, key: &str) -> Result<usize> {
+    let value = file
+        .metadata
+        .get(key)
+        .ok_or_else(|| anyhow!("metadata key `{key}` is missing"))?;
+    value
+        .as_u32()
+        .map(|v| v as usize)
+        .ok_or_else(|| anyhow!("metadata key `{key}` is {}, not a u32", meta_type(value)))
+}
+
+fn need_f32(file: &GgufFile, key: &str) -> Result<f32> {
+    match file.metadata.get(key) {
+        Some(MetaValue::F32(v)) => Ok(*v),
+        Some(MetaValue::F64(v)) => Ok(*v as f32),
+        Some(other) => bail!("metadata key `{key}` is {}, not a float", meta_type(other)),
+        None => bail!("metadata key `{key}` is missing"),
+    }
+}
+
+fn need_bool(file: &GgufFile, key: &str) -> Result<bool> {
+    let value = file
+        .metadata
+        .get(key)
+        .ok_or_else(|| anyhow!("metadata key `{key}` is missing"))?;
+    value
+        .as_bool()
+        .ok_or_else(|| anyhow!("metadata key `{key}` is {}, not a bool", meta_type(value)))
+}
+
+fn need_str<'a>(file: &'a GgufFile, key: &str) -> Result<&'a str> {
+    let value = file
+        .metadata
+        .get(key)
+        .ok_or_else(|| anyhow!("metadata key `{key}` is missing"))?;
+    value
+        .as_str()
+        .ok_or_else(|| anyhow!("metadata key `{key}` is {}, not a string", meta_type(value)))
+}
+
+/// An array a file declares: the generation family's per-layer keys, the tagger's labels. A
+/// scalar where an array belongs is a refusal, not one value repeated for every entry.
+fn need_array<'a>(file: &'a GgufFile, key: &str) -> Result<&'a [MetaValue]> {
+    let value = file
+        .metadata
+        .get(key)
+        .ok_or_else(|| anyhow!("metadata key `{key}` is missing"))?;
+    value
+        .as_array()
+        .ok_or_else(|| anyhow!("metadata key `{key}` is {}, not an array", meta_type(value)))
+}
+
+/// Every entry of a per-layer array, typed: an entry of the wrong type is a refusal even on a
+/// layer whose kind would not read it.
+fn typed_entries<T>(
+    file: &GgufFile,
+    key: &str,
+    what: &str,
+    read: impl Fn(&MetaValue) -> Option<T>,
+) -> Result<Vec<T>> {
+    need_array(file, key)?
+        .iter()
+        .enumerate()
+        .map(|(layer, value)| {
+            read(value).ok_or_else(|| {
+                anyhow!(
+                    "metadata key `{key}` entry {layer} is {}, not {what}",
+                    meta_type(value)
+                )
+            })
+        })
+        .collect()
+}
+
+fn want_shape(file: &GgufFile, name: &str, expect: &[usize]) -> Result<()> {
+    let got = file
+        .get(name)
+        .map(|t| t.shape.clone())
+        .ok_or_else(|| anyhow!("tensor `{name}` is missing"))?;
+    if got.as_slice() != expect {
+        bail!("`{name}` is {got:?}, the declarations say {expect:?}");
+    }
+    Ok(())
+}
+
+/// The output head: a separate `output.weight` when the file has one, else the tied
+/// `token_embd.weight` table. A vocabulary table is `[width, rows]` in GGML order.
+fn head_of(file: &GgufFile) -> Result<Head> {
+    let name = if file.get("output.weight").is_some() {
+        "output.weight"
+    } else {
+        "token_embd.weight"
+    };
+    let table = file
+        .get(name)
+        .ok_or_else(|| anyhow!("no output.weight and no token_embd.weight — no head at all"))?;
+    let vocab = table.shape.get(1).copied().ok_or_else(|| {
+        anyhow!("`{name}` has no second dimension, so it is not a vocabulary table")
+    })?;
+    Ok(if name == "output.weight" {
+        Head::Separate { name, vocab }
+    } else {
+        Head::Tied { table: name, vocab }
+    })
+}
+
 pub fn classify(name: &str, rank: usize) -> Class {
     if name.ends_with(".bias") || name.ends_with(".alpha") || name.ends_with(".beta") {
         return Class::Vector;
@@ -336,6 +496,23 @@ pub fn classify(name: &str, rank: usize) -> Class {
         && (name.starts_with("a.gen.wav.up.blk") || name.starts_with("a.gen.wav.dac.blk"))
     {
         return Class::ConvTranspose1D;
+    }
+    // The generation family's own tensors. The short convolution's kernel is 2-D but is not a
+    // matmul weight, so it cannot fall through to `Linear2D`; the gate and the two post-norms
+    // are named here so the block that reads them need not re-parse a name.
+    if name.starts_with("blk.") {
+        if name.ends_with(".shortconv.conv.weight") {
+            return Class::ShortConvKernel;
+        }
+        if name.ends_with(".attn_gate.weight") {
+            return Class::AttentionGate;
+        }
+        if name.ends_with(".post_attention_norm.weight") {
+            return Class::PostAttentionNorm;
+        }
+        if name.ends_with(".post_ffw_norm.weight") {
+            return Class::PostFfnNorm;
+        }
     }
     match rank {
         2 => Class::Linear2D,
@@ -384,27 +561,38 @@ impl Model {
             .unwrap_or("")
             .to_string();
         let sound = arch == "clip";
+        // One file with no projector is one model, so it carries no role: a role names half of a
+        // pair, and `Pair` is the only thing that asks for one.
+        let generation = arch == "lfm3";
         let role = if sound {
             let generative = meta_u32(&file, "clip.gen.audio.block_count").is_some();
-            if generative {
+            Some(if generative {
                 Role::Synthesis
             } else {
                 Role::Recognition
-            }
+            })
         } else {
             match arch.as_str() {
-                "qwen3vl" => Role::Recognition,
-                "qwen3tts" => Role::Synthesis,
+                "qwen3vl" => Some(Role::Recognition),
+                "qwen3tts" => Some(Role::Synthesis),
+                "lfm3" => None,
                 other => bail!("unknown architecture `{other}` in {}", path.display()),
             }
         };
 
-        let config = if sound {
+        let config = if sound || generation {
             None
         } else {
             Some(merge_config(&file, &arch)?)
         };
         let clip = if sound { Some(merge_clip(&file)) } else { None };
+        let lfm3 = if generation {
+            let declarations = merge_lfm3(&file)?;
+            check_lfm3_tensors(&file, &declarations)?;
+            Some(declarations)
+        } else {
+            None
+        };
 
         let mut plans: Vec<Plan> = Vec::with_capacity(file.tensors.len());
         for t in file.tensors.values() {
@@ -420,15 +608,30 @@ impl Model {
         Ok(Self {
             path,
             file,
-            role: Some(role),
+            role,
             sound,
             config,
             clip,
             ced: None,
+            lfm3,
             plans,
             by_name,
             source: OnceLock::new(),
         })
+    }
+
+    /// The generation family: one file at the model root, no projector.
+    pub fn open_lfm3() -> Result<Self> {
+        let path = models_dir()?.join(LFM3_MODEL);
+        let model = Self::open(&path)?;
+        if model.lfm3.is_none() {
+            let arch = meta_str(&model.file, "general.architecture").unwrap_or("");
+            bail!(
+                "{} is not the generation family: general.architecture is `{arch}`, not `lfm3`",
+                path.display()
+            );
+        }
+        Ok(model)
     }
 
     pub fn open_ced(path: impl AsRef<Path>) -> Result<Self> {
@@ -480,6 +683,7 @@ impl Model {
             config: None,
             clip: None,
             ced: Some(ced),
+            lfm3: None,
             plans,
             by_name,
             source: OnceLock::new(),
@@ -521,18 +725,18 @@ impl Model {
 
     pub fn context_length(&self) -> Result<usize> {
         let arch = meta_str(&self.file, "general.architecture").unwrap_or_default();
-        let key = format!("{arch}.context_length");
-        let value = self.file.metadata.get(&key).ok_or_else(|| {
-            anyhow!("metadata key `{key}` is missing, so a render has no bound to run to")
-        })?;
-        value
-            .as_u32()
-            .map(|v| v as usize)
-            .ok_or_else(|| anyhow!("metadata key `{key}` is {}, not a u32", meta_type(value)))
+        need_u32(&self.file, &format!("{arch}.context_length"))
+            .with_context(|| "a render has no bound to run to")
     }
 
     pub fn clip(&self) -> &ClipConfig {
         self.clip.as_ref().expect("mmproj file has a clip config")
+    }
+
+    pub fn lfm3(&self) -> &Lfm3Config {
+        self.lfm3
+            .as_ref()
+            .expect("the generation family's file has an lfm3 config")
     }
 
     pub fn raw_len(&self, name: &str) -> Result<usize> {
@@ -894,30 +1098,9 @@ fn merge_config(file: &GgufFile, arch: &str) -> Result<Config> {
     let head_dim = meta_u32(file, &format!("{arch}.attention.key_length"))
         .map(|v| v as usize)
         .unwrap_or_else(|| d / heads.max(1));
-    file.metadata
-        .contains_key(&format!("{arch}.attention.key_length"));
 
-    let head = if file.get("output.weight").is_some() {
-        let vocab = file
-            .get("output.weight")
-            .map(|t| t.shape[1])
-            .ok_or_else(|| anyhow!("output.weight without a shape"))?;
-        Head::Separate {
-            name: "output.weight",
-            vocab,
-        }
-    } else {
-        let table = file
-            .get("token_embd.weight")
-            .ok_or_else(|| anyhow!("no output.weight and no token_embd.weight — no head at all"))?;
-        Head::Tied {
-            table: "token_embd.weight",
-            vocab: table.shape[1],
-        }
-    };
-    let vocab = match head {
-        Head::Separate { vocab, .. } | Head::Tied { vocab, .. } => vocab,
-    };
+    let head = head_of(file)?;
+    let vocab = head.vocab();
 
     let vocab_key = format!("{arch}.vocab_size");
     if let Some(v) = meta_u32(file, &vocab_key) {
@@ -941,66 +1124,22 @@ fn merge_config(file: &GgufFile, arch: &str) -> Result<Config> {
 }
 
 fn merge_ced(file: &GgufFile, arch: &str) -> Result<CedConfig> {
-    let u = |suffix: &str| -> Result<usize> {
-        let key = format!("{arch}.{suffix}");
-        match file.metadata.get(&key) {
-            Some(v) => v
-                .as_u32()
-                .map(|x| x as usize)
-                .ok_or_else(|| anyhow!("metadata key `{key}` is {}, not a u32", meta_type(v))),
-            None => Err(anyhow!("metadata key `{key}` is missing")),
-        }
-    };
-    let f = |suffix: &str| -> Result<f32> {
-        let key = format!("{arch}.{suffix}");
-        match file.metadata.get(&key) {
-            Some(MetaValue::F32(v)) => Ok(*v),
-            Some(MetaValue::F64(v)) => Ok(*v as f32),
-            Some(v) => Err(anyhow!(
-                "metadata key `{key}` is {}, not a float",
-                meta_type(v)
-            )),
-            None => Err(anyhow!("metadata key `{key}` is missing")),
-        }
-    };
-    let b = |suffix: &str| -> Result<bool> {
-        let key = format!("{arch}.{suffix}");
-        match file.metadata.get(&key) {
-            Some(MetaValue::Bool(v)) => Ok(*v),
-            Some(v) => Err(anyhow!(
-                "metadata key `{key}` is {}, not a bool",
-                meta_type(v)
-            )),
-            None => Err(anyhow!("metadata key `{key}` is missing")),
-        }
-    };
-    let s = |suffix: &str| -> Result<String> {
-        let key = format!("{arch}.{suffix}");
-        match file.metadata.get(&key) {
-            Some(MetaValue::String(v)) => Ok(v.clone()),
-            Some(v) => Err(anyhow!(
-                "metadata key `{key}` is {}, not a string",
-                meta_type(v)
-            )),
-            None => Err(anyhow!("metadata key `{key}` is missing")),
-        }
-    };
+    let u = |suffix: &str| need_u32(file, &format!("{arch}.{suffix}"));
+    let f = |suffix: &str| need_f32(file, &format!("{arch}.{suffix}"));
+    let b = |suffix: &str| need_bool(file, &format!("{arch}.{suffix}"));
+    let s = |suffix: &str| need_str(file, &format!("{arch}.{suffix}")).map(str::to_string);
     let labels = {
         let key = format!("{arch}.labels");
-        match file.metadata.get(&key) {
-            Some(MetaValue::Array(items)) => items
-                .iter()
-                .map(|v| match v {
-                    MetaValue::String(s) => Ok(s.clone()),
-                    other => Err(anyhow!(
-                        "metadata key `{key}` holds a {}, not a string",
-                        meta_type(other)
-                    )),
-                })
-                .collect::<Result<Vec<String>>>()?,
-            Some(v) => bail!("metadata key `{key}` is {}, not an array", meta_type(v)),
-            None => bail!("metadata key `{key}` is missing"),
-        }
+        need_array(file, &key)?
+            .iter()
+            .map(|v| match v {
+                MetaValue::String(s) => Ok(s.clone()),
+                other => Err(anyhow!(
+                    "metadata key `{key}` holds a {}, not a string",
+                    meta_type(other)
+                )),
+            })
+            .collect::<Result<Vec<String>>>()?
     };
     let config = CedConfig {
         embed_dim: u("embed_dim")?,
@@ -1114,55 +1253,180 @@ fn merge_ced(file: &GgufFile, arch: &str) -> Result<CedConfig> {
 }
 
 fn check_ced_tensors(file: &GgufFile, c: &CedConfig) -> Result<()> {
-    let want = |name: &str, expect: &[usize]| -> Result<()> {
-        let got = file
-            .get(name)
-            .map(|t| t.shape.clone())
-            .ok_or_else(|| anyhow!("tensor `{name}` is missing"))?;
-        if got.as_slice() != expect {
-            bail!("`{name}` is {got:?}, the config says {expect:?}");
-        }
-        Ok(())
-    };
     let d = c.embed_dim;
     let ffn = c.ffn();
     let (ow, oh) = (c.time_tokens(), c.freq_tokens());
 
-    want("ced.mel_filterbank", &[c.n_freqs, c.n_mels])?;
-    want("ced.mel_window", &[c.win_size])?;
-    want("encoder.time_pos_embed", &[ow, 1, d, 1])?;
-    want("encoder.freq_pos_embed", &[1, oh, d, 1])?;
+    want_shape(file, "ced.mel_filterbank", &[c.n_freqs, c.n_mels])?;
+    want_shape(file, "ced.mel_window", &[c.win_size])?;
+    want_shape(file, "encoder.time_pos_embed", &[ow, 1, d, 1])?;
+    want_shape(file, "encoder.freq_pos_embed", &[1, oh, d, 1])?;
     for t in ["weight", "bias", "running_mean", "running_var"] {
-        want(&format!("encoder.init_bn.{t}"), &[c.n_mels])?;
+        want_shape(file, &format!("encoder.init_bn.{t}"), &[c.n_mels])?;
     }
-    want(
+    want_shape(
+        file,
         "encoder.patch_embed.proj.weight",
         &[c.patch_size, c.patch_size, 1, d],
     )?;
-    want("encoder.patch_embed.proj.bias", &[d])?;
+    want_shape(file, "encoder.patch_embed.proj.bias", &[d])?;
     for il in 0..c.depth {
         let p = format!("encoder.blocks.{il}");
         for t in ["norm1", "norm2"] {
-            want(&format!("{p}.{t}.weight"), &[d])?;
-            want(&format!("{p}.{t}.bias"), &[d])?;
+            want_shape(file, &format!("{p}.{t}.weight"), &[d])?;
+            want_shape(file, &format!("{p}.{t}.bias"), &[d])?;
         }
-        want(&format!("{p}.attn.qkv.weight"), &[d, 3 * d])?;
+        want_shape(file, &format!("{p}.attn.qkv.weight"), &[d, 3 * d])?;
         if c.qkv_bias {
-            want(&format!("{p}.attn.qkv.bias"), &[3 * d])?;
+            want_shape(file, &format!("{p}.attn.qkv.bias"), &[3 * d])?;
         }
-        want(&format!("{p}.attn.proj.weight"), &[d, d])?;
-        want(&format!("{p}.attn.proj.bias"), &[d])?;
-        want(&format!("{p}.mlp.fc1.weight"), &[d, ffn])?;
-        want(&format!("{p}.mlp.fc1.bias"), &[ffn])?;
-        want(&format!("{p}.mlp.fc2.weight"), &[ffn, d])?;
-        want(&format!("{p}.mlp.fc2.bias"), &[d])?;
+        want_shape(file, &format!("{p}.attn.proj.weight"), &[d, d])?;
+        want_shape(file, &format!("{p}.attn.proj.bias"), &[d])?;
+        want_shape(file, &format!("{p}.mlp.fc1.weight"), &[d, ffn])?;
+        want_shape(file, &format!("{p}.mlp.fc1.bias"), &[ffn])?;
+        want_shape(file, &format!("{p}.mlp.fc2.weight"), &[ffn, d])?;
+        want_shape(file, &format!("{p}.mlp.fc2.bias"), &[d])?;
     }
-    want("encoder.norm.weight", &[d])?;
-    want("encoder.norm.bias", &[d])?;
-    want("outputlayer.0.weight", &[d])?;
-    want("outputlayer.0.bias", &[d])?;
-    want("outputlayer.1.weight", &[d, c.output_dim])?;
-    want("outputlayer.1.bias", &[c.output_dim])?;
+    want_shape(file, "encoder.norm.weight", &[d])?;
+    want_shape(file, "encoder.norm.bias", &[d])?;
+    want_shape(file, "outputlayer.0.weight", &[d])?;
+    want_shape(file, "outputlayer.0.bias", &[d])?;
+    want_shape(file, "outputlayer.1.weight", &[d, c.output_dim])?;
+    want_shape(file, "outputlayer.1.bias", &[c.output_dim])?;
+    Ok(())
+}
+
+/// The generation family's declarations, all of them required: this file states its shape layer
+/// by layer, and a scalar where an array belongs is refused rather than applied to every block.
+fn merge_lfm3(file: &GgufFile) -> Result<Lfm3Config> {
+    let layers = need_u32(file, "lfm3.block_count")?;
+    let head_counts = typed_entries(
+        file,
+        "lfm3.attention.head_count_kv",
+        "a head count",
+        MetaValue::as_u32,
+    )?;
+    let windowed = typed_entries(
+        file,
+        "lfm3.attention.sliding_window_pattern",
+        "a bool",
+        MetaValue::as_bool,
+    )?;
+    for (key, entries) in [
+        ("lfm3.attention.head_count_kv", head_counts.len()),
+        ("lfm3.attention.sliding_window_pattern", windowed.len()),
+    ] {
+        if entries != layers {
+            bail!("metadata key `{key}` has {entries} entries but `lfm3.block_count` is {layers}");
+        }
+    }
+    let kinds = head_counts
+        .into_iter()
+        .zip(windowed)
+        // A zero is the family's mark for a short convolution, not a head count to divide by.
+        .map(|(heads, windowed)| match heads {
+            0 => Lfm3Layer::ShortConv,
+            kv_heads => Lfm3Layer::Attention {
+                kv_heads: kv_heads as usize,
+                windowed,
+            },
+        })
+        .collect();
+    Ok(Lfm3Config {
+        d: need_u32(file, "lfm3.embedding_length")?,
+        ffn: need_u32(file, "lfm3.feed_forward_length")?,
+        heads: need_u32(file, "lfm3.attention.head_count")?,
+        head_dim: need_u32(file, "lfm3.attention.key_length")?,
+        eps: need_f32(file, "lfm3.attention.layer_norm_rms_epsilon")?,
+        rope_base: need_f32(file, "lfm3.rope.freq_base")?,
+        rope_base_swa: need_f32(file, "lfm3.rope.freq_base_swa")?,
+        rope_dim: need_u32(file, "lfm3.rope.dimension_count")?,
+        window: need_u32(file, "lfm3.attention.sliding_window")?,
+        conv_width: need_u32(file, "lfm3.shortconv.l_cache")?,
+        head: head_of(file)?,
+        kinds,
+    })
+}
+
+/// Every declaration `merge_lfm3` read, held against the tensors the file actually carries.
+fn check_lfm3_tensors(file: &GgufFile, c: &Lfm3Config) -> Result<()> {
+    let layers = c.kinds.len();
+    // Before the per-layer walk: a tensor on a layer the declarations do not cover is the
+    // mismatch, not the absence of one on the layer it was moved away from.
+    for name in file.tensors.keys() {
+        let Some(rest) = name.strip_prefix("blk.") else {
+            continue;
+        };
+        let layer = rest
+            .split('.')
+            .next()
+            .and_then(|index| index.parse::<usize>().ok())
+            .ok_or_else(|| anyhow!("tensor `{name}` carries no layer index"))?;
+        if layer >= layers {
+            bail!("tensor `{name}` is layer {layer} but `lfm3.block_count` is {layers}");
+        }
+    }
+
+    let Head::Tied { table, vocab } = c.head else {
+        bail!(
+            "this family's head is tied to `token_embd.weight`, and the file carries a separate \
+             `output.weight`"
+        );
+    };
+    let d = c.d;
+    want_shape(file, table, &[d, vocab])?;
+    want_shape(file, "output_norm.weight", &[d])?;
+    // The token table is a skipped array, so it is counted where it sits rather than
+    // materialised. A table wider than the head would address rows the head does not have.
+    let tokens = file
+        .skipped("tokenizer.ggml.tokens")
+        .map(|t| t.count())
+        .ok_or_else(|| anyhow!("`tokenizer.ggml.tokens` is not a table in this file"))?;
+    if tokens > vocab {
+        bail!("the token table is {tokens} wide but the tied head `{table}` has {vocab} rows");
+    }
+
+    for (layer, kind) in c.kinds.iter().enumerate() {
+        let p = format!("blk.{layer}");
+        for norm in [
+            "attn_norm",
+            "ffn_norm",
+            "post_attention_norm",
+            "post_ffw_norm",
+        ] {
+            want_shape(file, &format!("{p}.{norm}.weight"), &[d])?;
+        }
+        want_shape(file, &format!("{p}.ffn_gate.weight"), &[d, c.ffn])?;
+        want_shape(file, &format!("{p}.ffn_up.weight"), &[d, c.ffn])?;
+        want_shape(file, &format!("{p}.ffn_down.weight"), &[c.ffn, d])?;
+        match *kind {
+            Lfm3Layer::Attention { kv_heads, .. } => {
+                let kv = kv_heads * c.head_dim;
+                for (t, width) in [
+                    ("attn_q", d),
+                    ("attn_k", kv),
+                    ("attn_v", kv),
+                    ("attn_output", d),
+                ] {
+                    want_shape(file, &format!("{p}.{t}.weight"), &[d, width])?;
+                }
+                want_shape(file, &format!("{p}.attn_q_norm.weight"), &[c.head_dim])?;
+                want_shape(file, &format!("{p}.attn_k_norm.weight"), &[c.head_dim])?;
+                want_shape(file, &format!("{p}.attn_gate.weight"), &[d, c.heads])?;
+            }
+            Lfm3Layer::ShortConv => {
+                // The kernel first: it is what makes the layer a convolution, so a layer
+                // declared one that carries none is named by it.
+                want_shape(
+                    file,
+                    &format!("{p}.shortconv.conv.weight"),
+                    &[c.conv_width, d],
+                )?;
+                want_shape(file, &format!("{p}.shortconv.in_proj.weight"), &[d, 3 * d])?;
+                want_shape(file, &format!("{p}.shortconv.out_proj.weight"), &[d, d])?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1175,16 +1439,7 @@ fn merge_clip(file: &GgufFile) -> ClipConfig {
     let gen_heads = take("clip.gen.audio.attention.head_count").map(|v| v as usize);
     let gen_kv_heads = take("clip.gen.audio.attention.head_count_kv").map(|v| v as usize);
     let gen_ffn = take("clip.gen.audio.feed_forward_length").map(|v| v as usize);
-    let gen_eps = if file
-        .metadata
-        .contains_key("clip.gen.audio.attention.layer_norm_epsilon")
-    {
-        meta_f32(file, "clip.gen.audio.attention.layer_norm_epsilon")
-    } else {
-        None
-    };
-    file.metadata.contains_key("clip.audio.projector_type");
-    file.metadata.contains_key("clip.gen.audio.projector_type");
+    let gen_eps = meta_f32(file, "clip.gen.audio.attention.layer_norm_epsilon");
     ClipConfig {
         dim,
         ffn: take("clip.audio.feed_forward_length").unwrap_or(0) as usize,
@@ -1227,6 +1482,9 @@ pub fn pair_files(role: Role) -> Option<(&'static str, &'static str)> {
         .find(|(r, _, _)| *r == role)
         .map(|(_, body, sound)| (*body, *sound))
 }
+
+/// The generation family's one file: no projector, so it is not a pair.
+pub const LFM3_MODEL: &str = "LFM3-1.7B-Q8_0.gguf";
 
 impl Pair {
     pub fn of_role(role: Role) -> Result<Self> {
@@ -1309,10 +1567,7 @@ impl Pair {
             if !check(d.clone(), talker.clone()) {
                 return fail("code predictor input width == body d", &d, &talker);
             }
-            let vocab = match body.config().head {
-                Head::Separate { vocab, .. } | Head::Tied { vocab, .. } => vocab,
-            }
-            .to_string();
+            let vocab = body.config().head.vocab().to_string();
             let table = sound.plan("a.gen.code.out_embd.weight")?.ggml_shape[1].to_string();
             if !check(vocab.clone(), table.clone()) {
                 return fail("talker head vocab == code out_embd rows", &vocab, &table);
@@ -1386,6 +1641,7 @@ mod tests {
             config: None,
             clip: None,
             ced: None,
+            lfm3: None,
             plans: Vec::new(),
             by_name: HashMap::new(),
             source: OnceLock::new(),
