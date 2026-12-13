@@ -12,16 +12,22 @@ use mahbot_inference::graphs;
 use mahbot_inference::loader::{Head, Role};
 use mahbot_inference::synth::{SAMPLE_RATE, Synthesis};
 use mahbot_inference::transcribe::Transcriber;
-use mahbot_inference::{host, listen, reference, report, stand};
+use mahbot_inference::{host, lanes, listen, reference, report, stand};
 
 mod support;
+
+#[path = "hand_run/cpu/long_recording_lanes.rs"]
+mod long_recording_lanes;
 
 /// The stand's `recognition.typical` row: the pinned recording's first thirty seconds.
 const ROW_SECONDS: usize = 30;
 
-/// A prompt pass carrying this many pieces: the shipped group, so the check reads as what it is —
-/// one pass, several pieces.
-const GROUP: usize = listen::PROMPT_GROUP;
+/// The widest prompt pass a call can carry: the processor's prompt group and the lane width.
+const GROUP: usize = if lanes::LANES > listen::PROMPT_GROUP {
+    lanes::LANES
+} else {
+    listen::PROMPT_GROUP
+};
 
 /// A rung's prompt rows: 512 frames of the pinned recording, the size its cut produces most.
 const GROUP_ROWS: usize = 79;

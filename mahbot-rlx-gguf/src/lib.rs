@@ -1638,13 +1638,14 @@ pub fn dequant_q5_1_block(block: &[u8], out: &mut [f32]) {
 //
 // Every K-quant shares a 256-element super-block of 8 sub-blocks. Q4_K / Q5_K pack
 // a 6-bit scale and 6-bit min per sub-block into the shared 12-byte `scales`
-// region; Q6_K stores 16 signed 8-bit scales directly. `get_scale_min_k4` mirrors
+// region; Q6_K stores 16 signed 8-bit scales directly. `scale_min_k4` mirrors
 // llama.cpp's bit interleaving:
 //
 //   j < 4:  scale = q[j]   & 0x3F                  min = q[j+4]  & 0x3F
 //   j >= 4: scale = (q[j+4]   & 0x0F) | ((q[j-4] >> 6) << 4)
 //           min   = (q[j+4]   >> 4)   | ((q[j  ] >> 6) << 4)
-fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
+#[inline]
+pub fn scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
     if j < 4 {
         (q[j] & 63, q[j + 4] & 63)
     } else {
@@ -1667,8 +1668,8 @@ pub fn dequant_q4_k_block(block: &[u8], out: &mut [f32; QK_K]) {
     let mut is = 0usize;
     let mut out_i = 0usize;
     for j in (0..8).step_by(2) {
-        let (sc0, m0) = get_scale_min_k4(j, scales);
-        let (sc1, m1) = get_scale_min_k4(j + 1, scales);
+        let (sc0, m0) = scale_min_k4(j, scales);
+        let (sc1, m1) = scale_min_k4(j + 1, scales);
         let d0 = d * sc0 as f32;
         let m0f = dmin * m0 as f32;
         let d1 = d * sc1 as f32;
@@ -1701,8 +1702,8 @@ pub fn q4_k_dot_f32(block: &[u8], x: &[f32]) -> f32 {
     let mut xi = 0usize;
     let mut sum = 0.0f32;
     for j in (0..8).step_by(2) {
-        let (sc0, m0) = get_scale_min_k4(j, scales);
-        let (sc1, m1) = get_scale_min_k4(j + 1, scales);
+        let (sc0, m0) = scale_min_k4(j, scales);
+        let (sc1, m1) = scale_min_k4(j + 1, scales);
         let d0 = d * sc0 as f32;
         let m0f = dmin * m0 as f32;
         let d1 = d * sc1 as f32;
@@ -1766,7 +1767,7 @@ pub fn q4_k_dot_q8_k(q4: &[u8], q8: &[u8]) -> f32 {
     // Min correction: sum_j bsums[j] * mins[j/2] (llama.cpp layout).
     let mut sumi_min = 0i32;
     for j in 0..16 {
-        let (_, m) = get_scale_min_k4(j / 2, scales);
+        let (_, m) = scale_min_k4(j / 2, scales);
         let bs = i16::from_le_bytes([bsums[j * 2], bsums[j * 2 + 1]]) as i32;
         sumi_min += m as i32 * bs;
     }
@@ -1776,8 +1777,8 @@ pub fn q4_k_dot_q8_k(q4: &[u8], q8: &[u8]) -> f32 {
     let mut is = 0usize;
     let mut yi = 0usize;
     for j in (0..8).step_by(2) {
-        let (sc0, _) = get_scale_min_k4(j, scales);
-        let (sc1, _) = get_scale_min_k4(j + 1, scales);
+        let (sc0, _) = scale_min_k4(j, scales);
+        let (sc1, _) = scale_min_k4(j + 1, scales);
         let mut partial0 = 0i32;
         for l in 0..32 {
             let q4v = (qs[is + l] & 0x0F) as i32;
@@ -1811,8 +1812,8 @@ pub fn dequant_q5_k_block(block: &[u8], out: &mut [f32; QK_K]) {
     let mut u1: u8 = 1;
     let mut u2: u8 = 2;
     for j in (0..8).step_by(2) {
-        let (sc0, m0) = get_scale_min_k4(j, scales);
-        let (sc1, m1) = get_scale_min_k4(j + 1, scales);
+        let (sc0, m0) = scale_min_k4(j, scales);
+        let (sc1, m1) = scale_min_k4(j + 1, scales);
         let d0 = d * sc0 as f32;
         let m0f = dmin * m0 as f32;
         let d1 = d * sc1 as f32;
@@ -2017,8 +2018,8 @@ pub fn dequant_q4_k(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
         // nibbles → sub-block j, high nibbles → j+1.
         let mut is = 0usize;
         for j in (0..8).step_by(2) {
-            let (sc0, m0) = get_scale_min_k4(j, scales);
-            let (sc1, m1) = get_scale_min_k4(j + 1, scales);
+            let (sc0, m0) = scale_min_k4(j, scales);
+            let (sc1, m1) = scale_min_k4(j + 1, scales);
             let d0 = d * sc0 as f32;
             let m0 = dmin * m0 as f32;
             let d1 = d * sc1 as f32;
@@ -2063,8 +2064,8 @@ pub fn dequant_q5_k(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
         let mut u1: u8 = 1;
         let mut u2: u8 = 2;
         for j in (0..8).step_by(2) {
-            let (sc0, m0) = get_scale_min_k4(j, scales);
-            let (sc1, m1) = get_scale_min_k4(j + 1, scales);
+            let (sc0, m0) = scale_min_k4(j, scales);
+            let (sc1, m1) = scale_min_k4(j + 1, scales);
             let d0 = d * sc0 as f32;
             let m0 = dmin * m0 as f32;
             let d1 = d * sc1 as f32;

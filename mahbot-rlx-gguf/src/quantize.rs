@@ -238,7 +238,7 @@ pub fn quantize_q5_1(src: &[f32]) -> Result<Vec<u8>> {
 
 #[inline]
 fn write_packed_scales_mins(scales: &[u8; 8], mins: &[u8; 8], dst: &mut [u8; K_SCALE_SIZE]) {
-    // Reverse of `get_scale_min_k4`:
+    // Reverse of `scale_min_k4`:
     //   j < 4:  dst[j]   low 6 bits = scales[j];   dst[j+4] low 6 bits = mins[j]
     //   j >= 4: dst[j+4] = (scales[j] & 0xF) | ((mins[j] & 0xF) << 4)
     //           top 2 bits of scales[j] → top 2 bits of dst[j-4]

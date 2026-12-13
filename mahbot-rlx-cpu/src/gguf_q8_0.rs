@@ -164,9 +164,6 @@ mod tests {
             gemv(&x, &w, &mut got, k, true),
             "the route must take this shape"
         );
-        // The width's half — these rows walked one after another — is `gguf_matmul`'s
-        // `the_packed_single_row_route_is_width_independent`, which covers all three schemes at once.
-
         let mut y = vec![0u8; k / QK_K * Q8K_BLOCK_BYTES];
         mahbot_rlx_gguf::quantize_q8_k_row(&x, &mut y);
         let stride = row_bytes(k);

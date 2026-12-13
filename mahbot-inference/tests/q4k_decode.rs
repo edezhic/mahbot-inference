@@ -7,61 +7,17 @@
 //! one-row multiply against `mahbot_rlx_gguf::q4_k_dot_q8_k`, and the route's answer with and
 //! without `RLX_GGUF_ROW_DECODE`.
 
-use mahbot_inference::loader::{Class, Model, Role, Store};
 use mahbot_inference::reference::LISTEN_PIECE_PROMPT_ROWS;
 use mahbot_rlx_gguf::{GgmlType, Q4K_BLOCK_BYTES, QK_K};
 use mahbot_rlx_ir::quant::QuantScheme;
 
 mod support;
 
+use mahbot_inference::loader::{Class, Store};
+use support::{activation, models, widest};
+
 /// The prefill's row count: the widest piece the shipped aim can leave, from its one home.
 const BODY_ROWS: usize = LISTEN_PIECE_PROMPT_ROWS;
-
-/// The recognition pair's two files, the body first — a tree without them skips.
-fn models() -> Option<Vec<Model>> {
-    let (dir, body, sound) = support::pair_paths(Role::Recognition, &[])?;
-    Some(
-        [body, sound]
-            .into_iter()
-            .map(|name| {
-                let path = dir.join(name);
-                Model::open(&path).unwrap_or_else(|error| panic!("{}: {error:#}", path.display()))
-            })
-            .collect(),
-    )
-}
-
-/// One packed linear of `ggml`: the file it lives in, its name and its shape.
-struct Weight<'a> {
-    model: &'a Model,
-    name: &'a str,
-    k: usize,
-    n: usize,
-}
-
-/// The pair's widest packed linear of `ggml`.
-fn widest<'a>(models: &'a [Model], ggml: GgmlType) -> Option<Weight<'a>> {
-    models
-        .iter()
-        .flat_map(|model| model.plans.iter().map(move |plan| (model, plan)))
-        .filter(|(_, plan)| {
-            plan.file == ggml && plan.store == Store::Packed && plan.class == Class::Linear2D
-        })
-        .max_by_key(|(_, plan)| plan.ggml_shape.iter().product::<usize>())
-        .map(|(model, plan)| Weight {
-            model,
-            name: &plan.name,
-            k: plan.ggml_shape[0],
-            n: plan.ggml_shape[1],
-        })
-}
-
-/// `m` activation rows of width `k`: the route's answer is held against itself.
-fn activation(m: usize, k: usize) -> Vec<f32> {
-    (0..m * k)
-        .map(|i| ((i as f32 + 1.0) * 0.013).sin())
-        .collect()
-}
 
 /// Run one packed multiply with the arm it takes asserted from the counter, so a take never
 /// prices an inert switch.

@@ -6,7 +6,7 @@
 //! pieces, and the prompt pass that several pieces share.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
@@ -14,7 +14,7 @@ use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use crate::graphs::{self, Compiled};
 use crate::host;
 use crate::lanes;
-use crate::loader::{Config, Head, Pair};
+use crate::loader::{Class, Config, Head, Pair, Store};
 use crate::report;
 use crate::tokenizer::Decoder;
 
@@ -224,7 +224,8 @@ pub const RUNG_CAPACITY: usize = 160;
 
 // Four: the pieces one prompt pass carries. A pass runs the body's weights once per call whatever its
 // row count, so part of it is cost several pieces can share — a larger share of a short pass than of
-// a long one, because a few rows do not saturate the multiply. Measured on an M3 Pro (11 cores,
+// a long one, because a few rows do not saturate the multiply. The processor groups pieces this way;
+// the graphics device gives each lane its own plane instead. Measured on an M3 Pro (11 cores,
 // Accelerate BLAS, one-minute load 3.5-8.2 across the takes), a pass costs 325, 378, 403 and 417 ms
 // at 47, 63, 79 and 95 prompt rows, and four pieces cost 2.42, 2.84 and 3.25 of those passes at 63,
 // 79 and 95 rows — 1.65x, 1.41x and 1.23x — with three pieces at 47 rows at 1.71x and two at 79 at
@@ -245,8 +246,7 @@ pub const RUNG_CAPACITY: usize = 160;
 //
 // It holds four pieces' key/value rows — 18 to 22 MiB each by rung — until the last of them has been
 // decoded: a fixed ~90 MiB whatever the recording, and because freed pages are not returned the long
-// row's peak footprint carries one such transient per rung that batches (1.23 → 1.65 GiB measured,
-// resting 512 → 755 MiB).
+// row's peak footprint carries one such transient per rung that batches.
 pub const PROMPT_GROUP: usize = 4;
 
 impl Rung {
@@ -912,11 +912,19 @@ impl<'a> Clip<'a> {
 
     /// One piece's prompt pass, which is the pass it always was.
     fn seed(&mut self, projected: &[f32]) -> Result<Prefill> {
-        let (graph, build) = self.prefill(1)?;
         Ok(self
-            .seed_one_pass(&graph, &[projected], build)?
+            .seed_group(&[projected], 1)?
             .pop()
             .expect("one piece, one seed"))
+    }
+
+    /// The prompt rows of `pieces` pieces in one pass: each piece's block is the same text and
+    /// declaration rows with its own projected rows, so one pass over the weights carries them all.
+    /// `real` is how many of them are pieces rather than padding, and it is what the pass's time is
+    /// shared across.
+    fn seed_group(&mut self, pieces: &[&[f32]], real: usize) -> Result<Vec<Prefill>> {
+        let (graph, build) = self.prefill(pieces.len())?;
+        self.seed_one_pass(&graph, pieces, build, real)
     }
 
     /// The prompt rows of `pieces` pieces in one buffer: each piece's block is the same text and
@@ -984,7 +992,7 @@ impl<'a> Clip<'a> {
     /// above the machine's free-memory floor, and with no group build already refused. Decided before
     /// the pass starts, so a refused group's pieces are read one at a time.
     fn groups(&self, pieces: usize) -> bool {
-        pieces > 1 && !self.prompt_refused && !crate::device::on_gpu() && had_room()
+        pieces > 1 && !self.prompt_refused && !crate::device::on_gpu() && crate::guard::has_room()
     }
 
     fn seed_pieces(&mut self, pieces: &[&[f32]]) -> Result<Vec<Prefill>> {
@@ -1014,7 +1022,7 @@ impl<'a> Clip<'a> {
             None
         };
         match graph {
-            Some((graph, build)) => self.seed_one_pass(&graph, pieces, build),
+            Some((graph, build)) => self.seed_one_pass(&graph, pieces, build, pieces.len()),
             None => pieces.iter().map(|rows| self.seed(rows)).collect(),
         }
     }
@@ -1027,14 +1035,14 @@ impl<'a> Clip<'a> {
     ///
     /// Verified exactly: at the rung the long recording's cut produces most, every piece's keys,
     /// values and logits are bit for bit what a pass carrying it alone answers, at every group size a
-    /// call can carry — 2, 3 and 4, a shrunk group included
-    /// (`a_prompt_pass_carries_several_pieces_without_moving_a_row`) — so a reading cannot depend on
-    /// how many pieces shared the pass or on whether a group had to shrink. What makes that hold: the
-    /// tiled route picks its tiles and stripes from the weight's shape, the row count entering only a
-    /// scratch clamp that does not bind at these sizes, so the group changes the multiply's `m` and
-    /// nothing else. Inferred from that: that another vendor's BLAS keeps a row's dot product
-    /// independent of how many rows it is asked for — this one does, which is the whole of why the
-    /// group's answer is its pieces' answers.
+    /// call can carry — two through [`lanes::LANES`], the prompt group's four and the lane route's
+    /// six, a shrunk group included — so a reading cannot depend on how many pieces shared the pass
+    /// or on whether a group had to shrink. What makes that hold: the tiled route picks its tiles and
+    /// stripes from the weight's shape, the row count entering only a scratch clamp that does not bind
+    /// at these sizes, so the group changes the multiply's `m` and nothing else. Inferred from that:
+    /// that another vendor's BLAS keeps a row's dot product independent of how many rows it is asked
+    /// for — this one does, which is the whole of why the group's answer is its pieces' answers.
+    /// `a_prompt_pass_carries_several_pieces_without_moving_a_row` holds it.
     ///
     /// The one place a group does change the arithmetic is attention's kernel, not its maths: the
     /// processor takes its sequential path only for a batch of one at 32 rows or fewer, so at the
@@ -1047,6 +1055,7 @@ impl<'a> Clip<'a> {
         graph: &Arc<Mutex<Compiled>>,
         pieces: &[&[f32]],
         build: f64,
+        real: usize,
     ) -> Result<Vec<Prefill>> {
         let group = pieces.len();
         let vocab = match self.cfg.head {
@@ -1110,7 +1119,7 @@ impl<'a> Clip<'a> {
                 rows,
                 k: k_piece,
                 v: v_piece,
-                prefill_ms: pass_ms / group as f64,
+                prefill_ms: pass_ms / real as f64,
                 build_ms: 0.0,
             });
         }
@@ -1350,9 +1359,14 @@ impl Lanes {
 
     pub(crate) fn run(&mut self, clip: &mut Clip<'_>, pieces: Vec<Piece>) -> Result<Vec<Walk>> {
         let owed = clip.owed_ms;
+        let passes = crate::lanes::passes();
         match self.batch(clip, pieces) {
             Ok(walks) => {
-                crate::lanes::note_batch();
+                // A batch that broke before a pass — fewer lanes ready than a pass needs — read its
+                // pieces one at a time, and the phase line must not claim otherwise.
+                if crate::lanes::passes() > passes {
+                    crate::lanes::note_batch();
+                }
                 Ok(walks)
             }
             Err(error) => {
@@ -1369,23 +1383,25 @@ impl Lanes {
         self.mask.fill(0.0);
         let mut done: Vec<Option<Walk>> = (0..pieces.len()).map(|_| None).collect();
         let mut queue = pieces.into_iter().enumerate();
-        for slot in 0..lanes::LANES {
-            match queue.next() {
-                Some((at, piece)) => self.admit(clip, slot, at, piece)?,
-                None => break,
-            }
-        }
+        // The processor's prefetch: a lane takes the next piece without paying a pass of its own.
+        let mut ready: VecDeque<(usize, Piece, Prefill)> = VecDeque::new();
+        let slots: Vec<usize> = (0..lanes::LANES).collect();
+        self.fill(clip, &mut queue, &mut ready, &slots)?;
+        self.admit(&slots, &mut ready)?;
         loop {
-            while let Some(slot) =
-                (0..lanes::LANES).find(|slot| self.live[*slot].as_ref().is_some_and(Lane::finished))
-            {
-                let lane = self.live[slot].take().expect("checked above");
-                let at = lane.at;
-                done[at] = Some(self.reading(clip.decoder, clip.frames, lane));
-                self.mask[slot * (self.capacity + 1) + self.capacity] = 0.0;
-                if let Some((at, piece)) = queue.next() {
-                    self.admit(clip, slot, at, piece)?;
+            let finished: Vec<usize> = (0..lanes::LANES)
+                .filter(|slot| self.live[*slot].as_ref().is_some_and(Lane::finished))
+                .collect();
+            if !finished.is_empty() {
+                for &slot in &finished {
+                    let lane = self.live[slot].take().expect("listed as finished");
+                    let at = lane.at;
+                    done[at] = Some(self.reading(clip.decoder, clip.frames, lane));
+                    self.mask[slot * (self.capacity + 1) + self.capacity] = 0.0;
                 }
+                self.fill(clip, &mut queue, &mut ready, &finished)?;
+                self.admit(&finished, &mut ready)?;
+                continue;
             }
             let live = self.live.iter().filter(|lane| lane.is_some()).count();
             if live < lanes::MIN_LANES || self.full() {
@@ -1399,6 +1415,11 @@ impl Lanes {
                 done[at] = Some(self.hand_off(clip, slot, lane)?);
             }
         }
+        // A piece whose prompt rows were read but which no lane ever took is decoded on its own: the
+        // batch breaks when fewer lanes are live than a pass needs, and its prefetch is still full.
+        for (at, piece, prefill) in ready {
+            done[at] = Some(clip.decode(prefill, piece.budget.max(1), piece.front_ms)?);
+        }
         for (at, piece) in queue {
             let walk = clip.walk(piece.projected, piece.budget, piece.front_ms)?;
             done[at] = Some(walk);
@@ -1409,8 +1430,75 @@ impl Lanes {
             .collect()
     }
 
-    fn admit(&mut self, clip: &mut Clip<'_>, slot: usize, at: usize, piece: Piece) -> Result<()> {
-        let prefill = clip.seed(&piece.projected)?;
+    /// Tops the lanes up with the next pieces, their prompt rows computed before a lane takes them.
+    ///
+    /// The processor computes a whole width's rows in one pass: a rung's pieces carry the same prompt
+    /// rows, so a pass over several of them costs less than several passes over one, and the rows wait
+    /// in `ready` for a lane to take them. Every pass is the same shape — a short group is padded with a
+    /// repeat of its last piece — because a prompt graph's arena is never returned to the OS on this
+    /// platform and one shape per group size over five rungs is gigabytes; the padded pieces' rows are
+    /// computed and dropped.
+    ///
+    /// The graphics device gives each piece its own pass, as it always has, and places it before the
+    /// next one is seeded: there a lane's plane is what the batch shares, and a width of prefetched
+    /// rows is memory the record counts. Either device falls back to one piece a pass below the guard's
+    /// free-memory floor, because a grouped pass's arena is the larger part of what a rung adds.
+    fn fill(
+        &mut self,
+        clip: &mut Clip<'_>,
+        queue: &mut impl Iterator<Item = (usize, Piece)>,
+        ready: &mut VecDeque<(usize, Piece, Prefill)>,
+        slots: &[usize],
+    ) -> Result<()> {
+        if !ready.is_empty() {
+            return Ok(());
+        }
+        if crate::device::on_gpu() || !crate::guard::has_room() {
+            for &slot in slots {
+                let Some((at, piece)) = queue.next() else {
+                    break;
+                };
+                let prefill = clip.seed(&piece.projected)?;
+                self.place(slot, at, piece, prefill)?;
+            }
+            return Ok(());
+        }
+        let batch: Vec<(usize, Piece)> = queue.by_ref().take(lanes::LANES).collect();
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let mut projected: Vec<&[f32]> = batch
+            .iter()
+            .map(|(_, piece)| piece.projected.as_slice())
+            .collect();
+        while projected.len() < lanes::LANES {
+            let last = projected[projected.len() - 1];
+            projected.push(last);
+        }
+        let seeds = clip.seed_group(&projected, batch.len())?;
+        for ((at, piece), prefill) in batch.into_iter().zip(seeds) {
+            ready.push_back((at, piece, prefill));
+        }
+        Ok(())
+    }
+
+    /// Places the prefetched pieces in `slots`, in order; a prefetch shorter than the slots leaves the
+    /// rest empty.
+    fn admit(
+        &mut self,
+        slots: &[usize],
+        ready: &mut VecDeque<(usize, Piece, Prefill)>,
+    ) -> Result<()> {
+        for &slot in slots {
+            let Some((at, piece, prefill)) = ready.pop_front() else {
+                break;
+            };
+            self.place(slot, at, piece, prefill)?;
+        }
+        Ok(())
+    }
+
+    fn place(&mut self, slot: usize, at: usize, piece: Piece, prefill: Prefill) -> Result<()> {
         self.graph.runner.seed_lane_planes(
             self.cfg.layers,
             self.capacity,
@@ -1557,47 +1645,91 @@ impl Lanes {
     }
 }
 
-fn lane_slot() -> &'static Mutex<Option<(Weak<Pair>, LaneSlot)>> {
-    static SLOT: OnceLock<Mutex<Option<(Weak<Pair>, LaneSlot)>>> = OnceLock::new();
+fn lane_slot() -> &'static Mutex<Option<(Weak<Pair>, Arc<SharedLanes>)>> {
+    static SLOT: OnceLock<Mutex<Option<(Weak<Pair>, Arc<SharedLanes>)>>> = OnceLock::new();
     SLOT.get_or_init(|| Mutex::new(None))
 }
 
-enum LaneSlot {
-    Built(Arc<SharedLanes>),
-    Refused(String),
-}
-
+/// The lane graph this process has built for `pair` at `capacity`, built on the first ask and reused
+/// after that. Only a built graph is remembered: a failure is returned and retried on the next ask, so
+/// the route a call takes is a property of the pair and the machine rather than of what an earlier call
+/// in the same process happened to hit.
+///
+/// A graph is only ever built into a machine with room for it, and only on the processor: there the
+/// graph is a further 437 MiB held twice, while the graphics device admits its lanes on its own price
+/// and behaves as it always has. The guard aborts a run that drops below
+/// [`crate::guard::MIN_FREE_PERCENT`], and a batch that was built first would take the reading with it.
 pub(crate) fn shared_lanes(pair: &Arc<Pair>, capacity: usize) -> Result<Arc<SharedLanes>> {
     let mut guard = lane_slot().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((held, slot)) = guard.as_ref() {
-        if held.upgrade().is_some_and(|held| Arc::ptr_eq(&held, pair)) {
-            match slot {
-                LaneSlot::Built(lanes) if lanes.capacity() == capacity => {
-                    return Ok(Arc::clone(lanes));
-                }
-                LaneSlot::Refused(why) => bail!("the lane graph could not be built: {why}"),
-                _ => {}
-            }
-        }
+    if let Some((held, lanes)) = guard.as_ref()
+        && held.upgrade().is_some_and(|held| Arc::ptr_eq(&held, pair))
+        && lanes.capacity() == capacity
+    {
+        return Ok(Arc::clone(lanes));
     }
-    let lanes = match Lanes::new(pair, capacity) {
-        Ok(lanes) => Arc::new(SharedLanes {
-            lanes: Mutex::new(lanes),
-        }),
-        Err(error) => {
-            if had_room() {
-                let refusal = LaneSlot::Refused(format!("{error:#}"));
-                *guard = Some((Arc::downgrade(pair), refusal));
-            }
-            return Err(error);
-        }
-    };
-    *guard = Some((Arc::downgrade(pair), LaneSlot::Built(Arc::clone(&lanes))));
+    if !crate::device::on_gpu() && !crate::guard::has_room() {
+        bail!(
+            "memory is below the {}% the guard leaves free",
+            crate::guard::MIN_FREE_PERCENT
+        );
+    }
+    let lanes = Arc::new(SharedLanes {
+        lanes: Mutex::new(Lanes::new(pair, capacity)?),
+    });
+    *guard = Some((Arc::downgrade(pair), Arc::clone(&lanes)));
     Ok(lanes)
 }
 
-fn had_room() -> bool {
-    crate::guard::free_percent().is_none_or(|percent| percent >= crate::guard::MIN_FREE_PERCENT)
+/// Whether the processor forms a batch for a recording whose rungs carry `rungs` pieces each, and the
+/// figure it pays when it does — the processor's admission, where the graphics device's is
+/// [`crate::lanes::price`].
+///
+/// A resident plane is held twice on the processor, so a batch there states a fixed budget
+/// ([`crate::lanes::processor_budget_mib`]) where the graphics device prices a row per millisecond.
+/// It is admitted on one rung filling the width, because that is the unit a batch is formed in — a
+/// recording whose pieces are spread thinner than that holds no batch and must not hold the planes —
+/// and on the multi-row multiply covering every packed matrix the decoder walks at the lane width,
+/// tied head included: a batch that fell back to the one-row route on one shape would pay the lanes'
+/// memory and get none of the sharing on that shape. The graph is built here, before the front end
+/// runs, because the fallback re-runs the front end and a batch that failed after it would cost more
+/// than an unbatched call — and only into a machine with room for it: below the guard's free-memory
+/// floor the build is refused, because the guard would otherwise abort the run and lose the reading
+/// outright.
+pub(crate) fn processor_admission(pair: &Arc<Pair>, rungs: &[usize]) -> Result<String> {
+    let widest = rungs.iter().copied().max().unwrap_or(0);
+    if widest < crate::lanes::MIN_LANES {
+        bail!(
+            "no rung carries the {} pieces a batch fills; the widest carries {widest}",
+            crate::lanes::MIN_LANES
+        );
+    }
+    let mut packed = 0;
+    for plan in &pair.body.plans {
+        if plan.store != Store::Packed || !matches!(plan.class, Class::Linear2D | Class::Embedding)
+        {
+            continue;
+        }
+        packed += 1;
+        let (k, n) = plan.in_out();
+        let scheme = crate::loader::quant_of(plan.file)
+            .ok_or_else(|| anyhow!("{} is packed but has no quantised scheme", plan.name))?;
+        if let Some(why) =
+            mahbot_rlx_cpu::routing::multi_row_refusal(crate::lanes::LANES, k, n, scheme)
+        {
+            bail!(
+                "{} ({k}x{n}) does not take the multi-row multiply: {why}",
+                plan.name
+            );
+        }
+    }
+    if packed == 0 {
+        bail!("the body carries no packed matrix to share a read across");
+    }
+    shared_lanes(pair, RUNG_CAPACITY)?;
+    Ok(format!(
+        "under a {:.0} MiB budget",
+        crate::lanes::processor_budget_mib(pair.body.config(), RUNG_CAPACITY)
+    ))
 }
 
 pub(crate) struct SharedLanes {

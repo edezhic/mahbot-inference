@@ -8,6 +8,14 @@
 //!
 //! Two costs, one per call and one per row: widening the packed weight and streaming it into the
 //! BLAS is what a call pays whatever its row count, and the multiply is what it pays per row.
+//!
+//! The route is what a *crowded* multiply takes. A batch of two to eight rows is `gguf_mr`'s — one
+//! read and one unpack of each block, no f32 image — because at those row counts this route's per-call
+//! widening is the larger half, and `gguf_mr` prices that batch against the one-row route on the same
+//! weights. The product never ran this route at six rows — the processor had no lane feed before
+//! `gguf_mr` existed — so there is no product figure for it here. From the prompt's 47-95 rows this
+//! route is more than twenty times faster per multiply than the one-row route and the widening is
+//! amortised, which is why it stays.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 

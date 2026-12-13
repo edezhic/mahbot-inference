@@ -34,6 +34,7 @@ pub mod gdn;
 mod gguf_activation;
 mod gguf_m1;
 pub mod gguf_matmul;
+mod gguf_mr;
 mod gguf_q6k;
 mod gguf_q8_0;
 pub mod gguf_scheme;

@@ -548,7 +548,9 @@ pub fn gguf_matmul_bt_cached(
     gguf_matmul_bt(x, w_bytes, out, m, k, n, scheme);
 }
 
-/// Default GGUF matmul entry: cached BLAS when available, else legacy fused blocks.
+/// Default GGUF matmul entry: a batch of two to eight rows takes the multi-row packed arm
+/// ([`crate::gguf_mr`]) wherever that arm admits the shape, one row the single-row arms, and the rest
+/// the cached BLAS when it is available or the legacy fused blocks when it is not.
 pub fn gguf_matmul_bt_dispatch(
     x: &[f32],
     w_bytes: &[u8],
@@ -594,6 +596,23 @@ pub fn gguf_matmul_bt_dispatch_at(
     // would answer one call differently from the next in the same process.
     if m == 1 && q8_0_arm_ignores_cache(k, n, w_bytes.len(), scheme) {
         gguf_matmul_bt(x, w_bytes, out, m, k, n, scheme);
+        return;
+    }
+    // A batch of rows against one packed weight: the multi-row arm reads and unpacks each block once for
+    // the whole batch, where the tile route behind `gguf_matmul_bt` writes an f32 image of the weight and
+    // hands it to the vendor BLAS. It is taken here rather than inside `gguf_matmul_bt` so the graphics
+    // backend's host fallback, which reaches that function directly, keeps the route it has. No cache
+    // stands behind it, so a reproducible run's answer cannot move with the host's memory budget either.
+    if crate::gguf_mr::gemm(
+        x,
+        w_bytes,
+        out,
+        m,
+        k,
+        n,
+        scheme,
+        crate::pool::num_threads() > 1,
+    ) {
         return;
     }
     if prefer_cached_blas(k, n, m, scheme) {
@@ -1313,18 +1332,6 @@ fn q4k_dot_q8_block(q4: &[u8], q8: &[u8]) -> f32 {
     mahbot_rlx_gguf::q4_k_dot_q8_k(q4, q8)
 }
 
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-fn q4k_scale_min_x86(j: usize, q: &[u8]) -> (u8, u8) {
-    if j < 4 {
-        (q[j] & 63, q[j + 4] & 63)
-    } else {
-        let d = (q[j + 4] & 0x0F) | ((q[j - 4] >> 6) << 4);
-        let m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
-        (d, m)
-    }
-}
-
 /// Horizontal sum of 8 x i32 in a `__m256i`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
@@ -1380,7 +1387,7 @@ unsafe fn q4k_dot_q8_block_avx2(q4: &[u8], q8: &[u8]) -> f32 {
 
         let mut sumi_min = 0i32;
         for j in 0..16 {
-            let (_, m) = q4k_scale_min_x86(j / 2, scales);
+            let (_, m) = mahbot_rlx_gguf::scale_min_k4(j / 2, scales);
             let bs = i16::from_le_bytes([*bsums.add(j * 2), *bsums.add(j * 2 + 1)]) as i32;
             sumi_min += m as i32 * bs;
         }
@@ -1390,8 +1397,8 @@ unsafe fn q4k_dot_q8_block_avx2(q4: &[u8], q8: &[u8]) -> f32 {
         let mut is = 0usize;
         let mut yi = 0usize;
         for j in (0..8).step_by(2) {
-            let (sc0, _) = q4k_scale_min_x86(j, scales);
-            let (sc1, _) = q4k_scale_min_x86(j + 1, scales);
+            let (sc0, _) = mahbot_rlx_gguf::scale_min_k4(j, scales);
+            let (sc1, _) = mahbot_rlx_gguf::scale_min_k4(j + 1, scales);
             let (p0, p1) = q4k_group32_q8_maddubs_avx2(qs.add(is), q8s.add(yi));
             acc = _mm256_add_epi32(acc, _mm256_madd_epi16(p0, _mm256_set1_epi16(sc0 as i16)));
             acc = _mm256_add_epi32(acc, _mm256_madd_epi16(p1, _mm256_set1_epi16(sc1 as i16)));

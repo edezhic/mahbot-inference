@@ -48,9 +48,12 @@ pub(crate) fn gemv(
     true
 }
 
-/// The fixtures both single-row routes' tests build: one packed weight, one activation, one error
-/// metric and one reference dot, so a Q6_K test and a Q8_0 test cannot drift apart.
-#[cfg(all(test, target_arch = "aarch64"))]
+/// The fixtures the packed routes' tests build: one packed weight, one activation, one error metric
+/// and one reference dot, so a Q6_K test and a Q8_0 test cannot drift apart. Built on every target,
+/// because the batch route's tests take the weight and the activation where no single-row vector arm
+/// exists; the helpers no route uses there are allowed to sit idle.
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) mod fixture {
     use mahbot_rlx_gguf::{GgmlType, Q8K_BLOCK_BYTES, QK_K};
 

@@ -489,6 +489,15 @@
         layer: EnvLayer::Compile,
     },
     EnvVarEntry {
+        name: "RLX_GGUF_MR",
+        group: "cpu",
+        summary: "aarch64 only: a batch of 2..=8 rows against one packed Q4_K or Q6_K weight is dotted from one read and one unpack of each block, instead of the f32 tile route; 0 restores the tile route for an A/B take",
+        kind: EnvKind::Bool,
+        stability: EnvStability::Internal,
+        aliases: &[],
+        layer: EnvLayer::Backend("cpu"),
+    },
+    EnvVarEntry {
         name: "RLX_GGUF_MATMUL_LEGACY",
         group: "misc",
         summary: "Use the legacy GGUF matmul dispatch instead of gguf_matmul_bt_dispatch",

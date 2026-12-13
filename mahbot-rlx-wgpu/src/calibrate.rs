@@ -18,6 +18,10 @@ pub struct Calibration {
     pub memory_bw_gbps: f64,
 }
 
+/// What the bandwidth term takes when the streaming probe cannot run: a discrete card's figure, the
+/// same one the cost model falls back to when there is no device at all.
+const FALLBACK_MEMORY_BW_GBPS: f64 = 120.0;
+
 fn cache_path(device_name: &str) -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
     let dir = PathBuf::from(home).join(".cache").join("rlx");
@@ -72,11 +76,17 @@ impl Calibration {
         let _ = exe.run(&[("x", &xv)]);
         let roundtrip_overhead_ns = Tick::now().elapsed_ns(t1) as f64;
 
+        // The cost model's other term, measured rather than assumed: the probe streams a buffer
+        // through the same device and reports the ceiling it reached. A host whose probe cannot run
+        // keeps the fallback rather than a figure nothing measured.
+        let memory_bw_gbps = crate::bandwidth::stream_ceiling()
+            .map_or(FALLBACK_MEMORY_BW_GBPS, |ceiling| ceiling.gb_s);
+
         Self {
             device_name: device_name.to_string(),
             sgemm_gflops,
             roundtrip_overhead_ns,
-            memory_bw_gbps: 120.0,
+            memory_bw_gbps,
         }
     }
 
@@ -98,7 +108,7 @@ impl Calibration {
             device_name: device_name.to_string(),
             sgemm_gflops: 2_500.0,
             roundtrip_overhead_ns: 80_000.0,
-            memory_bw_gbps: 120.0,
+            memory_bw_gbps: FALLBACK_MEMORY_BW_GBPS,
         }
     }
 }

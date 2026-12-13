@@ -955,6 +955,91 @@ impl ExecutableGraph for CpuExecutable {
         true
     }
 
+    /// Fold each registered feed's row `src_row` of its `[batch, src_seq_cap, row_elems]` output
+    /// into the resident handle's `[batch, dst_seq_cap, row_elems]` lane at `dst_rows[b]`. Every
+    /// move is read and range-checked before any of them is committed, so a feed that returns
+    /// false has moved nothing.
+    fn feed_kv_batch_major_ragged(
+        &mut self,
+        src_row: usize,
+        src_seq_cap: usize,
+        dst_rows: &[usize],
+        dst_seq_cap: usize,
+        row_elems: usize,
+    ) -> bool {
+        if self.kv_row_feeds.is_empty() || row_elems == 0 || dst_rows.is_empty() {
+            return false;
+        }
+        let mut moves: Vec<(String, usize, Vec<f32>)> =
+            Vec::with_capacity(self.kv_row_feeds.len() * dst_rows.len());
+        for (handle, out_idx) in &self.kv_row_feeds {
+            let Some(&out_id) = self.graph.outputs.get(*out_idx) else {
+                return false;
+            };
+            let Some(&in_id) = self.input_ids.get(handle.as_str()) else {
+                return false;
+            };
+            let Some(mirror) = self.handles.get(handle) else {
+                return false;
+            };
+            if !self.arena.has_buffer(out_id) || !self.arena.has_buffer(in_id) {
+                return false;
+            }
+            // A row past what the node declares, or past what the mirror holds, is refused rather
+            // than copied from or into whatever the arena holds beside the slots — the same rule
+            // the reads use, so a row the feed copies is a row they answer.
+            let limit = self
+                .graph
+                .node(in_id)
+                .shape
+                .num_elements()
+                .unwrap_or(0)
+                .min(mirror.len());
+            for (b, &dst_first) in dst_rows.iter().enumerate() {
+                let Some(src_at) = b
+                    .checked_mul(src_seq_cap)
+                    .and_then(|at| at.checked_add(src_row))
+                else {
+                    return false;
+                };
+                let Some(dst_at) = b
+                    .checked_mul(dst_seq_cap)
+                    .and_then(|at| at.checked_add(dst_first))
+                else {
+                    return false;
+                };
+                let (Some(src_start), Some(dst_start)) =
+                    (src_at.checked_mul(row_elems), dst_at.checked_mul(row_elems))
+                else {
+                    return false;
+                };
+                if !dst_start
+                    .checked_add(row_elems)
+                    .is_some_and(|end| end <= limit)
+                {
+                    return false;
+                }
+                let Some(row) = self.read_node_elems(out_id, src_start, row_elems) else {
+                    return false;
+                };
+                moves.push((handle.clone(), dst_start, row));
+            }
+        }
+        for (handle, dst_start, row) in moves {
+            if let Some(mirror) = self.handles.get_mut(&handle)
+                && let Some(slot) = mirror.get_mut(dst_start..dst_start + row.len())
+            {
+                slot.copy_from_slice(&row);
+                if self.arena_handles.contains(&handle)
+                    && let Some(&id) = self.input_ids.get(&handle)
+                {
+                    self.write_input_elems(id, dst_start, &row);
+                }
+            }
+        }
+        true
+    }
+
     fn read_output_row(&self, out_idx: usize, row: usize, row_inner: usize) -> Option<Vec<f32>> {
         let &out_id = self.graph.outputs.get(out_idx)?;
         self.read_node_elems(out_id, row.checked_mul(row_inner)?, row_inner)
@@ -1490,6 +1575,77 @@ mod tests {
             exe.run(&[]).pop().unwrap(),
             want,
             "a refused write wrote nothing"
+        );
+    }
+
+    /// A batch-major output of `src_rows` rows folded into a resident `kv` handle of `src_rows`
+    /// lanes of `seq_cap` rows each.
+    fn kv_feed(src_rows: usize, seq_cap: usize, width: usize) -> crate::CompiledGraph {
+        let mut g = Graph::new("kv-feed");
+        let src = g.input("src", Shape::new(&[src_rows, width], DType::F32));
+        let kv = g.input("kv", Shape::new(&[src_rows * seq_cap, width], DType::F32));
+        g.set_outputs(vec![src, kv]);
+        Session::new(Device::Cpu).compile(g)
+    }
+
+    #[test]
+    fn a_batch_major_row_feed_lands_each_lane_at_its_own_row_and_a_row_past_the_slot_moves_nothing()
+    {
+        let (src_rows, seq_cap, width) = (3usize, 6usize, 4usize);
+        let handle_rows = src_rows * seq_cap;
+        let src: Vec<f32> = (1..=src_rows * width).map(|i| i as f32).collect();
+        let dst_rows = [2usize, 0, 5];
+        let mut exe = kv_feed(src_rows, seq_cap, width);
+        assert!(
+            exe.register_kv_row_feed("kv", 0),
+            "the feed names the graph's first output"
+        );
+        assert!(
+            exe.bind_gpu_handle("kv", &vec![0.0; handle_rows * width]),
+            "a resident handle"
+        );
+        for (b, &row) in dst_rows.iter().enumerate() {
+            assert!(
+                exe.write_gpu_handle_rows("kv", b * seq_cap + row, width, &vec![-1.0; width]),
+                "a seeded row the feed is about to overwrite"
+            );
+        }
+        exe.run(&[("src", &src)]);
+
+        assert!(
+            exe.feed_kv_batch_major_ragged(0, 1, &dst_rows, seq_cap, width),
+            "three lanes, each landing on its own row"
+        );
+        let mut want = vec![0.0f32; handle_rows * width];
+        for (b, &row) in dst_rows.iter().enumerate() {
+            let lane = &src[b * width..(b + 1) * width];
+            let at = b * seq_cap + row;
+            assert_eq!(
+                exe.read_gpu_handle_row("kv", at, width).unwrap(),
+                lane,
+                "lane {b} landed in the handle at row {at}"
+            );
+            want[at * width..(at + 1) * width].copy_from_slice(lane);
+        }
+        assert_eq!(
+            exe.run(&[]).pop().unwrap(),
+            want,
+            "the arena the step reads holds the same rows and nothing else"
+        );
+
+        assert!(
+            !exe.feed_kv_batch_major_ragged(0, 1, &[2, 0, seq_cap], seq_cap, width),
+            "a destination row past the lane"
+        );
+        assert_eq!(
+            exe.read_gpu_handle("kv").unwrap(),
+            want,
+            "a refused feed left the handle as it was"
+        );
+        assert_eq!(
+            exe.run(&[]).pop().unwrap(),
+            want,
+            "a refused feed left the arena as it was"
         );
     }
 

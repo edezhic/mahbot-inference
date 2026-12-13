@@ -35,6 +35,24 @@ pub fn rounds_to_q8k_at(k: usize, n: usize, w_len: usize, scheme: QuantScheme) -
     crate::gguf_activation::rounds_to_q8k_at(k, n, w_len, scheme)
 }
 
+/// Why the multi-row packed route does not take a shape on this host, or `None` when it does — what the
+/// processor's admission asks of every packed matrix it would batch, so a batch cannot be formed on a
+/// shape the route would leave to the slower one.
+pub fn multi_row_refusal(
+    m: usize,
+    k: usize,
+    n: usize,
+    scheme: QuantScheme,
+) -> Option<&'static str> {
+    crate::gguf_mr::refusal(m, k, n, scheme)
+}
+
+/// The multi-row packed multiplies this process has taken and the rows they carried —
+/// `(calls, rows)` — so a take can state the occupancy a batch reached instead of assuming it.
+pub fn multi_row_batches() -> (u64, u64) {
+    crate::gguf_mr::batches()
+}
+
 /// Why the multi-row tiled route does not take a shape on this host, or `None` when it does: a harness
 /// that means to exercise that route reads this first, so it says which route it measured instead of
 /// assuming one.

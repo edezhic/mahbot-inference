@@ -251,7 +251,7 @@ fn recognition(
     deadline.beat();
     let re_read = warm_checked(row, &cache, &held)?;
     cold_warm(row, cold.regions == warm.regions, "regions");
-    let digest = answer_digest(&warm);
+    let digest = warm.digest();
     let equal = compared(row, digest == witness, || {
         format!("the answer moved from its witness ({digest} against {witness})")
     });
@@ -291,23 +291,6 @@ fn pin(
         detail.insert("witness".to_string(), json!(witness));
         detail.insert("equal".to_string(), json!(equal));
     }
-}
-
-fn answer_digest(out: &transcribe::Transcription) -> String {
-    use sha2::{Digest as _, Sha256};
-    let mut hasher = Sha256::new();
-    for region in &out.regions {
-        let text = region
-            .text
-            .as_deref()
-            .or(region.label.as_deref())
-            .unwrap_or("");
-        hasher.update(format!(
-            "{}:{}:{}:{text}\n",
-            region.start, region.end, region.read
-        ));
-    }
-    measurements::hex(&hasher.finalize())
 }
 
 fn synthesis(

@@ -57,7 +57,7 @@ fn nibble<const HIGH: bool>(b: u8) -> f32 {
 
 /// The eight sub-block scales and minima out of the shared 12-byte region: the
 /// first eight bytes carry the low six bits, the last four the top two — scale in
-/// the low nibble, minimum in the high one (`get_scale_min_k4`).
+/// the low nibble, minimum in the high one (`scale_min_k4`).
 fn scale_min(block: &[u8; Q4K_BLOCK_BYTES]) -> ([u8; 8], [u8; 8]) {
     let q: &[u8; K_SCALE_SIZE] = block[4..4 + K_SCALE_SIZE]
         .try_into()
@@ -77,7 +77,7 @@ fn scale_min(block: &[u8; Q4K_BLOCK_BYTES]) -> ([u8; 8], [u8; 8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{GgmlType, dequant_q4_k_block, get_scale_min_k4, quantize::quantize};
+    use crate::{GgmlType, dequant_q4_k_block, quantize::quantize, scale_min_k4};
 
     fn weights(n: usize) -> Vec<f32> {
         (0..n)
@@ -142,7 +142,7 @@ mod tests {
             for j in 0..8 {
                 assert_eq!(
                     (scale[j], min[j]),
-                    get_scale_min_k4(j, scales),
+                    scale_min_k4(j, scales),
                     "round {round} sub-block {j}"
                 );
             }

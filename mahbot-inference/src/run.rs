@@ -676,13 +676,19 @@ fn screening_reasons(
 }
 
 pub(crate) fn screening(label: &str, bounds: Bounds) -> Vec<&'static str> {
-    screening_reasons(
+    let mut reasons = screening_reasons(
         bounds,
         tail_arm(label),
         host_arm(label),
         lanes_arm(label),
         language_arm(label),
-    )
+    );
+    // The processor's multi-row multiply is the engine's switch, not the product's, but a take under
+    // it is no more a record witness than one under a `MAHBOT_*` arm.
+    if mahbot_rlx_ir::env::var("RLX_GGUF_MR").is_some() {
+        reasons.push("RLX_GGUF_MR selects the processor multi-row A/B arm");
+    }
+    reasons
 }
 
 pub(crate) fn resolved_or_exit<T>(label: &str, resolved: Result<T>) -> T {

@@ -628,6 +628,25 @@ pub struct Transcription {
 }
 
 impl Transcription {
+    /// The witness a stand row pins: every region's bounds, whether it was read, and its text or
+    /// label, in one SHA-256. The harnesses hold a recording's two arms to the same figure.
+    pub fn digest(&self) -> String {
+        use sha2::{Digest as _, Sha256};
+        let mut hasher = Sha256::new();
+        for region in &self.regions {
+            let text = region
+                .text
+                .as_deref()
+                .or(region.label.as_deref())
+                .unwrap_or("");
+            hasher.update(format!(
+                "{}:{}:{}:{text}\n",
+                region.start, region.end, region.read
+            ));
+        }
+        crate::measurements::hex(&hasher.finalize())
+    }
+
     pub fn duration_s(&self) -> f64 {
         self.samples as f64 / f64::from(self.sample_rate)
     }
@@ -808,6 +827,7 @@ impl Transcriber {
                 "" | "0" | "false" | "off" | "no"
             )
         });
+        let (passes_before, tokens_before) = (lanes::passes(), lanes::tokens());
         let Pieces {
             walk,
             answers,
@@ -826,14 +846,18 @@ impl Transcriber {
         if split {
             let decode_ms: f64 = walk.decode_times.iter().sum();
             let lanes = match lanes {
-                Batched::At(per_ms) => format!("at {per_ms:.3} MiB/ms"),
+                Batched::Taken(how) => how,
                 Batched::Open => format!("none (fewer than {} pieces)", lanes::MIN_LANES),
                 Batched::None(why) => format!("none ({why})"),
             };
+            let (passes, tokens) = (
+                lanes::passes() - passes_before,
+                lanes::tokens() - tokens_before,
+            );
             eprintln!(
                 "phases: tagger+mask {tagger_ms:.1} ms · plan {plan_ms:.1} ms · encoder front \
                  {:.1} ms · prefill {:.1} ms · decode {decode_ms:.1} ms over {} tokens · build \
-                 {:.1} ms · rungs {} · lanes {lanes}",
+                 {:.1} ms · rungs {} · lanes {lanes} ({tokens} tokens in {passes} passes)",
                 walk.front_ms,
                 walk.prefill_ms,
                 walk.decode_times.len(),
@@ -1097,7 +1121,9 @@ struct Pieces {
 }
 
 enum Batched {
-    At(f64),
+    /// A batch ran, with the figure that admitted the route, as the phase line states it.
+    Taken(String),
+    /// Admitted, not yet run: the route is only stated as taken once it has been.
     Open,
     None(String),
 }
@@ -1117,15 +1143,29 @@ fn read_pieces(
         shapes.entry(chunk_frames(*chunk)?).or_default().push(index);
     }
     let speech: f64 = chunks.iter().map(|chunk| span_seconds(*chunk)).sum();
-    let price = lanes::price(pair.body.config(), listen::RUNG_CAPACITY, speech);
     let arm = lanes::resolved()?.0;
     let (hold, _) = resolved()?;
-    let mut batched = if !arm {
-        Batched::None("MAHBOT_LANES=0".to_string())
-    } else if !price.pays() {
-        Batched::None(price.refuse(chunks.len()))
+    // The graphics device prices a batch per millisecond of row removed; the processor states a fixed
+    // budget instead, which its own admission prints.
+    let gpu_price = crate::device::on_gpu()
+        .then(|| lanes::price(pair.body.config(), listen::RUNG_CAPACITY, speech));
+    let (mut batched, admitted) = if !arm {
+        (Batched::None("MAHBOT_LANES=0".to_string()), None)
+    } else if let Some(price) = gpu_price {
+        if price.pays() {
+            (
+                Batched::Open,
+                Some(format!("at {:.3} MiB/ms", price.per_ms())),
+            )
+        } else {
+            (Batched::None(price.refuse(chunks.len())), None)
+        }
     } else {
-        Batched::Open
+        let rungs: Vec<usize> = shapes.values().map(Vec::len).collect();
+        match listen::processor_admission(pair, &rungs) {
+            Ok(how) => (Batched::Open, Some(how)),
+            Err(why) => (Batched::None(format!("{why:#}")), None),
+        }
     };
     let mut failed = false;
     let mut readings: Vec<(usize, Reading)> = Vec::with_capacity(chunks.len());
@@ -1138,13 +1178,14 @@ fn read_pieces(
         let groups: Vec<&[usize]> = indexes.chunks(group).collect();
         let mut clip = listen::Clip::rung(pair, decoder, *frames, &group_sizes(&groups))
             .with_context(|| format!("building the {frames}-frame recognition graphs"))?;
-        if matches!(batched, Batched::Open) && !crate::device::on_gpu() {
-            batched = Batched::None("the processor path".to_string());
-        }
         if !failed && !matches!(batched, Batched::None(_)) && indexes.len() >= lanes::MIN_LANES {
             match read_in_lanes(&mut clip, pair, &groups, audio, chunks, *frames) {
                 Ok(walks) => {
-                    batched = Batched::At(price.per_ms());
+                    // The figure that admitted the route, stated only now that a batch has run:
+                    // admission alone does not make the phase line say the route was taken.
+                    if let (Batched::Open, Some(how)) = (&batched, &admitted) {
+                        batched = Batched::Taken(how.clone());
+                    }
                     for (&index, walk) in indexes.iter().zip(walks) {
                         push_reading(&mut readings, index, walk, chunks[index], cut);
                     }
@@ -1154,7 +1195,7 @@ fn read_pieces(
                 Err(error) => {
                     eprintln!("lanes: {error:#} — reading the rung one piece at a time");
                     failed = true;
-                    if !matches!(batched, Batched::At(_)) {
+                    if !matches!(batched, Batched::Taken(_)) {
                         batched = Batched::None("the route failed".to_string());
                     }
                 }

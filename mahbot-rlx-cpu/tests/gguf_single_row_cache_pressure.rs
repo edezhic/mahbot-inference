@@ -10,7 +10,8 @@ use common::{activation, max_rel_err, packed};
 use mahbot_rlx_cpu::dequant_cache::clear_dequant_cache;
 use mahbot_rlx_cpu::gguf_matmul::gguf_matmul_bt_dispatch_at;
 use mahbot_rlx_cpu::routing::{
-    q8_0_arm_ignores_cache, quantizes_activation, rounds_to_q8k, rounds_to_q8k_at,
+    multi_row_refusal, q8_0_arm_ignores_cache, quantizes_activation, rounds_to_q8k,
+    rounds_to_q8k_at,
 };
 use mahbot_rlx_gguf::{GgmlType, Q8K_BLOCK_BYTES, QK_K};
 use mahbot_rlx_ir::quant::QuantScheme;
@@ -159,20 +160,24 @@ fn single_row_packed_multiply_is_cache_pressure_independent() {
         }
     }
 
+    // A batch of rows against one packed weight is the multi-row route's, which rounds every row's
+    // activation to Q8_K exactly as the single-row arm does — so the oracle is the rounded one
+    // wherever the route takes the shape.
     let m = 2;
     let xm: Vec<f32> = (0..m * K).map(|i| 0.001 * i as f32 - 0.5).collect();
     for (scheme, ggml) in [
         (QuantScheme::GgufQ6K, GgmlType::Q6K),
         (QuantScheme::GgufQ4K, GgmlType::Q4K),
     ] {
+        let rounded = multi_row_refusal(m, K, N, scheme).is_none();
         for (w_off, bytes) in tensors(ggml) {
-            let want = reference(&xm, &bytes, ggml, m, false);
+            let want = reference(&xm, &bytes, ggml, m, rounded);
             let mut out = vec![0f32; m * N];
             gguf_matmul_bt_dispatch_at(&xm, &bytes, &mut out, m, K, N, scheme, w_off);
             let err = max_rel_err(&out, &want);
             assert!(
                 err < TOL,
-                "{scheme:?} m={m} w_off={w_off}: max rel err {err}"
+                "{scheme:?} m={m} w_off={w_off} (activation rounded: {rounded}): max rel err {err}"
             );
         }
     }

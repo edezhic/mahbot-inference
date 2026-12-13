@@ -8,10 +8,11 @@ use std::sync::Arc;
 
 use mahbot_inference::emit::LoaderWeights;
 use mahbot_inference::graphs;
-use mahbot_inference::loader::{self, Pair, Role};
+use mahbot_inference::loader::{self, Class, Model, Pair, Role, Store};
 use mahbot_inference::tokenizer::Decoder;
 use mahbot_inference::transcribe::Transcriber;
 use mahbot_rlx_flow::{BuiltModel, ModelFlow};
+use mahbot_rlx_gguf::GgmlType;
 use mahbot_rlx_ir::{DType, Graph, Op, Shape, Tick};
 
 pub fn body_graph(
@@ -377,60 +378,6 @@ pub fn ceiling_mib() -> u64 {
     mahbot_inference::guard::max_rss_mib().expect("the resident-set bound")
 }
 
-pub struct Row {
-    audio: Vec<f32>,
-    transcriber: Transcriber,
-    first: Option<String>,
-}
-
-impl Row {
-    pub fn open(seconds: Option<usize>) -> Option<Self> {
-        assert_tail_group_shipped();
-        let recording = recording(mahbot_inference::stand::RECOGNITION_RECORDING)?;
-        let samples = seconds.map_or(usize::MAX, |s| {
-            s * mahbot_inference::listen::SAMPLE_RATE as usize
-        });
-        let audio =
-            mahbot_inference::host::wav_mono_16k(&recording.display().to_string(), 0, samples)
-                .unwrap_or_else(|error| panic!("{}: {error:#}", recording.display()));
-        let transcriber = Transcriber::open_product(ceiling_mib())
-            .expect("the transcriber opens on the processor");
-        Some(Self {
-            audio,
-            transcriber,
-            first: None,
-        })
-    }
-
-    pub fn call(&mut self) {
-        let out = self
-            .transcriber
-            .transcribe(&self.audio, mahbot_inference::listen::SAMPLE_RATE)
-            .unwrap_or_else(|error| panic!("the row's reading: {error:#}"));
-        out.check()
-            .unwrap_or_else(|error| panic!("the regions do not tile the input: {error:#}"));
-        let read: String = out
-            .regions
-            .iter()
-            .filter_map(|region| region.text.as_deref())
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert!(
-            !mahbot_inference::reference::words(&read).is_empty(),
-            "the row read nothing at all of {}",
-            mahbot_inference::stand::RECOGNITION_RECORDING
-        );
-        match &self.first {
-            Some(first) => assert_eq!(
-                &read, first,
-                "the row read different text on a later round, so the switch under test is \
-                 not the reference's"
-            ),
-            None => self.first = Some(read),
-        }
-    }
-}
-
 pub struct Answer {
     pub generated: Vec<usize>,
     pub next: usize,
@@ -536,4 +483,51 @@ pub fn heard(transcriber: &mut Transcriber, name: &str, audio: &[f32], rate: u32
         .filter_map(|region| region.text.as_deref())
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// The recognition pair's two files, the body first — a tree without them skips.
+pub fn models() -> Option<Vec<Model>> {
+    let (dir, body, sound) = pair_paths(Role::Recognition, &[])?;
+    Some(
+        [body, sound]
+            .into_iter()
+            .map(|name| {
+                let path = dir.join(name);
+                Model::open(&path).unwrap_or_else(|error| panic!("{}: {error:#}", path.display()))
+            })
+            .collect(),
+    )
+}
+
+/// One packed linear of `ggml`: the file it lives in, its name and its shape.
+pub struct Weight<'a> {
+    pub model: &'a Model,
+    pub name: &'a str,
+    pub k: usize,
+    pub n: usize,
+}
+
+/// The pair's widest packed linear of `ggml`.
+pub fn widest<'a>(models: &'a [Model], ggml: GgmlType) -> Option<Weight<'a>> {
+    models
+        .iter()
+        .flat_map(|model| model.plans.iter().map(move |plan| (model, plan)))
+        .filter(|(_, plan)| {
+            plan.file == ggml && plan.store == Store::Packed && plan.class == Class::Linear2D
+        })
+        .max_by_key(|(_, plan)| plan.ggml_shape.iter().product::<usize>())
+        .map(|(model, plan)| Weight {
+            model,
+            name: &plan.name,
+            k: plan.ggml_shape[0],
+            n: plan.ggml_shape[1],
+        })
+}
+
+/// `m` activation rows of width `k`: distinct per row, so a row fed into its neighbour's
+/// accumulator cannot pass.
+pub fn activation(m: usize, k: usize) -> Vec<f32> {
+    (0..m * k)
+        .map(|i| ((i as f32 + 1.0) * 0.013).sin())
+        .collect()
 }

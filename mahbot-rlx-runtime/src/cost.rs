@@ -55,15 +55,6 @@ pub trait BackendCostModel: Send + Sync {
     /// Memory bandwidth in bytes/ns (== GB/s).
     fn memory_bw(&self) -> f64;
 
-    /// Effective host readback bandwidth (bytes/ns). Defaults to [`Self::memory_bw`].
-    fn host_readback_bw(&self) -> f64 {
-        self.memory_bw()
-    }
-
-    fn unified_memory(&self) -> bool {
-        false
-    }
-
     /// Number of compute threads available.
     fn num_threads(&self) -> usize;
 }

@@ -453,6 +453,14 @@ fn used_swap_bytes(text: &str) -> Option<u64> {
     (megabytes >= 0.0).then_some((megabytes * 1024.0 * 1024.0) as u64)
 }
 
+/// Whether the machine has the free memory the guard requires of a run: a lane graph or a grouped
+/// prompt pass is only started above [`MIN_FREE_PERCENT`], so it cannot be the thing that pushes the
+/// run under the guard's abort line. An unreadable figure counts as room, as it does for the guard.
+#[must_use]
+pub fn has_room() -> bool {
+    free_percent().is_none_or(|percent| percent >= MIN_FREE_PERCENT)
+}
+
 #[must_use]
 pub fn free_percent() -> Option<u64> {
     #[cfg(target_os = "macos")]
