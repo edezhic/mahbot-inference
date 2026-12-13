@@ -62,12 +62,12 @@ fn instrumental_music_yields_no_transcribed_text() {
     }
 }
 
-/// Four pastes of the pinned recording into digital silence: their offsets are the truth.
+/// Four pastes of the pinned recording into digital silence, each beginning where the product's own
+/// planner puts speech: the paste offsets are the truth a region start must land on.
 #[test]
 #[ignore = "needs the models and the pinned corpus; run by hand"]
 fn a_paste_onset_lands_within_one_detector_hop() {
-    const TRIM_WINDOW: usize = 160;
-    const TRIM_RMS: f32 = 3e-3;
+    support::assert_tail_group_shipped();
     const PASTE_START: usize = 16_384;
     const PASTE_GAPS_S: [f64; 4] = [1.024, 2.048, 1.536, 3.072];
 
@@ -87,21 +87,14 @@ fn a_paste_onset_lands_within_one_detector_hop() {
     let mut transcriber =
         Transcriber::open(pair, tagger, support::ceiling_mib()).expect("the transcriber opens");
 
-    let rms = |x: &[f32]| (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt();
-    let edges: Vec<usize> = raw
-        .chunks_exact(TRIM_WINDOW)
-        .enumerate()
-        .filter(|(_, window)| rms(window) > TRIM_RMS)
-        .map(|(i, _)| i)
-        .collect();
-    let (first, last) = match (edges.first(), edges.last()) {
-        (Some(first), Some(last)) => (*first, *last),
-        _ => panic!(
-            "the pinned corpus recording has no 10 ms window above {TRIM_RMS}: nothing to paste"
-        ),
+    // The excerpt begins where the planner puts the first speech span and is cut to whole hops, so
+    // a paste offset is the detector's own hop, not a padded edge.
+    let spans = transcribe::plan(&raw, transcribe::Cut::SHIPPED).spans;
+    let (Some(first), Some(last)) = (spans.first(), spans.last()) else {
+        panic!("the pinned corpus recording has no speech span: nothing to paste");
     };
-    let mut excerpt = raw[first * TRIM_WINDOW..(last + 1) * TRIM_WINDOW].to_vec();
-    excerpt.truncate(excerpt.len() / vad::HOP_LENGTH * vad::HOP_LENGTH);
+    let end = last.1 / vad::HOP_LENGTH * vad::HOP_LENGTH;
+    let excerpt = &raw[first.0..end];
     let gaps: Vec<usize> = PASTE_GAPS_S
         .iter()
         .map(|seconds| (seconds * f64::from(transcribe::RATE)).round() as usize)
@@ -111,34 +104,46 @@ fn a_paste_onset_lands_within_one_detector_hop() {
     let mut at = PASTE_START;
     for gap in &gaps {
         truth.push(at);
-        signal[at..at + excerpt.len()].copy_from_slice(&excerpt);
+        signal[at..at + excerpt.len()].copy_from_slice(excerpt);
         at += excerpt.len() + gap;
+    }
+    // Every paste must begin a span of the pasted material's own plan, or the offsets above are not
+    // the detector's hops.
+    let spans = transcribe::plan(&signal, transcribe::Cut::SHIPPED).spans;
+    for (index, onset) in truth.iter().enumerate() {
+        let nearest = spans
+            .iter()
+            .map(|span| span.0.abs_diff(*onset))
+            .min()
+            .expect("the pasted material has no speech span");
+        assert!(
+            nearest == 0,
+            "paste {index} at {onset} is not a span start in the pasted material: the nearest \
+             span start is {nearest} samples away"
+        );
     }
     let pasted = transcriber
         .transcribe(&signal, transcribe::RATE)
         .expect("the constructed material");
 
-    let hop_ms = 1000.0 * vad::HOP_LENGTH as f64 / f64::from(transcribe::RATE);
     let ms_per_sample = 1000.0 / f64::from(transcribe::RATE);
-    let errors: Vec<f64> = truth
-        .iter()
-        .map(|&onset| {
-            let nearest = pasted
-                .regions
-                .iter()
-                .map(|region| region.start as i64)
-                .min_by_key(|start| (start - onset as i64).abs())
-                .unwrap_or(0);
-            (nearest - onset as i64) as f64 * ms_per_sample
-        })
-        .collect();
-    let max_abs = errors
-        .iter()
-        .fold(0f64, |most, error| most.max(error.abs()));
-    assert!(
-        max_abs <= hop_ms,
-        "a paste onset is {max_abs:.1} ms from its own offset, past the detector's one {hop_ms:.0} ms hop"
-    );
+    let hop_ms = ms_per_sample * vad::HOP_LENGTH as f64;
+    for (index, &onset) in truth.iter().enumerate() {
+        let nearest = pasted
+            .regions
+            .iter()
+            .map(|region| region.start as i64)
+            .min_by_key(|start| (start - onset as i64).abs())
+            .expect("the pasted material came back without a region");
+        let error = (nearest - onset as i64) as f64 * ms_per_sample;
+        let direction = if error > 0.0 { "after" } else { "before" };
+        assert!(
+            error.abs() <= hop_ms,
+            "paste {index} at {onset}: the nearest region start is {:.1} ms {direction} its \
+             offset, past the detector's one {hop_ms:.0} ms hop",
+            error.abs()
+        );
+    }
     let read = pasted
         .regions
         .iter()
