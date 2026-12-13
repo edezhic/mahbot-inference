@@ -258,6 +258,16 @@ const VOCABULARY: &[&str] = &[
     "tokenizer.ggml.token_type",
 ];
 
+/// The one GGUF open, with the three vocabulary tables left in the file and read through
+/// [`mahbot_rlx_gguf::Skipped`] slices rather than materialised.
+pub(crate) fn open_file(path: impl AsRef<Path>) -> Result<GgufFile> {
+    let path = path.as_ref();
+    let file = GgufFile::from_path_mmap_skipping(path, VOCABULARY)
+        .with_context(|| format!("open gguf {}", path.display()))?;
+    opened(path);
+    Ok(file)
+}
+
 pub struct Model {
     pub path: PathBuf,
     pub file: GgufFile,
@@ -368,9 +378,7 @@ impl Model {
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let file = GgufFile::from_path_mmap_skipping(&path, VOCABULARY)
-            .with_context(|| format!("open gguf {}", path.display()))?;
-        opened(&path);
+        let file = open_file(&path)?;
 
         let arch = meta_str(&file, "general.architecture")
             .unwrap_or("")
@@ -425,9 +433,7 @@ impl Model {
 
     pub fn open_ced(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let file = GgufFile::from_path_mmap_skipping(&path, VOCABULARY)
-            .with_context(|| format!("open gguf {}", path.display()))?;
-        opened(&path);
+        let file = open_file(&path)?;
         let arch = meta_str(&file, "general.architecture").unwrap_or("");
         if arch != "ced" {
             bail!(

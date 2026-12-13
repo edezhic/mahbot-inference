@@ -724,7 +724,7 @@ impl Transcriber {
     }
 
     fn decoder(pair: &Pair) -> Result<Decoder> {
-        Decoder::from_model(&pair.body).context("the recognition decoder")
+        Decoder::from_file(&pair.body.file).context("the recognition decoder")
     }
 
     fn with_decoder(

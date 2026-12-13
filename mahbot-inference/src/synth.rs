@@ -270,7 +270,7 @@ impl Synthesis {
         };
         let (encoder, frame) = crate::overlap::opens(
             "vocabulary",
-            || Encoder::from_model(&pair.body),
+            || Encoder::from_file(&pair.body.file),
             || {
                 crate::report::compiled("tts-frame", || {
                     graphs::tts_code_predictor_frame(pair.sound.clone(), capacity_pred, sampler)

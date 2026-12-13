@@ -217,7 +217,7 @@ fn long_recordings_read_through_both_paths() {
     let Some((pair, tagger)) = open() else {
         return;
     };
-    let decoder = Decoder::from_model(&pair.body)
+    let decoder = Decoder::from_file(&pair.body.file)
         .unwrap_or_else(|error| panic!("the recognition decoder: {error:#}"));
     let mut transcriber = Transcriber::open(Arc::clone(&pair), tagger, support::ceiling_mib())
         .expect("the transcriber opens");

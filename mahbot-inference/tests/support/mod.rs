@@ -391,7 +391,7 @@ pub struct Answer {
 }
 
 pub fn listen_answer(pair: &std::sync::Arc<Pair>, path: &std::path::Path) -> Answer {
-    let decoder = Decoder::from_model(&pair.body)
+    let decoder = Decoder::from_file(&pair.body.file)
         .unwrap_or_else(|error| panic!("the recognition decoder: {error:#}"));
     let mut audio = mahbot_inference::host::wav_mono_16k(
         &path.display().to_string(),

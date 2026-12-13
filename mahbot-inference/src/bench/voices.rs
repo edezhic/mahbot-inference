@@ -164,7 +164,7 @@ pub(crate) fn select(
     ceiling: MemoryCeiling,
 ) -> Result<Selection> {
     let decoder =
-        Decoder::from_model(&asr.body).context("a decoder for the intelligibility check")?;
+        Decoder::from_file(&asr.body.file).context("a decoder for the intelligibility check")?;
     let mut clip = listen::Clip::build(asr, &decoder, PROBE_FRAMES)
         .context("the intelligibility check's recognition path")?;
     deadline.check("voices")?;
