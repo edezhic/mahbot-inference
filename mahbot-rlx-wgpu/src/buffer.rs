@@ -1303,6 +1303,22 @@ pub fn compact_plan(graph: &Graph) -> MemoryPlan {
     }
 }
 
+/// Say why a graph kept its own copy of the weights, once per scope: a daemon that recompiles for
+/// every prompt length does not repeat it, and a second model's refusal is not lost. The processor
+/// pool's twin is copied rather than shared — the two backends sit in crates with no common home for
+/// it — and keys its refusals by scope and kind, since it reports two of them.
+fn refused_once(scope: u64, note: impl FnOnce() -> String) {
+    static SAID: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+    let mut said = SAID
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if said.contains(&scope) {
+        return;
+    }
+    said.push(scope);
+    eprintln!("[mahbot-rlx-wgpu] {}", note());
+}
+
 impl Arena {
     pub fn from_plan_with_scratch(
         device: &wgpu::Device,
@@ -1802,6 +1818,23 @@ impl Arena {
                     weight_allocation = Some(allocation);
                 }
                 None => {
+                    if shared_scope {
+                        let bytes: usize = weight_candidates
+                            .iter()
+                            .map(|(_, _, nbytes, _)| *nbytes)
+                            .sum();
+                        refused_once(scope, || {
+                            format!(
+                                "the shared weight pool could not take this graph's {:.1} MiB of \
+                                 weights, so the graph keeps its own copy — a second graph of the \
+                                 same model holds a second copy too; the pool holds at most {:.0} \
+                                 MiB per process and a layout its shards cannot hold stays out as \
+                                 well",
+                                bytes as f64 / (1 << 20) as f64,
+                                MAX_SHARED_WEIGHT_BYTES as f64 / (1 << 20) as f64,
+                            )
+                        });
+                    }
                     weight_cursor = place_private_weights(
                         &mut plan,
                         &mut tail,

@@ -131,7 +131,7 @@ struct Pool {
 }
 
 /// The ceiling on the weight bytes the pool's files hold: past it, the pool takes no new weight.
-const POOL_BYTES: usize = 2560 << 20;
+pub const POOL_BYTES: usize = 2560 << 20;
 
 #[cfg(unix)]
 static POOL: Mutex<Option<Pool>> = Mutex::new(None);
@@ -144,6 +144,21 @@ pub fn clear() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
+}
+
+/// The weight bytes the pool's files hold: one copy of each weight it took, page-rounded.
+pub fn pooled_bytes() -> usize {
+    #[cfg(unix)]
+    {
+        let pool = POOL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pool.as_ref().map_or(0, |pool| pool.bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
 }
 
 /// How many descriptors the pool holds: one per scope's backing file, however many weights it holds.

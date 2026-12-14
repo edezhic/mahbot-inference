@@ -259,7 +259,7 @@ impl Reading {
             "peak_bytes": self.memory.peak,
             "resting_gpu_bytes": self.memory.gpu_now,
             "peak_gpu_bytes": self.memory.gpu_peak,
-            "memory": Basis::of([self.memory.footprint]).field(),
+            "memory": self.memory.basis.field(),
             "device": self.device,
             "arrival": self.arrival,
             "pool": self.pool,
@@ -306,16 +306,8 @@ impl Reading {
             .with_context(|| "the reading has no `detail`")?
             .clone();
         let token = string("memory")?;
-        let footprint = if token == Basis::Footprint.field() {
-            true
-        } else if token == Basis::Resident.field() {
-            false
-        } else {
-            bail!(
-                "the reading's `memory` is `{token}`, not `{}` or `{}`",
-                Basis::Footprint.field(),
-                Basis::Resident.field()
-            );
+        let Some(basis) = Basis::from_field(token) else {
+            bail!("the reading's `memory` is `{token}`, not a basis this build knows");
         };
         Ok(Self {
             row: string("row")?.to_string(),
@@ -327,7 +319,7 @@ impl Reading {
                 peak: bytes("peak_bytes")?,
                 gpu_now: bytes("resting_gpu_bytes")?,
                 gpu_peak: bytes("peak_gpu_bytes")?,
-                footprint,
+                basis,
             },
             device: string("device")?.to_string(),
             detail,
@@ -683,10 +675,25 @@ pub(crate) fn screening(label: &str, bounds: Bounds) -> Vec<&'static str> {
         lanes_arm(label),
         language_arm(label),
     );
-    // The processor's multi-row multiply is the engine's switch, not the product's, but a take under
-    // it is no more a record witness than one under a `MAHBOT_*` arm.
-    if mahbot_rlx_ir::env::var("RLX_GGUF_MR").is_some() {
-        reasons.push("RLX_GGUF_MR selects the processor multi-row A/B arm");
+    // The engines' own switches are A/B arms too: a take under one is no more a record witness than
+    // one under a `MAHBOT_*` arm.
+    for (name, reason) in [
+        (
+            "RLX_GGUF_MR",
+            "RLX_GGUF_MR selects the processor multi-row A/B arm",
+        ),
+        (
+            "RLX_WGPU_SHARE_WEIGHTS",
+            "RLX_WGPU_SHARE_WEIGHTS selects the graphics weight-sharing A/B arm",
+        ),
+        (
+            "RLX_CPU_SHARED_WEIGHTS",
+            "RLX_CPU_SHARED_WEIGHTS selects the processor weight-sharing A/B arm",
+        ),
+    ] {
+        if mahbot_rlx_ir::env::var(name).is_some() {
+            reasons.push(reason);
+        }
     }
     reasons
 }

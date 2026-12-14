@@ -155,11 +155,23 @@ fn note_origin_label(key: &str, label: &Arc<str>) {
     });
 }
 
-pub fn scope_of<'a>(names: impl Iterator<Item = &'a str>) -> Option<Arc<str>> {
+/// The one file every weight this build declared came from, or `None` when there is not one.
+/// `past_generated` skips the parameters with no recorded origin — the ones the build generated
+/// rather than read — which only a build that asked for
+/// [`mahbot_rlx_flow::ModelFlow::share_past_generated`] may do.
+pub fn scope_of<'a>(
+    names: impl Iterator<Item = &'a str>,
+    past_generated: bool,
+) -> Option<Arc<str>> {
     let origins = peek_origins()?;
     let mut scope: Option<&Arc<str>> = None;
     for name in names {
-        let this = origins.get(bare_name(name))?;
+        let Some(this) = origins.get(bare_name(name)) else {
+            if past_generated {
+                continue;
+            }
+            return None;
+        };
         match scope {
             Some(known) if known.as_ref() != this.as_ref() => return None,
             Some(_) => {}
@@ -1109,8 +1121,11 @@ mod tests {
         super::note_origin_label("blk.0.attn_q.weight", &one);
         super::note_origin_label("blk.0.attn_k.weight#3", &one);
         assert_eq!(
-            super::scope_of(["blk.0.attn_q.weight", "blk.0.attn_k.weight#3"].into_iter())
-                .as_deref(),
+            super::scope_of(
+                ["blk.0.attn_q.weight", "blk.0.attn_k.weight#3"].into_iter(),
+                false
+            )
+            .as_deref(),
             Some("/models/one.gguf"),
             "one model's names, with the `#step` a stacked tensor carries"
         );
@@ -1121,15 +1136,24 @@ mod tests {
             "the compile still reads the record the scope came from"
         );
         assert_eq!(
-            super::scope_of(std::iter::empty()),
+            super::scope_of(std::iter::empty(), false),
             None,
             "the compile emptied the record, so nothing is left to answer with"
         );
         super::note_origin_label("a", &one);
         super::note_origin_label("b", &two);
-        assert_eq!(super::scope_of(["a", "b"].into_iter()), None);
+        assert_eq!(super::scope_of(["a", "b"].into_iter(), false), None);
         super::note_origin_label("a", &one);
-        assert_eq!(super::scope_of(["a", "noted-by-nobody"].into_iter()), None);
+        assert_eq!(
+            super::scope_of(["a", "noted-by-nobody"].into_iter(), false),
+            None,
+            "a parameter with no origin withholds the scope"
+        );
+        assert_eq!(
+            super::scope_of(["a", "noted-by-nobody"].into_iter(), true).as_deref(),
+            Some("/models/one.gguf"),
+            "a build that asked for it declares the scope past the parameters it generated"
+        );
         super::clear_origins();
         assert!(
             super::take_origins().is_empty(),

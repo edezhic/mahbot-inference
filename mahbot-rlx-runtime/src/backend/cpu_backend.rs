@@ -150,6 +150,34 @@ impl Backend for CpuBackend {
     }
 }
 
+/// The ways a graph can end up keeping its own copy of the weights.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    /// The shared arena itself could not be mapped.
+    ArenaUnmapped,
+    /// The pool mapped, but declined some of the graph's weights.
+    WeightsRefused,
+}
+
+/// Say why a graph kept its own copy of the weights, once per scope and refusal: a daemon that
+/// recompiles for every prompt length does not repeat it, and a second model's refusal is not lost.
+/// The graphics pool's twin is copied rather than shared: the two backends sit in crates with no
+/// common home for it.
+fn refused_once(scope: &str, refusal: Refusal, note: impl FnOnce() -> String) {
+    static SAID: std::sync::Mutex<Vec<(String, Refusal)>> = std::sync::Mutex::new(Vec::new());
+    let mut said = SAID
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if said
+        .iter()
+        .any(|(seen, seen_refusal)| seen == scope && *seen_refusal == refusal)
+    {
+        return;
+    }
+    said.push((scope.to_string(), refusal));
+    eprintln!("[mahbot-rlx-cpu] {}", note());
+}
+
 fn build_cpu_executable(
     graph: Graph,
     plan: MemoryPlan,
@@ -168,7 +196,36 @@ fn build_cpu_executable(
                 .iter()
                 .map(|(name, nbytes, off)| (name.clone(), *nbytes, *off))
                 .collect();
-            let (arena, present) = Arena::from_plan_shared(plan, &scope, &keys)?;
+            let Some((arena, present)) = Arena::from_plan_shared(plan, &scope, &keys) else {
+                refused_once(&scope, Refusal::ArenaUnmapped, || {
+                    format!(
+                        "the shared arena could not be mapped, so this graph keeps its own copy of \
+                         its {} weights",
+                        slots.len()
+                    )
+                });
+                return None;
+            };
+            let refused: Vec<usize> = slots
+                .iter()
+                .zip(&present)
+                .filter_map(|((_, nbytes, _), here)| here.is_none().then_some(*nbytes))
+                .collect();
+            if !refused.is_empty() {
+                let bytes: usize = refused.iter().sum();
+                refused_once(&scope, Refusal::WeightsRefused, || {
+                    format!(
+                        "the shared weight pool could not take {} of {} weights ({:.1} MiB), so this \
+                         graph keeps its own copy of them — a second graph of the same model holds a \
+                         second copy too; the pool holds at most {} MiB per process and a weight it \
+                         cannot map stays out as well",
+                        refused.len(),
+                        slots.len(),
+                        bytes as f64 / (1 << 20) as f64,
+                        mahbot_rlx_cpu::shared_params::POOL_BYTES >> 20
+                    )
+                });
+            }
             for ((name, _, offset), here) in slots.iter().zip(present) {
                 match here {
                     Some(true) => {

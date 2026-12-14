@@ -30,6 +30,7 @@ pub struct ModelFlow {
     extra_outputs: Vec<HirNodeId>,
     extension_plan: FlowExtensionPlan,
     weight_storage: Option<crate::WeightStorage>,
+    share_past_generated: bool,
 }
 
 impl ModelFlow {
@@ -43,7 +44,19 @@ impl ModelFlow {
             extra_outputs: Vec::new(),
             extension_plan: FlowExtensionPlan::default(),
             weight_storage: None,
+            share_past_generated: false,
         }
+    }
+
+    /// Let this build's file-backed parameters declare a weight-sharing scope even though the build
+    /// also generates parameters of its own: a generated parameter is not a weight, so it must not
+    /// withhold the scope that gives a call's graphs one copy of the weights the file backs. Sound
+    /// only where a generated parameter's bytes follow from its name and byte length — the pair a
+    /// pool slot is keyed by, so a write the scope has already made can only be the same bytes.
+    #[must_use]
+    pub fn share_past_generated(mut self) -> Self {
+        self.share_past_generated = true;
+        self
     }
 
     /// Overrides `RLX_WEIGHT_STORAGE`; without it a flow keeps f32 unless the environment opts in.
@@ -179,6 +192,7 @@ impl ModelFlow {
             profile: self.profile,
             output_names,
             primary_shape: primary.shape,
+            share_past_generated: self.share_past_generated,
         })
     }
 
@@ -196,6 +210,9 @@ impl ModelFlow {
 #[derive(Debug, Clone)]
 pub struct BuiltModel {
     pub module: GraphModule,
+    /// Whether this build asked to share past the parameters it generated: see
+    /// [`ModelFlow::share_past_generated`].
+    pub share_past_generated: bool,
     pub params: HashMap<String, Vec<f32>>,
     /// Packed U8 params attached after compile via `set_param_typed`.
     pub typed_params: Vec<(String, Vec<u8>, mahbot_rlx_ir::DType)>,
@@ -226,6 +243,7 @@ impl BuiltModel {
             profile: CompileProfile::default(),
             output_names: vec!["output".into()],
             primary_shape,
+            share_past_generated: false,
         })
     }
 
@@ -244,6 +262,7 @@ impl BuiltModel {
             profile: CompileProfile::default(),
             output_names: vec!["output".into()],
             primary_shape,
+            share_past_generated: false,
         })
     }
 

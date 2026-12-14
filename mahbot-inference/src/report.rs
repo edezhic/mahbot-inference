@@ -313,7 +313,7 @@ pub struct Memory {
     pub peak: Option<u64>,
     pub gpu_now: Option<u64>,
     pub gpu_peak: Option<u64>,
-    pub footprint: bool,
+    pub(crate) basis: Basis,
 }
 
 impl Memory {
@@ -325,21 +325,54 @@ impl Memory {
                 peak: None,
                 gpu_now: vm.gpu,
                 gpu_peak: None,
-                footprint: true,
+                basis: Basis::Footprint,
             },
             None => Self {
                 now: resident_rss(),
                 peak: None,
                 gpu_now: None,
                 gpu_peak: None,
-                footprint: false,
+                basis: Basis::Resident,
             },
+        }
+    }
+
+    /// What the process holds whatever backs it: the pages it is charged for, plus the pool's one
+    /// copy of the pooled weights. A file-backed page is charged to nobody and a page mapped into two
+    /// executables' arenas is counted twice by the kernel's resident figure, so neither the footprint
+    /// nor the resident count can show that both graphs hold one copy of the same weights. The whole
+    /// pool is added: the caller must be a process that serves the row's model alone, as a stand
+    /// child is. Without a footprint to start from this is the resident count, which counts the
+    /// shared mapping once per arena and so cannot show the saving either.
+    #[must_use]
+    pub(crate) fn take_held() -> Self {
+        let Some(vm) = vm() else {
+            return Self::take();
+        };
+        Self {
+            now: Some(vm.footprint + mahbot_rlx_cpu::shared_params::pooled_bytes() as u64),
+            peak: None,
+            gpu_now: None,
+            gpu_peak: None,
+            basis: Basis::Held,
         }
     }
 
     #[must_use]
     pub fn finish(self) -> Self {
-        if !self.footprint {
+        if self.basis == Basis::Held {
+            // The pool is read again here as the footprint is: the resting figure is taken at
+            // `take_held` and the peak at `finish`, and a row's warm arm compiles nothing.
+            let peak = vm()
+                .and_then(|vm| vm.peak)
+                .map(|peak| peak + mahbot_rlx_cpu::shared_params::pooled_bytes() as u64);
+            return Self {
+                peak,
+                gpu_peak: None,
+                ..self
+            };
+        }
+        if self.basis != Basis::Footprint {
             return Self {
                 peak: peak_rss(),
                 gpu_peak: None,
@@ -400,22 +433,20 @@ fn pair_gpu(gpu: Option<u64>, total: Option<u64>) -> Option<u64> {
 pub(crate) enum Basis {
     Footprint,
     Resident,
+    /// The footprint plus the one shared copy of the pooled weights ([`Memory::take_held`]).
+    Held,
     Mixed,
 }
 
 impl Basis {
     #[must_use]
-    pub(crate) fn of(rows: impl IntoIterator<Item = bool>) -> Self {
-        let mut flags = rows.into_iter();
-        let Some(first) = flags.next() else {
+    pub(crate) fn of(rows: impl IntoIterator<Item = Self>) -> Self {
+        let mut rows = rows.into_iter();
+        let Some(first) = rows.next() else {
             return Self::Footprint;
         };
-        if flags.all(|flag| flag == first) {
-            if first {
-                Self::Footprint
-            } else {
-                Self::Resident
-            }
+        if rows.all(|row| row == first) {
+            first
         } else {
             Self::Mixed
         }
@@ -426,8 +457,18 @@ impl Basis {
         match self {
             Self::Footprint => "footprint",
             Self::Resident => "resident",
+            Self::Held => "held",
             Self::Mixed => "mixed",
         }
+    }
+
+    /// A row is measured on one basis, so no row parses as `Mixed`: it only summarises a record's
+    /// rows.
+    #[must_use]
+    pub(crate) fn from_field(field: &str) -> Option<Self> {
+        [Self::Footprint, Self::Resident, Self::Held]
+            .into_iter()
+            .find(|basis| basis.field() == field)
     }
 }
 
@@ -534,7 +575,7 @@ mod tests {
             peak: Some(3 << 30),
             gpu_now: Some(512 << 20),
             gpu_peak: Some(1 << 30),
-            footprint: true,
+            basis: Basis::Footprint,
         };
         assert_eq!(measured.system_now_text(), "1.50GiB");
         assert_eq!(measured.gpu_now_text(), "512.0MiB");

@@ -157,7 +157,7 @@ fn table(rows: &[Reading]) -> Result<String> {
 
 fn compose(rows: &[Reading]) -> Result<(String, String)> {
     let table = table(rows)?;
-    let basis = report::Basis::of(rows.iter().map(|row| row.memory.footprint));
+    let basis = report::Basis::of(rows.iter().map(|row| row.memory.basis));
     let inputs = format!(
         "- memory: {}\n- corpus: `{}`\n",
         basis.field(),
@@ -190,7 +190,7 @@ mod tests {
                     peak: Some(3 << 30),
                     gpu_now: Some(512 << 20),
                     gpu_peak: Some(1 << 30),
-                    footprint: true,
+                    basis: report::Basis::Footprint,
                 },
             ),
             reading(
@@ -200,7 +200,7 @@ mod tests {
                     peak: None,
                     gpu_now: None,
                     gpu_peak: None,
-                    footprint: false,
+                    basis: report::Basis::Resident,
                 },
             ),
         ];

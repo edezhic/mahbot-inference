@@ -1164,6 +1164,8 @@ pub fn lfm3_prompt(model: Arc<Model>, rows: usize) -> Result<BuiltModel> {
     let mut weights = LoaderWeights::new(model.clone());
     let flow = ModelFlow::new(format!("lfm3_prompt_{rows}"))
         .with_profile(profile())
+        // The prompt's RoPE tables are generated, not read: ModelFlow::share_past_generated.
+        .share_past_generated()
         .input("x", Shape::new(&[rows, model.lfm3().d], DType::F32))
         .layer_stage(Lfm3Stage {
             plan: Lfm3Plan::of(model.lfm3())?,
@@ -2919,6 +2921,7 @@ impl Runner {
                 .keys()
                 .map(String::as_str)
                 .chain(built.typed_params.iter().map(|(name, _, _)| name.as_str())),
+            built.share_past_generated,
         );
         mahbot_rlx_runtime::set_param_sharing_scope(scope.as_deref().unwrap_or(""));
         let hir = built

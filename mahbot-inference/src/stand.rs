@@ -237,7 +237,12 @@ fn generation(row: &Row, text: &str, steps: usize, deadline: &Deadline) -> Resul
     };
     answered("cold", &cold)?;
     let opened = loader::take_opened();
-    let memory = report::Memory::take();
+    // The processor's two graphs hold one copy of the weights; `report::Memory::take_held` says why
+    // the row counts what the process holds rather than its footprint. Graphics keeps the footprint.
+    let memory = match crate::device::of() {
+        mahbot_rlx_runtime::Device::Cpu => report::Memory::take_held(),
+        _ => report::Memory::take(),
+    };
     let held = cache.reading(opened)?;
     let t = Stopwatch::start();
     let warm = generator.generate_steps(text, steps)?;
@@ -753,7 +758,7 @@ fn table(readings: &[Reading]) -> String {
 }
 
 fn inputs_note(readings: &[Reading]) -> String {
-    let basis = report::Basis::of(readings.iter().map(|reading| reading.memory.footprint));
+    let basis = report::Basis::of(readings.iter().map(|reading| reading.memory.basis));
     let processor = readings.iter().all(|reading| {
         crate::device::from_label(&reading.device) == Some(mahbot_rlx_runtime::Device::Cpu)
     });
@@ -769,8 +774,18 @@ fn inputs_note(readings: &[Reading]) -> String {
         (Some(low), Some(high)) => format!("- pool: {low}–{high} workers\n"),
         _ => String::new(),
     };
+    // A row measured on a basis of its own says on the record's line what that basis means.
+    let held = readings
+        .iter()
+        .any(|reading| reading.memory.basis == report::Basis::Held);
+    let note = if held {
+        " (the generation row counts what the process holds — the footprint plus the pool's one copy \
+         of the weights, not the kernel's resident figure, which counts that copy once per mapping)"
+    } else {
+        ""
+    };
     format!(
-        "{pool}- memory: {}\n- models: `{}`\n- corpus: `{}`\n",
+        "{pool}- memory: {}{note}\n- models: `{}`\n- corpus: `{}`\n",
         basis.field(),
         crate::paths::root().display(),
         crate::paths::corpus().display()
@@ -802,7 +817,7 @@ mod tests {
                 peak: Some(3 << 30),
                 gpu_now: Some(1 << 30),
                 gpu_peak: Some(1_536 << 20),
-                footprint: true,
+                basis: report::Basis::Footprint,
             },
             run::detail([("frames", json!(330)), ("digest", json!("deadbeef"))]),
         );
@@ -817,7 +832,7 @@ mod tests {
         assert_eq!(parsed.memory.peak, printed.memory.peak);
         assert_eq!(parsed.memory.gpu_now, printed.memory.gpu_now);
         assert_eq!(parsed.memory.gpu_peak, printed.memory.gpu_peak);
-        assert!(parsed.memory.footprint);
+        assert_eq!(parsed.memory.basis, report::Basis::Footprint);
         assert_eq!(parsed.device, printed.device);
         assert_eq!(parsed.pool, printed.pool);
         assert_eq!(parsed.detail, printed.detail);

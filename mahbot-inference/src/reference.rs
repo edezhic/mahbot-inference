@@ -80,7 +80,10 @@ pub const STAND_WAKE_ACTIVE: WakeWitness = WakeWitness {
 
 /// The generation row's witness: the token ids the graphics path answers for the row's fixed prompt,
 /// and the text they decode to. The ids are pinned whole so a divergence can be reported where it
-/// is; the text is pinned by its digest, because it carries the model's own narrow spaces.
+/// is; the text is pinned by its digest, because it carries the model's own narrow spaces. The
+/// processor's reference is its first divergence from these ids — step 79 of the row's 128, token
+/// 1672 against the pinned 1978 — which the stand prints and no row fails over, so a change must not
+/// move it earlier.
 pub const STAND_GENERATION_TEXT_SHA256: &str =
     "6bf4d207716f8cd6d522291e460ee7f2e83d39e32f6b736362eba2fa1c9fa094";
 

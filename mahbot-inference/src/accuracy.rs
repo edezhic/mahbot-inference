@@ -42,7 +42,7 @@ pub fn main_entry() {
         run::refuse_record(LABEL, &[run::NO_PROCESSOR_RECORD]);
         return;
     }
-    let basis = crate::report::Basis::of([crate::report::Memory::take().footprint]);
+    let basis = crate::report::Basis::of([crate::report::Memory::take().basis]);
     let (body, inputs) = compose(&material, &reads, basis);
     run::resolved_or_exit(
         LABEL,

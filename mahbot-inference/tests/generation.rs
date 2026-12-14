@@ -9,9 +9,21 @@ use mahbot_inference::generate::{Generator, Mode};
 use mahbot_inference::stand::{GENERATION_PROMPT, GENERATION_STEPS};
 use mahbot_inference::{device, reference};
 
+/// The device and the route counters it feeds are process-global, so the two calls here must not run
+/// at once whatever `--test-threads` says: a call would count another's projections.
+static DEVICE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn one_call_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[test]
 fn the_generation_call_answers_the_pinned_tokens() {
+    let _device = one_call_at_a_time();
     let mut generator = Generator::open().expect("the generation family's file opens");
+    mahbot_rlx_wgpu::gguf_gpu::reset_route_counts();
     let answer = generator
         .generate_steps(GENERATION_PROMPT, GENERATION_STEPS)
         .expect("a generation");
@@ -43,6 +55,22 @@ fn the_generation_call_answers_the_pinned_tokens() {
             reference::STAND_GENERATION_TEXT_SHA256,
             "the text the pinned tokens decode to"
         );
+        // The route of every 8-bit projection, at the size it is taken at: the prompt pass's 153
+        // multi-row projections on the device's grouped GEMM (whichever tile serves it), the one-row
+        // ones on the per-row GEMV (the head once, then 154 a step for 128 steps), and none on the
+        // host or the scratch arm — the reservation the prompt arena used to book admitted the
+        // grouped route and nothing may have traded it away.
+        let routes = mahbot_rlx_wgpu::gguf_gpu::route_counts();
+        assert_eq!(
+            (routes.grouped + routes.coop, routes.per_row),
+            (153u64, 1 + 154 * GENERATION_STEPS as u64),
+            "the projections' routes moved: {routes:?}"
+        );
+        assert_eq!(
+            (routes.host, routes.scratch, routes.q1_0_gemm),
+            (0, 0, 0),
+            "no packed multiply fell off the device: {routes:?}"
+        );
     }
     let first = generator
         .generate(GENERATION_PROMPT, 8, Mode::Sample { seed: 7 })
@@ -64,6 +92,7 @@ fn the_generation_call_answers_the_pinned_tokens() {
 /// move either.
 #[test]
 fn the_long_call_answers_the_pinned_tokens() {
+    let _device = one_call_at_a_time();
     let prompt = reference::LONG_CALL_PARAGRAPH.repeat(reference::LONG_CALL_REPEATS);
     let mut generator = Generator::open().expect("the generation family's file opens");
     // The bound is what this call exists to exercise, so the answer below must be the bounded
