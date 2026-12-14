@@ -10,6 +10,7 @@ use mahbot_rlx_ir::hir::HirModule;
 use mahbot_rlx_ir::lir::LirModule;
 #[cfg(feature = "cpu")]
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 #[cfg(feature = "cpu")]
 use std::sync::Arc;
 
@@ -420,7 +421,16 @@ pub trait ExecutableGraph: Send {
             .collect()
     }
 
-    fn register_kv_row_feed(&mut self, _handle_name: &str, _output_index: usize) -> bool {
+    /// Point a resident handle's row feed at the graph output a step publishes, and state how the
+    /// plane's rows are addressed: `ring` is the number of slots the plane's mask can still show,
+    /// so the row a step writes lands at `position % ring`; `None` keeps row index and position the
+    /// same.
+    fn register_kv_row_feed(
+        &mut self,
+        _handle_name: &str,
+        _output_index: usize,
+        _ring: Option<NonZeroUsize>,
+    ) -> bool {
         false
     }
 

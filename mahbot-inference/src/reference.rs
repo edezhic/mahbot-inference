@@ -100,10 +100,11 @@ pub const STAND_GENERATION_TOKENS: &[usize] = &[
 
 /// The long-call witness: a prompt past the generation family's 256-key window — 551 rows — repeated
 /// from one paragraph so the call's text is one constant and a count, and the fixed short generation
-/// that follows it. The cache holds the prompt plus the steps, so this prompt alone puts the windowed
-/// layers' cache past the window on both passes — which the row below the window cannot. The
-/// graphics answer is the pin; the processor answers the same tokens today and is compared, not
-/// failed, as everywhere else.
+/// that follows it. The cache holds the prompt plus the steps, so the windowed layers' planes are
+/// rings here and their decode steps read the keys the window still shows in the plane's slot order
+/// rather than the prompt's; the row below the window never wraps and reads the position's order.
+/// The graphics answer is the pin — the ringed decode steps' own answer — and the processor is
+/// compared, not failed, as everywhere else.
 pub const LONG_CALL_PARAGRAPH: &str = "A decoder layer of this family either attends or convolves. \
      The layers that attend are of two kinds: one kind reads the whole context, the other reads a \
      window of its last keys and nothing older. A call writes its prompt once and then appends one \

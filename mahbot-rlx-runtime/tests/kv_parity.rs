@@ -141,7 +141,7 @@ fn a_registered_row_feed_accumulates_into_the_resident_handle() {
     c.set_param("one", &[1.0f32; CAP * ROW]);
     c.finalize_params();
     let zeros = vec![0.0f32; CAP * ROW];
-    if !c.bind_gpu_handle("past_k", &zeros) || !c.register_kv_row_feed("past_k", 0) {
+    if !c.bind_gpu_handle("past_k", &zeros) || !c.register_kv_row_feed("past_k", 0, None) {
         return;
     }
     let mut seed = zeros.clone();
@@ -178,7 +178,7 @@ fn cpu_resident_kv_feeds_one_row_per_step() {
     let mut model = vec![0f32; UPPER * D];
     model[..D].copy_from_slice(&[1.0, 2.0, 3.0]);
     assert!(c.bind_gpu_handle("past_k", &model));
-    assert!(c.register_kv_row_feed("past_k", 1));
+    assert!(c.register_kv_row_feed("past_k", 1, None));
     assert!(c.has_gpu_handle("past_k"));
 
     for (step, past_len) in (1..=UPPER).enumerate() {

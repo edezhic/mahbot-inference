@@ -177,23 +177,36 @@ impl WgpuExecutable {
         );
     }
 
-    pub fn register_kv_row_feed(&mut self, handle_name: &str, output_index: usize) -> bool {
+    pub fn register_kv_row_feed(
+        &mut self,
+        handle_name: &str,
+        output_index: usize,
+        ring: Option<NonZeroUsize>,
+    ) -> bool {
         if !self.can_bind_gpu_handle(handle_name) {
             return false;
         }
-        self.kv_row_feeds
-            .insert(handle_name.to_string(), output_index);
+        self.kv_row_feeds.insert(
+            handle_name.to_string(),
+            KvRowFeed {
+                output: output_index,
+                ring,
+            },
+        );
         true
     }
 
     /// Fold each registered feed's new-token row (`src_row` of its output) into the resident handle at
-    /// `dst_row`, device-side. Only a genuine no-op (same node AND same row) is skipped, and it stays a
-    /// success: a consumer that folds a row where it already sits must not be pushed onto its host
-    /// fallback.
+    /// `dst_row` — at its ring's slot, for a plane registered with one — device-side. Only a genuine
+    /// no-op (same node AND same row) is skipped, and it stays a success: a consumer that folds a row
+    /// where it already sits must not be pushed onto its host fallback.
     pub fn feed_kv_row(&mut self, src_row: usize, dst_row: usize, row_elems: usize) -> bool {
         self.kv_feed(src_row, 0, &[dst_row], 0, row_elems)
     }
 
+    /// Fold one row of every registered feed's `[batch, src_seq_cap, row_elems]` output into its
+    /// handle's lane `b` at `dst_rows[b]`. A ring belongs to a single-plane row feed; these
+    /// destinations address lanes, so a ringed handle must not be fed through here.
     pub fn feed_kv_batch_major_ragged(
         &mut self,
         src_row: usize,
@@ -202,6 +215,10 @@ impl WgpuExecutable {
         dst_seq_cap: usize,
         row_elems: usize,
     ) -> bool {
+        debug_assert!(
+            self.kv_row_feeds.values().all(|feed| feed.ring.is_none()),
+            "a ringed plane cannot be fed by lane"
+        );
         self.kv_feed(src_row, src_seq_cap, dst_rows, dst_seq_cap, row_elems)
     }
 
@@ -278,6 +295,8 @@ impl WgpuExecutable {
         staging
     }
 
+    /// Fold each registered feed's row into its handle device-side, at the ring's slot when the feed
+    /// has one.
     fn kv_feed(
         &mut self,
         src_row: usize,
@@ -298,8 +317,8 @@ impl WgpuExecutable {
             no_op: bool,
         }
         let mut moves: Vec<Move> = Vec::with_capacity(self.kv_row_feeds.len() * dst_rows.len());
-        for (name, &out_idx) in &self.kv_row_feeds {
-            let Some(&out_id) = self.graph.outputs.get(out_idx) else {
+        for (name, feed) in &self.kv_row_feeds {
+            let Some(&out_id) = self.graph.outputs.get(feed.output) else {
                 return false;
             };
             let Some(&in_id) = self.input_offsets.get(name.as_str()) else {
@@ -314,7 +333,8 @@ impl WgpuExecutable {
             // holds beside the slots — the same rule the reads use, so a row the feed copies is a row they
             // answer.
             for (b, &dst_first) in dst_rows.iter().enumerate() {
-                let (src_at, dst_at) = (b * src_seq_cap + src_row, b * dst_seq_cap + dst_first);
+                let dst = feed.ring.map_or(dst_first, |ring| dst_first % ring.get());
+                let (src_at, dst_at) = (b * src_seq_cap + src_row, b * dst_seq_cap + dst);
                 let (Some((src_off, _)), Some((dst_off, _))) = (
                     self.arena_row_range(out_id, src_at, row_elems),
                     self.arena_row_range(in_id, dst_at, row_elems),

@@ -19,6 +19,13 @@
 //! A bound changes how a row's summation groups — a block's span is one gemm and one softmax — but
 //! every key it leaves out is one the mask hides, and a hidden key's weight is exactly zero, so the
 //! answer and the tokens that come out are the ones the unbounded walk gave.
+//!
+//! A ringed plane is the one thing that moves a row: the span still leaves out only hidden keys, but
+//! the keys it keeps reach the sum in the plane's slot order rather than the position's, so a
+//! wrapped plane's rounding can differ from an unringed one's. The span itself stays contiguous —
+//! `key_span` walks from the first visible key to the end — so a ring's hole in the middle of it is
+//! stood down by the mask as any other hidden key is, or, on the x86 live-key route, dropped from
+//! the live set before the walk; no route here may assume the keys a mask keeps are one run.
 use crate::thunk::*;
 
 /// The first key a `Custom` mask keeps. Every key below it is hidden by that same mask, so a walk

@@ -4,6 +4,7 @@
 
 //! Graph assembly: one `ModelFlow` and one `LayerStage` per product graph, with shapes taken from the files.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1218,6 +1219,21 @@ pub fn plane_rows(capacity: usize, rows: usize) -> usize {
     capacity + usize::from(rows == 1)
 }
 
+/// The slots a resident plane keeps for a mask that reaches `window` keys back (`None`: the whole
+/// context): the `window` keys one query can still show plus the slot the step overwrites, which
+/// holds the key that has just left the window, and never more than the call has. The step's own key
+/// waits in the scratch row after them. A position's row is its slot, so a plane this short wraps and
+/// a step's key overwrites the one that just left.
+pub fn ring_slots(capacity: usize, window: Option<usize>) -> usize {
+    capacity.min(window.map_or(usize::MAX, |w| w + 1))
+}
+
+/// The rows a resident plane holds: its ring's slots and the append's scratch row after them, which
+/// every step mask marks visible.
+pub fn ringed_plane_rows(capacity: usize, window: Option<usize>) -> usize {
+    ring_slots(capacity, window) + 1
+}
+
 pub fn resident_mask(written: usize, capacity: usize) -> Vec<f32> {
     let mut mask = vec![0f32; capacity + 1];
     mask[..written].fill(1.0);
@@ -1252,19 +1268,28 @@ pub enum Lfm3Pass {
 /// walks blocks of `mahbot-rlx-cpu`'s `SCORE_BLOCK_ROWS` rows (`B` below), and the block starting at
 /// row `b0` reads `[max(0, b0 - window), b1)`: each of its `rows` rows pays for that whole span, so
 /// the block costs `rows·(rows + min(b0, window))` — a row costs the span itself, not a share of it.
-/// At a decode step the processor reads from the mask's first visible key to the cache's end: the
-/// window's keys plus whatever of the budget is not yet written. The graphics decode step is left
-/// alone — it already stands the masked key dot down. The family is 24 layers: 11 attention (5
-/// windowed at indices 4, 8, 12, 16 and 20, 6 whole-context) and 13 short convolutions that never
-/// touch the cache. So the windowed layers' share of the attention key visits falls from
+/// At a decode step the processor reads from the mask's first visible key to the plane's end: a
+/// windowed layer's span is `slots + 1` rows — its whole plane — or `slots` on the one step whose
+/// overwritten slot is slot 0, with `slots = min(capacity, window + 1)`; a whole-context layer's
+/// span is `k_s`. The graphics decode step walks the whole plane, short as it now is, and stands the
+/// masked key dot down. The family is 24 layers: 11 attention (5 windowed at indices 4, 8, 12, 16
+/// and 20, 6 whole-context) and 13 short convolutions that never touch the cache. So the windowed
+/// layers' share of the attention key visits falls from
 /// `5/11 ≈ 45.45%`, where every layer walks every key, to
 /// `5·Σ_b rows_b·(rows_b + min(b0, window)) / (5·Σ_b … + 6·q²)` over a prompt — 25.0% at the
-/// long-call witness and 5.4% at the 4096 bound — and
-/// `5·(k_s - floor) / (5·(k_s - floor) + 6·k_s)` at a decode step — 28.3% at the witness (265 of
-/// the decode's 560 keys) and 5.0% at the bound, with `window = 256` and `B = 32`. The windowed
-/// layers' cache keeps its full capacity: a ring or shift would move the accumulation order and
-/// therefore the rounding, and the memory it would save at the context bound is a small share of the
-/// row's graphics memory, so only the read is bounded.
+/// long-call witness and 5.4% at the 4096 bound — and `5·(slots + 1)/(5·(slots + 1) + 6·k_s)` at
+/// a decode step, with `window = 256` and `B = 32`.
+///
+/// A plane holds only the rows its mask can still show, plus the append's scratch row: a
+/// whole-context layer's `capacity + 1`, a windowed layer's `min(capacity, window + 1) + 1` — one
+/// ring of slots, so the key a step appends overwrites the key that just left the window and no
+/// copy or shift ever moves a row. A context row therefore costs `11 · 2 · 4 · 128 · 4 = 45,056`
+/// bytes on the graphics path (twice that on the processor, which keeps a host mirror of every plane
+/// beside the arena), and only the six whole-context layers' 24,576 of it remain. Skipping a key the
+/// mask hides is exact — its weight is zero — but a wrapped plane hands the visible addends to the
+/// sum in the plane's order rather than the position's, so the rounding can move and a pinned answer
+/// with it; a call whose capacity is at most `window + 1` never wraps and answers exactly what it
+/// answered before.
 pub struct Lfm3Stage {
     pub model: Arc<Model>,
     /// The one derivation of where each layer publishes and which plane or block it owns.
@@ -1272,20 +1297,28 @@ pub struct Lfm3Stage {
     /// Prompt rows, or 1 for a decode step.
     pub rows: usize,
     pub pass: Lfm3Pass,
-    /// Rows each resident key/value plane holds, the append's scratch row on top of them.
+    /// The positions the call can reach — its prompt and its generation together, and 0 on a prompt
+    /// pass, which holds no plane. A plane holds every row of them its mask can still show, and the
+    /// append's scratch row on top of those.
     pub capacity: usize,
 }
 
-/// The mask one decode step reads: every key before the current position, the append's scratch row
-/// for the current one, and — on a windowed layer — nothing older than the window. The plane row the
-/// step will be copied onto still holds the previous pass's key, so it is masked out rather than read.
-/// The first key a windowed layer keeps is the window's own edge at `pos`, which is exactly where the
-/// processor derives its walk's bound from — by scanning this mask, not by being told.
+/// The mask one decode step reads: every key its window still shows, and the append's scratch row
+/// for the key being written. A position's row is its slot in the layer's ring, so a wrapped plane's
+/// keys are the slots this marks — the plane's order, not the position's. The slot the step will be
+/// copied onto still holds the key that just left the window, so it is masked out rather than read;
+/// so is every slot the prompt did not fill. Without a window the ring is the whole plane and the
+/// mask is [`resident_mask`].
 pub fn lfm3_step_mask(pos: usize, capacity: usize, window: Option<usize>) -> Vec<f32> {
-    let mut mask = resident_mask(pos, capacity);
-    if let Some(window) = window {
-        mask[..pos.saturating_sub(window)].fill(0.0);
+    let Some(window) = window else {
+        return resident_mask(pos, capacity);
+    };
+    let slots = ring_slots(capacity, Some(window));
+    let mut mask = vec![0f32; slots + 1];
+    for p in pos.saturating_sub(window)..pos {
+        mask[p % slots] = 1.0;
     }
+    mask[slots] = 1.0;
     mask
 }
 
@@ -1309,7 +1342,8 @@ pub struct Lfm3Plan {
 pub enum Lfm3Sides {
     Attention {
         kv_heads: usize,
-        windowed: bool,
+        /// The keys the layer's mask reaches back, `None` for a whole-context layer.
+        window: Option<usize>,
         k: usize,
         v: usize,
         plane: usize,
@@ -1343,7 +1377,7 @@ impl Lfm3Plan {
                     }
                     layers.push(Lfm3Sides::Attention {
                         kv_heads,
-                        windowed,
+                        window: windowed.then_some(cfg.window),
                         k: at,
                         v: at + 1,
                         plane: planes,
@@ -1444,11 +1478,14 @@ impl LayerStage for Lfm3Stage {
         };
         let (cos_full, sin_full) = table(ctx, false);
         let (cos_swa, sin_swa) = table(ctx, true);
+        // One mask per class: the whole-context layers share the global one, and the windowed
+        // layers share one window mask — they all reach back the same window from the same position.
         let masks = step.then(|| {
-            let shape = Shape::new(&[1, plane_rows(self.capacity, 1)], DType::F32);
+            let shape =
+                |window| Shape::new(&[1, ringed_plane_rows(self.capacity, window)], DType::F32);
             (
-                emit::h(ctx).input("mask_global", shape.clone()),
-                emit::h(ctx).input("mask_window", shape),
+                emit::h(ctx).input("mask_global", shape(None)),
+                emit::h(ctx).input("mask_window", shape(Some(cfg.window))),
             )
         });
 
@@ -1463,12 +1500,12 @@ impl LayerStage for Lfm3Stage {
             let y = match *place {
                 Lfm3Sides::Attention {
                     kv_heads,
-                    windowed,
+                    window,
                     plane,
                     ..
                 } => {
                     let hkv = kv_heads * hd;
-                    let (cos, sin) = if windowed {
+                    let (cos, sin) = if window.is_some() {
                         (cos_swa, sin_swa)
                     } else {
                         (cos_full, sin_full)
@@ -1503,16 +1540,23 @@ impl LayerStage for Lfm3Stage {
                     let k = rotated(ctx, k, kv_heads);
                     let v = emit::reshape(ctx, v.hir_id(), &[1, rows as i64, hkv as i64]);
                     let (k_all, v_all) = if step {
-                        let shape = Shape::new(&[1, plane_rows(self.capacity, 1), hkv], DType::F32);
+                        let ring = ring_slots(self.capacity, window);
+                        let shape = Shape::new(
+                            &[1, ringed_plane_rows(self.capacity, window), hkv],
+                            DType::F32,
+                        );
                         let held = |ctx: &mut FlowCtx<'_>, class: &str| {
                             emit::h(ctx).input(format!("{class}{plane}"), shape.clone())
                         };
                         let (kp, vp) = (held(ctx, "k"), held(ctx, "v"));
                         let k_row = emit::reshape(ctx, k, &[1, 1, hkv as i64]);
                         let v_row = emit::reshape(ctx, v, &[1, 1, hkv as i64]);
+                        // The append lands on the scratch row after the ring; the step's feed then
+                        // copies it to the slot its position addresses — the one slot this step's
+                        // mask leaves out, which the next step marks.
                         (
-                            emit::h(ctx).kv_append(kp, k_row, 1, self.capacity),
-                            emit::h(ctx).kv_append(vp, v_row, 1, self.capacity),
+                            emit::h(ctx).kv_append(kp, k_row, 1, ring),
+                            emit::h(ctx).kv_append(vp, v_row, 1, ring),
                         )
                     } else {
                         (k, v)
@@ -1520,7 +1564,11 @@ impl LayerStage for Lfm3Stage {
                     let shape = Shape::new(&[1, rows, nh * hd], DType::F32);
                     let a = match masks {
                         Some((global, windowed_mask)) => {
-                            let mask = if windowed { windowed_mask } else { global };
+                            let mask = if window.is_some() {
+                                windowed_mask
+                            } else {
+                                global
+                            };
                             emit::h(ctx).attention(q, k_all, v_all, mask, nh, hd, shape)
                         }
                         None => emit::h(ctx).attention_kind(
@@ -1529,11 +1577,7 @@ impl LayerStage for Lfm3Stage {
                             v_all,
                             nh,
                             hd,
-                            if windowed {
-                                MaskKind::SlidingWindow(cfg.window)
-                            } else {
-                                MaskKind::Causal
-                            },
+                            window.map_or(MaskKind::Causal, MaskKind::SlidingWindow),
                             shape,
                         ),
                     };
@@ -3172,15 +3216,25 @@ impl Runner {
     }
 
     /// Point each attention layer's resident plane and each convolution layer's state block at the
-    /// side output the step publishes for it.
-    pub fn register_lfm3_feeds(&mut self, plan: &Lfm3Plan) -> Result<()> {
+    /// side output the step publishes for it, and state how each plane's rows are addressed: a
+    /// windowed layer's are a ring of `min(capacity, window + 1)` slots, so the row a step writes
+    /// lands at the slot its position addresses rather than at the row that position happens to be —
+    /// and a call shorter than the window has one slot per position and never wraps.
+    pub fn register_lfm3_feeds(&mut self, plan: &Lfm3Plan, capacity: usize) -> Result<()> {
         for sides in &plan.layers {
             match *sides {
-                Lfm3Sides::Attention { k, v, plane, .. } => {
+                Lfm3Sides::Attention {
+                    k,
+                    v,
+                    plane,
+                    window,
+                    ..
+                } => {
+                    let ring = window.and(NonZeroUsize::new(ring_slots(capacity, window)));
                     for (class, at) in [("k", k), ("v", v)] {
                         if !self
                             .session
-                            .register_kv_row_feed(&plane_name(class, plane), at)
+                            .register_kv_row_feed(&plane_name(class, plane), at, ring)
                         {
                             bail!("the resident {class}{plane} plane refused its row feed");
                         }
@@ -3194,6 +3248,47 @@ impl Runner {
                         bail!("the state block s{block} refused its feed");
                     }
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Seed each attention layer's resident plane with the prompt pass's keys and values. A position's
+    /// row is its slot in the layer's ring, so a prompt longer than the ring keeps its last
+    /// `min(prompt, slots)` rows — the window's keys and the slot the next step overwrites — and the
+    /// run wraps at the ring's end.
+    pub fn seed_lfm3_planes(
+        &mut self,
+        plan: &Lfm3Plan,
+        capacity: usize,
+        prompt_rows: usize,
+        k_rows: &[f32],
+        v_rows: &[f32],
+    ) -> Result<()> {
+        Self::check_seed(plan.planes, prompt_rows, plan.hkv, k_rows, v_rows)?;
+        let span = prompt_rows * plan.hkv;
+        for sides in &plan.layers {
+            let Lfm3Sides::Attention { plane, window, .. } = *sides else {
+                continue;
+            };
+            // `plane` is the layer's index among the attention layers, which is the order the seed
+            // lists them in.
+            let (k, v) = (
+                &k_rows[plane * span..][..span],
+                &v_rows[plane * span..][..span],
+            );
+            let slots = ring_slots(capacity, window);
+            // The prompt's last `keep` rows fill the ring's slots; they start at slot `start` and
+            // wrap at the ring's end, so at most two writes land them all.
+            let keep = prompt_rows.min(slots);
+            let first = prompt_rows - keep;
+            let start = first % slots;
+            let head = (slots - start).min(keep);
+            let (from, to) = (first * plan.hkv, (first + head) * plan.hkv);
+            self.write_layer_planes(plane, start, plan.hkv, &k[from..to], &v[from..to])?;
+            if first + head < prompt_rows {
+                let (from, to) = ((first + head) * plan.hkv, prompt_rows * plan.hkv);
+                self.write_layer_planes(plane, 0, plan.hkv, &k[from..to], &v[from..to])?;
             }
         }
         Ok(())
@@ -3254,6 +3349,27 @@ impl Runner {
         Ok(resident_mask(prompt_rows, capacity))
     }
 
+    /// Refuse a seed whose rows are not one `[layers, prompt_rows, hkv]` block per plane, in the
+    /// order the layers own them.
+    fn check_seed(
+        layers: usize,
+        prompt_rows: usize,
+        hkv: usize,
+        k_rows: &[f32],
+        v_rows: &[f32],
+    ) -> Result<()> {
+        let span = prompt_rows * hkv;
+        if span == 0 || k_rows.len() != v_rows.len() || k_rows.len() < layers * span {
+            bail!(
+                "the resident cache seed is not `[{layers}, {prompt_rows}, {hkv}]` rows \
+                 ({} and {} values)",
+                k_rows.len(),
+                v_rows.len()
+            );
+        }
+        Ok(())
+    }
+
     /// Seed the planes with a prompt pass's keys and values. Which plane a layer owns is its own
     /// layout's business, so the feeds are the caller's to register.
     pub fn seed_cache_planes(
@@ -3285,16 +3401,8 @@ impl Runner {
         k_rows: &[f32],
         v_rows: &[f32],
     ) -> Result<()> {
+        Self::check_seed(layers, prompt_rows, hkv, k_rows, v_rows)?;
         let span = prompt_rows * hkv;
-        let seed = layers * span;
-        if span == 0 || k_rows.len() != v_rows.len() || k_rows.len() < seed {
-            bail!(
-                "the resident cache seed is not `[{layers}, {prompt_rows}, {hkv}]` rows \
-                 ({} and {} values)",
-                k_rows.len(),
-                v_rows.len()
-            );
-        }
         for l in 0..layers {
             let src = l * span;
             self.write_layer_planes(
@@ -3400,7 +3508,7 @@ impl Runner {
         for l in 0..layers {
             for (kind, output) in [("k", base + l), ("v", base + layers + l)] {
                 let name = plane_name(kind, l);
-                if !self.session.register_kv_row_feed(&name, output) {
+                if !self.session.register_kv_row_feed(&name, output, None) {
                     return Err(anyhow!("the resident {name} plane refused its row feed"));
                 }
             }
@@ -4023,27 +4131,61 @@ pub fn stream_bytes(graph: &mahbot_rlx_ir::Graph) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        FRONT_WINDOW, Head, Lfm3Config, Lfm3Layer, Lfm3Plan, front_lengths, lfm3_step_mask, windows,
+        FRONT_WINDOW, Head, Lfm3Config, Lfm3Layer, Lfm3Plan, front_lengths, lfm3_step_mask,
+        ring_slots, ringed_plane_rows, windows,
     };
 
     #[test]
-    fn a_decode_mask_reads_the_past_and_the_scratch_row_only() {
+    fn a_decode_mask_reads_the_keys_the_window_shows_and_the_scratch_row_only() {
         let causal = lfm3_step_mask(3, 8, None);
         assert_eq!(
             causal,
             vec![1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
             "every key before the position, the append's scratch row, and nothing else"
         );
-        let windowed = lfm3_step_mask(7, 8, Some(2));
+        // A window of two over a context of eight is a ring of three slots: positions 5 and 6 the
+        // step reads, slot 1 the key at position 4 that just left the window, and slot 3 the append.
         assert_eq!(
-            windowed,
-            vec![0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0],
-            "a windowed layer reaches back two keys, not to the start"
+            lfm3_step_mask(7, 8, Some(2)),
+            vec![1.0, 0.0, 1.0, 1.0],
+            "a wrapped plane marks the slots its window still shows, not the rows its positions were"
         );
         assert_eq!(
             lfm3_step_mask(1, 8, Some(256)),
             vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
-            "a window wider than the position reads from the start"
+            "a window wider than the context never wraps, so the slots are the positions"
+        );
+        assert_eq!(
+            lfm3_step_mask(300, 4096, Some(2)),
+            lfm3_step_mask(3, 4096, Some(2)),
+            "the same window one ring later reads the same slots"
+        );
+    }
+
+    #[test]
+    fn a_plane_holds_the_slots_its_mask_can_show_and_never_more() {
+        assert_eq!(
+            ring_slots(4096, None),
+            4096,
+            "a whole-context layer holds it all"
+        );
+        assert_eq!(
+            ring_slots(4096, Some(256)),
+            257,
+            "a windowed layer holds its window"
+        );
+        assert_eq!(
+            ring_slots(140, Some(256)),
+            140,
+            "and never more than the call has"
+        );
+        assert_eq!(
+            (
+                ringed_plane_rows(4096, Some(256)),
+                ringed_plane_rows(140, Some(256))
+            ),
+            (258, 141),
+            "the append's scratch row follows the ring"
         );
     }
 

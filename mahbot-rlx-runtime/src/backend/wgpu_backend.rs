@@ -4,6 +4,7 @@
 use super::*;
 use mahbot_rlx_ir::OpKind;
 use mahbot_rlx_wgpu::backend::WgpuExecutable;
+use std::num::NonZeroUsize;
 
 pub struct WgpuBackend;
 
@@ -112,8 +113,14 @@ impl ExecutableGraph for WgpuExecutableWrapper {
     ) -> bool {
         self.inner.write_gpu_handle_rows(name, row, row_elems, rows)
     }
-    fn register_kv_row_feed(&mut self, handle_name: &str, output_index: usize) -> bool {
-        self.inner.register_kv_row_feed(handle_name, output_index)
+    fn register_kv_row_feed(
+        &mut self,
+        handle_name: &str,
+        output_index: usize,
+        ring: Option<NonZeroUsize>,
+    ) -> bool {
+        self.inner
+            .register_kv_row_feed(handle_name, output_index, ring)
     }
     fn feed_kv_row(&mut self, src_row: usize, dst_row: usize, row_elems: usize) -> bool {
         self.inner.feed_kv_row(src_row, dst_row, row_elems)

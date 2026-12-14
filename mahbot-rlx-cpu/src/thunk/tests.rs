@@ -779,6 +779,56 @@ fn fused_attn_block_respects_causal_mask() {
     assert!(last > 1e-4, "last position must react to its own token");
 }
 
+/// A ringed plane's mask hides a slot in the middle of the keys, so a decode step's span holds keys
+/// on both sides of the hole. No route may assume the keys a mask keeps are one run: the masked
+/// key's weight is exactly zero, so its values cannot reach the answer, and the keys that wrap past
+/// it must still be read.
+#[test]
+fn a_mask_with_a_hole_in_the_middle_reads_both_sides_and_nothing_of_the_hole() {
+    let f = DType::F32;
+    // 24 keys takes the whole-rows NEON route here and the x86 live-key route on that target; 48
+    // keys takes the strided BLAS route.
+    for (keys, nh, dh) in [(24usize, 2usize, 4usize), (48, 2, 4)] {
+        let hidden = keys / 3;
+        let row = nh * dh;
+        let mut g = Graph::new("ring_hole");
+        let q = g.input("q", Shape::new(&[1, 1, nh, dh], f));
+        let k = g.input("k", Shape::new(&[1, keys, nh, dh], f));
+        let v = g.input("v", Shape::new(&[1, keys, nh, dh], f));
+        let m = g.input("mask", Shape::new(&[1, keys], f));
+        let a = g.attention(q, k, v, m, nh, dh, Shape::new(&[1, 1, nh, dh], f));
+        g.set_outputs(vec![a]);
+
+        let qd: Vec<f32> = (0..row).map(|i| (i as f32 * 0.37).sin()).collect();
+        let kd: Vec<f32> = (0..keys * row).map(|i| (i as f32 * 0.11).cos()).collect();
+        let vd: Vec<f32> = (0..keys * row).map(|i| (i as f32 * 0.07).sin()).collect();
+        let mut mask = vec![1f32; keys];
+        mask[hidden] = 0.0;
+        let run =
+            |values: &[f32]| run_graph(&g, &[(q, &qd), (k, &kd), (v, values), (m, &mask)], a, row);
+        let clean = run(&vd);
+        // The hole's values are garbage: if any route read them, the answer would not be the same
+        // bits as the one a zeroed row answers.
+        let mut dirty = vd.clone();
+        dirty[hidden * row..(hidden + 1) * row].fill(1e6);
+        assert_eq!(
+            clean,
+            run(&dirty),
+            "{keys} keys: the masked key's values reached the answer"
+        );
+        // Both sides of the hole reach it: a key before it and one after it each move the answer.
+        for at in [0usize, keys - 1] {
+            let mut moved = vd.clone();
+            moved[at * row..(at + 1) * row].fill(-1e6);
+            assert_ne!(
+                clean,
+                run(&moved),
+                "{keys} keys: key {at} is on the wrong side of the hole to be read"
+            );
+        }
+    }
+}
+
 fn run_graph(g: &Graph, inputs: &[(NodeId, &[f32])], out_id: NodeId, out_len: usize) -> Vec<f32> {
     let plan = mahbot_rlx_compile::memory::plan_memory(g);
     let mut arena = crate::arena::Arena::from_plan(plan);

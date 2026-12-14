@@ -86,10 +86,10 @@ fn the_generation_call_answers_the_pinned_tokens() {
     );
 }
 
-/// The long call: a prompt past the window, a fixed short generation, and the pinned answer. The
-/// windowed layers' walk is bounded on both passes only here, so this is the call the bound must
-/// leave alone token for token; the row above is the below-window check that its arrangement did not
-/// move either.
+/// The long call: a prompt past the window, a fixed short generation, and the pinned answer. This is
+/// the only call that reaches a windowed layer's ring — the decode steps read a plane of the window's
+/// slots, so their sums arrive in the plane's order rather than the prompt's — and the row above is
+/// the below-window check that its arrangement did not move either.
 #[test]
 fn the_long_call_answers_the_pinned_tokens() {
     let _device = one_call_at_a_time();

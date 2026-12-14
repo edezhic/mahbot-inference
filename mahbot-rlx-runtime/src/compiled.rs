@@ -7,6 +7,7 @@
 use crate::backend::ExecutableGraph;
 use mahbot_rlx_driver::Device;
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroUsize;
 
 /// Param-invariant "prepare" stage attached to a compiled graph.
 struct Staging {
@@ -724,8 +725,14 @@ impl CompiledGraph {
         self.inner.read_gpu_handle_rows(rows)
     }
 
-    pub fn register_kv_row_feed(&mut self, handle_name: &str, output_index: usize) -> bool {
-        self.inner.register_kv_row_feed(handle_name, output_index)
+    pub fn register_kv_row_feed(
+        &mut self,
+        handle_name: &str,
+        output_index: usize,
+        ring: Option<NonZeroUsize>,
+    ) -> bool {
+        self.inner
+            .register_kv_row_feed(handle_name, output_index, ring)
     }
 
     /// Fold each registered row feed's new-token row (`src_row` of its output)

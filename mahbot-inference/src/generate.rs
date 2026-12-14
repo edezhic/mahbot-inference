@@ -223,9 +223,9 @@ impl Generator {
                 }
             }
             step.runner
-                .seed_cache_planes(plan.planes, rows, plan.hkv, &k_rows, &v_rows)?;
+                .seed_lfm3_planes(&plan, capacity, rows, &k_rows, &v_rows)?;
             step.runner.write_lfm3_states(&plan, &outs)?;
-            step.runner.register_lfm3_feeds(&plan)?;
+            step.runner.register_lfm3_feeds(&plan, capacity)?;
             drop(outs);
 
             let mut generated: Vec<usize> = Vec::with_capacity(budget);

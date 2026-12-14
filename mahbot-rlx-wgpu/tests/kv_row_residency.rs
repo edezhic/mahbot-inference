@@ -5,6 +5,7 @@
 use mahbot_rlx_ir::shape::Dim;
 use mahbot_rlx_ir::{DType, Graph, GraphExt, Op, Shape};
 use mahbot_rlx_wgpu::backend::WgpuExecutable;
+use std::num::NonZeroUsize;
 
 const F: DType = DType::F32;
 const W: usize = 8;
@@ -50,8 +51,14 @@ fn resident_caches() -> WgpuExecutable {
         exe.bind_gpu_handle("cache_b", &rows(ROWS_B, 200.0)),
         "binding a graph input was refused"
     );
-    assert!(exe.register_kv_row_feed("cache_a", 0), "cache_a → output 0");
-    assert!(exe.register_kv_row_feed("cache_b", 1), "cache_b → output 1");
+    assert!(
+        exe.register_kv_row_feed("cache_a", 0, None),
+        "cache_a → output 0"
+    );
+    assert!(
+        exe.register_kv_row_feed("cache_b", 1, None),
+        "cache_b → output 1"
+    );
     let _ = exe.run(&[]);
     exe
 }
@@ -67,7 +74,7 @@ fn a_registration_answers_for_exactly_the_names_binding_accepts() {
     }
     let mut exe = WgpuExecutable::compile(two_caches());
     assert!(
-        !exe.register_kv_row_feed("not_an_input", 0),
+        !exe.register_kv_row_feed("not_an_input", 0, None),
         "a name that is not a graph input registered as a working row feed — a \
          consumer would feed it forever and never learn nothing moved"
     );
@@ -81,7 +88,7 @@ fn a_registration_answers_for_exactly_the_names_binding_accepts() {
             "{name}: bind_gpu_handle refused a graph input"
         );
         assert!(
-            exe.register_kv_row_feed(name, 0),
+            exe.register_kv_row_feed(name, 0, None),
             "{name}: register_kv_row_feed refused a name binding accepts"
         );
         assert!(
@@ -97,7 +104,10 @@ fn a_feed_into_a_cache_this_executable_does_not_hold_reports_failure() {
         return;
     }
     let mut exe = WgpuExecutable::compile(two_caches());
-    assert!(exe.register_kv_row_feed("cache_a", 0), "cache_a → output 0");
+    assert!(
+        exe.register_kv_row_feed("cache_a", 0, None),
+        "cache_a → output 0"
+    );
     assert!(
         !exe.feed_kv_row(0, 0, W),
         "a feed into a cache this executable never bound reported success"
@@ -158,7 +168,7 @@ fn a_feed_whose_row_already_sits_in_the_resident_cache_still_succeeds() {
     let mut exe = WgpuExecutable::compile(cache_is_the_output());
     let seed = rows(ROWS_A, 1.0);
     assert!(exe.bind_gpu_handle("cache", &seed));
-    assert!(exe.register_kv_row_feed("cache", 0));
+    assert!(exe.register_kv_row_feed("cache", 0, None));
     assert_eq!(
         exe.run(&[])[0],
         seed,
@@ -178,6 +188,45 @@ fn a_feed_whose_row_already_sits_in_the_resident_cache_still_succeeds() {
         row_of(&exe.read_gpu_handle("cache").expect("cache readable"), 1),
         row_of(&seed, 0),
         "the aliased row write did not relocate the row"
+    );
+}
+
+#[test]
+fn a_ringed_row_feed_wraps_the_position_and_an_unringed_one_lands_where_it_is_told() {
+    if skip() {
+        return;
+    }
+    let seed = rows(ROWS_A, 1.0);
+    let mut exe = WgpuExecutable::compile(cache_is_the_output());
+    assert!(exe.bind_gpu_handle("cache", &seed));
+    assert!(
+        exe.register_kv_row_feed("cache", 0, NonZeroUsize::new(ROWS_A)),
+        "a plane whose mask can show all four of its slots"
+    );
+    let _ = exe.run(&[]);
+    assert!(exe.feed_kv_row(0, 6, W), "position 6 of a four-slot ring");
+    assert_eq!(
+        row_of(
+            &exe.read_gpu_handle("cache").expect("cache readable"),
+            6 % ROWS_A
+        ),
+        row_of(&seed, 0),
+        "position 6 did not land at slot 2"
+    );
+
+    assert!(
+        exe.register_kv_row_feed("cache", 0, None),
+        "the same plane addressed by row index"
+    );
+    assert!(exe.feed_kv_row(1, 2, W), "row 1 → row 2");
+    assert_eq!(
+        row_of(&exe.read_gpu_handle("cache").expect("cache readable"), 2),
+        row_of(&seed, 1),
+        "an unringed feed did not land at the row it was told"
+    );
+    assert!(
+        !exe.feed_kv_row(0, 6, W),
+        "an unringed feed wrote a row past the four slots the plane declares"
     );
 }
 
@@ -407,7 +456,7 @@ fn a_row_readback_of_a_cache_this_executable_does_not_hold_answers_nothing() {
         "a clone reported a handle whose rows its storage does not hold"
     );
     assert!(
-        clone.register_kv_row_feed("cache_a", 0),
+        clone.register_kv_row_feed("cache_a", 0, None),
         "a resolved clone cannot register a name it can bind"
     );
     assert!(
@@ -420,7 +469,7 @@ fn a_row_readback_of_a_cache_this_executable_does_not_hold_answers_nothing() {
     );
     let extra = rows(ROWS_A, 900.0);
     assert!(clone.bind_gpu_handle("cache_a", &rows(ROWS_A, 7.0)));
-    assert!(clone.register_kv_row_feed("cache_a", 0));
+    assert!(clone.register_kv_row_feed("cache_a", 0, None));
     let _ = clone.run(&[("extra", &extra)]);
     assert!(
         clone.feed_kv_row(0, 1, W),
@@ -479,7 +528,10 @@ fn a_recompile_drops_the_resident_marks_the_arena_went_with() {
     let seed = rows(ROWS_A, 5.0);
     let _ = exe.run(&[("cache", &seed[..ROWS_B * W])]);
     assert!(exe.bind_gpu_handle("cache", &seed[..ROWS_B * W]), "bind");
-    assert!(exe.register_kv_row_feed("cache", 0), "cache → output 0");
+    assert!(
+        exe.register_kv_row_feed("cache", 0, None),
+        "cache → output 0"
+    );
     let _ = exe.run(&[("cache", &seed[..ROWS_B * W])]);
     assert!(exe.feed_kv_row(0, 1, W), "fold the output row in");
     let doubled: Vec<f32> = row_of(&seed, 0).iter().map(|v| v * 2.0).collect();

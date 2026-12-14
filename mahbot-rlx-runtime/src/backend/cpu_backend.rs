@@ -6,6 +6,7 @@ use mahbot_rlx_compile::memory::{self, MemoryPlan};
 use mahbot_rlx_cpu::{arena::Arena, thunk};
 use mahbot_rlx_driver::arena::{read_typed_to_f32, write_typed_from_f32};
 use mahbot_rlx_ir::{DType, NodeId, Op};
+use std::num::NonZeroUsize;
 
 #[cfg(unix)]
 unsafe extern "C" {
@@ -487,7 +488,7 @@ struct CpuExecutable {
     /// Persistent buffer handles (KV-cache, optimizer state, etc.).
     handles: HashMap<String, Vec<f32>>,
     arena_handles: std::collections::HashSet<String>,
-    kv_row_feeds: Vec<(String, usize)>,
+    kv_row_feeds: Vec<(String, usize, Option<NonZeroUsize>)>,
     /// State blocks fed back after a step: handle, output.
     state_feeds: Vec<(String, usize)>,
     active_extent: Option<(usize, usize)>,
@@ -1011,22 +1012,28 @@ impl ExecutableGraph for CpuExecutable {
         true
     }
 
-    fn register_kv_row_feed(&mut self, handle_name: &str, output_index: usize) -> bool {
-        self.kv_row_feeds.retain(|(h, _)| h != handle_name);
+    fn register_kv_row_feed(
+        &mut self,
+        handle_name: &str,
+        output_index: usize,
+        ring: Option<NonZeroUsize>,
+    ) -> bool {
+        self.kv_row_feeds.retain(|(h, _, _)| h != handle_name);
         self.kv_row_feeds
-            .push((handle_name.to_string(), output_index));
+            .push((handle_name.to_string(), output_index, ring));
         true
     }
 
     fn feed_kv_row(&mut self, src_row: usize, dst_row: usize, row_elems: usize) -> bool {
         let feeds = std::mem::take(&mut self.kv_row_feeds);
-        for (handle, out_idx) in &feeds {
+        for (handle, out_idx, ring) in &feeds {
             let Some(&out_id) = self.graph.outputs.get(*out_idx) else {
                 continue;
             };
             let Some(row) = self.read_node_elems(out_id, src_row * row_elems, row_elems) else {
                 continue;
             };
+            let dst_row = ring.map_or(dst_row, |r| dst_row % r.get());
             if let Some(dst) = self.handles.get_mut(handle)
                 && let Some(slot) = dst.get_mut(dst_row * row_elems..(dst_row + 1) * row_elems)
             {
@@ -1045,7 +1052,8 @@ impl ExecutableGraph for CpuExecutable {
     /// Fold each registered feed's row `src_row` of its `[batch, src_seq_cap, row_elems]` output
     /// into the resident handle's `[batch, dst_seq_cap, row_elems]` lane at `dst_rows[b]`. Every
     /// move is read and range-checked before any of them is committed, so a feed that returns
-    /// false has moved nothing.
+    /// false has moved nothing. `dst_rows` address lanes, not one plane's positions, so a
+    /// registered ring does not apply here.
     fn feed_kv_batch_major_ragged(
         &mut self,
         src_row: usize,
@@ -1057,9 +1065,13 @@ impl ExecutableGraph for CpuExecutable {
         if self.kv_row_feeds.is_empty() || row_elems == 0 || dst_rows.is_empty() {
             return false;
         }
+        debug_assert!(
+            self.kv_row_feeds.iter().all(|(_, _, ring)| ring.is_none()),
+            "a ringed plane cannot be fed by lane"
+        );
         let mut moves: Vec<(String, usize, Vec<f32>)> =
             Vec::with_capacity(self.kv_row_feeds.len() * dst_rows.len());
-        for (handle, out_idx) in &self.kv_row_feeds {
+        for (handle, out_idx, _) in &self.kv_row_feeds {
             let Some(&out_id) = self.graph.outputs.get(*out_idx) else {
                 return false;
             };
@@ -1725,7 +1737,7 @@ mod tests {
         let dst_rows = [2usize, 0, 5];
         let mut exe = kv_feed(src_rows, seq_cap, width);
         assert!(
-            exe.register_kv_row_feed("kv", 0),
+            exe.register_kv_row_feed("kv", 0, None),
             "the feed names the graph's first output"
         );
         assert!(
@@ -1774,6 +1786,41 @@ mod tests {
             exe.run(&[]).pop().unwrap(),
             want,
             "a refused feed left the arena as it was"
+        );
+    }
+
+    #[test]
+    fn a_ringed_row_feed_lands_the_position_at_its_slot() {
+        let (rows, ring, width) = (6usize, 4usize, 4usize);
+        let src: Vec<f32> = (1..=width).map(|i| i as f32).collect();
+        let mut exe = kv_feed(1, rows, width);
+        assert!(
+            exe.register_kv_row_feed("kv", 0, NonZeroUsize::new(ring)),
+            "a plane whose mask can still show four of its six rows"
+        );
+        assert!(
+            exe.bind_gpu_handle("kv", &vec![0.0; rows * width]),
+            "a resident handle"
+        );
+        exe.run(&[("src", &src)]);
+
+        assert!(exe.feed_kv_row(0, 5, width), "position 5 of the ring");
+        assert_eq!(
+            exe.read_gpu_handle_row("kv", 5 % ring, width).unwrap(),
+            src,
+            "position 5 landed at slot 1"
+        );
+        assert_eq!(
+            exe.read_gpu_handle_row("kv", 5, width).unwrap(),
+            vec![0.0; width],
+            "the slot the position wrapped past is untouched"
+        );
+
+        assert!(exe.feed_kv_row(0, 3, width), "position 3 of the ring");
+        assert_eq!(
+            exe.read_gpu_handle_row("kv", 3, width).unwrap(),
+            src,
+            "position 3 is its own slot"
         );
     }
 

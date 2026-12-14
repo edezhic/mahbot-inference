@@ -398,8 +398,16 @@ fn put(c: &mut CompiledGraph, name: &str, row: usize, stride: usize, data: &[f32
 /// Point every resident handle at the output its next block comes from.
 fn register(c: &mut CompiledGraph, window: bool) {
     for gi in [0usize, 2] {
-        assert!(c.register_kv_row_feed(&format!("k{gi}"), side(&format!("knew{gi}"), window)));
-        assert!(c.register_kv_row_feed(&format!("v{gi}"), side(&format!("vnew{gi}"), window)));
+        assert!(c.register_kv_row_feed(
+            &format!("k{gi}"),
+            side(&format!("knew{gi}"), window),
+            None
+        ));
+        assert!(c.register_kv_row_feed(
+            &format!("v{gi}"),
+            side(&format!("vnew{gi}"), window),
+            None
+        ));
     }
     if !window {
         return;

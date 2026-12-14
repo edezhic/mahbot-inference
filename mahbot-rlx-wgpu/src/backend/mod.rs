@@ -6,7 +6,7 @@
 //! against a pre-allocated arena buffer.
 
 use std::collections::{HashMap, HashSet};
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
 
 use mahbot_rlx_ir::dynamic::{bind_graph, infer_bindings_from_f32_inputs, same_binding};
 use mahbot_rlx_ir::op::Activation;
@@ -640,9 +640,9 @@ pub struct WgpuExecutable {
     saved_inputs: Option<(wgpu::Buffer, Vec<(usize, u64, u64)>)>,
     /// Arena input slots authoritative — skip host KV mirror each decode step.
     gpu_handle_resident: HashSet<String>,
-    /// Resident-KV row feeds: handle name -> graph output index. See
-    /// `register_kv_row_feed`.
-    kv_row_feeds: HashMap<String, usize>,
+    /// Resident-KV row feeds: handle name -> where its new row comes from and how its rows are
+    /// addressed. See `register_kv_row_feed`.
+    kv_row_feeds: HashMap<String, KvRowFeed>,
     /// State blocks fed back after a step: `(handle, graph output)` in registration order, so a
     /// step's copies are submitted in the same order every time. A family of its own, so the
     /// key/value feed's work is exactly what it was.
@@ -717,6 +717,15 @@ pub struct WgpuExecutable {
     /// the schedule report prints it and the arm's attention debug print names the
     /// route.
     attention_dense_coop_declines: usize,
+}
+
+/// Where a resident plane's new row comes from, and how the plane's rows are addressed.
+struct KvRowFeed {
+    output: usize,
+    /// Row `p` lands at `p % ring`, the slots the plane's mask can still show; `None` keeps row
+    /// index and position the same. Only a single-plane row feed registers a ring: the lane feed's
+    /// destinations are lane-major, so a ringed handle must never be fed through it.
+    ring: Option<NonZeroUsize>,
 }
 
 mod attention_route;
