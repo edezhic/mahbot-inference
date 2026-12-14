@@ -1888,7 +1888,7 @@
     EnvVarEntry {
         name: "RLX_Q8_0_EXACT_GEMV",
         group: "cpu",
-        summary: "aarch64 only: Q8_0 decode GEMV keeps f32 activations instead of quantizing them to Q8_K (exact, slower)",
+        summary: "Q8_0 decode GEMV keeps f32 activations instead of quantizing them to Q8_K (exact, slower)",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
         aliases: &[],

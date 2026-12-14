@@ -318,7 +318,7 @@ impl Generator {
             return;
         }
         NOTED.call_once(|| {
-            if !mahbot_rlx_cpu::routing::SINGLE_ROW_ROUTE_COMPILED {
+            if !mahbot_rlx_cpu::routing::Q8_0_SINGLE_ROW_COMPILED {
                 eprintln!(
                     "mahbot-inference: the processor has no 8-bit integer route on this host, so \
                      every packed weight is unpacked to f32 for the multiply — a slow route, not a \

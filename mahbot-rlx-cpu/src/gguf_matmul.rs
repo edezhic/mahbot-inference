@@ -591,9 +591,10 @@ pub fn gguf_matmul_bt_dispatch_at(
         gguf_matmul_bt(x, w_bytes, out, m, k, n, scheme);
         return;
     }
-    // Q8_0 decode GEMV: the integer dot beats the f32 unpack on every shape the code predictor has, and it
-    // rounds the activation, so it is taken whatever the cache holds — a route that moved with the cache
-    // would answer one call differently from the next in the same process.
+    // Q8_0 decode GEMV: taken whatever the cache holds, because it rounds the activation and a route that
+    // moved with the cache would answer one call differently from the next in the same process. On arm64
+    // the integer dot also beats the f32 unpack on every shape the code predictor has; on x86 the route is
+    // unmeasured, so there the determinism is the whole of its case.
     if m == 1 && q8_0_arm_ignores_cache(k, n, w_bytes.len(), scheme) {
         gguf_matmul_bt(x, w_bytes, out, m, k, n, scheme);
         return;
@@ -1332,23 +1333,6 @@ fn q4k_dot_q8_block(q4: &[u8], q8: &[u8]) -> f32 {
     mahbot_rlx_gguf::q4_k_dot_q8_k(q4, q8)
 }
 
-/// Horizontal sum of 8 x i32 in a `__m256i`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[inline]
-unsafe fn hsum_i32_avx2(v: std::arch::x86_64::__m256i) -> i32 {
-    use std::arch::x86_64::*;
-    // No `unsafe` block: every intrinsic here is register-only, and those are safe fns once the enabling
-    // `#[target_feature]` is on the signature.
-    let lo = _mm256_castsi256_si128(v);
-    let hi = _mm256_extracti128_si256(v, 1);
-    let s = _mm_add_epi32(lo, hi);
-    let sh = _mm_shuffle_epi32(s, 0b01_00_11_10);
-    let s = _mm_add_epi32(s, sh);
-    let sh2 = _mm_shuffle_epi32(s, 0b10_11_00_01);
-    _mm_cvtsi128_si32(_mm_add_epi32(s, sh2))
-}
-
 /// BOTH nibble halves of one 32-byte Q4 group, from a SINGLE load.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
@@ -1405,7 +1389,7 @@ unsafe fn q4k_dot_q8_block_avx2(q4: &[u8], q8: &[u8]) -> f32 {
             yi += 64;
             is += 32;
         }
-        let sumi = hsum_i32_avx2(acc);
+        let sumi = crate::intrinsics::hsum_i32(acc);
         d * yd * sumi as f32 - dmin * yd * sumi_min as f32
     }
 }
@@ -1539,19 +1523,21 @@ q4k_row_q8!(
     crate::intrinsics::int8::dot16_into_wide
 );
 
+/// `RLX_Q4K_NO_DOTPROD` — each single-row arm's baseline integer form. Read once, so a mid-process
+/// `env::set` cannot re-route half a run; `Some("0")` counts, as it always has.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+pub(crate) fn no_dotprod_asked() -> bool {
+    use std::sync::OnceLock;
+    static NO: OnceLock<bool> = OnceLock::new();
+    *NO.get_or_init(|| mahbot_rlx_ir::env::var_os("RLX_Q4K_NO_DOTPROD").is_some())
+}
+
 /// Cached `dotprod` (ARMv8.2-A) availability — Cortex-A76 (Raspberry Pi 5) / Apple Silicon / Graviton2+
 /// / most ARM servers have it; Cortex-A72 (Pi 4) does not.
 #[cfg(target_arch = "aarch64")]
 #[inline]
 pub(crate) fn aarch64_has_dotprod() -> bool {
-    use std::sync::OnceLock;
-    static OK: OnceLock<bool> = OnceLock::new();
-    // `RLX_Q4K_NO_DOTPROD=1` forces the baseline path (A/B benchmarking, or a hedge against a mis-detected
-    // feature on an exotic core).
-    *OK.get_or_init(|| {
-        mahbot_rlx_ir::env::var_os("RLX_Q4K_NO_DOTPROD").is_none()
-            && std::arch::is_aarch64_feature_detected!("dotprod")
-    })
+    !no_dotprod_asked() && std::arch::is_aarch64_feature_detected!("dotprod")
 }
 
 /// One `Q2_0` weight block (34 B) dotted with one packed int8 activation block.
@@ -1999,11 +1985,11 @@ mod tests {
 
         let (k, n) = (512usize, 64usize);
         let mut schemes = vec![mahbot_rlx_gguf::GgmlType::Q4K];
-        if crate::gguf_m1::COMPILED {
-            schemes.extend([
-                mahbot_rlx_gguf::GgmlType::Q6K,
-                mahbot_rlx_gguf::GgmlType::Q8_0,
-            ]);
+        if crate::gguf_q6k::COMPILED {
+            schemes.push(mahbot_rlx_gguf::GgmlType::Q6K);
+        }
+        if crate::gguf_q8_0::COMPILED {
+            schemes.push(mahbot_rlx_gguf::GgmlType::Q8_0);
         }
         for ggml in schemes {
             let w: Vec<f32> = (0..k * n).map(|i| (i as f32 * 0.013).sin()).collect();

@@ -2,47 +2,49 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! x86-64 VNNI int8 dot kernels for low-bit quant matmul.
+//! x86-64 VNNI int8 dot kernels for low-bit quant matmul, and the probe that says which of the two
+//! forms this processor advertises.
 
 #![cfg(target_arch = "x86_64")]
 
 use core::arch::x86_64::*;
 use mahbot_rlx_gguf::q2_dequant::QK2_0;
 
+/// Which VNNI form this CPU can run, for a caller that has one kernel per form.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Form {
     None,
     Avx,
     Avx512,
 }
 
 #[inline]
-fn detect() -> Kind {
+pub(crate) fn form() -> Form {
     // `is_x86_feature_detected!` caches after first call, so this is a cheap relaxed load in the row loop.
     if is_x86_feature_detected!("avx512vnni") && is_x86_feature_detected!("avx512vl") {
-        Kind::Avx512
+        Form::Avx512
     } else if is_x86_feature_detected!("avxvnni") && is_x86_feature_detected!("avx2") {
-        Kind::Avx
+        Form::Avx
     } else {
-        Kind::None
+        Form::None
     }
 }
 
 /// True when this CPU can run the VNNI dot (else callers use the scalar dot).
 #[inline]
 pub fn has_vnni() -> bool {
-    detect() != Kind::None
+    form() != Form::None
 }
 
 /// Dot one packed `Q2_0` weight block (34 B) with one packed int8 activation block.
 #[inline]
 pub fn q2_0_dot_q8_g128(w: &[u8], a: &[u8]) -> f32 {
-    match detect() {
+    match form() {
         // SAFETY: gated by runtime feature detection matching each fn's `target_feature`; slice lengths are
         // the fixed Q2_0 / Q8_0_G128 blocks.
-        Kind::Avx512 => unsafe { dot_avx512(w, a) },
-        Kind::Avx => unsafe { dot_avx(w, a) },
-        Kind::None => mahbot_rlx_gguf::q2_dequant::q2_0_dot_q8_g128(w, a),
+        Form::Avx512 => unsafe { dot_avx512(w, a) },
+        Form::Avx => unsafe { dot_avx(w, a) },
+        Form::None => mahbot_rlx_gguf::q2_dequant::q2_0_dot_q8_g128(w, a),
     }
 }
 
@@ -73,15 +75,6 @@ unsafe fn unpack32(p: __m128i) -> __m256i {
 }
 
 #[inline]
-#[target_feature(enable = "avx2")]
-unsafe fn hsum_i32(v: __m256i) -> i32 {
-    let s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
-    let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b01_00_11_10>(s));
-    let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b00_00_00_01>(s));
-    _mm_cvtsi128_si32(s)
-}
-
-#[inline]
 #[target_feature(enable = "avx2,avxvnni")]
 unsafe fn dot_avx(w: &[u8], a: &[u8]) -> f32 {
     let d = half::f16::from_le_bytes([w[0], w[1]]).to_f32();
@@ -96,7 +89,7 @@ unsafe fn dot_avx(w: &[u8], a: &[u8]) -> f32 {
             let act = _mm256_loadu_si256(acts.add(g * 32) as *const __m256i);
             acc = _mm256_dpbusd_avx_epi32(acc, codes, act); // u8 codes × i8 acts
         }
-        d * dx * (hsum_i32(acc) - xsum) as f32
+        d * dx * (super::hsum_i32(acc) - xsum) as f32
     }
 }
 
@@ -115,7 +108,7 @@ unsafe fn dot_avx512(w: &[u8], a: &[u8]) -> f32 {
             let act = _mm256_loadu_si256(acts.add(g * 32) as *const __m256i);
             acc = _mm256_dpbusd_epi32(acc, codes, act); // u8 codes × i8 acts
         }
-        d * dx * (hsum_i32(acc) - xsum) as f32
+        d * dx * (super::hsum_i32(acc) - xsum) as f32
     }
 }
 

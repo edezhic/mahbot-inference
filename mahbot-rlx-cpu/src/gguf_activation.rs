@@ -16,19 +16,20 @@ pub(crate) enum Activation {
 }
 
 /// The activation `scheme`'s single-row arm uses, read from the same cfgs, probes and switches that
-/// gate the kernels themselves.
+/// gate the kernels themselves — each scheme asking its own route, so a target that carries one width's
+/// arm and not the other's cannot claim both.
 pub(crate) fn activation(scheme: QuantScheme) -> Activation {
     match scheme {
         QuantScheme::GgufQ4K if crate::gguf_matmul::q4k_exact_gemv() => Activation::F32,
         QuantScheme::GgufQ4K => Activation::Q8K,
-        QuantScheme::GgufQ6K if crate::gguf_m1::COMPILED => {
+        QuantScheme::GgufQ6K if crate::gguf_q6k::COMPILED => {
             if crate::gguf_q6k::exact_asked() {
                 Activation::F32
             } else {
                 Activation::Q8K
             }
         }
-        QuantScheme::GgufQ8_0 if crate::gguf_m1::COMPILED => {
+        QuantScheme::GgufQ8_0 if crate::gguf_q8_0::COMPILED => {
             if crate::gguf_q8_0::exact_asked() {
                 Activation::F32
             } else {

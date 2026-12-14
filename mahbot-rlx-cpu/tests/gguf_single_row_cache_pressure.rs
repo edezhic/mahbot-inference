@@ -10,8 +10,7 @@ use common::{activation, max_rel_err, packed};
 use mahbot_rlx_cpu::dequant_cache::clear_dequant_cache;
 use mahbot_rlx_cpu::gguf_matmul::gguf_matmul_bt_dispatch_at;
 use mahbot_rlx_cpu::routing::{
-    multi_row_refusal, q8_0_arm_ignores_cache, quantizes_activation, rounds_to_q8k,
-    rounds_to_q8k_at,
+    multi_row_refusal, q8_0_arm_ignores_cache, quantizes_activation, rounds_to_q8k_at,
 };
 use mahbot_rlx_gguf::{GgmlType, Q8K_BLOCK_BYTES, QK_K};
 use mahbot_rlx_ir::quant::QuantScheme;
@@ -139,13 +138,6 @@ fn single_row_packed_multiply_is_cache_pressure_independent() {
     {
         let _cache_off = mahbot_rlx_ir::env::scoped("RLX_DEQUANT_CACHE", "0");
         for ((scheme, ggml), blobs) in SCHEMES.iter().zip(&blobs) {
-            if quantizes_activation(*scheme) && !rounds_to_q8k(*scheme) {
-                println!(
-                    "{scheme:?}: this build's single-row arm rounds to 32-element int8 blocks, \
-                     which this harness has no oracle for — not measured here"
-                );
-                continue;
-            }
             let quantised = rounds_to_q8k_at(K, N, blobs[0].1.len(), *scheme);
             for (t, (w_off, bytes)) in blobs.iter().enumerate() {
                 let want = reference(&x, bytes, *ggml, 1, quantised);

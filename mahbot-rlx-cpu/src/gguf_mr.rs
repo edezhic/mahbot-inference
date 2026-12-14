@@ -147,9 +147,11 @@ pub(crate) fn gemm(
     true
 }
 
-/// The packed bytes one weight row of `k` elements holds.
+/// The packed bytes one weight row of `k` elements holds — the scheme's own block size, so a scheme
+/// whose block is 32 elements and one whose block is 256 both get the stride their rows really have. Only
+/// a GGUF scheme reaches here, and every one of those has a non-zero block.
 fn row_bytes(k: usize, scheme: QuantScheme) -> usize {
-    k / QK_K * scheme.gguf_block_bytes() as usize
+    k / scheme.gguf_block_size() as usize * scheme.gguf_block_bytes() as usize
 }
 
 /// One weight row dotted against the whole batch, in super-block order.
@@ -568,6 +570,15 @@ fn q6k_rows_scalar(row: &[u8], y: &[&[u8]], m: usize, blocks: usize) -> [f32; MA
 mod tests {
     use super::*;
     use crate::gguf_m1::fixture::packed;
+
+    /// The stride is a scheme's own block, not the super-block's: an eight-bit row of 256 elements is
+    /// eight 34-byte blocks, and reading it as one 34-byte super-block would overlap it with the row above.
+    /// No route here asks for eight-bit today — the batch arm refuses the scheme — so this only keeps the
+    /// next thing built on the helper from inheriting the wrong stride.
+    #[test]
+    fn the_stride_is_the_scheme_s_own_block() {
+        assert_eq!(row_bytes(QK_K, QuantScheme::GgufQ8_0), 8 * 34);
+    }
 
     /// The batch's answer held against the one-row route run once per row — which is what the batch
     /// replaces — and against the portable arm, which is the same integer arithmetic at another width.

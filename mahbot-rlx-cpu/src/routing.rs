@@ -6,9 +6,10 @@
 //! list to drift.
 use mahbot_rlx_ir::quant::QuantScheme;
 
-/// Whether a single-row integer route is compiled in — aarch64 only, so the exact switches are no-ops
-/// elsewhere and a harness measuring one must say which host it measured on.
-pub const SINGLE_ROW_ROUTE_COMPILED: bool = crate::gguf_m1::COMPILED;
+/// Whether a single-row eight-bit integer route is compiled in — arm64 and x86 both carry one, and on a
+/// host with no vector integer form the x86 route is the scalar mirror, which answers exactly. The
+/// product's note about the route reads this.
+pub const Q8_0_SINGLE_ROW_COMPILED: bool = crate::gguf_q8_0::COMPILED;
 
 /// Whether an eight-bit single-row call of this shape is taken whatever the dequant cache holds — the
 /// fact an oracle's activation rests on.
@@ -21,16 +22,9 @@ pub fn quantizes_activation(scheme: QuantScheme) -> bool {
     crate::gguf_activation::fused_m1_quantizes_activation(scheme)
 }
 
-/// Whether it rounds to Q8_K — the only rounding this crate has an oracle for.
-pub fn rounds_to_q8k(scheme: QuantScheme) -> bool {
-    matches!(
-        crate::gguf_activation::activation(scheme),
-        crate::gguf_activation::Activation::Q8K
-    )
-}
-
-/// [`rounds_to_q8k`] for the call's shape, so a harness's oracle is the arm the call reaches rather
-/// than the one the scheme names.
+/// Whether the arm a call of this shape reaches rounds its activation to Q8_K — the only rounding this
+/// crate has an oracle for, so a harness's oracle is the arm the call reaches rather than the one the
+/// scheme names.
 pub fn rounds_to_q8k_at(k: usize, n: usize, w_len: usize, scheme: QuantScheme) -> bool {
     crate::gguf_activation::rounds_to_q8k_at(k, n, w_len, scheme)
 }

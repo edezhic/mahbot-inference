@@ -1,24 +1,22 @@
 // RLX — versatile ML compiler + runtime.
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The skeleton the aarch64 single-row integer routes share: one Q8_K quantisation of the activation
-//! row, then every packed weight row dotted in place by that route's own `dot`.
+//! The skeleton the single-row integer routes share — `gguf_q6k`'s and `gguf_q8_0`'s on arm64, and
+//! `gguf_q8_0`'s on x86: one Q8_K quantisation of the activation row, then every packed weight row
+//! dotted in place by that route's own `dot`.
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 use mahbot_rlx_gguf::{Q8K_BLOCK_BYTES, QK_K};
 
-/// Whether a single-row integer route is compiled in — the one place that fact is written down.
-pub(crate) const COMPILED: bool = cfg!(target_arch = "aarch64");
-
 /// A packed block's f16 scale.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[inline(always)]
 pub(crate) fn f16_at(block: &[u8], off: usize) -> f32 {
     half::f16::from_le_bytes([block[off], block[off + 1]]).to_f32()
 }
 
 /// A Q8_K block's activation scale.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[inline(always)]
 pub(crate) fn q8k_d(block: &[u8]) -> f32 {
     f32::from_le_bytes([block[0], block[1], block[2], block[3]])
@@ -26,7 +24,7 @@ pub(crate) fn q8k_d(block: &[u8]) -> f32 {
 
 /// `out[n] = W[n,k] . x[k]` for a packed weight of `row_bytes` per row, `k` a whole number of Q8_K
 /// super-blocks: `dot` reduces one row against the whole quantised activation.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub(crate) fn gemv(
     x: &[f32],
     w: &[u8],

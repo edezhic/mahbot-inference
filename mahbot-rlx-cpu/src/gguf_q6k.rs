@@ -11,8 +11,12 @@ use mahbot_rlx_gguf::{Q8K_BLOCK_BYTES, QK_K};
 #[cfg(target_arch = "aarch64")]
 use mahbot_rlx_ir::quant::QuantScheme;
 
+/// Whether this build carries a single-row six-bit integer route — [`gemv`]'s own condition, one place
+/// that fact is written down, so the scheme's activation answer cannot claim an arm this target lacks.
+pub(crate) const COMPILED: bool = cfg!(target_arch = "aarch64");
+
 /// `RLX_Q6K_EXACT_GEMV=1` — keep the f32-activation route, the way `RLX_Q4K_EXACT_GEMV` does for the
-/// neighbouring width; it is the arm the measurement above compares against.
+/// neighbouring width; it is the arm this one is measured against.
 pub(crate) fn exact_asked() -> bool {
     mahbot_rlx_ir::env::flag("RLX_Q6K_EXACT_GEMV")
 }
