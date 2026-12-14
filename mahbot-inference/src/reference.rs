@@ -95,6 +95,25 @@ pub const STAND_GENERATION_TOKENS: &[usize] = &[
     2083, 1094, 310, 5141, 278, 3451, 34, 496,
 ];
 
+/// The long-call witness: a prompt past the generation family's 256-key window — 551 rows — repeated
+/// from one paragraph so the call's text is one constant and a count, and the fixed short generation
+/// that follows it. The cache holds the prompt plus the steps, so this prompt alone puts the windowed
+/// layers' cache past the window on both passes — which the row below the window cannot. The
+/// graphics answer is the pin; the processor answers the same tokens today and is compared, not
+/// failed, as everywhere else.
+pub const LONG_CALL_PARAGRAPH: &str = "A decoder layer of this family either attends or convolves. \
+     The layers that attend are of two kinds: one kind reads the whole context, the other reads a \
+     window of its last keys and nothing older. A call writes its prompt once and then appends one \
+     key a step, so the cache grows with the call while the window stays where the file put it. A \
+     layer that walks every key in that cache pays for keys its own window hides, and the longer \
+     the call runs the larger the share of the walk those keys take. The bound is the window the \
+     file declares, one entry per layer beside the width, and it includes the key being appended. ";
+pub const LONG_CALL_REPEATS: usize = 4;
+pub const LONG_CALL_STEPS: usize = 8;
+pub const LONG_CALL_TEXT_SHA256: &str =
+    "09e07d77d12cfce286a931ccfc52928bdee7d2f5094b6073cf75f2c1cc69c79d";
+pub const LONG_CALL_TOKENS: &[usize] = &[2083, 1094, 310, 22415, 278, 4695, 589, 5635];
+
 pub(crate) fn token_digest(tokens: &[usize]) -> u64 {
     let mut h: u64 = 0xCBF2_9CE4_8422_2325;
     for &token in tokens {

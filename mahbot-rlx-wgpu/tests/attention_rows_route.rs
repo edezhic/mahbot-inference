@@ -228,6 +228,77 @@ fn route_mask_kinds_match_cpu() {
     }
 }
 
+#[test]
+fn a_prompt_wider_than_the_window_takes_the_band_kernel() {
+    if common::no_gpu_device() {
+        return;
+    }
+    let _guard = route_lock();
+    const ROWS: usize = 192;
+    const NH: usize = 8;
+    const HD: usize = 64;
+    let (_, routes, d, _us) = run_case(1, ROWS, ROWS, NH, HD, MaskKind::SlidingWindow(16));
+    assert_eq!(
+        routes,
+        AttentionRoutes {
+            decode: 0,
+            decomposed: 0,
+            serial: 0,
+            band: 1,
+        },
+        "a {ROWS}-row prompt over {ROWS} keys and a 16-key window is the band kernel's"
+    );
+    // The band entry's own bar at its f32 tile: it sums a row's score in chunk partials where the
+    // processor sums it serially (`attention_band_parity`'s `BAND_BAR_F32`).
+    const BAND_F32_BAR: f32 = 1e-5;
+    assert!(
+        d < BAND_F32_BAR,
+        "the band walk over a causal window: max_abs {d} vs CPU"
+    );
+    // One key past the window's reach is where it starts to bind: `window + 2` rows is the boundary
+    // from the outside, and it must take the band the same way.
+    let (_, routes, _, _) = run_case(1, ROWS, ROWS, NH, HD, MaskKind::SlidingWindow(ROWS - 2));
+    assert_eq!(
+        routes,
+        AttentionRoutes {
+            decode: 0,
+            decomposed: 0,
+            serial: 0,
+            band: 1,
+        },
+        "a {ROWS}-row prompt over {ROWS} keys and a {}-key window hides a key, so it is the band's",
+        ROWS - 2
+    );
+}
+
+#[test]
+fn a_prompt_inside_the_window_keeps_the_arrangement_it_had() {
+    if common::no_gpu_device() {
+        return;
+    }
+    let _guard = route_lock();
+    const ROWS: usize = 192;
+    const NH: usize = 8;
+    const HD: usize = 64;
+    // A row keeps the window's keys plus the one being appended, so a prompt of `window + 1` rows is
+    // the widest one the window hides nothing from — the boundary, from the inside.
+    let (_, routes, d, _us) = run_case(1, ROWS, ROWS, NH, HD, MaskKind::SlidingWindow(ROWS - 1));
+    assert_eq!(
+        routes,
+        AttentionRoutes {
+            decode: 0,
+            decomposed: 1,
+            serial: 0,
+            band: 0,
+        },
+        "a window that reaches every key is no band, so the step keeps the dense arrangement"
+    );
+    assert!(
+        d < ATTENTION_BAR,
+        "the dense arrangement under an inert window: max_abs {d} vs CPU"
+    );
+}
+
 const CROSS_ONE_ROW_ROWS: usize = 1;
 const CROSS_DENSE_ROWS: usize = 2;
 const CROSS_LK: usize = 32;

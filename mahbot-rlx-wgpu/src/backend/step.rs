@@ -21,7 +21,6 @@ use crate::kernels::{
 };
 
 use super::RowMove;
-use super::attention_route::BAND_MASK_KIND;
 use super::helpers::{MatmulCompute, MatmulQkvKind};
 
 #[allow(dead_code)]
@@ -361,6 +360,10 @@ pub(crate) enum Step {
     },
     Attention {
         params: AttentionParams,
+        /// Whether the step runs the tiled band entry. `params.mask_kind` cannot carry it: a
+        /// causal-window step writes its own `3` there for the entry's in-band test, and the fused
+        /// entry reads that same `3`.
+        band: bool,
         mask_buf: Option<wgpu::Buffer>,
     },
     Rope {
@@ -1065,7 +1068,7 @@ pub(crate) fn step_name(step: &Step) -> &'static str {
         Step::Gather { .. } => "gather",
         Step::GatherAxis { .. } => "gather_axis",
         Step::GatherPacked { .. } => "gather_packed",
-        Step::Attention { params, .. } if params.mask_kind == BAND_MASK_KIND => "attention_band",
+        Step::Attention { band: true, .. } => "attention_band",
         Step::Attention { .. } => "attention",
         Step::Rope { .. } => "rope",
         Step::NormRope { .. } => "norm_rope",

@@ -2329,7 +2329,7 @@ impl WgpuExecutable {
                                 let (gx, gy, gz) = dispatch_dims(total, 64);
                                 pass.dispatch_workgroups(gx, gy, gz);
                             }
-                            Step::Attention { params, .. } => {
+                            Step::Attention { params, band, .. } => {
                                 // Scale seq_q for grid dim; per-head strides come from seq_q_stride / seq_k_stride (full extent)
                                 // inside the WGSL.
                                 let seq_q_s = scale(params.seq_q);
@@ -2346,11 +2346,17 @@ impl WgpuExecutable {
                                     params.head_dim,
                                     params.v_head_dim,
                                 );
-                                let band = params.mask_kind == attention_route::BAND_MASK_KIND;
+                                let band = *band;
                                 let band_threads =
                                     band.then(|| attention_band_threads(&dev.device));
                                 let ak = if band {
-                                    attention_band_kernel(&dev.device, params.head_dim)
+                                    // The dense stand-in keeps the adapter's staging width; a windowed
+                                    // step replaces an f32 arrangement, so its tile stays f32.
+                                    attention_band_kernel(
+                                        &dev.device,
+                                        params.head_dim,
+                                        params.mask_kind == attention_route::BAND_MASK_KIND,
+                                    )
                                 } else if decode {
                                     // Both kernels are `OnceLock`-cached, so this is a load after the first step; like the
                                     // scaled-multiply decode kernels, the variant is fetched where it is used rather than in the

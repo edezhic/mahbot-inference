@@ -2,13 +2,17 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// Two-sided banded SDPA at prefill sizes: `MaskKind::Window(w)` at
-// `seq_q == seq_k`, and a dense `MaskKind::None` step whose extents are square and
-// whose many-row score matrix is past that arrangement's scratch cap. One pass
-// over the keys inside each query block's band — the whole sequence when
-// `w >= seq`, which is the dense form. Both are one dispatch: the plan writes
-// `window = seq_k` for the dense step and lowers it to the same kernel
-// (`params.mask_kind == 5`, `backend::attention_route::BAND_MASK_KIND`).
+// Banded SDPA at prefill sizes, in three forms. Two-sided: `MaskKind::Window(w)` at
+// `seq_q == seq_k`. Causal-window: `MaskKind::SlidingWindow(w)` at `seq_q == seq_k`
+// where the cache is wider than the window, so the window binds and a row keeps the
+// `w + 1` keys behind it instead of the two-sided `2w + 1`. Dense: a `MaskKind::None`
+// step whose extents are square and whose many-row score matrix is past that
+// arrangement's scratch cap. One pass over the keys inside each query block's band —
+// the whole sequence when `w >= seq`, which is the dense form. All three are one
+// dispatch: the plan writes `window = seq_k` for the dense step and lowers it to the
+// same kernel (`params.mask_kind == 5`, `backend::attention_route::BAND_MASK_KIND`),
+// while the causal-window step keeps the kind it declares (`params.mask_kind == 3`),
+// which is what the in-band test below branches on.
 //
 // `plan_attention` routes `MaskKind::Window(_)` here instead and refuses, naming
 // the shapes, any geometry this entry cannot hold. A dense step is taken here
@@ -17,7 +21,12 @@
 // `dense_coop`) does not take it: the stand's four global layers at 8 192 rows
 // are that form's now, and this kernel is what they keep where the adapter
 // cannot build or verify it. Below the cap the f32 dense arrangement is
-// affordable and its answer is the tighter one, so a dense step keeps it.
+// affordable and its answer is the tighter one, so a dense step keeps it. A
+// `MaskKind::SlidingWindow` step comes here only where its window binds, `seq_k >
+// w + 1` — a row keeps the window's keys plus the one being appended, so a prompt
+// one longer than the window still hides nothing; a prompt the window already
+// covers keeps the arrangement it had, and an admission refusal falls back to
+// that arrangement rather than being an error.
 //
 // The algorithm is FlashAttention-2's block form, not the fused entry's
 // one-thread-per-query-row walk: a workgroup owns `BM` query rows of one
@@ -41,11 +50,19 @@
 // to "no band": the range is the whole sequence and the mask never fires, which is
 // the global layers' shape and must equal `MaskKind::None` exactly.
 //
+// The causal-window form has no forward edge — causality is the edge — so its range
+// is `[max(0, q0 - w), min(seq, q0 + BM))` and its test is `ki <= q && q - ki <= w`.
+// That is `w + 1` keys a row against the two-sided form's `2w + 1`, and the block
+// never stages a key ahead of its own last row. The window is what makes the prompt
+// pass cheap: without it the same step is the decomposed arrangement's dense square.
+//
 // Staging is f16 with f32 accumulation — 16-bit operands, 32-bit accumulation,
 // which is what the reference engine does. The same body is built with a
 // `vec4<f32>` tile by `kernels::bind_band_stage` on an adapter that does not
 // advertise `Features::SHADER_F16`, and behind `RLX_WGPU_ATTENTION_BAND_F32` on
 // one that does: one source, one substituted token, so the two can never drift.
+// A windowed prompt pass is built f32 whatever the adapter advertises: it replaces
+// an f32 arrangement, so the bound has to move the walk and not the operands.
 //
 // Tile parameters, and why:
 //   * `THREADS = 512` and `DPER = 32`: a workgroup's rows are `THREADS / C`, so
@@ -186,6 +203,8 @@ fn attention_band(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocati
     let b = bh / params.heads;
     let h = bh % params.heads;
     let w = params.window;
+    // The causal-window form keeps only the keys behind a row; the two-sided form keeps both sides.
+    let causal = params.mask_kind == 3u;
     let scale = bitcast<f32>(params.scale_bits);
     let cap = bitcast<f32>(params.logit_softcap_bits);
 
@@ -225,10 +244,15 @@ fn attention_band(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocati
     var m_run: f32 = NEG;
     var l_run: f32 = 0.0;
 
-    // The keys this block's rows can reach: `[q0 - w, q0 + BM + w)` clipped to
-    // the sequence. A key block outside it is never read.
+    // The keys this block's rows can reach: `[q0 - w, q0 + BM)` for the causal-window form, whose
+    // forward edge is causality itself, and `[q0 - w, q0 + BM + w)` for the two-sided form. Clipped
+    // to the sequence, and a key block outside it is never read.
     let k_start = select(q0 - w, 0u, w > q0);
-    let k_end = select(min(seq, q0 + BM + w), seq, w >= seq);
+    let k_end = select(
+        select(min(seq, q0 + BM + w), seq, w >= seq),
+        min(seq, q0 + BM),
+        causal,
+    );
 
     var k0 = k_start;
     loop {
@@ -318,6 +342,14 @@ fn attention_band(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocati
                 let ki = k0 + kk;
                 if (kk >= kn) {
                     s = NEG;
+                } else if (causal) {
+                    // `mask_score`'s kind-3 order: causality first, so `q_abs - ki` never
+                    // underflows, then the window behind the row.
+                    if (ki > q_abs) {
+                        s = NEG;
+                    } else if (q_abs - ki > w) {
+                        s = NEG;
+                    }
                 } else if (w < seq && (ki + w < q_abs || q_abs + w < ki)) {
                     s = NEG;
                 }

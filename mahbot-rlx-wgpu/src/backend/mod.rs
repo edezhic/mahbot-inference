@@ -696,15 +696,15 @@ pub struct WgpuExecutable {
     /// leaving the route to be inferred from a timing: the schedule report prints
     /// the count, and the arm's attention debug print names which term it was.
     attention_window_declines: usize,
-    /// Dense square attention steps this compile kept on the fused walk because
-    /// the band kernel's admission refused their shapes (a head width with no
-    /// whole-row form at either workgroup width, a KV-head count that does not
-    /// divide the head count, or a dispatch grid over the per-dimension cap) where
-    /// the cooperative form was not booked for them. Every term is the graph's
-    /// own, so the count is a count of geometry rather than of an adapter; the
-    /// schedule report prints it and the arm's attention debug print names the
-    /// conjunct per step, so the dense-through-band fallback is visible instead of
-    /// silent.
+    /// Dense square and causal-window attention steps this compile kept on another
+    /// arrangement because the band kernel's admission refused their shapes (a head
+    /// width with no whole-row form at either workgroup width, a KV-head count
+    /// that does not divide the head count, or a dispatch grid over the
+    /// per-dimension cap) where the cooperative form was not booked for them.
+    /// Every term is the graph's own, so the count is a count of geometry rather
+    /// than of an adapter; the schedule report prints it and the arm's attention
+    /// debug print names the conjunct per step, so the fallback is visible
+    /// instead of silent.
     attention_band_declines: usize,
     /// Dense square attention steps the cooperative form's admission took but this
     /// compile could not lower onto it: an adapter that does not build
@@ -1146,10 +1146,10 @@ impl WgpuExecutable {
         self.attention_window_declines
     }
 
-    /// Dense square attention steps this compile kept on the fused walk because
-    /// the band kernel's admission refused their shapes and the cooperative form
-    /// was not booked for them (see the field of the same name). A non-zero count
-    /// is geometry the dense-through-band route could not hold, never an adapter
+    /// Dense square and causal-window attention steps this compile kept on another
+    /// arrangement because the band kernel's admission refused their shapes and the
+    /// cooperative form was not booked for them (see the field of the same name). A
+    /// non-zero count is geometry the band route could not hold, never an adapter
     /// term; the schedule report prints it.
     pub fn attention_band_declines(&self) -> usize {
         self.attention_band_declines

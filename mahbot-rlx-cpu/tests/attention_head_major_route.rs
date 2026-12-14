@@ -90,7 +90,7 @@ fn matches_an_f64_reference() {
     let _arm = arm();
     for c in CASES
         .iter()
-        .filter(|c| c.name == "tagger 252" || c.name == "prefill 111")
+        .filter(|c| c.name == "tagger 252" || c.name == "prefill 111" || c.name == "sliding 47")
     {
         let got = run_arms(c, false, false);
         let (b, s, ks, h, kv, d) = (c.batch, c.seq, c.kv_seq, c.heads, c.kv_heads, c.head_dim);
@@ -109,9 +109,13 @@ fn matches_an_f64_reference() {
                         .map(|ki| {
                             let live =
                                 !matches!(c.mask, MaskKind::Custom) || mask[bi * ks + ki] > 0.0;
-                            let causal = !matches!(c.mask, MaskKind::Causal)
-                                || ki <= qi + ks.saturating_sub(s);
-                            if !live || !causal {
+                            let q_abs = qi + ks.saturating_sub(s);
+                            let visible = match c.mask {
+                                MaskKind::Causal => ki <= q_abs,
+                                MaskKind::SlidingWindow(w) => ki <= q_abs && ki + w >= q_abs,
+                                _ => true,
+                            };
+                            if !live || !visible {
                                 return f64::NEG_INFINITY;
                             }
                             let krow = &kk[(bi * kv + kv_hi) * ks * d + ki * d..][..d];

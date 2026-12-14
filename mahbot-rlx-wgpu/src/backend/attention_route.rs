@@ -168,11 +168,15 @@ pub(crate) fn dense_coop_admits(
 
 pub(crate) const BAND_MASK_KIND: u32 = 5;
 
-/// Whether the tiled band kernel (`kernels/attention_band.wgsl`, dispatched on [`BAND_MASK_KIND`])
-/// can serve a `MaskKind::Window` step — or a dense step whose extents are square — and the refusal
-/// naming the shapes where it cannot. The conjuncts, and why each is a refusal rather than a
-/// fallback: - `seq_q == seq_k`: the pass walks one key sequence with no carried KV, so a query
-/// extent that differs from the key extent has no band to walk.
+/// Whether the tiled band kernel (`kernels/attention_band.wgsl`, dispatched on [`BAND_MASK_KIND`]
+/// for the two-sided and dense forms and on the step's own kind 3 for the causal window) can serve
+/// a `MaskKind::Window` step, a `MaskKind::SlidingWindow` step whose window binds, or a dense step
+/// whose extents are square — and the refusal naming the shapes where it cannot. The conjuncts, and
+/// why each is a refusal rather than a fallback: - `seq_q == seq_k`: the pass walks one key sequence
+/// with no carried KV, so a query extent that differs from the key extent has no band to walk. That
+/// is also what keeps a decode step with a cache away from it: one query row against `seq_k` cached
+/// keys is `seq_q != seq_k`, so the causal-window step is admitted only at a prompt's own square
+/// geometry.
 pub(crate) fn band_attention(
     seq_q: u32,
     seq_k: u32,
@@ -362,8 +366,9 @@ pub(crate) struct AttentionPlan {
     pub v_spare: u64,
     /// Whether the route serves the step: the shape half of the decision ([`decompose_attention`]) over
     /// this plan's own geometry and regions, with `nkv` dividing `heads` for the grouped-KV layouts.
-    /// Never true for a band step: kind 5 has its own kernel and the dense arrangement does not compute
-    /// it, and a dense step is only routed to that kernel where this arrangement no longer fits.
+    /// Never true for a band step: kind 5 has no other arrangement, and kind 3 is the band kernel's
+    /// only where the window binds a square prompt — inside the window it decomposes as before. A
+    /// dense step is routed to that kernel only where this arrangement no longer fits.
     pub decompose: bool,
     pub band: bool,
     pub dense_coop: bool,
@@ -373,10 +378,10 @@ pub(crate) struct AttentionPlan {
     /// chunk's value multiply onwards, so the two never overlap in time and the output grid — no larger
     /// than Kᵀ's — reuses them instead of asking for a sixth region.
     pub coop_out_over_kt: bool,
-    /// Whether this is a dense square step the band kernel would have served had its admission accepted
-    /// the shape, where the cooperative form was not booked for it. `band` is false for it, so the step
-    /// keeps the fused walk; the lowering counts the flag for the schedule report, which is what keeps
-    /// that fallback from being silent.
+    /// Whether this is a step the band kernel would have served had its admission accepted the shape —
+    /// a dense square one the cooperative form was not booked for, or a causal-window one whose window
+    /// binds. `band` is false for it, so the step keeps the arrangement below; the lowering counts the
+    /// flag for the schedule report, which is what keeps that fallback from being silent.
     pub band_declined: bool,
 }
 
@@ -935,6 +940,15 @@ pub(crate) fn plan_attention(
         && seq_q == seq_k
         && seq_q >= ATTENTION_DECOMPOSE_MIN_Q
         && (!dense_scratch_fits || dense_coop);
+    // A causal-window step's band is the window itself: a row keeps `window + 1` keys, so the window
+    // binds only where the keys outnumber that, and a prompt inside it keeps the arrangement it had.
+    // The floor is `band_wanted`'s — below it the one-row-per-query walk is cheaper — and the square
+    // extent is the same conjunct the admission states below, since a decode step over a cache has no
+    // band to walk.
+    let band_windowed = mask_kind_id == 3
+        && seq_q == seq_k
+        && seq_q >= ATTENTION_DECOMPOSE_MIN_Q
+        && seq_k > window.saturating_add(1);
     let band = match mask_kind_id {
         // Kind 5 is admitted here or refused: no other arrangement computes it.
         BAND_MASK_KIND => {
@@ -944,15 +958,21 @@ pub(crate) fn plan_attention(
         // `MaskKind::None`: a refusal is a fallback rather than an error — the step keeps the arrangement
         // below.
         0 => band_wanted && band_admission.is_ok(),
+        // `MaskKind::SlidingWindow`: the same fallback — the step keeps the arrangement below, which
+        // reads every key the mask then zeroes rather than failing.
+        3 => band_windowed && band_admission.is_ok(),
         _ => false,
     };
-    // A dense square step the band kernel would have taken — the many-row square is past its cap, or
-    // the cooperative form booked chunk-sized regions — but whose shape the admission refused. The
-    // lowering counts it so that fallback is visible instead of silent.
-    let band_declined = band_wanted && band_admission.is_err() && !dense_coop;
-    // The band kernel walks `[q0 - w, q0 + BM + w)` and masks keys outside `|q - k| <= w`; `w >= seq`
-    // is its "no band" path, so a dense step is handed the sequence length itself rather than
-    // `u32::MAX`, which would overflow the address arithmetic (`q_abs + w`) in the mask test.
+    // A step the band kernel would have taken — a dense square whose many-row square is past its cap or
+    // whose cooperative form booked chunk-sized regions, or a causal-window step the window bounds —
+    // but whose shape the admission refused. The lowering counts it so that fallback is visible instead
+    // of silent.
+    let band_declined = (band_wanted || band_windowed) && band_admission.is_err() && !dense_coop;
+    // The band kernel walks `[q0 - w, q0 + BM)` for a causal-window step and `[q0 - w, q0 + BM + w)`
+    // for the two-sided form, masking keys outside `|q - k| <= w`; `w >= seq` is its "no band" path,
+    // so a dense step is handed the sequence length itself rather than `u32::MAX`, which would
+    // overflow the address arithmetic (`q_abs + w`) in the mask test. A windowed step keeps the width
+    // it declares: that width is the bound.
     let window = if band && mask_kind_id == 0 {
         seq_k
     } else {
@@ -2003,14 +2023,14 @@ mod tests {
         assert_eq!(ATTENTION_DECODE_SPLIT_MIN_KEYS, 160);
     }
 
-    fn plan_band(
+    fn plan_kind(
         rows: usize,
         lk: usize,
         heads: usize,
         kv: usize,
         hd: usize,
         v_hd: Option<usize>,
-        w: usize,
+        kind: MaskKind,
     ) -> Result<AttentionPlan, AttentionRefusal> {
         let f = DType::F32;
         let mut g = Graph::new("attention_band_plan");
@@ -2022,7 +2042,7 @@ mod tests {
                 num_heads: heads,
                 head_dim: hd,
                 v_head_dim: v_hd,
-                mask_kind: MaskKind::Window(w),
+                mask_kind: kind,
                 score_scale: None,
                 attn_logit_softcap: None,
             },
@@ -2033,6 +2053,28 @@ mod tests {
     }
 
     #[test]
+    fn the_window_binds_only_once_the_prompt_outgrows_it() {
+        // A row keeps the window's keys plus the one being appended, so a prompt of `window + 1` rows
+        // is the widest one the window hides nothing from.
+        const ROWS: usize = 192;
+        for (w, band) in [
+            (ROWS - 1, false),
+            (ROWS, false),
+            (ROWS - 2, true),
+            // A window the file leaves open reaches every key and must not overflow the comparison.
+            (u32::MAX as usize, false),
+        ] {
+            let plan = plan_kind(ROWS, ROWS, 8, 8, 64, None, MaskKind::SlidingWindow(w))
+                .unwrap_or_else(|r| panic!("{r}"));
+            assert_eq!(plan.band, band, "a {w}-key window over {ROWS} keys");
+            assert_eq!(
+                plan.decompose, !band,
+                "the other arrangement serves the rest"
+            );
+        }
+    }
+
+    #[test]
     fn a_windowed_step_is_the_band_kernels_at_the_models_geometries() {
         for (rows, heads, kv, hd) in [
             (8192usize, 4usize, 2usize, 256usize),
@@ -2040,8 +2082,8 @@ mod tests {
             (256, 4, 2, 256),
             (300, 2, 2, 64),
         ] {
-            let plan =
-                plan_band(rows, rows, heads, kv, hd, None, 512).unwrap_or_else(|r| panic!("{r}"));
+            let plan = plan_kind(rows, rows, heads, kv, hd, None, MaskKind::Window(512))
+                .unwrap_or_else(|r| panic!("{r}"));
             assert!(plan.band, "rows={rows} hd={hd} must take the band kernel");
             assert!(
                 !plan.decompose,
@@ -2051,7 +2093,8 @@ mod tests {
             assert_eq!(plan.window, 512, "and the band width with it");
         }
         for w in [8192usize, u32::MAX as usize] {
-            let plan = plan_band(8192, 8192, 4, 1, 512, None, w).unwrap_or_else(|r| panic!("{r}"));
+            let plan = plan_kind(8192, 8192, 4, 1, 512, None, MaskKind::Window(w))
+                .unwrap_or_else(|r| panic!("{r}"));
             assert!(plan.band, "w={w} >= seq is the no-band cell");
         }
     }
@@ -2288,7 +2331,7 @@ mod tests {
             ((512, 512, 4, 32, None, 512), "64-wide floor"),
         ];
         for ((rows, lk, heads, hd, v_hd, kv), want) in cases {
-            let err = plan_band(rows, lk, heads, kv, hd, v_hd, 512)
+            let err = plan_kind(rows, lk, heads, kv, hd, v_hd, MaskKind::Window(512))
                 .err()
                 .unwrap_or_else(|| panic!("rows={rows} lk={lk} hd={hd} must be refused"));
             let msg = err.to_string();
@@ -2325,13 +2368,14 @@ mod tests {
             err.to_string().contains("64-wide floor"),
             "the one-chunk width: {err}"
         );
-        let err = plan_band(512, 512, 6, 4, 256, None, 512)
+        let err = plan_kind(512, 512, 6, 4, 256, None, MaskKind::Window(512))
             .expect_err("6 heads over 4 KV heads is not a GQA group");
         assert!(
             err.to_string().contains("KV-head count"),
             "the group: {err}"
         );
-        let empty = plan_band(0, 0, 4, 1, 256, None, 512).expect_err("no keys to walk");
+        let empty =
+            plan_kind(0, 0, 4, 1, 256, None, MaskKind::Window(512)).expect_err("no keys to walk");
         assert!(
             empty.to_string().contains("no key to attend to"),
             "the empty sequence: {empty}"

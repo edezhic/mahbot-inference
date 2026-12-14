@@ -2,58 +2,113 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![allow(unsafe_op_in_unsafe_fn)]
+
+//! Attention: the SDPA thunk's mask synthesis and key span, and the fused attention block.
+//!
+//! Every route the product can take stops at the keys its mask hides, and the bound is that same
+//! mask: a `SlidingWindow(w)` kind reaches back `w` keys from the row, and a `Custom` mask's first
+//! visible key is where the walk starts. The BLAS route (the product's prompt and decode) walks the
+//! query in blocks and reads each block's `[lo, hi)` span; the NEON route (≤32 keys) and the
+//! head-major route read the same span a row at a time, with the keys outside it pre-filled as
+//! masked; the x86 live-key decode route compacts to the keys the mask keeps. Three paths
+//! deliberately read every key: the f64 reference kernels (`src/f64_kernels.rs`, the reproducible
+//! path), `Op::FusedAttentionBlock`, a prefill-only fused-qkv layout this family never emits, and
+//! `Thunk::FusedAttnBlock`, the thunk-level prefill fusion that rebuilds a matching
+//! QKV→rope→attention chain and asks for no span — none of them is a route a windowed layer takes.
+//!
+//! A bound changes how a row's summation groups — a block's span is one gemm and one softmax — but
+//! every key it leaves out is one the mask hides, and a hidden key's weight is exactly zero, so the
+//! answer and the tokens that come out are the ones the unbounded walk gave.
 use crate::thunk::*;
 
-/// Apply a synthetic (kernel-generated) attention mask to a `[q_seq, k_seq]` scores matrix.
+/// The first key a `Custom` mask keeps. Every key below it is hidden by that same mask, so a walk
+/// may start there, and a mask that hides everything answers `mask.len()` — nothing to start at.
+#[inline]
+pub(crate) fn mask_floor(mask: &[f32], thr: f32) -> usize {
+    mask.iter().position(|&m| m >= thr).unwrap_or(mask.len())
+}
+
+/// The keys one query row may read, `[lo, hi)` in absolute key indices: a causal window reaches back
+/// `window` keys and no further forward than the row itself, and a `Custom` mask's floor (see
+/// [`mask_floor`]) can only raise the low edge. A kind without such an edge reads the whole range.
+#[inline]
+pub(crate) fn key_span(
+    abs_q: usize,
+    k_s: usize,
+    kind: mahbot_rlx_ir::op::MaskKind,
+    floor: usize,
+) -> (usize, usize) {
+    match kind {
+        mahbot_rlx_ir::op::MaskKind::SlidingWindow(w) => {
+            let (lo, hi) = (abs_q.saturating_sub(w), (abs_q + 1).min(k_s));
+            // A query past the cache's last key has no window over it: the mask hides every key, so
+            // the row reads the whole range and answers what the unbounded walk answered.
+            if lo < hi { (lo, hi) } else { (0, k_s) }
+        }
+        // A mask that keeps nothing bounds nothing: the walk is the whole range, and the softmax
+        // answers over the keys the mask hides exactly as it did before there was a span.
+        mahbot_rlx_ir::op::MaskKind::Custom if floor < k_s => (floor, k_s),
+        _ => (0, k_s),
+    }
+}
+
+/// Apply a synthetic (kernel-generated) attention mask to a `[q_seq, k_seq]` scores matrix whose first
+/// column is the absolute key `k_base`, for queries starting at the absolute position `q_offset`.
 #[inline]
 pub(crate) fn apply_synthetic_mask(
     scores: &mut [f32],
     q_seq: usize,
     k_seq: usize,
+    q_offset: usize,
+    k_base: usize,
     kind: mahbot_rlx_ir::op::MaskKind,
 ) {
     let neg = crate::config::RuntimeConfig::global().attn_mask_neg_inf;
-    let q_offset = k_seq.saturating_sub(q_seq);
     for qi in 0..q_seq {
-        apply_synthetic_mask_row(&mut scores[qi * k_seq..][..k_seq], q_offset + qi, neg, kind);
+        apply_synthetic_mask_row(
+            &mut scores[qi * k_seq..][..k_seq],
+            q_offset + qi,
+            k_base,
+            neg,
+            kind,
+        );
     }
 }
 
-/// [`apply_synthetic_mask`] for one row whose query position is `abs_q`: the key the row sits at, from
-/// which each mask kind derives its own window.
+/// [`apply_synthetic_mask`] for one row whose query position is `abs_q` and whose column `0` is the
+/// absolute key `k_base`: the key the row sits at, from which each mask kind derives its own window.
 #[inline]
 pub(crate) fn apply_synthetic_mask_row(
     row: &mut [f32],
     abs_q: usize,
+    k_base: usize,
     neg: f32,
     kind: mahbot_rlx_ir::op::MaskKind,
 ) {
     let k_seq = row.len();
+    // Only a `SlidingWindow` is ever bounded, so it is the only kind whose columns can start at a key
+    // other than 0; the others derive their edges from absolute positions and would mask the wrong
+    // columns under a base.
+    debug_assert!(
+        k_base == 0 || matches!(kind, mahbot_rlx_ir::op::MaskKind::SlidingWindow(_)),
+        "only a sliding-window mask is offset by a key base"
+    );
     match kind {
         mahbot_rlx_ir::op::MaskKind::None
         | mahbot_rlx_ir::op::MaskKind::Custom
         | mahbot_rlx_ir::op::MaskKind::Bias => {}
         mahbot_rlx_ir::op::MaskKind::Causal => {
-            for ki in (abs_q + 1)..k_seq {
-                row[ki] = neg;
-            }
+            row[(abs_q + 1).min(k_seq)..].fill(neg);
         }
         mahbot_rlx_ir::op::MaskKind::SlidingWindow(w) => {
-            let lo = abs_q.saturating_sub(w);
-            for ki in 0..k_seq {
-                if ki < lo || ki > abs_q {
-                    row[ki] = neg;
-                }
-            }
+            let lo = abs_q.saturating_sub(w).saturating_sub(k_base).min(k_seq);
+            let hi = (abs_q + 1).saturating_sub(k_base).min(k_seq);
+            row[..lo].fill(neg);
+            row[hi..].fill(neg);
         }
         mahbot_rlx_ir::op::MaskKind::Window(w) => {
-            let lo = abs_q.saturating_sub(w);
-            let hi = abs_q + w;
-            for ki in 0..k_seq {
-                if ki < lo || ki > hi {
-                    row[ki] = neg;
-                }
-            }
+            row[..abs_q.saturating_sub(w).min(k_seq)].fill(neg);
+            row[(abs_q + w + 1).min(k_seq)..].fill(neg);
         }
     }
 }

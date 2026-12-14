@@ -91,8 +91,10 @@ pub const ATTENTION_WGSL: &str = include_str!("attention.wgsl");
 /// constants [`attention_band_form_at`] derives for the adapter's thread count. Not a standalone
 /// module: it names `BM`, `C`, `DPER`, `THREADS` and `BK`, which the host declares, and writes its
 /// staged tile as `%STAGE%`, which the host substitutes for `vec4<f16>` (16-bit operands, 32-bit
-/// accumulation) or `vec4<f32>` (the fallback on an adapter without `Features::SHADER_F16` and the
-/// `RLX_WGPU_ATTENTION_BAND_F32` baseline).
+/// accumulation) or `vec4<f32>` (the fallback on an adapter without `Features::SHADER_F16`, the
+/// `RLX_WGPU_ATTENTION_BAND_F32` baseline, and the windowed prompt pass, which replaces an f32
+/// arrangement). Its `params.mask_kind` is the form it walks: `3` for the causal window
+/// (`MaskKind::SlidingWindow`) and `5` for the two-sided band and the dense stand-in.
 pub const ATTENTION_BAND_WGSL: &str = include_str!("attention_band.wgsl");
 pub const ROPE_WGSL: &str = include_str!("rope.wgsl");
 pub const EXPAND_WGSL: &str = include_str!("expand.wgsl");
@@ -478,7 +480,8 @@ pub struct AttentionMaskParams {
     pub scale_bits: u32,
     /// 0=None, 1=Causal, 2=Custom(binary), 3=SlidingWindow, 4=Bias(additive), 5=two-sided band
     /// (`MaskKind::Window`, and the id a dense square step takes when `plan_attention` routes it
-    /// through the band kernel with `window` at the key extent). 5 is never read by this pass.
+    /// through the band kernel with `window` at the key extent). This pass reads 3 as the
+    /// sliding-window kind; 5 is never read by it.
     pub mask_kind: u32,
     pub window: u32,
     pub scores_off: u32,
@@ -1056,6 +1059,8 @@ pub struct AttentionParams {
     pub v_off: u32,
     pub out_off: u32,
     pub mask_off: u32,
+    /// 0=None, 1=Causal, 2=Custom, 3=SlidingWindow, 4=Bias, 5=two-sided band. The fused entry reads
+    /// 3 as the sliding-window kind; the band entry reads it as its causal-window form.
     pub mask_kind: u32,
     pub scale_bits: u32,
     pub window: u32,
@@ -4048,9 +4053,14 @@ fn attention_band_source(head_dim: u32, threads: u32, block: u32, f16_stage: boo
     }
 }
 
-pub fn attention_band_kernel(device: &wgpu::Device, head_dim: u32) -> &'static Kernel {
+/// The band entry at `head_dim`, staged `f16` where the caller asks for it and the adapter can — the
+/// env baseline and `Features::SHADER_F16` still gate it — and `f32` otherwise. A dense stand-in
+/// keeps the adapter's own width; a windowed prompt pass asks for `f32`, because it replaces an f32
+/// arrangement and the bound has to move the walk rather than the operands.
+pub fn attention_band_kernel(device: &wgpu::Device, head_dim: u32, f16: bool) -> &'static Kernel {
     static BAND: OnceLock<Mutex<HashMap<(u32, u32, bool), &'static Kernel>>> = OnceLock::new();
-    let f16_stage = !mahbot_rlx_ir::env::flag("RLX_WGPU_ATTENTION_BAND_F32")
+    let f16_stage = f16
+        && !mahbot_rlx_ir::env::flag("RLX_WGPU_ATTENTION_BAND_F32")
         && device.features().contains(wgpu::Features::SHADER_F16);
     let threads = attention_band_threads(device);
     let key = (head_dim, threads, f16_stage);

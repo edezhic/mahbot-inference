@@ -1243,6 +1243,26 @@ pub enum Lfm3Pass {
 /// The generation family's stack. Every layer is a norm, a mixer (attention or short convolution), a
 /// post-mixer norm on the branch and a residual, then the same shape again around a gated
 /// feed-forward; the head is the embedding table, preceded by its own norm.
+///
+/// In key visits — the denominator here, not seconds — a whole-context layer walks every key of a
+/// row: `q` per row over a prompt pass of `q` rows, `k_s` at a decode step. A windowed layer walks
+/// only the keys its mask keeps, and the mask is what states them. On the prompt pass the processor
+/// walks blocks of `mahbot-rlx-cpu`'s `SCORE_BLOCK_ROWS` rows (`B` below), and the block starting at
+/// row `b0` reads `[max(0, b0 - window), b1)`: each of its `rows` rows pays for that whole span, so
+/// the block costs `rows·(rows + min(b0, window))` — a row costs the span itself, not a share of it.
+/// At a decode step the processor reads from the mask's first visible key to the cache's end: the
+/// window's keys plus whatever of the budget is not yet written. The graphics decode step is left
+/// alone — it already stands the masked key dot down. The family is 24 layers: 11 attention (5
+/// windowed at indices 4, 8, 12, 16 and 20, 6 whole-context) and 13 short convolutions that never
+/// touch the cache. So the windowed layers' share of the attention key visits falls from
+/// `5/11 ≈ 45.45%`, where every layer walks every key, to
+/// `5·Σ_b rows_b·(rows_b + min(b0, window)) / (5·Σ_b … + 6·q²)` over a prompt — 25.0% at the
+/// long-call witness and 5.4% at the 4096 bound — and
+/// `5·(k_s - floor) / (5·(k_s - floor) + 6·k_s)` at a decode step — 28.3% at the witness (265 of
+/// the decode's 560 keys) and 5.0% at the bound, with `window = 256` and `B = 32`. The windowed
+/// layers' cache keeps its full capacity: a ring or shift would move the accumulation order and
+/// therefore the rounding, and the memory it would save at the context bound is a small share of the
+/// row's graphics memory, so only the read is bounded.
 pub struct Lfm3Stage {
     pub model: Arc<Model>,
     /// The one derivation of where each layer publishes and which plane or block it owns.
@@ -1257,6 +1277,8 @@ pub struct Lfm3Stage {
 /// The mask one decode step reads: every key before the current position, the append's scratch row
 /// for the current one, and — on a windowed layer — nothing older than the window. The plane row the
 /// step will be copied onto still holds the previous pass's key, so it is masked out rather than read.
+/// The first key a windowed layer keeps is the window's own edge at `pos`, which is exactly where the
+/// processor derives its walk's bound from — by scanning this mask, not by being told.
 pub fn lfm3_step_mask(pos: usize, capacity: usize, window: Option<usize>) -> Vec<f32> {
     let mut mask = resident_mask(pos, capacity);
     if let Some(window) = window {

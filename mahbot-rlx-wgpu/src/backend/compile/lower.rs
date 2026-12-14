@@ -2032,10 +2032,10 @@ fn compile_static_with(
     // adapter.
     let mut conv1d_implicit_declines: usize = 0;
     let mut attention_window_declines: usize = 0;
-    // Dense square attention steps the band kernel's admission refused where the cooperative form was
-    // not booked for them, which therefore kept the fused walk. The refusal is the graph's own shapes
-    // (see `attention_route::band_attention`), so this is a count of the geometry the
-    // dense-through-band route could not take, not of an adapter term;
+    // Dense square and causal-window attention steps the band kernel's admission refused where the
+    // cooperative form was not booked for them, which therefore kept the arrangement below. The
+    // refusal is the graph's own shapes (see `attention_route::band_attention`), so this is a count of
+    // the geometry the band route could not take, not of an adapter term;
     let mut attention_band_declines: usize = 0;
     let mut attention_dense_coop_declines: usize = 0;
     // The dense attention route's own f16 operand buffer (Kᵀ then V′, in f16 elements), one allocation
@@ -4752,10 +4752,10 @@ fn compile_static_with(
                 if dense_coop && !coop_taken {
                     attention_dense_coop_declines += 1;
                 }
-                // A dense square step the band kernel's admission refused keeps the fused walk it had, because the
-                // cooperative form was not booked for it. The refusal is the graph's own shapes, so it is counted
-                // here (the schedule report prints the count) and named per step under the arm's debug switch,
-                // rather than left for a timing to show.
+                // A step the band kernel's admission refused keeps the arrangement it had — the dense square's fused
+                // walk, because the cooperative form was not booked for it, or the causal-window step's own route
+                // below. The refusal is the graph's own shapes, so it is counted here (the schedule report prints
+                // the count) and named per step under the arm's debug switch, rather than left for a timing to show.
                 if band_declined {
                     attention_band_declines += 1;
                     if mahbot_rlx_ir::env::flag("RLX_WGPU_DEBUG_ATTN_MASK")
@@ -4772,7 +4772,7 @@ fn compile_static_with(
                         )
                     {
                         eprintln!(
-                            "mahbot-rlx-wgpu Attention node={:?}: dense step not served by the band \
+                            "mahbot-rlx-wgpu Attention node={:?}: step not served by the band \
                              kernel — {reason}",
                             node.id
                         );
@@ -5407,7 +5407,10 @@ fn compile_static_with(
                     v_off,
                     out_off: kernel_out_off,
                     mask_off,
-                    mask_kind: if band {
+                    // The band entry's own in-band test branches on the kind: `BAND_MASK_KIND` stands in
+                    // only where the entry replaces a dense step, and a causal-window step passes the
+                    // `3` it declares, which the entry walks with causality as its forward edge.
+                    mask_kind: if band && mask_kind_id == 0 {
                         attention_route::BAND_MASK_KIND
                     } else {
                         mask_kind_id
@@ -5443,6 +5446,7 @@ fn compile_static_with(
                 };
                 schedule.push(Step::Attention {
                     params: p,
+                    band,
                     mask_buf: None,
                 });
                 if let Some((tmp_byte, bytes)) = attn_scratch_copy {
@@ -11381,11 +11385,11 @@ fn compile_static_with(
         }
         if attention_band_declines > 0 {
             eprintln!(
-                "    attention: {attention_band_declines} dense square step(s) kept the \
-                 fused walk because the band kernel's admission refused their shapes \
-                 (head width, chunk count or dispatch grid) where the cooperative form \
-                 was not booked for them. RLX_WGPU_DEBUG_ATTN_MASK names the shape and \
-                 the conjunct per step."
+                "    attention: {attention_band_declines} dense square or causal-window step(s) \
+                 kept another arrangement because the band kernel's admission refused their \
+                 shapes (head width, chunk count or dispatch grid) where the cooperative form \
+                 was not booked for them. RLX_WGPU_DEBUG_ATTN_MASK names the shape and the \
+                 conjunct per step."
             );
         }
         if attention_dense_coop_declines > 0 {
