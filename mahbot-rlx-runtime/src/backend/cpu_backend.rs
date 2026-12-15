@@ -711,6 +711,11 @@ impl CpuExecutable {
         let off = self.arena.byte_offset(id);
         let buf = self.arena.raw_buf();
         let n_elems = self.graph.node(id).shape.num_elements().unwrap_or(0);
+        assert!(
+            dtype != DType::U8,
+            "mahbot-rlx-cpu: node {id:?} holds {} bytes of u8, which have no f32 readback",
+            self.arena.byte_size(id)
+        );
         unsafe { read_as_f32(buf.as_ptr().add(off), dtype, n_elems) }
     }
 
@@ -720,6 +725,11 @@ impl CpuExecutable {
             return None;
         }
         let dtype = self.storage_dtype(id);
+        assert!(
+            dtype != DType::U8,
+            "mahbot-rlx-cpu: node {id:?} holds {} bytes of u8, which have no f32 readback",
+            self.arena.byte_size(id)
+        );
         let off = self.arena.byte_offset(id) + start * dtype.size_bytes();
         let buf = self.arena.raw_buf();
         Some(unsafe { read_as_f32(buf.as_ptr().add(off), dtype, len) })
@@ -993,7 +1003,7 @@ impl ExecutableGraph for CpuExecutable {
         let Some(&id) = self.input_ids.get(name) else {
             return false;
         };
-        if !self.arena.has_buffer(id) {
+        if !self.arena.has_buffer(id) || self.storage_dtype(id).size_bytes() == 1 {
             return false;
         }
         let Some(extent) = self.graph.node(id).shape.num_elements() else {
@@ -1016,6 +1026,50 @@ impl ExecutableGraph for CpuExecutable {
         true
     }
 
+    fn write_gpu_handle_bytes(
+        &mut self,
+        name: &str,
+        row: usize,
+        row_bytes: usize,
+        bytes: &[u8],
+    ) -> bool {
+        let Some(&id) = self.input_ids.get(name) else {
+            return false;
+        };
+        if !self.arena.has_buffer(id)
+            || self.storage_dtype(id) != DType::U8
+            || row_bytes == 0
+            || bytes.is_empty()
+            || !bytes.len().is_multiple_of(row_bytes)
+        {
+            return false;
+        }
+        let Some(extent) = self.graph.node(id).shape.size_bytes() else {
+            return false;
+        };
+        let Some(start) = row.checked_mul(row_bytes) else {
+            return false;
+        };
+        if start
+            .checked_add(bytes.len())
+            .is_none_or(|end| end > extent)
+        {
+            return false;
+        }
+        let off = self.arena.byte_offset(id) + start;
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                self.arena.raw_buf_mut().as_mut_ptr().add(off),
+                bytes.len(),
+            );
+        }
+        self.handles.remove(name);
+        if self.arena_handles.insert(name.to_string()) {
+            self.keep_ranges = None;
+        }
+        true
+    }
     fn register_kv_row_feed(
         &mut self,
         handle_name: &str,
@@ -1034,13 +1088,55 @@ impl ExecutableGraph for CpuExecutable {
             let Some(&out_id) = self.graph.outputs.get(*out_idx) else {
                 continue;
             };
+            let dst_row = ring.map_or(dst_row, |r| dst_row % r.get());
+            let Some(id) = self.arena_slot(handle) else {
+                continue;
+            };
+            // A packed plane's row is the bytes the plane already holds: the move is the copy, not a
+            // round trip through f32 that would have to re-quantise it.
+            if self.storage_dtype(out_id) == mahbot_rlx_ir::DType::U8 {
+                let (Some(src_extent), Some(dst_extent)) = (
+                    self.graph.node(out_id).shape.size_bytes(),
+                    self.graph.node(id).shape.size_bytes(),
+                ) else {
+                    self.kv_row_feeds = feeds;
+                    return false;
+                };
+                if self.storage_dtype(id) != mahbot_rlx_ir::DType::U8 || row_elems == 0 {
+                    self.kv_row_feeds = feeds;
+                    return false;
+                }
+                let (Some(src_start), Some(dst_start)) = (
+                    src_row.checked_mul(row_elems),
+                    dst_row.checked_mul(row_elems),
+                ) else {
+                    self.kv_row_feeds = feeds;
+                    return false;
+                };
+                if src_start
+                    .checked_add(row_elems)
+                    .is_none_or(|end| end > src_extent)
+                    || dst_start
+                        .checked_add(row_elems)
+                        .is_none_or(|end| end > dst_extent)
+                {
+                    self.kv_row_feeds = feeds;
+                    return false;
+                }
+                let at = |this: &Self, id: NodeId, start: usize| this.arena.byte_offset(id) + start;
+                let (src, dst) = (at(self, out_id, src_start), at(self, id, dst_start));
+                if src != dst {
+                    let buf = self.arena.raw_buf_mut().as_mut_ptr();
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(buf.add(src), buf.add(dst), row_elems);
+                    }
+                }
+                continue;
+            }
             let Some(row) = self.read_node_elems(out_id, src_row * row_elems, row_elems) else {
                 continue;
             };
-            let dst_row = ring.map_or(dst_row, |r| dst_row % r.get());
-            if let Some(id) = self.arena_slot(handle) {
-                self.write_input_elems(id, dst_row * row_elems, &row);
-            }
+            self.write_input_elems(id, dst_row * row_elems, &row);
         }
         self.kv_row_feeds = feeds;
         true

@@ -180,15 +180,17 @@ struct Params {
 // do not split never touch it.
 @group(0) @binding(2) var<storage, read_write> attention_parts: array<f32>;
 
-// K and V are the one operand pair a step can declare narrow: a resident plane holds f16 elements
-// two to a word, so half-element index `h` lives in word `h >> 1` at lane `h & 1`. The width is the
-// module's, not the uniform's — `kernels::bind_kv_at` binds this one token to the f32 word read or to
-// the half one, and the two are separate modules because `unpack2x16float` asks for
+// K and V are the one operand pair a step can declare narrow, and they are narrow in two ways: a
+// resident plane holds f16 elements two to a word, so half-element index `h` lives in word `h >> 1`
+// at lane `h & 1`; a packed plane holds one signed code a byte with an f16 scale a block, so `base`
+// and `i` count bytes there and the scale follows the codes inside the head. The width is the
+// module's, not the uniform's — `kernels::bind_kv_at` binds this one token to the f32 word read, the
+// half one or the packed one, and the three are separate modules because `unpack2x16float` asks for
 // `SHADER_F16_IN_F32` when naga validates the module: an adapter without it must still build the f32
-// module, which is the fallback a wide run needs. The half body unpacks the word rather than binding
-// a half-typed storage array, and `half_storage_supported()` gates the graph that reaches it, so the
-// product builds no narrow graph without it (`mahbot-inference/src/device.rs` falls back). Q, the
-// mask, the output and the partials are f32 words and never come through here.
+// module, which is the fallback a wide run needs. The narrow bodies unpack the word rather than
+// binding a half-typed storage array, and `half_storage_supported()` gates the graph that reaches
+// them, so the product builds no narrow graph without it (`mahbot-inference/src/device.rs` falls
+// back). Q, the mask, the output and the partials are f32 words and never come through here.
 fn kv_at(base: u32, i: u32) -> f32 {
     %KV_AT%
 }

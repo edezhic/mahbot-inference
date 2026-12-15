@@ -35,12 +35,15 @@ pub enum Mode {
     Sample { seed: u64 },
 }
 
-/// What a call produced: the tokens, the text they decode to, and whether the length bound stopped
-/// it rather than the end marker.
+/// What a call produced: the tokens, the text they decode to, whether the length bound stopped it
+/// rather than the end marker, and how much room each choice had — the gap between the largest logit
+/// and the next, which is the only quality figure this model has in the tree.
 pub struct Answer {
     pub tokens: Vec<usize>,
     pub text: String,
     pub at_bound: bool,
+    /// The gap that chose each token: `margins[i]` belongs to `tokens[i]`.
+    pub margins: Vec<f32>,
 }
 
 /// What a call needs before anything is opened: text that carries a token, and a bound that asks for
@@ -77,9 +80,11 @@ enum Pick {
 impl Pick {
     /// The next token: the largest logit, or one draw from the file's own sampler — the repetition
     /// penalty over everything the call has seen, then its temperature and top-k, then a uniform.
-    fn next(self, logits: &[f32], history: &[usize], step: usize) -> usize {
+    /// The token this step picks, and the top-1/top-2 gap of the logits it picked from — taken in
+    /// the same pass, so reporting the margin costs no second walk over the vocabulary.
+    fn next(self, logits: &[f32], history: &[usize], step: usize) -> (usize, f32) {
         match self {
-            Pick::Greedy => host::argmax(logits),
+            Pick::Greedy => host::argmax_margin(logits),
             Pick::Sample {
                 temp,
                 top_k,
@@ -88,7 +93,7 @@ impl Pick {
             } => {
                 let mut adjusted = logits.to_vec();
                 synth::apply_repetition(&mut adjusted, history, penalty);
-                host::draw(&adjusted, top_k, 1.0, temp, seed.wrapping_add(step as u64))
+                host::draw_margin(&adjusted, top_k, 1.0, temp, seed.wrapping_add(step as u64))
             }
         }
     }
@@ -205,6 +210,9 @@ impl Generator {
         self.build(rows, capacity)?;
         let (_, mut prefill) = self.prefill.take().expect("just built");
         let (_, mut step) = self.step.take().expect("just built");
+        // The prompt pass compiled inside `build`, so the device is settled and the form read here
+        // is the one the step graph was built with.
+        let form = graphs::PlaneForm::of(device::cache()?, plan.hkv, self.cfg.head_dim);
         // A call that fails puts its graphs back: the next call must not pay for them again.
         let answer = (|| -> Result<Answer> {
             let outs = prefill.run(&[("x".to_string(), embedded)]);
@@ -213,7 +221,8 @@ impl Generator {
                 .ok_or_else(|| anyhow!("the prompt pass answered no logits"))?;
             // The repetition penalty reads everything the call has seen, the prompt included.
             let mut history = prompt;
-            let mut next = pick.next(prompt_logits, &history, 0);
+            let (mut next, mut margin) = pick.next(prompt_logits, &history, 0);
+            let mut margins: Vec<f32> = Vec::with_capacity(budget);
             let span = plan.planes * rows * plan.hkv;
             let (mut k_rows, mut v_rows) = (Vec::with_capacity(span), Vec::with_capacity(span));
             for sides in &plan.layers {
@@ -223,7 +232,7 @@ impl Generator {
                 }
             }
             step.runner
-                .seed_lfm3_planes(&plan, capacity, rows, &k_rows, &v_rows)?;
+                .seed_lfm3_planes(&plan, capacity, rows, form, &k_rows, &v_rows)?;
             step.runner.write_lfm3_states(&plan, &outs)?;
             step.runner.register_lfm3_feeds(&plan, capacity)?;
             drop(outs);
@@ -257,22 +266,24 @@ impl Generator {
                 ];
                 let out = step
                     .runner
-                    .run_resident_planes(&inputs, written, plan.hkv, &[1])
+                    .run_resident_planes(&inputs, written, form.row_elems, &[1])
                     .ok_or_else(|| anyhow!("the resident planes refused step {written}"))?;
                 if plan.blocks > 0 && !step.runner.feed_state() {
                     bail!("the state blocks refused the move at step {written}");
                 }
                 generated.push(next);
+                margins.push(margin);
                 history.push(next);
                 written += 1;
                 let logits = out.into_iter().next().expect("one output was read");
-                next = pick.next(&logits, &history, generated.len());
+                (next, margin) = pick.next(&logits, &history, generated.len());
             }
             let text = self.decoder.decode(&generated);
             Ok(Answer {
                 tokens: generated,
                 text,
                 at_bound,
+                margins,
             })
         })();
         self.prefill = Some((rows, prefill));

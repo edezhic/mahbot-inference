@@ -7,6 +7,19 @@
 use crate::op::MaskKind;
 use crate::{Graph, NodeId, Op, Shape};
 
+/// [`attention_kind_op`] over packed key and value planes, with a caller-supplied mask.
+pub fn attention_packed_op(num_heads: usize, head_dim: usize, kv_pack: crate::op::KvPack) -> Op {
+    Op::Attention {
+        num_heads,
+        head_dim,
+        v_head_dim: None,
+        mask_kind: MaskKind::Custom,
+        score_scale: None,
+        attn_logit_softcap: None,
+        kv_pack: Some(kv_pack),
+    }
+}
+
 /// Build an [`Op::Attention`] with optional score scale and logit softcap.
 /// `v_head_dim = None` ⇒ V/output width equals `head_dim` (the common case).
 pub fn attention_kind_op(
@@ -24,10 +37,38 @@ pub fn attention_kind_op(
         mask_kind,
         score_scale,
         attn_logit_softcap,
+        kv_pack: None,
     }
 }
 
 impl Graph {
+    /// Scaled dot-product attention over packed key and value planes: the two operands are
+    /// [`crate::op::KvPack`] rows, read where they lie rather than widened back.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_packed(
+        &mut self,
+        q: NodeId,
+        k: NodeId,
+        v: NodeId,
+        mask: NodeId,
+        num_heads: usize,
+        head_dim: usize,
+        kv_pack: crate::op::KvPack,
+        shape: Shape,
+    ) -> NodeId {
+        self.push(
+            attention_packed_op(num_heads, head_dim, kv_pack),
+            vec![q, k, v, mask],
+            shape,
+            None,
+        )
+    }
+
+    /// Pack one f32 row into the form a resident plane holds it in — see [`Op::KvPack`].
+    pub fn kv_pack(&mut self, row: NodeId, pack: crate::op::KvPack, shape: Shape) -> NodeId {
+        self.push(Op::KvPack { pack }, vec![row], shape, None)
+    }
+
     /// Scaled dot-product attention with a custom (caller-supplied) mask.
     /// Equivalent to `attention_kind(.., MaskKind::Custom, ..)`.
     pub fn attention(

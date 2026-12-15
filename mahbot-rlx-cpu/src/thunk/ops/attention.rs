@@ -182,6 +182,8 @@ pub(crate) fn compile_attention(
         mask_kind,
         score_scale,
         attn_logit_softcap,
+        kv_pack,
+        ..
     } = &node.op
     else {
         unreachable!()
@@ -197,7 +199,15 @@ pub(crate) fn compile_attention(
         let (batch, seq, kv_seq, bhsd) = if rank == 4 {
             let d1 = q_shape.dim(1).unwrap_static();
             let d2 = q_shape.dim(2).unwrap_static();
-            if d1 == *num_heads {
+            // The shared rank-4 reading: the extents, and where they coincide what the graph
+            // declares. A coincident query nothing settles reads heads-first, the CPU's own
+            // historical reading.
+            let heads_first =
+                mahbot_rlx_ir::rank4_layout(graph, node.inputs[0], *num_heads, *head_dim)
+                    .map_or(true, |layout| {
+                        layout == mahbot_rlx_ir::Rank4Layout::HeadsFirst
+                    });
+            if heads_first {
                 // [B, H, S, D]
                 (
                     q_shape.dim(0).unwrap_static(),
@@ -238,11 +248,15 @@ pub(crate) fn compile_attention(
             0
         };
         let hs = (*num_heads * *head_dim) as u32;
-        // GQA/MQA: KV-head count from K's element count over B·S_k·D (layout- independent).
+        // GQA/MQA: KV-head count from K's element count over B·S_k·D (layout- independent). A packed
+        // plane's row is bytes, so its element count cannot answer this — the pack states the heads.
         let k_numel = k_shape
             .num_elements()
             .unwrap_or(batch * kv_seq * *num_heads * *head_dim);
-        let nkv = (k_numel / (batch.max(1) * kv_seq.max(1) * (*head_dim).max(1))).max(1) as u32;
+        let nkv = match kv_pack {
+            Some(pack) => pack.kv_heads as u32,
+            None => (k_numel / (batch.max(1) * kv_seq.max(1) * (*head_dim).max(1))).max(1) as u32,
+        };
         let kv_hs = nkv * *head_dim as u32;
         let kv_hs_v = nkv * v_head_dim as u32; // V rows are v_head_dim-wide
         // The plane's own width: a packed half cache is read where it lies, and a slot the plan
@@ -250,16 +264,61 @@ pub(crate) fn compile_attention(
         let (k_dtype, v_dtype) = (k_shape.dtype(), graph.node(node.inputs[2]).shape.dtype());
         let half = |dt: mahbot_rlx_ir::DType| dt == mahbot_rlx_ir::DType::F16;
         let bf16 = |dt: mahbot_rlx_ir::DType| dt == mahbot_rlx_ir::DType::BF16;
+        let codes = |dt: mahbot_rlx_ir::DType| dt == mahbot_rlx_ir::DType::U8;
         let (k_wide, v_wide) = (
             slot_is_widened(graph, arena, node.inputs[1]),
             slot_is_widened(graph, arena, node.inputs[2]),
         );
-        if bf16(k_dtype) || bf16(v_dtype) || half(k_dtype) != half(v_dtype) || k_wide != v_wide {
+        // Codes and words are not interchangeable: only the packed route reads a u8 plane, and the
+        // routes below would walk four times its slot. A packed pair is one head layout on both
+        // sides, so an asymmetric value width is refused here too.
+        if bf16(k_dtype)
+            || bf16(v_dtype)
+            || half(k_dtype) != half(v_dtype)
+            || k_wide != v_wide
+            || codes(k_dtype) != kv_pack.is_some()
+            || codes(v_dtype) != kv_pack.is_some()
+            || (kv_pack.is_some() && v_head_dim != *head_dim)
+        {
             panic!(
-                "attention node {} reads a {k_dtype:?} key plane and a {v_dtype:?} value plane, and its plan stores the pair at one width, f32 or f16",
+                "attention node {} reads a {k_dtype:?} key plane and a {v_dtype:?} value plane, and its plan stores the pair at one width — f32, f16 or packed codes, a packed pair being one {head_dim}-wide head layout",
                 node.id.0
             );
         }
+        if let Some(pack) = kv_pack {
+            let v_shape = &graph.node(node.inputs[2]).shape;
+            // The pack's own geometry (its block, head width and KV heads) first, then the step's:
+            // the pack's head is the step's, the query heads group its KV heads, both planes' rows
+            // are the pack's bytes, and the strides are the row-major ones.
+            if let Some(message) = pack.geometry_error() {
+                panic!("attention node {}: a pack that {message}", node.id.0);
+            }
+            assert!(
+                pack.head_dim == *head_dim
+                    && (*num_heads).is_multiple_of(pack.kv_heads)
+                    && k_shape.dims().last().is_some_and(|d| {
+                        d.is_static() && d.unwrap_static() == pack.row_bytes()
+                    })
+                    && v_shape.dims().last().is_some_and(|d| {
+                        d.is_static() && d.unwrap_static() == pack.row_bytes()
+                    })
+                    && !bhsd,
+                "attention node {}: a pack of {}-element blocks at head width {} and {} KV heads \
+                 does not hold a {}-head query row in the row-major layout the packed strides state",
+                node.id.0,
+                pack.block,
+                pack.head_dim,
+                pack.kv_heads,
+                *num_heads,
+            );
+        }
+        let (k_row_stride, v_row_stride) = match kv_pack {
+            Some(pack) => {
+                let row = pack.row_bytes() as u32;
+                (row, row)
+            }
+            None => (kv_hs, kv_hs_v),
+        };
         Thunk::Attention {
             q: node_offset(arena, node.inputs[0]),
             k: node_offset(arena, node.inputs[1]),
@@ -276,12 +335,14 @@ pub(crate) fn compile_attention(
             mask_kind: *mask_kind,
             scale: score_scale.unwrap_or((*head_dim as f32).powf(-0.5)),
             softcap: attn_logit_softcap.unwrap_or(0.0),
-            // Defaults: each input is its own contiguous buffer with row stride = hidden.
+            // Defaults: each input is its own contiguous buffer with row stride = hidden. A packed
+            // plane's row stride is bytes, not elements.
             q_row_stride: hs,
-            k_row_stride: kv_hs,
-            v_row_stride: kv_hs_v,
+            k_row_stride,
+            v_row_stride,
             bhsd,
             kv_half: half(k_dtype) && !k_wide,
+            kv_pack: *kv_pack,
         }
     }
 }

@@ -2,8 +2,11 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The generation call against the published file: the graphics answer is the pinned witness, and
-//! the processor's answer is reported where it first differs rather than failed.
+//! The generation call against the published file: the shipped cache's answer is the pinned witness,
+//! and every other arm — the processor, the half-width cache, the exact 32-bit reference — is
+//! reported where it first differs rather than failed. The quality figures this model has in the
+//! tree are printed here too: how far the shipped answer moved from the half-width pin, the text it
+//! decodes to, and the smallest gap between its largest logit and the next.
 
 use mahbot_inference::generate::{Generator, Mode};
 use mahbot_inference::stand::{GENERATION_PROMPT, GENERATION_STEPS};
@@ -33,14 +36,19 @@ fn the_generation_call_answers_the_pinned_tokens() {
         "the row asks for a fixed number of decode steps and the end marker does not shorten it"
     );
     assert!(!answer.text.is_empty(), "the tokens decode to text");
+    let cache = device::cache().expect("a cache representation");
+    let shipped = device::settled() != "cpu" && cache == device::Cache::Packed;
+    quality(&answer, cache);
     let moved = reference::first_divergence(&answer.tokens, reference::STAND_GENERATION_TOKENS);
-    // The pin is the half-width cache's answer; the processor's arithmetic and the 32-bit reference
-    // arm both legitimately differ from it, so a moved token there is reported, not failed.
-    if device::settled() == "cpu" || device::wide_cache().expect("a cache width") {
+    // The pin is the shipped packed cache's answer; the processor's arithmetic, the half-width cache
+    // and the 32-bit reference all legitimately differ from it, so a moved token there is reported,
+    // not failed.
+    if !shipped {
         if let Some(at) = moved {
             eprintln!(
-                "the {}'s answer differs at token {at}: {} against the pinned {}",
+                "the {}'s answer on the {} cache differs at token {at}: {} against the pinned {}",
                 device::settled(),
+                cache.text(),
                 answer.tokens[at],
                 reference::STAND_GENERATION_TOKENS[at]
             );
@@ -88,6 +96,33 @@ fn the_generation_call_answers_the_pinned_tokens() {
     );
 }
 
+/// The quality figures, printed for whichever arm this take is: where the answer first moved from the
+/// half-width cache's, the digest of the text it decodes to, and the smallest gap between the largest
+/// logit and the next over the steps the pin covers. A worse number is still the number.
+fn quality(answer: &mahbot_inference::generate::Answer, cache: device::Cache) {
+    let against = reference::first_divergence(&answer.tokens, reference::HALF_GENERATION_TOKENS);
+    let steps = answer
+        .tokens
+        .len()
+        .min(reference::HALF_GENERATION_TOKENS.len());
+    let margin = answer.margins[..steps]
+        .iter()
+        .copied()
+        .fold(f32::INFINITY, f32::min);
+    let at = answer.margins[..steps]
+        .iter()
+        .position(|m| *m == margin)
+        .unwrap_or_default();
+    eprintln!(
+        "{} on the {} cache: first divergence from the half-width pin {}, text sha256 {}, smallest \
+         top-1/top-2 margin {margin:.6} at step {at} of {steps}",
+        device::settled(),
+        cache.text(),
+        against.map_or("none".to_string(), |at| format!("at token {at}")),
+        reference::sha256_hex(answer.text.as_bytes()),
+    );
+}
+
 /// The long call: a prompt past the window, a fixed short generation, and the pinned answer. This is
 /// the only call that reaches a windowed layer's ring — the decode steps read a plane of the window's
 /// slots, so their sums arrive in the plane's order rather than the prompt's — and the row above is
@@ -116,14 +151,17 @@ fn the_long_call_answers_the_pinned_tokens() {
         reference::LONG_CALL_STEPS,
         "the call asks for a fixed number of decode steps and the end marker does not shorten it"
     );
+    let cache = device::cache().expect("a cache representation");
+    let shipped = device::settled() != "cpu" && cache == device::Cache::Packed;
     let moved = reference::first_divergence(&answer.tokens, reference::LONG_CALL_TOKENS);
-    // The pin is the half-width cache's answer; the processor and the 32-bit reference arm are
-    // reported where they differ, not failed.
-    if device::settled() == "cpu" || device::wide_cache().expect("a cache width") {
+    // The pin is the shipped packed cache's answer; every other arm is reported where it differs.
+    if !shipped {
         if let Some(at) = moved {
             eprintln!(
-                "the {}'s long-call answer differs at token {at}: {} against the pinned {}",
+                "the {}'s long-call answer on the {} cache differs at token {at}: {} against the \
+                 pinned {}",
                 device::settled(),
+                cache.text(),
                 answer.tokens[at],
                 reference::LONG_CALL_TOKENS[at]
             );

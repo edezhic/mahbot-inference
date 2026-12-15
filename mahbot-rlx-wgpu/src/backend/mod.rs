@@ -25,7 +25,7 @@ use crate::kernels::{
 /// `Compare`/`Where`/`Fma` copy an out-of-window `Op::Param` into.
 pub(crate) fn compute_scratch_bytes(graph: &mahbot_rlx_ir::Graph) -> usize {
     let mut max_bytes = 0usize;
-    let half = crate::buffer::half_nodes(graph);
+    let narrow = crate::buffer::narrow_nodes(graph);
     for node in graph.nodes() {
         if matches!(
             &node.op,
@@ -74,7 +74,7 @@ pub(crate) fn compute_scratch_bytes(graph: &mahbot_rlx_ir::Graph) -> usize {
         {
             let mut bytes = 0usize;
             for &input in &node.inputs {
-                bytes += crate::buffer::actual_slot_bytes(graph.node(input), half.contains(&input))
+                bytes += crate::buffer::actual_slot_bytes(graph.node(input), narrow.width(input))
                     .div_ceil(256)
                     * 256;
             }
@@ -1001,6 +1001,7 @@ impl WgpuExecutable {
             bf16_weight_buffer: None,
             bf16_packed_nodes: std::collections::HashSet::new(),
             half: std::collections::HashSet::new(),
+            packed: std::collections::HashSet::new(),
             offsets: HashMap::new(),
             lens: HashMap::new(),
             size: 0,
@@ -1864,9 +1865,9 @@ pub(crate) fn prepare_arena_copy(
         );
     }
     // The uniform carries the strides in f32 words, so a stride that is not a whole word would
-    // truncate and copy the wrong rows. `Op::KvAppend`'s rows are whole f32s; the host arm asserts
-    // the same through `copy_within_device_batch`'s alignment check, and this is a release assert
-    // for the same reason.
+    // truncate and copy the wrong rows. `Op::KvAppend`'s rows are whole words at every plane width
+    // (1024 B at half, 544 B packed); the host arm asserts the same 4-byte alignment through
+    // `copy_within_device_batch`, and this is a release assert for the same reason.
     assert!(
         row.src_stride.is_multiple_of(4) && row.dst_stride.is_multiple_of(4),
         "a row move's strides are whole words in the uniform ({} and {} bytes)",
@@ -2562,8 +2563,8 @@ fn arena_off_in_bind_window(
 }
 
 /// [`arena_off_in_bind_window`] in the slot's own element units, for the one operand a kernel reads
-/// at a width other than f32's. A half slot outside the window is refused rather than staged: the
-/// stage would widen it into f32 scratch, which is the copy that width exists to avoid.
+/// at a width other than f32's. A half or packed slot outside the window is refused rather than
+/// staged: the stage would widen it into f32 scratch, which is the copy that width exists to avoid.
 fn arena_off_in_bind_window_elems(
     graph: &Graph,
     param_offsets: &HashMap<String, NodeId>,
@@ -2575,7 +2576,7 @@ fn arena_off_in_bind_window_elems(
     base: &mut u64,
     size: &mut u64,
 ) -> u32 {
-    if !arena.is_half(id) {
+    if !arena.is_half(id) && !arena.is_packed(id) {
         return arena_off_in_bind_window(
             graph,
             param_offsets,
@@ -2596,8 +2597,8 @@ fn arena_off_in_bind_window_elems(
     assert!(
         !crate::buffer::is_weight_off(arena.offset(id))
             && arena_tensor_in_window(arena, id, *base, *size),
-        "mahbot-rlx-wgpu: half slot {id:?} ({} bytes at {}) lies outside the bind window {base}+{size} \
-         — a half slot is never staged",
+        "mahbot-rlx-wgpu: narrow slot {id:?} ({} bytes at {}) lies outside the bind window \
+         {base}+{size} — a half or packed slot is never staged",
         arena.len_of(id),
         arena.offset(id),
     );

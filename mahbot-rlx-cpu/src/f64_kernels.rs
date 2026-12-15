@@ -40,7 +40,7 @@ pub fn native_f64(op: &Op) -> bool {
             | Op::LayerNorm { .. }
             | Op::Softmax { .. }
             | Op::Rope { .. }
-            | Op::Attention { .. }
+            | Op::Attention { kv_pack: None, .. }
     )
 }
 
@@ -79,6 +79,9 @@ pub(crate) fn kernel_for(op: &Op, in_shapes: &[&Shape]) -> Option<std::sync::Arc
             mask_kind,
             score_scale,
             attn_logit_softcap,
+            // A packed plane is codes and scales, not f64 the reader could widen.
+            kv_pack: None,
+            ..
         } => Arc::new(AttentionF64 {
             heads: *num_heads,
             head_dim: *head_dim,

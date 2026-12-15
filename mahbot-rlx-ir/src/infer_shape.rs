@@ -103,6 +103,23 @@ fn infer_output_shape_inner(
         Op::KvAppend { axis, pos } => {
             shape::kv_append_shape(in_shape(0), in_shape(1), *axis, *pos).sink(rejected)
         }
+        Op::KvPack { pack } => {
+            if pack.block == 0 {
+                return None;
+            }
+            let row = in_shape(0);
+            // The packed row keeps the row's outer dims: a dynamic one has no static shape to state.
+            let mut dims: Vec<usize> = Vec::with_capacity(row.rank());
+            for i in 0..row.rank().saturating_sub(1) {
+                let dim = row.dim(i);
+                if !dim.is_static() {
+                    return None;
+                }
+                dims.push(dim.unwrap_static());
+            }
+            dims.push(pack.row_bytes());
+            Some(Shape::new(&dims, DType::U8))
+        }
         Op::Gather { axis } => shape::gather_shape(in_shape(0), in_shape(1), *axis).sink(rejected),
         // ScatterND / ScatterElements output matches `data` (input 0).
         Op::ScatterNd { .. } | Op::ScatterElements { .. } => Some(shape::unary_shape(in_shape(0))),

@@ -252,6 +252,14 @@ pub fn compile_thunks_with_rng(
         sgd_elim.insert(lr_v);
     }
 
+    // A u8 slot the CPU's plan keeps at its own width is the packed plane family: `KvPack`'s output,
+    // `KvAppend`'s operands and output, and every view of either.
+    let packed_u8 = mahbot_rlx_compile::memory::native_width_nodes(
+        graph,
+        mahbot_rlx_compile::memory::arena_width_policy(
+            mahbot_rlx_compile::fusion_pipeline::FusionTarget::Cpu,
+        ),
+    );
     for node in graph.nodes() {
         // View ops (Reshape / same-dtype Cast / axis-0 Narrow) are aliased to their parent's slot by the
         // memory planner — no copy needed.
@@ -259,11 +267,30 @@ pub fn compile_thunks_with_rng(
             thunks.push(Thunk::Nop);
             continue;
         }
-        // A slot holds two bytes per element only where the op reads that width: the append, attention,
-        // a row's cast, a custom kernel (which executes at the declared dtype) and a packed parameter.
-        // Every other kernel below reads f32 words, so a narrow slot reaching one is refused here
-        // rather than read as words.
-        if !matches!(
+        // A slot holds fewer than four bytes per element only where the op reads that width: the
+        // append, attention, a row's cast, a custom kernel (which executes at the declared dtype), a
+        // packed parameter and a packed row. Every other kernel below reads f32 words, so a narrow
+        // slot reaching one is refused here rather than read as words.
+        // A packed parameter is narrow by design and read by the weight route, so it is not
+        // what this refuses: an activation slot is.
+        let narrow = |id: mahbot_rlx_ir::NodeId| {
+            let node = graph.node(id);
+            let half = matches!(
+                node.shape.dtype(),
+                mahbot_rlx_ir::DType::F16 | mahbot_rlx_ir::DType::BF16
+            );
+            let packed = node.shape.dtype() == mahbot_rlx_ir::DType::U8
+                && packed_u8.contains(&id)
+                && !crate::thunk::ops::slot_is_widened(graph, arena, id);
+            (half
+                && !matches!(node.op, Op::Param { .. })
+                && !crate::thunk::ops::slot_is_widened(graph, arena, id))
+                || packed
+        };
+        // An output may *produce* a narrow slot — its readback widens — but no op here may read
+        // one as f32 words. `KvPack` is the one op that writes a narrow row from an f32 one, so it
+        // may write one but not read one.
+        let allowed = matches!(
             node.op,
             Op::Cast { .. }
                 | Op::KvAppend { .. }
@@ -272,29 +299,16 @@ pub fn compile_thunks_with_rng(
                 | Op::Param { .. }
                 | Op::Input { .. }
                 | Op::Constant { .. }
-        ) {
-            // A packed parameter is narrow by design and read by the weight route, so it is not
-            // what this refuses: an activation slot is.
-            let narrow = |id: mahbot_rlx_ir::NodeId| {
-                let node = graph.node(id);
-                matches!(
-                    node.shape.dtype(),
-                    mahbot_rlx_ir::DType::F16 | mahbot_rlx_ir::DType::BF16
-                ) && !matches!(node.op, Op::Param { .. })
-                    && !crate::thunk::ops::slot_is_widened(graph, arena, id)
-            };
-            // An output may *produce* a narrow slot — its readback widens — but no op here may read
-            // one as f32 words.
-            let reads = node.inputs.iter().copied().any(narrow);
-            let writes = narrow(node.id) && !graph.outputs.contains(&node.id);
-            if reads || writes {
-                panic!(
-                    "mahbot-rlx-cpu {:?} node={:?}: a half slot holds two bytes per element and \
-                     this op reads f32 words",
-                    node.op.kind(),
-                    node.id,
-                );
-            }
+        );
+        let reads = node.inputs.iter().copied().any(narrow);
+        let writes = narrow(node.id) && !graph.outputs.contains(&node.id);
+        if (reads && !allowed) || (writes && !(allowed || matches!(node.op, Op::KvPack { .. }))) {
+            panic!(
+                "mahbot-rlx-cpu {:?} node={:?}: a slot narrower than f32 holds fewer than four \
+                 bytes per element and this op reads f32 words",
+                node.op.kind(),
+                node.id,
+            );
         }
         // Transpose folded into a downstream matmul's trans flag — skip it.
         if folded_transpose.contains(&node.id) {
@@ -769,6 +783,7 @@ pub fn compile_thunks_with_rng(
                 mask_kind,
                 score_scale,
                 attn_logit_softcap,
+                ..
             } => compile_attention(node, graph, arena, &matmul_fold, &rng_shared, rng),
             Op::FusedAttentionBlock {
                 num_heads,
@@ -933,6 +948,11 @@ pub fn compile_thunks_with_rng(
                     inner_bytes: (inner * out.dtype().size_bytes().max(1)) as u32,
                 }
             }
+            Op::KvPack { pack } => Thunk::KvPack {
+                src: arena.byte_offset(node.inputs[0]),
+                dst: arena.byte_offset(node.id),
+                pack: *pack,
+            },
             Op::Custom { name, attrs, .. } => {
                 compile_custom(node, graph, arena, &matmul_fold, &rng_shared, rng)
             }
@@ -1720,6 +1740,7 @@ pub fn compile_thunks_with_rng(
                     v_row_stride,
                     bhsd,
                     kv_half,
+                    kv_pack,
                 } => {
                     if mahbot_rlx_ir::env::var("RLX_ATTN_DEBUG").is_some() {
                         eprintln!("[attn-compile] batch={batch} seq={seq} kv_seq={kv_seq} heads={heads} bhsd={bhsd}");
@@ -1745,10 +1766,10 @@ pub fn compile_thunks_with_rng(
                     let vrs = v_row_stride as usize;
                     // honor Op::Attention::score_scale (e.g. Gemma 4 = 1.0)
                     Arc::new(move |base: *mut u8| unsafe {
-                        // This closure reads K/V as f32; the match executor's half route is the only
-                        // reader of a half plane.
+                        // This closure reads K/V as f32; the match executor's half and packed routes are
+                        // the only readers of a plane stored at another width.
                         assert!(
-                            !kv_half,
+                            !kv_half && kv_pack.is_none(),
                             "the pre-compiled attention closure reads f32 K/V only"
                         );
                         if mahbot_rlx_ir::env::var("RLX_ATTN_DEBUG").is_some() {
@@ -2262,8 +2283,10 @@ pub fn compile_thunks_with_rng(
                         kv_seq,
                         softcap,
                         // The fused block rebuilds Q/K/V from the projection in f32, so a plane
-                        // the attention reads as halves is not a chain it can stand in for.
+                        // the attention reads as halves or as packed codes is not a chain it can
+                        // stand in for.
                         kv_half: false,
+                        kv_pack: None,
                         ..
                     } => (
                         *batch, *seq, *heads, *head_dim, *mask, *mask_kind, *kv_seq, *softcap,
@@ -2771,7 +2794,13 @@ pub fn compile_thunks_with_rng(
         let mut fused_count = 0usize;
         for i in 0..thunks.len() {
             let (q_off, k_off, v_off) = match &thunks[i] {
-                Thunk::Attention { q, k, v, .. } => (*q, *k, *v),
+                Thunk::Attention {
+                    q,
+                    k,
+                    v,
+                    kv_pack: None,
+                    ..
+                } => (*q, *k, *v),
                 _ => continue,
             };
             // All three inputs must come from Narrows.

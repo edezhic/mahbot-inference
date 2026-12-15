@@ -685,6 +685,18 @@ impl CompiledGraph {
         self.inner.write_gpu_handle_rows(name, row, row_elems, rows)
     }
 
+    /// Write rows already in the form the handle holds them, for a plane whose row is not f32.
+    pub fn write_gpu_handle_bytes(
+        &mut self,
+        name: &str,
+        row: usize,
+        row_bytes: usize,
+        bytes: &[u8],
+    ) -> bool {
+        self.inner
+            .write_gpu_handle_bytes(name, row, row_bytes, bytes)
+    }
+
     pub fn set_sample_seeds(&mut self, seeds: &[u64]) -> bool {
         self.inner.set_sample_seeds(seeds)
     }

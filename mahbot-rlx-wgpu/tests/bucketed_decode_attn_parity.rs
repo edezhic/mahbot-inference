@@ -24,6 +24,7 @@ fn build_decode_attn(b: usize, lq: usize, lk: usize, nh: usize, dh: usize) -> Gr
             mask_kind: MaskKind::Custom,
             score_scale: Some(1.0),
             attn_logit_softcap: None,
+            kv_pack: None,
         },
         vec![q, k, v, mask],
         Shape::new(&[b, lq, hs], f),

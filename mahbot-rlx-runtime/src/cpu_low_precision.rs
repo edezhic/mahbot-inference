@@ -369,6 +369,7 @@ mod tests {
                     mask_kind: mahbot_rlx_ir::op::MaskKind::Causal,
                     score_scale: None,
                     attn_logit_softcap: None,
+                    kv_pack: None,
                 },
                 vec![q, k, v, mask],
                 Shape::new(&[1, 1, 2, 4], DType::F32),

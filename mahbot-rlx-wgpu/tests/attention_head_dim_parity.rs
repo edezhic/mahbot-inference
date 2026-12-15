@@ -39,6 +39,7 @@ fn run_case(nh: usize, nkv: usize, hd: usize, seq: usize) -> Option<f32> {
             mask_kind: MaskKind::Causal,
             score_scale: Some(1.0), // Gemma 4: unit scale (Q pre-normed)
             attn_logit_softcap: None,
+            kv_pack: None,
         },
         vec![qi, ki, vi],
         Shape::new(&[b, seq, q_dim], DType::F32),

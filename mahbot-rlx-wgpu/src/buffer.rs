@@ -662,23 +662,19 @@ pub(crate) fn weight_param_bytes(dt: mahbot_rlx_ir::DType, ne: usize) -> usize {
     }
 }
 
-/// Bytes one slot occupies at its own width: two per element, rounded up to a word, for a half
-/// slot, four for every f32-uniform one. `half` is the caller's set — [`half_nodes`] is the only
-/// source of it, and it already folds `crate::unfuse::is_half` in.
-fn act_slot_bytes(node: &mahbot_rlx_ir::Node, half: bool) -> usize {
+/// Bytes one slot occupies at `width` bytes an element, rounded up to a word — one for a packed
+/// plane, two for a half slot, four for every f32-uniform one. [`NarrowSlots::width`] is where the
+/// caller's families turn into that width, and it already folds `crate::unfuse::is_half` in.
+fn act_slot_bytes(node: &mahbot_rlx_ir::Node, width: usize) -> usize {
     let ne = node.shape.num_elements().unwrap_or(0).max(1);
-    if half {
-        (ne * 2).div_ceil(4) * 4
-    } else {
-        ne * 4
-    }
+    (ne * width).div_ceil(4) * 4
 }
 
 /// The bytes a node's slot actually holds — [`act_slot_bytes`], except that a complex tensor keeps
 /// every lane (`C64` two words, `C128` four) instead of one, and an empty tensor holds nothing (the
 /// planner still gives it a word; this record must not). What `compile` writes as the slot's length
 /// and what a scratch claim for a copy of that slot must book, from one expression.
-pub(crate) fn actual_slot_bytes(node: &mahbot_rlx_ir::Node, half: bool) -> usize {
+pub(crate) fn actual_slot_bytes(node: &mahbot_rlx_ir::Node, width: usize) -> usize {
     let Some(ne) = node.shape.num_elements() else {
         return 0;
     };
@@ -687,25 +683,63 @@ pub(crate) fn actual_slot_bytes(node: &mahbot_rlx_ir::Node, half: bool) -> usize
     } else if node.shape.dtype().is_complex() {
         ne * node.shape.dtype().size_bytes()
     } else {
-        act_slot_bytes(node, half)
+        act_slot_bytes(node, width)
     }
 }
 
-/// The nodes whose slots hold two bytes per element: the planner's native-width families — a
-/// resident plane, the row it appends and every view of either — and whatever `unfuse` packed half.
-pub(crate) fn half_nodes(graph: &Graph) -> HashSet<NodeId> {
-    let mut half = mahbot_rlx_compile::memory::native_width_nodes(
+/// The nodes whose slots keep a width narrower than the arena's f32 lane, split by that width: one
+/// byte an element in [`NarrowSlots::packed`], two in [`NarrowSlots::half`]. The planner's
+/// native-width families are one set, so it is walked once here and divided by dtype — a family says
+/// a node keeps its own width, not which width that is: an f32 row fed to a plane is in it too, and
+/// stays four bytes, so it lands in neither set.
+pub(crate) struct NarrowSlots {
+    /// Two bytes an element: a resident plane, the row it appends and every view of either, plus
+    /// whatever `unfuse` packed half.
+    pub half: HashSet<NodeId>,
+    /// One byte an element: the packed plane a `KvPack` row is appended to, every view of it, and
+    /// the row itself.
+    pub packed: HashSet<NodeId>,
+}
+
+impl NarrowSlots {
+    /// The element width a node's slot keeps — one byte for a packed plane, two for a half one, four
+    /// for every f32-uniform one. A node in both is read as a packed plane: a byte is the narrower
+    /// claim, and the sets do not overlap today.
+    pub(crate) fn width(&self, id: NodeId) -> usize {
+        if self.packed.contains(&id) {
+            1
+        } else if self.half.contains(&id) {
+            2
+        } else {
+            4
+        }
+    }
+}
+
+pub(crate) fn narrow_nodes(graph: &Graph) -> NarrowSlots {
+    let mut slots = NarrowSlots {
+        half: HashSet::new(),
+        packed: HashSet::new(),
+    };
+    for id in mahbot_rlx_compile::memory::native_width_nodes(
         graph,
         mahbot_rlx_compile::memory::ArenaWidthPolicy::F32Uniform,
-    );
-    half.extend(
+    ) {
+        let dt = graph.node(id).shape.dtype();
+        if dt == mahbot_rlx_ir::DType::U8 {
+            slots.packed.insert(id);
+        } else if dt == mahbot_rlx_ir::DType::F16 {
+            slots.half.insert(id);
+        }
+    }
+    slots.half.extend(
         graph
             .nodes()
             .iter()
             .filter(|node| crate::unfuse::is_half(node))
             .map(|node| node.id),
     );
-    half
+    slots
 }
 
 fn plan_node_slots(plan: &MemoryPlan) -> HashMap<NodeId, usize> {
@@ -1161,6 +1195,9 @@ pub struct Arena {
     /// The nodes whose slot holds two bytes per element — a resident plane and its views. Every
     /// offset this arena hands a uniform is in these units for such a node.
     pub(crate) half: HashSet<NodeId>,
+    /// The nodes whose slot holds one byte per element — a packed plane, the row appended to it and
+    /// every view of either. Disjoint from `half` by dtype.
+    pub(crate) packed: HashSet<NodeId>,
     pub offsets: HashMap<NodeId, usize>,
     pub lens: HashMap<NodeId, usize>,
     pub size: usize,
@@ -1351,9 +1388,9 @@ fn refused_once(scope: u64, note: impl FnOnce() -> String) {
 
 impl Arena {
     /// A flat arena over `plan`, with `scratch_bytes` of tail past its slots. The graph comes in with
-    /// the plan because a slot's width is the graph's to declare: [`Self::finish_plan`] records two
-    /// bytes per element for a half plane and four for everything else, and an arena built without
-    /// that record would record four over a 2-byte slot.
+    /// the plan because a slot's width is the graph's to declare: [`Self::finish_plan`] records one
+    /// byte per element for a packed plane, two for a half one and four for everything else, and an
+    /// arena built without that record would record four over a narrower slot.
     pub fn from_plan(
         device: &wgpu::Device,
         graph: &Graph,
@@ -1378,7 +1415,9 @@ impl Arena {
             );
             arena
         };
-        arena.half = half_nodes(graph);
+        let narrow = narrow_nodes(graph);
+        arena.half = narrow.half;
+        arena.packed = narrow.packed;
         arena
     }
 
@@ -1649,6 +1688,7 @@ impl Arena {
             bf16_weight_buffer: None,
             bf16_packed_nodes: HashSet::new(),
             half: HashSet::new(),
+            packed: HashSet::new(),
             offsets,
             lens,
             size,
@@ -1697,7 +1737,7 @@ impl Arena {
              must leave them unassigned (`compact_plan`)"
         );
         let a = 16usize;
-        let half = half_nodes(graph);
+        let narrow = narrow_nodes(graph);
         let mut weight_offsets: HashMap<NodeId, usize> = HashMap::new();
         let mut weight_cursor = 0usize;
         let mut tail = plan.arena_size;
@@ -1911,7 +1951,7 @@ impl Arena {
                     id,
                     mahbot_rlx_compile::memory::BufferSlot {
                         offset: root_slot.offset + off,
-                        size: act_slot_bytes(graph.node(id), half.contains(&id)),
+                        size: act_slot_bytes(graph.node(id), narrow.width(id)),
                     },
                 );
             }
@@ -1921,7 +1961,7 @@ impl Arena {
             if plan.assignments.contains_key(&node.id) || weight_offsets.contains_key(&node.id) {
                 continue;
             }
-            let bytes = act_slot_bytes(node, half.contains(&node.id));
+            let bytes = act_slot_bytes(node, narrow.width(node.id));
             tail = tail.div_ceil(a) * a;
             plan.assignments.insert(
                 node.id,
@@ -2420,18 +2460,29 @@ impl Arena {
         Some((own.0.min(root.0), own.1.max(root.1)))
     }
 
-    /// The arena's byte width of one element of `id`'s slot: two for a half plane, four for every
-    /// f32-uniform slot. This is the one width fact the run path and the lowering read — a complex
-    /// tensor's lanes are counted where its dtype is at hand ([`Self::finish_plan`]), and it is
-    /// never half.
+    /// The arena's byte width of one element of `id`'s slot: one for a packed plane, two for a half
+    /// one, four for every f32-uniform slot. This is the one width fact the run path and the lowering
+    /// read — a complex tensor's lanes are counted where its dtype is at hand ([`Self::finish_plan`]),
+    /// and it is never half or packed.
     #[must_use]
     pub(crate) fn elem_bytes(&self, id: NodeId) -> usize {
-        if self.is_half(id) { 2 } else { 4 }
+        if self.is_packed(id) {
+            1
+        } else if self.is_half(id) {
+            2
+        } else {
+            4
+        }
     }
 
     #[must_use]
     pub(crate) fn is_half(&self, id: NodeId) -> bool {
         self.half.contains(&id)
+    }
+
+    #[must_use]
+    pub(crate) fn is_packed(&self, id: NodeId) -> bool {
+        self.packed.contains(&id)
     }
 
     /// Finish the arena's plan: record every node's actual byte length, then place each KV append's row
@@ -2441,10 +2492,12 @@ impl Arena {
     /// after that writes at pre-move offsets.
     pub(crate) fn finish_plan(&mut self, graph: &Graph, max_binding: u64) -> usize {
         for node in graph.nodes() {
-            let width = if self.is_half(node.id) {
-                2
-            } else {
+            // The width is the arena's own record, which is what makes a packed or half plane's slot
+            // its own size; a complex tensor keeps every lane, which that record does not carry.
+            let width = if node.shape.dtype().is_complex() {
                 arena_elem_bytes(node.shape.dtype())
+            } else {
+                self.elem_bytes(node.id)
             };
             let actual = node.shape.num_elements().unwrap_or(0) * width;
             self.set_actual_len(node.id, actual);
@@ -2617,7 +2670,8 @@ impl Arena {
     }
 
     /// Write f32 data into the node's slot, narrowing it when the slot holds halves. An upload never
-    /// materialises the mirror: writing it is not reading it.
+    /// materialises the mirror: writing it is not reading it. A packed slot is refused: it holds one
+    /// code a byte, so an f32 lane written there would land on four elements.
     pub fn write_f32(&self, queue: &wgpu::Queue, id: NodeId, data: &[f32]) {
         let off = self.offset(id);
         // PACKED-BF16 params live ONLY in `bf16_weight_buffer`; do not widen them into the f32 arena slot.
@@ -2626,6 +2680,12 @@ impl Arena {
             self.write_bf16_packed_at(queue, off, data);
             return;
         }
+        assert!(
+            !self.is_packed(id),
+            "mahbot-rlx-wgpu: node {id:?} is a packed plane — {} f32 values cannot be written into \
+             a slot of one byte an element",
+            data.len()
+        );
         if self.elem_bytes(id) == 2 {
             self.write_bytes_range(queue, off, &f32_to_half_bytes(off, data));
             return;
@@ -3109,7 +3169,8 @@ fn half_region_is_whole_words(off: usize, len: usize, width: usize) {
 pub struct ReadbackLayout {
     pub regions: Vec<(usize, usize)>,
     /// Each region's element width in the arena: four for an f32 word, two for a half plane, whose
-    /// bytes widen on the way out so every readback answers f32.
+    /// bytes widen on the way out so every readback answers f32. A packed plane's one byte an element
+    /// is neither, and [`decode_regions`] refuses it rather than read codes as words.
     pub widths: Vec<usize>,
     pub total_bytes: usize,
 }
@@ -3242,7 +3303,8 @@ pub fn decode_mapped_readback_f32(
 }
 
 /// One answer per region, decoded at that region's own width: an f32 word region reads as it lies,
-/// a half region widens.
+/// a half region widens. A packed region — one byte an element — is refused here rather than read
+/// as a word: its codes and `f16` scales have no f32 answer, and no caller may be handed one.
 fn decode_regions(bytes: &[u8], layout: &ReadbackLayout) -> Vec<Vec<f32>> {
     layout
         .regions
@@ -3250,6 +3312,11 @@ fn decode_regions(bytes: &[u8], layout: &ReadbackLayout) -> Vec<Vec<f32>> {
         .zip(&layout.widths)
         .map(|(&(start, len), &width)| {
             let chunk = &bytes[start..start + len];
+            assert!(
+                width == 2 || width == 4,
+                "mahbot-rlx-wgpu: a readback region of {len} bytes at width {width} has no f32 \
+                 answer — a packed plane is read at one byte an element"
+            );
             if width == 2 {
                 half_bytes_to_f32(chunk)
             } else {
@@ -3296,6 +3363,13 @@ pub fn read_f32_pooled(
 ) -> Vec<f32> {
     let off = arena.offset(id);
     let len = arena.len_of(id);
+    // A packed plane is one code a byte: no f32 answer exists for it, and reading its bytes as words
+    // would invent one.
+    assert!(
+        !arena.is_packed(id),
+        "mahbot-rlx-wgpu: node {id:?} is a packed plane — {len} bytes of codes and f16 scales have \
+         no f32 readback"
+    );
     if arena.elem_bytes(id) == 2 {
         // A half slot is read as bytes and widened: the copy below moves a 4-byte multiple, which a
         // half slot's length need not be, and the answer is one f32 per element either way.
@@ -3344,7 +3418,12 @@ pub fn read_f32_many_pooled(
         return Vec::new();
     }
     // The mapped batch layout answers f32 words; a half slot's bytes in it would be read as two
-    // words per element, so one half request answers every id one at a time.
+    // words per element, so one half request answers every id one at a time. A packed plane has no
+    // f32 answer at all and refuses here.
+    assert!(
+        ids.iter().all(|&id| !arena.is_packed(id)),
+        "mahbot-rlx-wgpu: a packed plane has no f32 readback ({ids:?})"
+    );
     if ids.iter().any(|&id| arena.elem_bytes(id) == 2) {
         return ids
             .iter()
@@ -3809,7 +3888,7 @@ mod stripe_bound_tests {
         );
         g.set_outputs(vec![append, row]);
 
-        let half = half_nodes(&g);
+        let half = narrow_nodes(&g).half;
         for (what, id) in [
             ("the plane", plane),
             ("the cast", cast),
@@ -3824,6 +3903,64 @@ mod stripe_bound_tests {
         ] {
             assert!(!half.contains(&id), "{what} is an f32 slot");
         }
+    }
+
+    /// The packed plane, the row it appends and the packed row `KvPack` writes keep one byte per
+    /// element, and the f32 row that pack reads stays four — so neither set claims the other's nodes
+    /// and the row a reader finds is 544 bytes rather than the 1024 a half plane would take.
+    #[test]
+    fn a_packed_plane_and_its_rows_keep_one_byte_an_element_and_the_source_row_does_not() {
+        use mahbot_rlx_ir::op::KvPack;
+        use mahbot_rlx_ir::{DType, Op};
+        let pack = KvPack {
+            block: 32,
+            head_dim: 128,
+            kv_heads: 4,
+        };
+        let mut g = Graph::new("packed decode step");
+        let row = g.input("row", Shape::new(&[1, 1, 512], DType::F32));
+        let codes = g.add_node(
+            Op::KvPack { pack },
+            vec![row],
+            Shape::new(&[1, 1, pack.row_bytes()], DType::U8),
+        );
+        let plane = g.input("kv", Shape::new(&[1, 8, pack.row_bytes()], DType::U8));
+        let append = g.add_node(
+            Op::KvAppend { axis: 1, pos: 8 },
+            vec![plane, codes],
+            Shape::new(&[1, 8, pack.row_bytes()], DType::U8),
+        );
+        let view = g.add_node(
+            Op::Narrow {
+                axis: 1,
+                start: 0,
+                len: 4,
+            },
+            vec![append],
+            Shape::new(&[1, 4, pack.row_bytes()], DType::U8),
+        );
+        g.set_outputs(vec![append, view]);
+
+        let packed = narrow_nodes(&g).packed;
+        for (what, id) in [
+            ("the plane", plane),
+            ("the packed row", codes),
+            ("the append", append),
+            ("the view of the append", view),
+        ] {
+            assert!(packed.contains(&id), "{what} holds one byte an element");
+        }
+        assert!(!packed.contains(&row), "the f32 row is an f32 slot");
+        let half = narrow_nodes(&g).half;
+        assert!(
+            !half.contains(&plane) && !half.contains(&codes),
+            "a `U8` plane is the packed family's, not the half family's"
+        );
+        assert_eq!(
+            act_slot_bytes(g.node(codes), 1),
+            pack.row_bytes(),
+            "a packed row's slot is its bytes"
+        );
     }
 }
 

@@ -137,7 +137,7 @@ fn before_repeat_kv(g: &Graph, id: NodeId) -> Option<NodeId> {
 pub fn gqa_native_attention(graph: &Graph) -> Result<(Graph, usize), String> {
     let mut rewired = 0;
     let g = crate::stateful::rebuild(graph, |out, _, node, inputs| {
-        let Op::Attention { .. } = node.op else {
+        let Op::Attention { kv_pack: None, .. } = node.op else {
             return Ok(None);
         };
         let (Some(k), Some(v)) = (
@@ -237,6 +237,7 @@ mod tests {
                 mask_kind: crate::op::MaskKind::None,
                 score_scale: None,
                 attn_logit_softcap: None,
+                kv_pack: None,
             },
             vec![q, kv[0], kv[1]],
             f(&[1, 1, 8]),

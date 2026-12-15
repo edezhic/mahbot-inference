@@ -336,8 +336,10 @@ pub(crate) struct AttentionPlan {
     pub head_dim: u32,
     pub v_head_dim: u32,
     /// KV heads (GQA/MQA). `heads` where a packed QKV parent carries K and V, whose strides are uniform
-    /// across the three operands.
+    /// across the three operands; the pack's own head count where K and V are packed planes.
     pub nkv: u32,
+    /// `Some` where K and V are packed planes: their strides above are then bytes, not elements.
+    pub pack: Option<mahbot_rlx_ir::op::KvPack>,
     pub packed_parent: Option<(mahbot_rlx_ir::NodeId, u32)>,
     pub q_b: u32,
     pub q_h: u32,
@@ -467,7 +469,7 @@ pub(crate) enum AttentionArrangement {
 }
 
 /// Why a node has no plan, carrying the message the lowering's own panic for that shape prints.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AttentionRefusal {
     /// Not an `Op::Attention` node.
     NotAttention,
@@ -500,6 +502,8 @@ pub(crate) enum AttentionRefusal {
         v_head_dim: u32,
         reason: &'static str,
     },
+    /// A packed plane whose geometry cannot be laid out by the pack's contract.
+    PackGeometry { reason: String },
 }
 
 impl std::fmt::Display for AttentionRefusal {
@@ -573,21 +577,9 @@ impl std::fmt::Display for AttentionRefusal {
                  fallback: the fused and decomposed arrangements read kind 5 as \"no mask\" \
                  and would answer a dense pass"
             ),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Rank4Layout {
-    HeadsFirst,
-    RowsFirst,
-}
-
-impl Rank4Layout {
-    fn flipped(self) -> Self {
-        match self {
-            Self::HeadsFirst => Self::RowsFirst,
-            Self::RowsFirst => Self::HeadsFirst,
+            Self::PackGeometry { reason } => {
+                write!(f, "mahbot-rlx-wgpu Attention: packed plane: {reason}")
+            }
         }
     }
 }
@@ -599,97 +591,22 @@ fn static_dim(d: mahbot_rlx_ir::shape::Dim) -> Option<u32> {
     d.is_static().then(|| d.unwrap_static() as u32)
 }
 
-fn static_dims(shape: &mahbot_rlx_ir::Shape) -> Option<Vec<u32>> {
-    shape.dims().iter().map(|d| static_dim(*d)).collect()
-}
-
-/// The layout the graph declares for a rank-4 operand, or `None` where nothing on the operand's own
-/// path says which one it is. Anything else ends the walk: the operand's layout is then one nothing
-/// declares, which is what [`rank4_layout`] refuses at the coincident extent.
-fn declared_rank4_layout(
-    graph: &mahbot_rlx_ir::Graph,
-    id: mahbot_rlx_ir::NodeId,
-    heads: u32,
-    head_dim: u32,
-) -> Result<Option<Rank4Layout>, AttentionRefusal> {
-    let node = graph.node(id);
-    if node.shape.rank() != 4 {
-        return Ok(None);
-    }
-    match &node.op {
-        mahbot_rlx_ir::Op::Reshape { .. } => {
-            let Some(src_id) = node.inputs.first().copied() else {
-                return Ok(None);
-            };
-            let src = static_dims(&graph.node(src_id).shape).ok_or(AttentionRefusal::NonStatic)?;
-            let dims = static_dims(&node.shape).ok_or(AttentionRefusal::NonStatic)?;
-            let unrolled = match src.len() {
-                n if (1..4).contains(&n) => {
-                    src[n - 1] == heads * head_dim
-                        && dims[2..4] == [heads, head_dim]
-                        && src[..n - 1]
-                            .iter()
-                            .filter(|&&d| d != 1)
-                            .eq(dims[..2].iter().filter(|&&d| d != 1))
-                }
-                // `[B, S, 1, H, D] → [B, S, H, D]`: the packed QKV parent's axis-2 narrow unrolled — the spelling
-                // `packed_bshd_qkv_strides` is read for.
-                5 => src[2] == 1 && [src[0], src[1], src[3], src[4]] == dims[..4],
-                _ => false,
-            };
-            if unrolled {
-                return Ok(Some(Rank4Layout::RowsFirst));
-            }
-            if src != dims {
-                return Ok(None);
-            }
-            declared_rank4_layout(graph, src_id, heads, head_dim)
-        }
-        mahbot_rlx_ir::Op::Transpose { perm } if perm.len() == 4 => {
-            let swaps = match perm[..] {
-                [0, 2, 1, 3] => true,
-                [0, 1, 2, 3] => false,
-                _ => return Ok(None),
-            };
-            let Some(src_id) = node.inputs.first().copied() else {
-                return Ok(None);
-            };
-            let Some(src) = declared_rank4_layout(graph, src_id, heads, head_dim)? else {
-                return Ok(None);
-            };
-            Ok(Some(if swaps { src.flipped() } else { src }))
-        }
-        _ => match node.inputs.first().copied() {
-            Some(src) => declared_rank4_layout(graph, src, heads, head_dim),
-            None => Ok(None),
-        },
-    }
-}
-
 /// The layout of a rank-4 attention operand: what its own extents settle, and — where they leave
-/// both readings possible — what the graph declares. There the two presentations are
-/// shape-identical and no shape-only tie-break is sound: a reading taken from the extents alone
-/// comes out heads-first whatever the operand really is, and the key length is then read off the
-/// head axis — the KV-head count in place of the number of keys — so the tensor is computed wrong
-/// with no refusal and no report.
+/// both readings possible — what the graph declares, resolved by the shared
+/// [`mahbot_rlx_ir::rank4_layout`] every backend reads.
 fn rank4_layout(
     graph: &mahbot_rlx_ir::Graph,
     q_id: mahbot_rlx_ir::NodeId,
     heads: u32,
     head_dim: u32,
-) -> Result<Rank4Layout, AttentionRefusal> {
-    let q = &graph.node(q_id).shape;
-    let (Some(axis1), Some(axis2)) = (static_dim(q.dim(1)), static_dim(q.dim(2))) else {
-        return Err(AttentionRefusal::NonStatic);
-    };
-    if axis1 != heads {
-        return Ok(Rank4Layout::RowsFirst);
+) -> Result<mahbot_rlx_ir::Rank4Layout, AttentionRefusal> {
+    match mahbot_rlx_ir::rank4_layout(graph, q_id, heads as usize, head_dim as usize) {
+        Ok(layout) => Ok(layout),
+        Err(mahbot_rlx_ir::Rank4Undecided::NonStatic) => Err(AttentionRefusal::NonStatic),
+        Err(mahbot_rlx_ir::Rank4Undecided::Undeclared) => {
+            Err(AttentionRefusal::AmbiguousRank4 { heads, head_dim })
+        }
     }
-    if axis2 != heads {
-        return Ok(Rank4Layout::HeadsFirst);
-    }
-    declared_rank4_layout(graph, q_id, heads, head_dim)?
-        .ok_or(AttentionRefusal::AmbiguousRank4 { heads, head_dim })
 }
 
 /// `(batch, seq_q, seq_k)` and whether the layout is heads-first, for the rank-4 Q and K of one
@@ -706,8 +623,12 @@ pub(crate) fn rank4_geometry(
         static_dim(graph.node(id).shape.dim(i)).ok_or(AttentionRefusal::NonStatic)
     };
     Ok(match rank4_layout(graph, q_id, heads, head_dim)? {
-        Rank4Layout::HeadsFirst => (dim(q_id, 0)?, dim(q_id, 2)?, dim(k_id, 2)?, true),
-        Rank4Layout::RowsFirst => (dim(q_id, 0)?, dim(q_id, 1)?, dim(k_id, 1)?, false),
+        mahbot_rlx_ir::Rank4Layout::HeadsFirst => {
+            (dim(q_id, 0)?, dim(q_id, 2)?, dim(k_id, 2)?, true)
+        }
+        mahbot_rlx_ir::Rank4Layout::RowsFirst => {
+            (dim(q_id, 0)?, dim(q_id, 1)?, dim(k_id, 1)?, false)
+        }
     })
 }
 
@@ -750,6 +671,7 @@ pub(crate) fn plan_attention(
         head_dim,
         v_head_dim,
         mask_kind,
+        kv_pack,
         ..
     } = &node.op
     else {
@@ -845,10 +767,12 @@ pub(crate) fn plan_attention(
             .map(|(parent, head_width, _)| (parent, head_width as u32))
     };
     // GQA/MQA: the KV-head count is layout-independent — K's element count over B·S_k·D. Packed QKV
-    // shares Q's head count (uniform strides), so it is MHA.
-    let nkv: u32 = match packed_parent {
-        Some(_) => h,
-        None => {
+    // shares Q's head count (uniform strides), so it is MHA; a packed plane states its own, since a
+    // row of codes no longer divides into heads by the step's head width.
+    let nkv: u32 = match (kv_pack, packed_parent) {
+        (Some(pack), _) => pack.kv_heads as u32,
+        (None, Some(_)) => h,
+        (None, None) => {
             let k_elems = k_ir
                 .dims()
                 .iter()
@@ -860,13 +784,63 @@ pub(crate) fn plan_attention(
             (k_elems / tiles).max(1)
         }
     };
-    let (q_b, q_h, q_s, k_b, k_h, k_s, v_b, v_h, v_s) = match packed_parent {
-        Some((_, head_width)) => {
+    let (q_b, q_h, q_s, k_b, k_h, k_s, v_b, v_h, v_s) = match (kv_pack, packed_parent) {
+        // A packed plane's strides are bytes: a head is its codes and scales, a row its heads. They
+        // are derived here and nowhere else — the lowering reads them off this plan and takes only the
+        // read width from the pack — so the geometry they rest on is checked here too, as refusals
+        // rather than divides that would panic on a malformed pack.
+        (Some(pack), _) => {
+            let refuse = |reason: String| Err(AttentionRefusal::PackGeometry { reason });
+            if let Some(message) = pack.geometry_error() {
+                return refuse(message);
+            }
+            if bhsd {
+                return refuse("a packed step is row-major".to_string());
+            }
+            if !(h as usize).is_multiple_of(pack.kv_heads) {
+                return refuse("the query heads do not group the pack's KV heads".to_string());
+            }
+            if pack.head_dim as u32 != hd || hd_v != hd {
+                return refuse("the pack's head width is not the step's on both sides".to_string());
+            }
+            let (head_bytes, row_bytes) = (pack.head_bytes() as u32, pack.row_bytes() as u32);
+            // `is_static()` above settled every dim, so the planes' element counts exist.
+            let rows_per_batch = |shape: &mahbot_rlx_ir::Shape| -> u32 {
+                let elems = shape
+                    .num_elements()
+                    .expect("the static check settled the plane's rows");
+                (elems / pack.row_bytes() / batch.max(1) as usize) as u32
+            };
+            for shape in [k_ir, v_ir] {
+                if shape
+                    .dims()
+                    .last()
+                    .is_none_or(|d| !d.is_static() || d.unwrap_static() != pack.row_bytes())
+                {
+                    return refuse(
+                        "a packed plane's last dim is not the pack's row bytes".to_string(),
+                    );
+                }
+            }
+            let (qb, qh, qs) = mahbot_rlx_ir::strides_for_shape(q_ir.dims(), h, hd, seq_q, bhsd);
+            (
+                qb,
+                qh,
+                qs,
+                rows_per_batch(k_ir) * row_bytes,
+                head_bytes,
+                row_bytes,
+                rows_per_batch(v_ir) * row_bytes,
+                head_bytes,
+                row_bytes,
+            )
+        }
+        (None, Some((_, head_width))) => {
             let (b, head, pack_seq) =
                 mahbot_rlx_ir::packed_bshd_qkv_strides(head_width as usize, hd, seq_q);
             (b, head, pack_seq, b, head, pack_seq, b, head, pack_seq)
         }
-        None => {
+        (None, None) => {
             let (qb, qh, qs) = mahbot_rlx_ir::strides_for_shape(q_ir.dims(), h, hd, seq_q, bhsd);
             let (kb, kh, ks) = mahbot_rlx_ir::strides_for_shape(k_ir.dims(), nkv, hd, seq_k, bhsd);
             let (vb, vh, vs) =
@@ -952,7 +926,9 @@ pub(crate) fn plan_attention(
     let band = match mask_kind_id {
         // Kind 5 is admitted here or refused: no other arrangement computes it.
         BAND_MASK_KIND => {
-            band_admission?;
+            if let Some(refusal) = band_admission.as_ref().err() {
+                return Err(refusal.clone());
+            }
             true
         }
         // `MaskKind::None`: a refusal is a fallback rather than an error — the step keeps the arrangement
@@ -1004,6 +980,7 @@ pub(crate) fn plan_attention(
         head_dim: hd,
         v_head_dim: hd_v,
         nkv,
+        pack: *kv_pack,
         packed_parent,
         q_b,
         q_h,
@@ -1089,6 +1066,7 @@ mod tests {
                 mask_kind: MaskKind::None,
                 score_scale: None,
                 attn_logit_softcap: None,
+                kv_pack: None,
             },
             vec![q_id, k_id, v_id],
             Shape::new(out, DType::F32),
@@ -1192,6 +1170,7 @@ mod tests {
                 mask_kind: MaskKind::None,
                 score_scale: None,
                 attn_logit_softcap: None,
+                kv_pack: None,
             },
             vec![q, k, v],
             out,
@@ -1559,6 +1538,7 @@ mod tests {
                 mask_kind: MaskKind::None,
                 score_scale: None,
                 attn_logit_softcap: None,
+                kv_pack: None,
             },
             heads_in,
             Shape::new(&[1, 4, 2, 8], DType::F32),
@@ -1647,6 +1627,7 @@ mod tests {
                 mask_kind: MaskKind::Custom,
                 score_scale: None,
                 attn_logit_softcap: None,
+                kv_pack: None,
             },
             vec![q, k, v],
             Shape::new(&[1, 2, 32, 64], DType::F32),
@@ -1897,6 +1878,7 @@ mod tests {
                 mask_kind: MaskKind::None,
                 score_scale: None,
                 attn_logit_softcap: None,
+                kv_pack: None,
             },
             vec![q, k, v],
             Shape::new(&[1, 16, 16, 64], f),
@@ -1990,6 +1972,7 @@ mod tests {
                 mask_kind: MaskKind::None,
                 score_scale: None,
                 attn_logit_softcap: None,
+                kv_pack: None,
             },
             vec![q, k, v],
             Shape::new(&[1, 16, 16, 64], f),
@@ -2045,6 +2028,7 @@ mod tests {
                 mask_kind: kind,
                 score_scale: None,
                 attn_logit_softcap: None,
+                kv_pack: None,
             },
             vec![q, k, v],
             Shape::new(&[1, rows, heads, v_hd.unwrap_or(hd)], f),
@@ -2118,6 +2102,7 @@ mod tests {
                 mask_kind: MaskKind::None,
                 score_scale: None,
                 attn_logit_softcap: None,
+                kv_pack: None,
             },
             vec![q, k, v],
             Shape::new(&[1, rows, heads, hd], f),
@@ -2168,6 +2153,7 @@ mod tests {
                 mask_kind: MaskKind::Window(512),
                 score_scale: None,
                 attn_logit_softcap: None,
+                kv_pack: None,
             },
             vec![q, k, v],
             Shape::new(&[1, 8192, 4, 512], f),
@@ -2301,6 +2287,7 @@ mod tests {
                 mask_kind: MaskKind::None,
                 score_scale: None,
                 attn_logit_softcap: None,
+                kv_pack: None,
             },
             vec![q, k, v],
             Shape::new(&[1, 64, 2, 128], f),
@@ -2469,5 +2456,55 @@ mod tests {
                 "hd={hd} must have no form"
             );
         }
+    }
+
+    #[test]
+    fn a_malformed_pack_is_refused_rather_than_divided() {
+        let pack = |block, head_dim, kv_heads| mahbot_rlx_ir::op::KvPack {
+            block,
+            head_dim,
+            kv_heads,
+        };
+        let plan = |p: mahbot_rlx_ir::op::KvPack, row: usize| {
+            let mut g = Graph::new("packed");
+            let q = g.input("q", Shape::new(&[1, 4, 128], DType::F32));
+            let k = g.input("k", Shape::new(&[1, 4, row], DType::U8));
+            let v = g.input("v", Shape::new(&[1, 4, row], DType::U8));
+            let m = g.input("m", Shape::new(&[4], DType::F32));
+            let attn =
+                g.attention_packed(q, k, v, m, 2, 64, p, Shape::new(&[1, 4, 128], DType::F32));
+            plan_attention(&g, g.node(attn))
+        };
+        let refused = |p, row| {
+            plan(p, row)
+                .err()
+                .map(|r| r.to_string())
+                .unwrap_or_default()
+        };
+        assert!(refused(pack(0, 64, 2), 136).contains("0-element"));
+        assert!(refused(pack(32, 64, 0), 136).contains("non-zero"));
+        assert!(refused(pack(32, 64, 3), 136).contains("group the pack"));
+        assert!(refused(pack(32, 64, 2), 128).contains("row bytes"));
+        let mut g = Graph::new("packed_heads_first");
+        let q = g.input("q", Shape::new(&[1, 2, 4, 64], DType::F32));
+        let k = g.input("k", Shape::new(&[1, 2, 4, 136], DType::U8));
+        let v = g.input("v", Shape::new(&[1, 2, 4, 136], DType::U8));
+        let m = g.input("m", Shape::new(&[4], DType::F32));
+        let attn = g.attention_packed(
+            q,
+            k,
+            v,
+            m,
+            2,
+            64,
+            pack(32, 64, 2),
+            Shape::new(&[1, 2, 4, 64], DType::F32),
+        );
+        let err = plan_attention(&g, g.node(attn)).unwrap_err().to_string();
+        assert!(err.contains("row-major"), "{err}");
+        assert!(
+            plan(pack(32, 64, 2), 136).is_ok(),
+            "a well-formed packed step plans"
+        );
     }
 }

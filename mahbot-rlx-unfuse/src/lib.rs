@@ -170,9 +170,13 @@ pub fn unfuse(graph: Graph, policy: &dyn DecomposePolicy) -> Graph {
                 mask_kind,
                 score_scale,
                 attn_logit_softcap,
+                kv_pack,
+                ..
             } => {
                 let q_dims = graph.node(node.inputs[0]).shape.dims();
-                if q_dims.len() == 3 {
+                // A packed plane is bytes a head, not a head of elements, so it is read in the
+                // rank-3 spelling it was written in and the rank-4 promotion does not apply.
+                if q_dims.len() == 3 && kv_pack.is_none() {
                     // Trap: the rank-4 promotion reshapes V with `head_dim` and
                     // cannot express an asymmetric (MLA) v_head_dim.
                     assert!(
@@ -396,7 +400,7 @@ fn needs_broadcast_prologue(
 
 /// True if the node is a rank-3 attention op a rank-4-only kernel can't take.
 fn needs_attn_rank3_promotion(graph: &Graph, node: &mahbot_rlx_ir::Node) -> bool {
-    if !matches!(node.op, Op::Attention { .. }) {
+    if !matches!(node.op, Op::Attention { kv_pack: None, .. }) {
         return false;
     }
     graph.node(node.inputs[0]).shape.rank() == 3
@@ -581,6 +585,7 @@ fn expand_fab(
                 mask_kind: mahbot_rlx_ir::op::MaskKind::Custom,
                 score_scale: None,
                 attn_logit_softcap: None,
+                kv_pack: None,
             },
             vec![q4, k4, v4, inputs[3]],
             bhsd_shape.clone(),
@@ -609,6 +614,7 @@ fn expand_fab(
                 mask_kind: mahbot_rlx_ir::op::MaskKind::Custom,
                 score_scale: None,
                 attn_logit_softcap: None,
+                kv_pack: None,
             },
             vec![q, k, v, inputs[3]],
             proj_shape.clone(),
@@ -770,6 +776,7 @@ fn expand_ftl(
                 mask_kind: mahbot_rlx_ir::op::MaskKind::Custom,
                 score_scale: None,
                 attn_logit_softcap: None,
+                kv_pack: None,
             },
             vec![q, k, v, mask],
             proj_shape.clone(),
@@ -801,6 +808,7 @@ fn expand_ftl(
                 mask_kind: mahbot_rlx_ir::op::MaskKind::Custom,
                 score_scale: None,
                 attn_logit_softcap: None,
+                kv_pack: None,
             },
             vec![q, k, v, mask],
             bhsd.clone(),
@@ -1208,6 +1216,7 @@ fn expand_attention_rank3(
                 mask_kind,
                 score_scale,
                 attn_logit_softcap,
+                kv_pack: None,
             },
             attn_inputs,
             out_shape.clone(),
@@ -1286,6 +1295,7 @@ fn expand_attention_rank3(
                 mask_kind,
                 score_scale,
                 attn_logit_softcap,
+                kv_pack: None,
             },
             attn_inputs,
             bhsd.clone(),
@@ -1505,6 +1515,7 @@ mod tests {
                 mask_kind: MaskKind::Bias,
                 score_scale: None,
                 attn_logit_softcap: None,
+                kv_pack: None,
             },
             vec![q, k, v, bias],
             f(&[1, 2, 8]),

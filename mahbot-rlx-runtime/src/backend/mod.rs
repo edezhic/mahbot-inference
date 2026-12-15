@@ -388,6 +388,18 @@ pub trait ExecutableGraph: Send {
         false
     }
 
+    /// Write raw bytes into a resident handle's rows, for a plane whose row is not f32: a packed
+    /// cache row is already in the form the plane holds, so nothing here converts it.
+    fn write_gpu_handle_bytes(
+        &mut self,
+        _name: &str,
+        _row: usize,
+        _row_bytes: usize,
+        _bytes: &[u8],
+    ) -> bool {
+        false
+    }
+
     fn has_gpu_handle(&self, _name: &str) -> bool {
         false
     }

@@ -295,6 +295,8 @@ pub fn verify_op(graph: &Graph, node: &Node) -> Vec<VerifyError> {
         Op::Attention {
             num_heads,
             head_dim,
+            v_head_dim,
+            kv_pack,
             ..
         } if !node.inputs.is_empty() => {
             if *num_heads == 0 || *head_dim == 0 {
@@ -308,6 +310,138 @@ pub fn verify_op(graph: &Graph, node: &Node) -> Vec<VerifyError> {
                      (num_heads * head_dim = {}) nor the per-head layout (head_dim = {head_dim})",
                     num_heads * head_dim
                 ));
+            }
+            if let Some(pack) = kv_pack {
+                // The value plane is packed in the key's head width, so an asymmetric head is not
+                // something a packed pair can hold.
+                if let Some(vd) = v_head_dim
+                    && *vd != *head_dim
+                {
+                    err(format!(
+                        "Attention packs its planes in {head_dim}-wide heads and cannot hold a \
+                         {vd}-wide value"
+                    ));
+                }
+                // A block straddles a head if it does not divide the head width, and a plane's row
+                // is whole blocks of whole heads: both key and value are one form.
+                if let Some(message) = pack.geometry_error() {
+                    err(format!("Attention {message}"));
+                } else if pack.head_dim != *head_dim {
+                    err(format!(
+                        "Attention packs its planes in {}-element blocks of {}-wide heads, and its \
+                         own head width is {head_dim}",
+                        pack.block, pack.head_dim
+                    ));
+                } else if !(*num_heads).is_multiple_of(pack.kv_heads) {
+                    err(format!(
+                        "Attention has {num_heads} query heads, which do not group the pack's {} \
+                         KV heads",
+                        pack.kv_heads
+                    ));
+                }
+                // A packed step is row-major: the query's rank-4 layout is read as the backends read
+                // it — its extents, and where they are coincident what the graph declares — and a
+                // heads-first query is a layout the packed byte strides cannot state.
+                let q_id = node.inputs[0];
+                if (q_id.0 as usize) < graph.len() && graph.shape(q_id).rank() == 4 {
+                    match crate::rank4_layout(graph, q_id, *num_heads, *head_dim) {
+                        Ok(crate::Rank4Layout::RowsFirst) => {}
+                        Ok(crate::Rank4Layout::HeadsFirst) => err(
+                            "Attention reads a packed plane with a heads-first query, and a packed \
+                             step is row-major"
+                                .to_string(),
+                        ),
+                        Err(crate::Rank4Undecided::Undeclared) => err(
+                            "Attention reads a packed plane with coincident query extents and no \
+                             declared layout to read them in"
+                                .to_string(),
+                        ),
+                        Err(crate::Rank4Undecided::NonStatic) => err(
+                            "Attention reads a packed plane whose query layout reads a dim that is \
+                             not static"
+                                .to_string(),
+                        ),
+                    }
+                }
+            }
+            // A pack means codes and codes mean a pack: a route that read one plane as the other
+            // would walk four times its slot. Inputs 1 and 2 are the planes; an arity or dangling
+            // input is reported elsewhere and must not be indexed here.
+            let pack_geometry_ok = kv_pack.is_some_and(|pack| pack.geometry_error().is_none());
+            if node.inputs.len() >= 3 {
+                for &side in &node.inputs[1..3] {
+                    if (side.0 as usize) >= graph.len() {
+                        continue;
+                    }
+                    let shape = graph.shape(side);
+                    let codes = shape.dtype() == crate::DType::U8;
+                    if codes != kv_pack.is_some() {
+                        err(format!(
+                            "Attention reads a {:?} plane with {} pack",
+                            shape.dtype(),
+                            if codes { "no" } else { "a" }
+                        ));
+                    }
+                    if let Some(pack) = kv_pack
+                        && pack_geometry_ok
+                    {
+                        // A packed plane is `[batch, rows, row bytes]`: the row-major stride the
+                        // packed reads state rests on that rank and on a static last dim.
+                        if shape.rank() != 3 {
+                            err(format!(
+                                "Attention reads a rank-{} packed plane, and a packed plane states \
+                                 [batch, rows, {}]",
+                                shape.rank(),
+                                pack.row_bytes()
+                            ));
+                        } else {
+                            match shape.dims().last() {
+                                Some(d)
+                                    if d.is_static() && d.unwrap_static() == pack.row_bytes() => {}
+                                Some(d) if d.is_static() => err(format!(
+                                    "Attention reads a {}-element packed row whose bytes are {}",
+                                    d.unwrap_static(),
+                                    pack.row_bytes()
+                                )),
+                                _ => err(
+                                    "Attention reads a packed plane whose last dim is not static"
+                                        .to_string(),
+                                ),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Op::KvPack { pack } if node.inputs.len() == 1 => {
+            if let Some(message) = pack.geometry_error() {
+                err(format!("KvPack {message}"));
+            } else {
+                let row = node.inputs[0];
+                if let Some(dtype) = static_dtype(graph, row)
+                    && dtype != crate::DType::F32
+                {
+                    err(format!(
+                        "KvPack packs a {dtype:?} row; the pack reads f32 elements"
+                    ));
+                }
+                if let Some(last) = static_last_dim(graph, row)
+                    && last != pack.head_dim * pack.kv_heads
+                {
+                    err(format!(
+                        "KvPack packs a {last}-element row, which is not {} heads of {}",
+                        pack.kv_heads, pack.head_dim
+                    ));
+                }
+                let out = graph.shape(node.id);
+                if out.dtype() != crate::DType::U8
+                    || static_num_elements(graph, node.id) != Some(pack.row_bytes())
+                {
+                    err(format!(
+                        "KvPack writes {out}; a packed row is {} bytes of u8 codes and f16 scales",
+                        pack.row_bytes()
+                    ));
+                }
             }
         }
         Op::DynamicUpdateSlice { axis } if node.inputs.len() == 3 => {
@@ -377,6 +511,10 @@ pub fn verify_op(graph: &Graph, node: &Node) -> Vec<VerifyError> {
 
 fn static_rank(graph: &Graph, id: NodeId) -> Option<usize> {
     ((id.0 as usize) < graph.len()).then(|| graph.shape(id).rank())
+}
+
+fn static_dtype(graph: &Graph, id: NodeId) -> Option<crate::DType> {
+    ((id.0 as usize) < graph.len()).then(|| graph.shape(id).dtype())
 }
 
 fn static_num_elements(graph: &Graph, id: NodeId) -> Option<usize> {
@@ -547,6 +685,363 @@ mod tests {
                 .any(|e| e.message.contains("Scan takes 1 carry + 0 broadcast + 2")),
             "{:?}",
             verify(&scan_graph(2, 3, 2))
+        );
+    }
+
+    /// The pack's geometry: a block that straddles a head, and a row that is not whole heads, are
+    /// both refused — the product's 32-element block divides the head width 128, a 256 would not.
+    #[test]
+    fn a_pack_whose_block_does_not_divide_its_head_is_caught() {
+        let pack = |block, head_dim, kv_heads| crate::op::KvPack {
+            block,
+            head_dim,
+            kv_heads,
+        };
+        let pack_of = |pack, row: usize, out: usize| {
+            let mut g = Graph::new("pack");
+            let row = g.input("row", f32s(&[1, 1, row]));
+            let packed = g.kv_pack(row, pack, Shape::new(&[1, 1, out], DType::U8));
+            g.set_outputs(vec![packed]);
+            verify(&g)
+        };
+        assert!(pack_of(pack(32, 128, 4), 512, 4 * 136).is_empty());
+        let errs = pack_of(pack(256, 128, 1), 128, 130);
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(
+            errs[0].message.contains("do not divide the head width"),
+            "{errs:?}"
+        );
+        let errs = pack_of(pack(30, 120, 1), 120, 124);
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("whole four-code words")),
+            "{errs:?}"
+        );
+        let errs = pack_of(pack(32, 128, 4), 384, 4 * 136);
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("not 4 heads of 128")),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn a_pack_with_an_odd_block_count_per_head_is_caught() {
+        let pack = crate::op::KvPack {
+            block: 32,
+            head_dim: 96,
+            kv_heads: 1,
+        };
+        let mut g = Graph::new("pack");
+        let row = g.input("row", f32s(&[1, 1, 96]));
+        let packed = g.kv_pack(row, pack, Shape::new(&[1, 1, pack.row_bytes()], DType::U8));
+        g.set_outputs(vec![packed]);
+        let errs = verify(&g);
+        assert!(
+            errs.iter().any(|e| e.message.contains("odd count")),
+            "{errs:?}"
+        );
+
+        let mut a = Graph::new("attn");
+        let q = a.input("q", f32s(&[1, 4, 192]));
+        let k = a.input("k", Shape::new(&[1, 4, pack.row_bytes()], DType::U8));
+        let v = a.input("v", Shape::new(&[1, 4, pack.row_bytes()], DType::U8));
+        let m = a.input("m", f32s(&[4]));
+        let out = a.attention_packed(q, k, v, m, 2, 96, pack, f32s(&[1, 4, 192]));
+        a.set_outputs(vec![out]);
+        let errs = verify(&a);
+        assert!(
+            errs.iter().any(|e| e.message.contains("odd count")),
+            "{errs:?}"
+        );
+    }
+
+    /// A plane of codes and a plane of words are never interchangeable: a route that read one as
+    /// the other would walk four times the slot, so verify refuses either half of the mismatch.
+    #[test]
+    fn a_packed_plane_and_its_pack_are_refused_apart() {
+        let pack = crate::op::KvPack {
+            block: 32,
+            head_dim: 64,
+            kv_heads: 2,
+        };
+        let build = |dtype: DType, packed: bool| {
+            let row = if packed { pack.row_bytes() } else { 128 };
+            let mut g = Graph::new("attn");
+            let q = g.input("q", f32s(&[1, 4, 128]));
+            let k = g.input("k", Shape::new(&[1, 4, row], dtype));
+            let v = g.input("v", Shape::new(&[1, 4, row], dtype));
+            let m = g.input("m", f32s(&[4]));
+            let out = if packed {
+                g.attention_packed(q, k, v, m, 2, 64, pack, f32s(&[1, 4, 128]))
+            } else {
+                g.attention(q, k, v, m, 2, 64, f32s(&[1, 4, 128]))
+            };
+            g.set_outputs(vec![out]);
+            verify(&g)
+        };
+        for (dtype, packed) in [(DType::U8, true), (DType::F32, false), (DType::F16, false)] {
+            let errs = build(dtype, packed);
+            assert!(errs.is_empty(), "{dtype:?} packed={packed}: {errs:?}");
+        }
+        for (dtype, packed) in [(DType::U8, false), (DType::F32, true)] {
+            assert!(
+                !build(dtype, packed).is_empty(),
+                "{dtype:?} packed={packed} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn a_packed_attention_with_a_zero_block_is_refused_not_divided() {
+        let pack = crate::op::KvPack {
+            block: 0,
+            head_dim: 64,
+            kv_heads: 2,
+        };
+        let mut g = Graph::new("attn");
+        let q = g.input("q", f32s(&[1, 4, 128]));
+        let k = g.input("k", Shape::new(&[1, 4, 128], DType::U8));
+        let v = g.input("v", Shape::new(&[1, 4, 128], DType::U8));
+        let m = g.input("m", f32s(&[4]));
+        let out = g.attention_packed(q, k, v, m, 2, 64, pack, f32s(&[1, 4, 128]));
+        g.set_outputs(vec![out]);
+        let errs = verify(&g);
+        assert!(
+            errs.iter().any(|e| e.message.contains("0-element blocks")),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn a_packed_attention_checks_its_planes_and_heads() {
+        // A pack with no KV head would divide by it in `plan_attention`.
+        let pack = crate::op::KvPack {
+            block: 32,
+            head_dim: 64,
+            kv_heads: 0,
+        };
+        let build = |pack: crate::op::KvPack, row: usize| {
+            let mut g = Graph::new("attn");
+            let q = g.input("q", f32s(&[1, 4, 128]));
+            let k = g.input("k", Shape::new(&[1, 4, row], DType::U8));
+            let v = g.input("v", Shape::new(&[1, 4, row], DType::U8));
+            let m = g.input("m", f32s(&[4]));
+            let out = g.attention_packed(q, k, v, m, 2, 64, pack, f32s(&[1, 4, 128]));
+            g.set_outputs(vec![out]);
+            verify(&g)
+        };
+        let errs = build(pack, pack.row_bytes());
+        assert!(
+            errs.iter().any(|e| e.message.contains("non-zero")),
+            "{errs:?}"
+        );
+        let pack = crate::op::KvPack {
+            block: 32,
+            head_dim: 64,
+            kv_heads: 2,
+        };
+        let errs = build(pack, 128);
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("packed row whose bytes")),
+            "{errs:?}"
+        );
+        // The query heads must group the pack's KV heads: a grouping every backend refuses.
+        let mut g = Graph::new("attn");
+        let q = g.input("q", f32s(&[1, 4, 192]));
+        let k = g.input("k", Shape::new(&[1, 4, pack.row_bytes()], DType::U8));
+        let v = g.input("v", Shape::new(&[1, 4, pack.row_bytes()], DType::U8));
+        let m = g.input("m", f32s(&[4]));
+        let out = g.attention_packed(q, k, v, m, 3, 64, pack, f32s(&[1, 4, 192]));
+        g.set_outputs(vec![out]);
+        let errs = verify(&g);
+        assert!(
+            errs.iter().any(|e| e.message.contains("do not group")),
+            "{errs:?}"
+        );
+        // A packed step is row-major; a heads-first query is not a layout it can state.
+        let mut g = Graph::new("attn");
+        let q = g.input("q", f32s(&[1, 2, 4, 64]));
+        let k = g.input("k", Shape::new(&[1, 4, pack.row_bytes()], DType::U8));
+        let v = g.input("v", Shape::new(&[1, 4, pack.row_bytes()], DType::U8));
+        let m = g.input("m", f32s(&[4]));
+        let out = g.attention_packed(q, k, v, m, 2, 64, pack, f32s(&[1, 2, 4, 64]));
+        g.set_outputs(vec![out]);
+        let errs = verify(&g);
+        assert!(
+            errs.iter().any(|e| e.message.contains("heads-first")),
+            "{errs:?}"
+        );
+        // The coincident extent is read the way the graph declares it: a rows-first shared step
+        // whose row count equals the head count is not refused.
+        let mut g = Graph::new("attn");
+        let src = g.input("src", f32s(&[1, 2, 128]));
+        let q = g.add_node(
+            crate::op::Op::Reshape {
+                new_shape: vec![1, 2, 2, 64],
+            },
+            vec![src],
+            f32s(&[1, 2, 2, 64]),
+        );
+        let k = g.input("k", Shape::new(&[1, 2, pack.row_bytes()], DType::U8));
+        let v = g.input("v", Shape::new(&[1, 2, pack.row_bytes()], DType::U8));
+        let m = g.input("m", f32s(&[4]));
+        let out = g.attention_packed(q, k, v, m, 2, 64, pack, f32s(&[1, 2, 2, 64]));
+        g.set_outputs(vec![out]);
+        let errs = verify(&g);
+        assert!(
+            !errs
+                .iter()
+                .any(|e| e.message.contains("heads-first") || e.message.contains("coincident")),
+            "{errs:?}"
+        );
+        // A producer the graph does not hold declares no layout and must be refused, not indexed.
+        let mut g = Graph::new("attn");
+        let q = g.add_node(
+            crate::op::Op::Reshape {
+                new_shape: vec![1, 2, 2, 64],
+            },
+            vec![NodeId(99)],
+            f32s(&[1, 2, 2, 64]),
+        );
+        let k = g.input("k", Shape::new(&[1, 2, pack.row_bytes()], DType::U8));
+        let v = g.input("v", Shape::new(&[1, 2, pack.row_bytes()], DType::U8));
+        let m = g.input("m", f32s(&[4]));
+        let out = g.attention_packed(q, k, v, m, 2, 64, pack, f32s(&[1, 2, 2, 64]));
+        g.set_outputs(vec![out]);
+        assert!(!verify(&g).is_empty());
+    }
+
+    #[test]
+    fn a_pack_checks_its_row_and_plane_types() {
+        let pack = crate::op::KvPack {
+            block: 32,
+            head_dim: 64,
+            kv_heads: 2,
+        };
+        let build = |row_dtype: DType, out_dtype: DType, out: usize| {
+            let mut g = Graph::new("pack");
+            let row = g.input("row", Shape::new(&[1, 1, 128], row_dtype));
+            let packed = g.kv_pack(row, pack, Shape::new(&[1, 1, out], out_dtype));
+            g.set_outputs(vec![packed]);
+            verify(&g)
+        };
+        assert!(build(DType::F32, DType::U8, pack.row_bytes()).is_empty());
+        let errs = build(DType::F16, DType::U8, pack.row_bytes());
+        assert!(
+            errs.iter().any(|e| e.message.contains("f32 elements")),
+            "{errs:?}"
+        );
+        let errs = build(DType::F32, DType::F32, pack.row_bytes());
+        assert!(
+            errs.iter().any(|e| e.message.contains("packed row is")),
+            "{errs:?}"
+        );
+        let errs = build(DType::F32, DType::U8, pack.row_bytes() - 2);
+        assert!(
+            errs.iter().any(|e| e.message.contains("packed row is")),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn a_malformed_attention_is_refused_without_panicking() {
+        let mut short = Graph::new("short");
+        let q = short.input("q", f32s(&[1, 4, 128]));
+        let k = short.input("k", f32s(&[1, 4, 128]));
+        let a = short.add_node(
+            crate::ops::attention::attention_kind_op(
+                2,
+                64,
+                None,
+                crate::op::MaskKind::Custom,
+                None,
+                None,
+            ),
+            vec![q, k],
+            f32s(&[1, 4, 128]),
+        );
+        short.set_outputs(vec![a]);
+        assert!(!verify(&short).is_empty());
+
+        let mut lone = Graph::new("lone");
+        let q = lone.input("q", f32s(&[1, 4, 128]));
+        let a = lone.add_node(
+            crate::ops::attention::attention_kind_op(
+                2,
+                64,
+                None,
+                crate::op::MaskKind::Causal,
+                None,
+                None,
+            ),
+            vec![q],
+            f32s(&[1, 4, 128]),
+        );
+        lone.set_outputs(vec![a]);
+        assert!(!verify(&lone).is_empty());
+
+        let mut dangling = Graph::new("dangling");
+        let q = dangling.input("q", f32s(&[1, 4, 128]));
+        let a = dangling.add_node(
+            crate::ops::attention::attention_kind_op(
+                2,
+                64,
+                None,
+                crate::op::MaskKind::Causal,
+                None,
+                None,
+            ),
+            vec![q, NodeId(99), NodeId(98)],
+            f32s(&[1, 4, 128]),
+        );
+        dangling.set_outputs(vec![a]);
+        assert!(!verify(&dangling).is_empty());
+    }
+
+    #[test]
+    fn a_zero_block_pack_has_no_inferred_shape_rather_than_dividing() {
+        let pack = crate::op::KvPack {
+            block: 0,
+            head_dim: 64,
+            kv_heads: 2,
+        };
+        let mut g = Graph::new("pack");
+        let row = g.input("row", f32s(&[1, 1, 128]));
+        let packed = g.kv_pack(row, pack, Shape::new(&[1, 1, 128], DType::U8));
+        g.set_outputs(vec![packed]);
+        assert!(
+            crate::infer_shape::infer_output_shape(&g, g.node(packed)).is_none(),
+            "a zero-block pack has no derivable row"
+        );
+        assert!(verify(&g).iter().any(|e| e.message.contains("0-element")));
+    }
+
+    #[test]
+    fn a_pack_over_a_dynamic_outer_dim_has_no_inferred_shape() {
+        let pack = crate::op::KvPack {
+            block: 32,
+            head_dim: 64,
+            kv_heads: 2,
+        };
+        let mut g = Graph::new("pack");
+        let row = g.input(
+            "row",
+            Shape::from_dims(
+                &[
+                    crate::shape::Dim::Dynamic(0),
+                    crate::shape::Dim::Static(1),
+                    crate::shape::Dim::Static(128),
+                ],
+                DType::F32,
+            ),
+        );
+        let packed = g.kv_pack(row, pack, Shape::new(&[1, 1, pack.row_bytes()], DType::U8));
+        g.set_outputs(vec![packed]);
+        assert!(
+            crate::infer_shape::infer_output_shape(&g, g.node(packed)).is_none(),
+            "a dynamic outer dim has no static packed shape"
         );
     }
 

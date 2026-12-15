@@ -319,13 +319,16 @@ impl B {
                 n_rot,
                 style,
             } => self.rope(ins, *head_dim, *n_rot, *style, shape)?,
+            // A packed attention has no f64 decomposition: its K/V planes are 8-bit codes and `f16` scales.
             Op::Attention {
+                kv_pack: None,
                 num_heads,
                 head_dim,
                 v_head_dim,
                 mask_kind,
                 score_scale,
                 attn_logit_softcap,
+                ..
             } => self.attention(
                 ins,
                 *num_heads,
@@ -635,6 +638,7 @@ mod tests {
                 mask_kind: MaskKind::Causal,
                 score_scale: None,
                 attn_logit_softcap: Some(30.0),
+                kv_pack: None,
             },
             vec![r, r, n],
             sh(&[1, 4, 8]),

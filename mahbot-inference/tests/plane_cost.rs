@@ -28,6 +28,7 @@ fn the_generation_cache_costs_its_rows() {
     }
     let model = Arc::new(Model::open_lfm3().expect("the generation family's file opens"));
     let plan = Lfm3Plan::of(model.lfm3()).expect("the plan");
+    let cache = mahbot_inference::device::cache().expect("a cache representation");
     let mut arena = [0u64; CAPACITIES.len()];
     for (i, &capacity) in CAPACITIES.iter().enumerate() {
         let built = graphs::lfm3_step(Arc::clone(&model), capacity).expect("a step graph");
@@ -61,40 +62,49 @@ fn the_generation_cache_costs_its_rows() {
     // The step graph's two per-row slopes. Each carries the f32 mask of its attention class
     // (four bytes a row), which is not the cache; the plane's own row is the rest.
     let mask = std::mem::size_of::<f32>() as f64;
-    // What a plane's element costs on this take: the width is the plane's, so a re-widened plane
-    // doubles here rather than hiding in a total.
-    let elem = if mahbot_inference::device::wide_cache().expect("a cache width") {
-        4.0
-    } else {
-        2.0
-    };
+    // What a plane's row costs on this take: the width is the plane's, so a re-widened plane doubles
+    // here rather than hiding in a total, and a packed one carries its scales in the row.
+    let form = graphs::PlaneForm::of(cache, plan.hkv, model.lfm3().head_dim);
+    let row = (form.row_elems * form.dtype.size_bytes()) as f64;
     let full = (arena[2] - arena[1]) as f64 / (c2 - c1) as f64;
     let ringed = ((arena[1] - arena[0]) as f64 - full * (c1 - c0) as f64)
         / (ring_rows(c1) as f64 - ring_rows(c0) as f64);
     println!(
-        "{}: cache {:.0} B/row whole-context ({full:.0} in the step graph, {mask:.0} the mask), \
-         {:.0} B/row windowed ring ({ringed:.0} with its mask), {full_layers} whole-context \
-         layers, {windowed} windowed, hkv {}",
+        "{} on the {} cache: {:.0} B/row whole-context ({full:.0} in the step graph, {mask:.0} the \
+         mask), {:.0} B/row windowed ring ({ringed:.0} with its mask), {full_layers} whole-context \
+         layers, {windowed} windowed, hkv {} in a {row:.0}-byte plane row",
         mahbot_inference::device::settled(),
+        cache.text(),
         full - mask,
         ringed - mask,
         plan.hkv
     );
     // A mask's slot rounds up to the arena's alignment, which can move a slope by a byte over the
-    // span; a plane re-widened to 32 bits would double it.
+    // span; a plane re-widened to 32 bits would double it. The whole-context slope is a plain
+    // difference of two arenas and comes out exact. The ring's is a difference of differences over
+    // an arena that also holds the weights, so the processor's per-slot rounding rides on it — 3
+    // bytes of a 5,440-byte row — while the graphics plan rounds to the byte. A plane at the wrong
+    // width is off by a whole element over the row, far outside either bound.
     assert_eq!(
         (full - mask).round(),
-        2.0 * plan.hkv as f64 * elem * full_layers as f64,
-        "a whole-context plane's row is not {elem} B an element"
+        2.0 * row * full_layers as f64,
+        "a whole-context plane's row is not {row} bytes"
     );
-    assert_eq!(
-        (ringed - mask).round(),
-        2.0 * plan.hkv as f64 * elem * windowed as f64,
-        "a windowed plane's row is not {elem} B an element"
+    let ringed_row = 2.0 * row * windowed as f64;
+    let rounding = if mahbot_inference::device::settled() == "cpu" {
+        4.0
+    } else {
+        0.5
+    };
+    assert!(
+        (ringed - mask - ringed_row).abs() <= rounding,
+        "a windowed plane's row is {:.0} bytes, not the {ringed_row:.0} its {row:.0}-byte row states",
+        ringed - mask
     );
     println!(
-        "{}: at capacity {c2} the planes cost {:.2} MiB",
+        "{} on the {} cache: at capacity {c2} the planes cost {:.2} MiB",
         mahbot_inference::device::settled(),
+        cache.text(),
         ((full - mask) * (c2 + 1) as f64 + (ringed - mask) * (ring_rows(c2) + 1) as f64)
             / (1024.0 * 1024.0)
     );

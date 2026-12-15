@@ -81,6 +81,7 @@ fn cached_body(rows: usize, layers: usize) -> Graph {
                 mask_kind: MaskKind::Causal,
                 score_scale: None,
                 attn_logit_softcap: None,
+                kv_pack: None,
             },
             vec![q4, k, v],
             Shape::new(&[1, NH, rows, HD], f),

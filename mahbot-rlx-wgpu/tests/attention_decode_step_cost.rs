@@ -44,6 +44,7 @@ fn chain(lk: usize, layers: usize) -> Graph {
                 mask_kind: MaskKind::Custom,
                 score_scale: None,
                 attn_logit_softcap: None,
+                kv_pack: None,
             },
             vec![q, k, v, m],
             Shape::new(&[1, 1, NH, HD], f),

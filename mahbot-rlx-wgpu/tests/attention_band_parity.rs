@@ -49,6 +49,7 @@ fn attention_graph(
             mask_kind: kind,
             score_scale: None,
             attn_logit_softcap: None,
+            kv_pack: None,
         },
         vec![q, k, v],
         Shape::new(&[b, rows, nh, hd], f),

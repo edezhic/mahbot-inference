@@ -422,6 +422,10 @@ impl WgpuExecutable {
         true
     }
 
+    /// Write f32 rows into a handle's slot at `row`: two bytes an element in a half slot, four in an
+    /// f32 one. Refused, like [`Self::write_handle_bytes`], for a handle this executable does not
+    /// hold, for a slot of one byte an element — a packed plane, where an f32 lane would land on four
+    /// codes — and for a range past the rows the node declares.
     pub fn write_gpu_handle_rows(
         &mut self,
         name: &str,
@@ -432,6 +436,9 @@ impl WgpuExecutable {
         let Some(&id) = self.input_offsets.get(name) else {
             return false;
         };
+        if self.arena.elem_bytes(id) == 1 {
+            return false;
+        }
         let Some((off, _)) = row
             .checked_mul(row_elems)
             .and_then(|start| self.arena_span_range(id, start, rows.len()))
@@ -451,6 +458,41 @@ impl WgpuExecutable {
             self.arena
                 .write_bytes_range(&dev.queue, off, bytemuck::cast_slice(rows));
         }
+        self.prepare_resident_gpu_handle(name)
+    }
+
+    /// Write raw bytes into a handle's slot at `row`: the prompt seed hands over rows it has already
+    /// packed, so nothing here converts a width. `row_bytes` is the slot's own row, and the range is
+    /// `row * row_bytes .. + bytes.len()` of it — refused for a handle this executable does not hold,
+    /// for a slot that is not one byte an element, for a zero row or a buffer that is not whole rows,
+    /// and for a range past the rows the node declares. The write is what makes the handle resident,
+    /// as it is for an f32 row.
+    pub fn write_handle_bytes(
+        &mut self,
+        name: &str,
+        row: usize,
+        row_bytes: usize,
+        bytes: &[u8],
+    ) -> bool {
+        let Some(&id) = self.input_offsets.get(name) else {
+            return false;
+        };
+        if self.arena.elem_bytes(id) != 1
+            || row_bytes == 0
+            || !bytes.len().is_multiple_of(row_bytes)
+        {
+            return false;
+        }
+        let Some((off, _)) = row
+            .checked_mul(row_bytes)
+            .and_then(|start| self.arena_span_range(id, start, bytes.len()))
+        else {
+            return false;
+        };
+        let Some(dev) = wgpu_device() else {
+            return false;
+        };
+        self.arena.write_bytes_range(&dev.queue, off, bytes);
         self.prepare_resident_gpu_handle(name)
     }
 }

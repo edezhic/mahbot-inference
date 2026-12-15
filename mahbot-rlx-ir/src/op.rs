@@ -195,6 +195,7 @@ pub enum OpKind {
     Narrow,
     Concat,
     KvAppend,
+    KvPack,
     Expand,
     Gather,
     Reverse,
@@ -334,6 +335,72 @@ pub enum PadMode {
     Circular,
 }
 
+/// The packed form a resident key/value plane can be stored in: one signed 8-bit code per element
+/// and one `f16` scale per `block` of them. Both sides of one cache share one form; each side
+/// carries its own scales.
+///
+/// The scales sit beside the head they belong to, not beside the whole row: a head is `head_dim`
+/// code bytes and then its `head_dim / block` scales, so a reader that has found a head's first
+/// element finds that head's scales a fixed `head_dim` bytes on, whatever row it is in. A block that
+/// did not divide the head width would straddle two heads and the two would have to share a scale.
+#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct KvPack {
+    /// Elements sharing one scale. Divides `head_dim`, so a block never straddles a head.
+    pub block: usize,
+    /// The head width the row is laid out in.
+    pub head_dim: usize,
+    /// The key/value head count the plane's row holds: a packed row states bytes, so it no longer
+    /// states its heads.
+    pub kv_heads: usize,
+}
+
+impl KvPack {
+    /// Bytes one head occupies: its codes, then one `f16` scale a block.
+    pub const fn head_bytes(&self) -> usize {
+        self.head_dim + self.head_dim / self.block * 2
+    }
+
+    /// Bytes one whole row of `kv_heads` heads occupies.
+    pub const fn row_bytes(&self) -> usize {
+        self.kv_heads * self.head_bytes()
+    }
+
+    /// The geometry every pack writer and packed reader rests on: a non-zero block of whole
+    /// four-code words that divides the head width in an even block count, and a non-zero head
+    /// width and head count. Returns the first broken rule as a clause naming no op, so a caller can
+    /// put its op in front of it. The block divides the head so it never straddles one, and the
+    /// block count is even so two `f16` scales share a word.
+    pub fn geometry_error(&self) -> Option<String> {
+        if self.block == 0 {
+            return Some("packs its plane in 0-element blocks".to_string());
+        }
+        if self.head_dim == 0 || self.kv_heads == 0 {
+            return Some("needs a non-zero head width and head count".to_string());
+        }
+        if !self.block.is_multiple_of(4) {
+            return Some(format!(
+                "packs {}-element blocks, which are not whole four-code words",
+                self.block
+            ));
+        }
+        if !self.head_dim.is_multiple_of(self.block) {
+            return Some(format!(
+                "packs {}-element blocks, which do not divide the head width {}",
+                self.block, self.head_dim
+            ));
+        }
+        if !(self.head_dim / self.block).is_multiple_of(2) {
+            return Some(format!(
+                "packs {} blocks of {} per head, an odd count that cannot pair its scales",
+                self.head_dim / self.block,
+                self.block
+            ));
+        }
+        None
+    }
+}
+
 #[non_exhaustive]
 #[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq)]
@@ -463,6 +530,9 @@ pub enum Op {
         mask_kind: MaskKind,
         score_scale: Option<f32>,
         attn_logit_softcap: Option<f32>,
+        /// `Some` when the key and value operands are packed planes: both sides of one cache share
+        /// one form, and the two sides' scales are separate, so each is read with its own.
+        kv_pack: Option<KvPack>,
     },
 
     /// RoPE applied to one tensor: `x, cos, sin → x`; apply separately to Q and K.
@@ -512,6 +582,12 @@ pub enum Op {
     KvAppend {
         axis: usize,
         pos: usize,
+    },
+    /// Pack one row into a resident plane's [`KvPack`] form: `x → codes and scales`, each block's
+    /// scale taken from that block's own largest magnitude. The row is `[1, 1, n]` f32; the packed
+    /// row is `[1, 1, pack.row_bytes()]` u8, which the append writes and attention reads where it lies.
+    KvPack {
+        pack: KvPack,
     },
     Expand {
         target_shape: Vec<i64>,
@@ -984,6 +1060,7 @@ impl Op {
             Op::Narrow { .. } => OpKind::Narrow,
             Op::Concat { .. } => OpKind::Concat,
             Op::KvAppend { .. } => OpKind::KvAppend,
+            Op::KvPack { .. } => OpKind::KvPack,
             Op::Expand { .. } => OpKind::Expand,
             Op::Gather { .. } => OpKind::Gather,
             Op::Reverse { .. } => OpKind::Reverse,
@@ -1201,6 +1278,7 @@ impl Op {
             Op::ComplexNormSq => 1,   // z (C64)
             Op::Conjugate => 1,       // z (C64)
             Op::KvAppend { .. } => 2, // cache, row
+            Op::KvPack { .. } => 1,   // the row
             Op::DotGeneral { .. } => 2,
             Op::FusedAttentionBlock {
                 has_bias, has_rope, ..
@@ -1277,6 +1355,7 @@ impl core::fmt::Display for Op {
                 mask_kind,
                 score_scale,
                 attn_logit_softcap,
+                kv_pack,
             } => {
                 let mut s = match mask_kind {
                     MaskKind::Custom => format!("attention(h={num_heads},d={head_dim})"),
@@ -1298,6 +1377,9 @@ impl core::fmt::Display for Op {
                 }
                 if let Some(cap) = attn_logit_softcap {
                     s.push_str(&format!(",softcap={cap}"));
+                }
+                if let Some(pack) = kv_pack {
+                    s.push_str(&format!(",packed/{}", pack.block));
                 }
                 write!(f, "{s}")
             }
@@ -1336,6 +1418,7 @@ impl core::fmt::Display for Op {
             Op::Pad { pads, mode } => write!(f, "pad({pads:?},{mode:?})"),
             Op::Concat { axis } => write!(f, "concat(axis={axis})"),
             Op::KvAppend { axis, pos } => write!(f, "kv_append(axis={axis}, pos={pos})"),
+            Op::KvPack { pack } => write!(f, "kv_pack(block={})", pack.block),
             Op::Expand { .. } => write!(f, "expand"),
             Op::Gather { axis } => write!(f, "gather(axis={axis})"),
             Op::Reduce { op, axes, .. } => write!(f, "reduce_{op:?}({axes:?})"),

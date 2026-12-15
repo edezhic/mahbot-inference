@@ -27,6 +27,7 @@ fn attention_op(nh: usize, dh: usize) -> Op {
         mask_kind: MaskKind::None,
         score_scale: None,
         attn_logit_softcap: None,
+        kv_pack: None,
     }
 }
 

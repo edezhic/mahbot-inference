@@ -11,9 +11,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Result, anyhow, bail};
 use mahbot_rlx_flow::{BuiltModel, FlowCtx, FlowValue, LayerStage, ModelFlow, StageArtifacts};
 use mahbot_rlx_ir::hir::HirGraphExt;
-use mahbot_rlx_ir::op::{Activation, MaskKind, PadMode};
+use mahbot_rlx_ir::op::{Activation, KvPack, MaskKind, PadMode};
 use mahbot_rlx_ir::{DType, HirNodeId, Op, Shape};
 
+use crate::device::Cache;
 use crate::emit::{self, LoaderWeights, PairWeights};
 use crate::loader::{Head, Lfm3Config, Lfm3Layer, Model, Pair};
 use crate::readahead;
@@ -1174,7 +1175,7 @@ pub fn lfm3_prompt(model: Arc<Model>, rows: usize) -> Result<BuiltModel> {
             rows,
             pass: Lfm3Pass::Prompt,
             capacity: 0,
-            narrow: false,
+            cache: Cache::Wide,
         })
         .output("hidden");
     flow.build(&mut weights).map_err(Into::into)
@@ -1193,7 +1194,7 @@ pub fn lfm3_step(model: Arc<Model>, capacity: usize) -> Result<BuiltModel> {
             rows: 1,
             pass: Lfm3Pass::Step,
             capacity,
-            narrow: crate::device::half_planes()?,
+            cache: crate::device::cache()?,
         })
         .output("hidden");
     flow.build(&mut weights).map_err(Into::into)
@@ -1285,14 +1286,14 @@ pub enum Lfm3Pass {
 /// A plane holds only the rows its mask can still show, plus the append's scratch row: a
 /// whole-context layer's `capacity + 1`, a windowed layer's `min(capacity, window + 1) + 1` — one
 /// ring of slots, so the key a step appends overwrites the key that just left the window and no
-/// copy or shift ever moves a row. A plane is told its width: at half width a context row costs
-/// `11 · 2 · 4 · 128 · 2 = 22,528` bytes on the graphics path, 12,288 of it in the six
-/// whole-context layers and the rest in the five windowed layers' rings, and a device that cannot
-/// hold a half plane keeps the 32-bit cache at twice that. Skipping a key the
-/// mask hides is exact — its weight is zero — but a wrapped plane hands the visible addends to the
-/// sum in the plane's order rather than the position's, so the rounding can move and a pinned answer
-/// with it; a call whose capacity is at most `window + 1` never wraps and answers exactly what it
-/// answered before.
+/// copy or shift ever moves a row. A plane is told its representation ([`PlaneForm`]): at eight bits
+/// an element a context row costs `6 · 2 · 4 · (128 + 8) = 6,528` bytes, all of it in the six
+/// whole-context layers plus the five windowed layers' rings of `min(capacity, window + 1) + 1`
+/// rows; half width costs 12,288 and the exact 32-bit cache 24,576, and a device that cannot unpack
+/// a half falls back to the last of those. Skipping a key the mask hides is exact — its weight is
+/// zero — but a wrapped plane hands the visible addends to the sum in the plane's order rather than
+/// the position's, so the rounding can move and a pinned answer with it; a call whose capacity is at
+/// most `window + 1` never wraps.
 pub struct Lfm3Stage {
     pub model: Arc<Model>,
     /// The one derivation of where each layer publishes and which plane or block it owns.
@@ -1304,10 +1305,84 @@ pub struct Lfm3Stage {
     /// pass, which holds no plane. A plane holds every row of them its mask can still show, and the
     /// append's scratch row on top of those.
     pub capacity: usize,
-    /// Hold the resident planes at half width (f16) instead of the arena's 32-bit slot. A step's
-    /// keys and values are then converted as the append writes them, and attention reads halves; a
-    /// prompt pass never holds a plane, so it ignores this.
-    pub narrow: bool,
+    /// How the resident planes hold their elements. A step's keys and values are converted as the
+    /// append writes them and attention reads them where they lie; a prompt pass never holds a
+    /// plane, so it ignores this.
+    pub cache: Cache,
+}
+
+/// Elements sharing one packed scale. The block divides the head width, so a block never straddles a
+/// head and a head's scales sit a fixed `head_dim` bytes after its first code.
+pub const PACK_BLOCK: usize = 32;
+
+/// How a resident plane holds its elements: the arena's 32-bit slot, half width, or eight bits an
+/// element with one half scale a block. One choice a plane is told, and both sides of a cache share
+/// it — the key and the value each carry their own scales, not their own representation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PlaneForm {
+    pub dtype: DType,
+    /// The plane's row width in the arena's own element unit: one element, or one byte.
+    pub row_elems: usize,
+    /// `Some` when the row is packed, and the block and head geometry it is packed in.
+    pub pack: Option<KvPack>,
+}
+
+impl PlaneForm {
+    pub fn of(cache: Cache, hkv: usize, head_dim: usize) -> Self {
+        match cache {
+            Cache::Wide => Self {
+                dtype: DType::F32,
+                row_elems: hkv,
+                pack: None,
+            },
+            Cache::Half => Self {
+                dtype: DType::F16,
+                row_elems: hkv,
+                pack: None,
+            },
+            Cache::Packed => {
+                let pack = KvPack {
+                    block: PACK_BLOCK,
+                    head_dim,
+                    kv_heads: hkv / head_dim,
+                };
+                Self {
+                    dtype: DType::U8,
+                    row_elems: pack.row_bytes(),
+                    pack: Some(pack),
+                }
+            }
+        }
+    }
+}
+
+/// A plane that holds the arena's own f32 rows: `row_elems` elements wide, nothing packed.
+fn wide_plane(row_elems: usize) -> PlaneForm {
+    PlaneForm {
+        dtype: DType::F32,
+        row_elems,
+        pack: None,
+    }
+}
+
+/// Pack a run of f32 rows the way the plane holds them, each row through the one statement of the
+/// pack, so the bytes are the ones a step's own kernel writes for the same row.
+fn packed_rows(rows: &[f32], pack: KvPack) -> Result<Vec<u8>> {
+    let per_row = pack.kv_heads * pack.head_dim;
+    if !rows.len().is_multiple_of(per_row) {
+        bail!(
+            "a packed run of {} values is not whole {per_row}-element rows",
+            rows.len()
+        );
+    }
+    let mut out = vec![0u8; rows.len() / per_row * pack.row_bytes()];
+    for (row, dst) in rows
+        .chunks_exact(per_row)
+        .zip(out.chunks_exact_mut(pack.row_bytes()))
+    {
+        mahbot_rlx_cpu::kv_pack::pack_row(pack, row, dst);
+    }
+    Ok(out)
 }
 
 /// The mask one decode step reads: every key its window still shows, and the append's scratch row
@@ -1457,12 +1532,9 @@ impl LayerStage for Lfm3Stage {
         let (d, nh, hd) = (cfg.d, cfg.heads, cfg.head_dim);
         let (rows, step) = (self.rows, self.pass == Lfm3Pass::Step);
         // A plane is told its width: the step's resident planes are the only tensors here that may
-        // hold less than the arena's 32-bit slot, and a prompt pass holds none.
-        let plane_dtype = if step && self.narrow {
-            DType::F16
-        } else {
-            DType::F32
-        };
+        // hold less than the arena's 32-bit slot. A prompt pass holds none, so what it publishes is
+        // the arena's own row.
+        let form = PlaneForm::of(self.cache, self.plan.hkv, hd);
         let eps = cfg.eps;
         let half = cfg.rope_dim / 2;
         let (w, ffn) = (cfg.conv_width, cfg.ffn);
@@ -1556,21 +1628,28 @@ impl LayerStage for Lfm3Stage {
                     let (k_all, v_all, published) = if step {
                         let ring = ring_slots(self.capacity, window);
                         let held = Shape::new(
-                            &[1, ringed_plane_rows(self.capacity, window), hkv],
-                            plane_dtype,
+                            &[1, ringed_plane_rows(self.capacity, window), form.row_elems],
+                            form.dtype,
                         );
                         let held = |ctx: &mut FlowCtx<'_>, class: &str| {
                             emit::h(ctx).input(format!("{class}{plane}"), held.clone())
                         };
                         let (kp, vp) = (held(ctx, "k"), held(ctx, "v"));
-                        // The appended row is converted once, as it is written: a half plane's append
-                        // is a raw copy over half the bytes, so the row is narrowed first.
+                        // The appended row is converted once, as it is written: a narrower plane's
+                        // append is a raw copy of the row's own bytes, so the row is narrowed or
+                        // packed first.
                         let row = |ctx: &mut FlowCtx<'_>, x: HirNodeId| {
                             let row = emit::reshape(ctx, x, &[1, 1, hkv as i64]);
-                            if plane_dtype == DType::F16 {
-                                emit::h(ctx).cast(row, DType::F16)
-                            } else {
-                                row
+                            match form.pack {
+                                Some(pack) => emit::h(ctx).kv_pack(
+                                    row,
+                                    pack,
+                                    Shape::new(&[1, 1, form.row_elems], form.dtype),
+                                ),
+                                None if form.dtype == DType::F16 => {
+                                    emit::h(ctx).cast(row, DType::F16)
+                                }
+                                None => row,
                             }
                         };
                         let k_row = row(ctx, k);
@@ -1595,7 +1674,13 @@ impl LayerStage for Lfm3Stage {
                             } else {
                                 global
                             };
-                            emit::h(ctx).attention(q, k_all, v_all, mask, nh, hd, shape)
+                            match form.pack {
+                                Some(pack) => emit::h(ctx)
+                                    .attention_packed(q, k_all, v_all, mask, nh, hd, pack, shape),
+                                None => {
+                                    emit::h(ctx).attention(q, k_all, v_all, mask, nh, hd, shape)
+                                }
+                            }
                         }
                         None => emit::h(ctx).attention_kind(
                             q,
@@ -1614,15 +1699,10 @@ impl LayerStage for Lfm3Stage {
                     let a = emit::reshape(ctx, a, &[rows as i64, nh as i64, hd as i64]);
                     let a = emit::mul(ctx, a, g);
                     let a = emit::reshape(ctx, a, &[rows as i64, (nh * hd) as i64]);
-                    let row_shape = Shape::new(&[rows, hkv], plane_dtype);
-                    sides.push((
-                        emit::reshape(ctx, published.0, &[rows as i64, hkv as i64]),
-                        row_shape.clone(),
-                    ));
-                    sides.push((
-                        emit::reshape(ctx, published.1, &[rows as i64, hkv as i64]),
-                        row_shape,
-                    ));
+                    let row_shape = Shape::new(&[rows, form.row_elems], form.dtype);
+                    let flat = [rows as i64, form.row_elems as i64];
+                    sides.push((emit::reshape(ctx, published.0, &flat), row_shape.clone()));
+                    sides.push((emit::reshape(ctx, published.1, &flat), row_shape));
                     emit::linear(
                         ctx,
                         &FlowValue::new(a, Shape::new(&[rows, nh * hd], DType::F32)),
@@ -3291,6 +3371,7 @@ impl Runner {
         plan: &Lfm3Plan,
         capacity: usize,
         prompt_rows: usize,
+        form: PlaneForm,
         k_rows: &[f32],
         v_rows: &[f32],
     ) -> Result<()> {
@@ -3313,11 +3394,23 @@ impl Runner {
             let first = prompt_rows - keep;
             let start = first % slots;
             let head = (slots - start).min(keep);
-            let (from, to) = (first * plan.hkv, (first + head) * plan.hkv);
-            self.write_layer_planes(plane, start, plan.hkv, &k[from..to], &v[from..to])?;
-            if first + head < prompt_rows {
-                let (from, to) = ((first + head) * plan.hkv, prompt_rows * plan.hkv);
-                self.write_layer_planes(plane, 0, plan.hkv, &k[from..to], &v[from..to])?;
+            let (from, to) = (first, first + head);
+            self.write_plane_pair(
+                form,
+                plane,
+                start,
+                &k[from * plan.hkv..to * plan.hkv],
+                &v[from * plan.hkv..to * plan.hkv],
+            )?;
+            if to < prompt_rows {
+                let (from, to) = (to, prompt_rows);
+                self.write_plane_pair(
+                    form,
+                    plane,
+                    0,
+                    &k[from * plan.hkv..to * plan.hkv],
+                    &v[from * plan.hkv..to * plan.hkv],
+                )?;
             }
         }
         Ok(())
@@ -3409,22 +3502,16 @@ impl Runner {
         k_rows: &[f32],
         v_rows: &[f32],
     ) -> Result<()> {
-        self.seed_planes(
-            layers,
-            0,
-            prompt_rows * hkv,
-            prompt_rows,
-            hkv,
-            k_rows,
-            v_rows,
-        )
+        self.seed_planes(wide_plane(hkv), 0, layers, prompt_rows, hkv, k_rows, v_rows)
     }
 
+    /// Write a whole seed into each layer's pair of planes at `slot`, in whatever form the planes
+    /// hold their rows.
     fn seed_planes(
         &mut self,
+        form: PlaneForm,
+        slot: usize,
         layers: usize,
-        row: usize,
-        stride: usize,
         prompt_rows: usize,
         hkv: usize,
         k_rows: &[f32],
@@ -3434,10 +3521,10 @@ impl Runner {
         let span = prompt_rows * hkv;
         for l in 0..layers {
             let src = l * span;
-            self.write_layer_planes(
+            self.write_plane_pair(
+                form,
                 l,
-                row,
-                stride,
+                slot,
                 &k_rows[src..src + span],
                 &v_rows[src..src + span],
             )?;
@@ -3495,6 +3582,7 @@ impl Runner {
     pub fn write_plane_rows_range(
         &mut self,
         layers: std::ops::Range<usize>,
+        hkv: usize,
         rows: &[Vec<f32>],
     ) -> Result<()> {
         if rows.len() != 2 * layers.len() {
@@ -3505,28 +3593,41 @@ impl Runner {
             );
         }
         for (l, pair) in layers.zip(rows.chunks_exact(2)) {
-            self.write_layer_planes(l, 0, pair[0].len(), &pair[0], &pair[1])?;
+            self.write_plane_pair(wide_plane(hkv), l, 0, &pair[0], &pair[1])?;
         }
         Ok(())
     }
 
-    pub fn write_plane_rows(&mut self, layers: usize, rows: &[Vec<f32>]) -> Result<()> {
-        self.write_plane_rows_range(0..layers, rows)?;
+    pub fn write_plane_rows(&mut self, layers: usize, hkv: usize, rows: &[Vec<f32>]) -> Result<()> {
+        self.write_plane_rows_range(0..layers, hkv, rows)?;
         self.register_plane_feeds(layers)
     }
 
-    fn write_layer_planes(
+    /// Write a plane's key and value rows at `slot`, in whatever form the plane holds them: a packed
+    /// plane takes the bytes a step's own kernel would write, the others the arena's own rows.
+    fn write_plane_pair(
         &mut self,
-        l: usize,
-        row: usize,
-        stride: usize,
+        form: PlaneForm,
+        plane: usize,
+        slot: usize,
         k: &[f32],
         v: &[f32],
     ) -> Result<()> {
         for (kind, rows) in [("k", k), ("v", v)] {
-            let name = plane_name(kind, l);
-            if !self.session.write_gpu_handle_rows(&name, row, stride, rows) {
-                return Err(anyhow!("the resident {name} plane refused its rows"));
+            let name = plane_name(kind, plane);
+            let written = match form.pack {
+                Some(pack) => self.session.write_gpu_handle_bytes(
+                    &name,
+                    slot,
+                    form.row_elems,
+                    &packed_rows(rows, pack)?,
+                ),
+                None => self
+                    .session
+                    .write_gpu_handle_rows(&name, slot, form.row_elems, rows),
+            };
+            if !written {
+                bail!("the resident {name} plane refused its rows");
             }
         }
         Ok(())
@@ -3590,9 +3691,9 @@ impl Runner {
             );
         }
         self.seed_planes(
+            wide_plane(hkv),
+            lane * (capacity + 1),
             layers,
-            lane,
-            (capacity + 1) * hkv,
             prompt_rows,
             hkv,
             k_rows,

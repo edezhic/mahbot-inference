@@ -762,6 +762,13 @@ impl WgpuExecutable {
                         );
                     }
                     Step::CastF32ToF16 { .. } => {}
+                    Step::KvPack { params, .. } => {
+                        dev.queue.write_buffer(
+                            &self.uniforms[gpu_ui],
+                            0,
+                            bytemuck::bytes_of(params),
+                        );
+                    }
                     Step::IndexingNd { params, .. } => {
                         dev.queue.write_buffer(
                             &self.uniforms[gpu_ui],
@@ -1513,6 +1520,13 @@ impl WgpuExecutable {
                                     let (gx, gy, gz) = dispatch_dims(n, 64);
                                     pass.dispatch_workgroups(gx, gy, gz);
                                 }
+                            }
+                            Step::KvPack { params, pack } => {
+                                let kernel = crate::kernels::kv_pack_kernel(&dev.device, *pack);
+                                pass.set_pipeline(&kernel.pipeline);
+                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
+                                let (gx, gy, gz) = dispatch_dims(params.total, 64);
+                                pass.dispatch_workgroups(gx, gy, gz);
                             }
                             Step::Matmul {
                                 m,
@@ -2377,7 +2391,7 @@ impl WgpuExecutable {
                                 pass.dispatch_workgroups(gx, gy, gz);
                             }
                             Step::Attention {
-                                params, band, half, ..
+                                params, band, kv, ..
                             } => {
                                 // Scale seq_q for grid dim; per-head strides come from seq_q_stride / seq_k_stride (full extent)
                                 // inside the WGSL.
@@ -2396,9 +2410,9 @@ impl WgpuExecutable {
                                     params.v_head_dim,
                                 );
                                 let band = *band;
-                                // The half plane's own module: the fused entries read K/V at the
+                                // The narrow plane's own module: the fused entries read K/V at the
                                 // width the graph declared, and the uniform cannot say which.
-                                let half = *half;
+                                let kv = *kv;
                                 let band_threads =
                                     band.then(|| attention_band_threads(&dev.device));
                                 let ak = if band {
@@ -2414,12 +2428,12 @@ impl WgpuExecutable {
                                     // scaled-multiply decode kernels, the variant is fetched where it is used rather than in the
                                     // prelude, which would compile the shader for graphs that never dispatch attention at all.
                                     if online {
-                                        attention_decode_online_kernel(&dev.device, half)
+                                        attention_decode_online_kernel(&dev.device, kv)
                                     } else {
-                                        attention_decode_kernel(&dev.device, half)
+                                        attention_decode_kernel(&dev.device, kv)
                                     }
                                 } else {
-                                    attention_kernel(&dev.device, half)
+                                    attention_kernel(&dev.device, kv)
                                 };
                                 pass.set_pipeline(&ak.pipeline);
                                 pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);

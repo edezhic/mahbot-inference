@@ -124,21 +124,47 @@ fn threefry2x32_20(c: (u32, u32), k: (u32, u32)) -> (u32, u32) {
     (x0, x1)
 }
 
-/// The index of the largest value, the first of any tie and never a NaN: the one rule the product's
-/// greedy decoders pick a token by.
-pub fn argmax(values: &[f32]) -> usize {
-    let mut best = (f32::NEG_INFINITY, 0usize);
-    for (i, value) in values.iter().enumerate() {
-        if *value > best.0 {
-            best = (*value, i);
+/// The index of the largest value, the first of any tie and never a NaN — the one rule the product's
+/// greedy decoders pick a token by — and the gap between it and the next largest (how much room the
+/// choice had), both taken in one pass over the values.
+pub fn argmax_margin(values: &[f32]) -> (usize, f32) {
+    let (mut best, mut next, mut at) = (f32::NEG_INFINITY, f32::NEG_INFINITY, 0usize);
+    for (i, &value) in values.iter().enumerate() {
+        if value > best {
+            (best, next, at) = (value, best, i);
+        } else if value > next {
+            next = value;
         }
     }
-    best.1
+    (at, best - next)
 }
 
-pub fn draw(logits: &[f32], top_k: usize, top_p: f32, temperature: f32, seed: u64) -> usize {
+/// The index of the largest value, the first of any tie and never a NaN.
+pub fn argmax(values: &[f32]) -> usize {
+    argmax_margin(values).0
+}
+
+/// Draws a token from the logits, with the gap between the largest logit and the next largest —
+/// taken in the pass that builds the distribution, so it costs no extra walk.
+pub fn draw_margin(
+    logits: &[f32],
+    top_k: usize,
+    top_p: f32,
+    temperature: f32,
+    seed: u64,
+) -> (usize, f32) {
     let inv_temp = 1.0 / temperature.max(1e-6);
-    let mut p: Vec<f32> = logits.iter().map(|v| *v * inv_temp).collect();
+    let (mut best, mut next) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+    let mut p: Vec<f32> = Vec::with_capacity(logits.len());
+    for &value in logits {
+        if value > best {
+            (best, next) = (value, best);
+        } else if value > next {
+            next = value;
+        }
+        p.push(value * inv_temp);
+    }
+    let margin = best - next;
     let m = p.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
     let mut sum = 0f32;
     for v in p.iter_mut() {
@@ -206,7 +232,12 @@ pub fn draw(logits: &[f32], top_k: usize, top_p: f32, temperature: f32, seed: u6
             picked = i;
         }
     }
-    picked
+    (picked, margin)
+}
+
+/// Draws a token from the logits.
+pub fn draw(logits: &[f32], top_k: usize, top_p: f32, temperature: f32, seed: u64) -> usize {
+    draw_margin(logits, top_k, top_p, temperature, seed).0
 }
 
 pub fn write_wav16(path: &str, samples: &[f32], rate: u32) -> Result<()> {

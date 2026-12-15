@@ -50,6 +50,7 @@ fn case_masked(nh: usize, hd: usize, seq: usize, masked: bool) -> Option<f64> {
             },
             score_scale: None,
             attn_logit_softcap: None,
+            kv_pack: None,
         },
         if masked {
             vec![q, k, v, mask]
@@ -109,6 +110,7 @@ fn case_decode_causal(nh: usize, nkv: usize, hd: usize, lk: usize) -> Option<f64
             mask_kind: MaskKind::Causal,
             score_scale: None,
             attn_logit_softcap: None,
+            kv_pack: None,
         },
         vec![q, k, v],
         Shape::new(&[1, 1, q_dim], DType::F32),

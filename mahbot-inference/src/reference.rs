@@ -80,16 +80,30 @@ pub const STAND_WAKE_ACTIVE: WakeWitness = WakeWitness {
 
 /// The generation row's witness: the token ids the graphics path answers for the row's fixed prompt,
 /// and the text they decode to. The ids are pinned whole so a divergence can be reported where it
-/// is; the text is pinned by its digest, because it carries the model's own narrow spaces. The
-/// half-width cache moves every step's logits but not one of the row's argmaxes, so the graphics
-/// witness stays where it was; the wide 32-bit arm is compared against it as a divergence, never as
-/// equality. The processor's reference is its first divergence from these ids — step 73 of the
-/// row's 128, token 810 against the pinned 440, moved there from step 79 by the half cache — which
-/// the stand prints and no row fails over.
+/// is; the text is pinned by its digest, because it carries the model's own narrow spaces.
+///
+/// The pin is the shipped packed cache's answer. It differs from the half-width cache's at one step
+/// of the row's 128 — step 73, where the largest logit led the next by 0.0009 and eight bits an
+/// element were enough to reorder them — and the half-width and 32-bit caches are compared against
+/// it as divergences, never as equality.
 pub const STAND_GENERATION_TEXT_SHA256: &str =
-    "6bf4d207716f8cd6d522291e460ee7f2e83d39e32f6b736362eba2fa1c9fa094";
+    "ee26a4cb75637dfec16fdacc72d6e5d273043f74bd0d44371ec468ff6028c63e";
 
 pub const STAND_GENERATION_TOKENS: &[usize] = &[
+    597, 4695, 20589, 34, 496, 2992, 355, 229, 26, 1510, 229, 26, 8022, 969, 355, 267, 3547, 46917,
+    3451, 22, 440, 5141, 355, 229, 28, 22, 1978, 589, 794, 5291, 29976, 22, 1672, 1303, 5141, 34,
+    229, 28, 63908, 2083, 1252, 6119, 94557, 22, 124902, 26, 19546, 19, 19546, 26, 19546, 37,
+    19546, 28, 22, 124900, 124895, 2083, 1094, 310, 5141, 278, 3451, 34, 496, 2992, 355, 229, 26,
+    1510, 229, 26, 8022, 810, 589, 267, 3547, 46917, 22, 1672, 5141, 34, 229, 28, 22, 124902, 26,
+    19546, 19, 19546, 26, 19546, 37, 19546, 28, 22, 124900, 124895, 597, 9632, 302, 229, 26, 309,
+    229, 26, 355, 7575, 28, 88050, 124900, 124895, 2083, 1094, 310, 5141, 278, 3451, 34, 496, 2992,
+    355, 229, 26, 1510, 229, 26, 8022,
+];
+
+/// The half-width cache's answer — the pin before the cache went to eight bits, kept so a take under
+/// `MAHBOT_KV_WIDTH=narrow` is reported where it first differs from the shipped answer rather than
+/// failing on it.
+pub const HALF_GENERATION_TOKENS: &[usize] = &[
     597, 4695, 20589, 34, 496, 2992, 355, 229, 26, 1510, 229, 26, 8022, 969, 355, 267, 3547, 46917,
     3451, 22, 440, 5141, 355, 229, 28, 22, 1978, 589, 794, 5291, 29976, 22, 1672, 1303, 5141, 34,
     229, 28, 63908, 2083, 1252, 6119, 94557, 22, 124902, 26, 19546, 19, 19546, 26, 19546, 37,

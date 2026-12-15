@@ -86,6 +86,156 @@ pub fn attention_geom(
     }
 }
 
+/// The layout a rank-4 query operand reads in: heads-first `[B, H, S, D]` or rows-first
+/// `[B, S, H, D]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rank4Layout {
+    HeadsFirst,
+    RowsFirst,
+}
+
+impl Rank4Layout {
+    pub const fn flipped(self) -> Self {
+        match self {
+            Self::HeadsFirst => Self::RowsFirst,
+            Self::RowsFirst => Self::HeadsFirst,
+        }
+    }
+}
+
+/// Why a rank-4 query's layout has no reading.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rank4Undecided {
+    /// A dim the reading must read is not static.
+    NonStatic,
+    /// Both middle axes are the head count, and nothing on the operand's path declares which
+    /// layout it is.
+    Undeclared,
+}
+
+fn static_dim(d: Dim) -> Option<usize> {
+    d.is_static().then(|| d.unwrap_static())
+}
+
+fn static_dims(shape: &Shape) -> Option<Vec<usize>> {
+    shape.dims().iter().map(|d| static_dim(*d)).collect()
+}
+
+/// The layout the graph declares for a rank-4 operand, or `None` where nothing on the operand's own
+/// path says which one it is; `Err(())` where a dim the walk reads is dynamic. A producer the graph
+/// does not hold and a producer loop declare nothing: the walk answers rather than indexing.
+fn declared_rank4_layout(
+    graph: &Graph,
+    id: NodeId,
+    heads: usize,
+    head_dim: usize,
+) -> Result<Option<Rank4Layout>, ()> {
+    declared_rank4_layout_walk(graph, id, heads, head_dim, &mut Vec::new())
+}
+
+fn declared_rank4_layout_walk(
+    graph: &Graph,
+    id: NodeId,
+    heads: usize,
+    head_dim: usize,
+    seen: &mut Vec<NodeId>,
+) -> Result<Option<Rank4Layout>, ()> {
+    if (id.0 as usize) >= graph.len() || seen.contains(&id) {
+        return Ok(None);
+    }
+    seen.push(id);
+    let node = graph.node(id);
+    if node.shape.rank() != 4 {
+        return Ok(None);
+    }
+    match &node.op {
+        Op::Reshape { .. } => {
+            let Some(src_id) = node.inputs.first().copied() else {
+                return Ok(None);
+            };
+            if (src_id.0 as usize) >= graph.len() {
+                return Ok(None);
+            }
+            let src = static_dims(&graph.node(src_id).shape).ok_or(())?;
+            let dims = static_dims(&node.shape).ok_or(())?;
+            let unrolled = match src.len() {
+                n if (1..4).contains(&n) => {
+                    src[n - 1] == heads * head_dim
+                        && dims[2..4] == [heads, head_dim]
+                        && src[..n - 1]
+                            .iter()
+                            .filter(|&&d| d != 1)
+                            .eq(dims[..2].iter().filter(|&&d| d != 1))
+                }
+                // `[B, S, 1, H, D] → [B, S, H, D]`: the packed QKV parent's axis-2 narrow unrolled.
+                5 => src[2] == 1 && [src[0], src[1], src[3], src[4]] == dims[..4],
+                _ => false,
+            };
+            if unrolled {
+                return Ok(Some(Rank4Layout::RowsFirst));
+            }
+            if src != dims {
+                return Ok(None);
+            }
+            declared_rank4_layout_walk(graph, src_id, heads, head_dim, seen)
+        }
+        Op::Transpose { perm } if perm.len() == 4 => {
+            let swaps = match perm[..] {
+                [0, 2, 1, 3] => true,
+                [0, 1, 2, 3] => false,
+                _ => return Ok(None),
+            };
+            let Some(src_id) = node.inputs.first().copied() else {
+                return Ok(None);
+            };
+            let Some(src) = declared_rank4_layout_walk(graph, src_id, heads, head_dim, seen)?
+            else {
+                return Ok(None);
+            };
+            Ok(Some(if swaps { src.flipped() } else { src }))
+        }
+        _ => match node.inputs.first().copied() {
+            Some(src) => declared_rank4_layout_walk(graph, src, heads, head_dim, seen),
+            None => Ok(None),
+        },
+    }
+}
+
+/// The layout a rank-4 query operand reads in. Extents settle it unless both middle axes are the
+/// head count; there the two layouts are shape-identical and only what the graph declares tells
+/// them apart — a reading from the extents alone would be heads-first whatever the operand is, and
+/// the key length would then be read off the head axis (the KV-head count in place of the number
+/// of keys). An operand of any other rank has no rank-4 layout and answers
+/// [`Rank4Undecided::Undeclared`].
+pub fn rank4_layout(
+    graph: &Graph,
+    q_id: NodeId,
+    heads: usize,
+    head_dim: usize,
+) -> Result<Rank4Layout, Rank4Undecided> {
+    if (q_id.0 as usize) >= graph.len() {
+        return Err(Rank4Undecided::Undeclared);
+    }
+    let q = &graph.node(q_id).shape;
+    if q.rank() != 4 {
+        return Err(Rank4Undecided::Undeclared);
+    }
+    let (Some(axis1), Some(axis2)) = (static_dim(q.dim(1)), static_dim(q.dim(2))) else {
+        return Err(Rank4Undecided::NonStatic);
+    };
+    if axis1 != heads {
+        return Ok(Rank4Layout::RowsFirst);
+    }
+    if axis2 != heads {
+        return Ok(Rank4Layout::HeadsFirst);
+    }
+    match declared_rank4_layout(graph, q_id, heads, head_dim) {
+        Ok(Some(layout)) => Ok(layout),
+        Ok(None) => Err(Rank4Undecided::Undeclared),
+        Err(()) => Err(Rank4Undecided::NonStatic),
+    }
+}
+
 /// Strides passed to GPU attention kernels (Q/K/V/out + mask).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AttentionLaunchStrides {
@@ -453,6 +603,7 @@ mod tests {
                 mask_kind: MaskKind::None,
                 score_scale: None,
                 attn_logit_softcap: None,
+                kv_pack: None,
             },
             vec![q, k, v],
             Shape::new(&[b, s, nh, dh], f),

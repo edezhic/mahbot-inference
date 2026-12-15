@@ -1307,10 +1307,10 @@ pub const fn arena_width_policy(target: crate::fusion_pipeline::FusionTarget) ->
 
 /// Nodes that must keep their native packed width even under a widening policy, because the op —
 /// not the planner — owns the layout: `Op::Custom` kernels execute at the declared dtype, and
-/// `Op::KvAppend`'s dtype fixes the cache row stride. A resident plane declared f16 keeps its two
-/// bytes per element under the graphics path's f32-uniform arena too — the plane is told its width,
-/// and everything that sizes, plans or reads it follows that width. Closed over alias families,
-/// since a view and its root share bytes; empty unless the policy widens.
+/// `Op::KvAppend`'s dtype fixes the cache row stride. A resident plane keeps its own width, whether
+/// two bytes or one byte per element, under the graphics path's f32-uniform arena too — the plane is
+/// told its width, and everything that sizes, plans or reads it follows that width. Closed over
+/// alias families, since a view and its root share bytes; empty unless the policy widens.
 pub fn native_width_nodes(
     graph: &Graph,
     policy: ArenaWidthPolicy,
@@ -1325,13 +1325,19 @@ pub fn native_width_nodes(
     }
     for n in graph.nodes() {
         // The graphics path widens everything but packed weights; a plane is the one activation
-        // that says otherwise, and it says so by its dtype.
+        // that says otherwise, and it says so by its dtype — and a row the pack wrote is one byte an
+        // element by construction, whether or not an append has taken it yet.
         let plane = policy == ArenaWidthPolicy::F32Uniform
-            && n.shape.dtype() == mahbot_rlx_ir::DType::F16
-            && matches!(n.op, mahbot_rlx_ir::Op::KvAppend { .. });
+            && (matches!(n.op, mahbot_rlx_ir::Op::KvPack { .. })
+                || (matches!(
+                    n.shape.dtype(),
+                    mahbot_rlx_ir::DType::F16 | mahbot_rlx_ir::DType::U8
+                ) && matches!(n.op, mahbot_rlx_ir::Op::KvAppend { .. })));
         let owned = matches!(
             n.op,
-            mahbot_rlx_ir::Op::Custom { .. } | mahbot_rlx_ir::Op::KvAppend { .. }
+            mahbot_rlx_ir::Op::Custom { .. }
+                | mahbot_rlx_ir::Op::KvAppend { .. }
+                | mahbot_rlx_ir::Op::KvPack { .. }
         );
         if owned && (plane || native_half) {
             seeds.insert(n.id);

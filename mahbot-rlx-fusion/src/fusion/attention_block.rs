@@ -99,6 +99,8 @@ impl FuseAttentionBlock {
                 mask_kind,
                 score_scale,
                 attn_logit_softcap,
+                kv_pack: None,
+                ..
             } = &node.op
             else {
                 continue;

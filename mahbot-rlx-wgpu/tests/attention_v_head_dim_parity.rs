@@ -45,6 +45,7 @@ fn run_case(nh: usize, hd: usize, v_hd: usize, lq: usize, lk: usize) -> Option<f
             mask_kind: MaskKind::Causal,
             score_scale: None, // default = 1/sqrt(head_dim)
             attn_logit_softcap: None,
+            kv_pack: None,
         },
         vec![qi, ki, vi],
         Shape::new(&[b, lq, v_dim], DType::F32),

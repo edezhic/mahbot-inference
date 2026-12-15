@@ -105,6 +105,32 @@ impl<'a> HirMut<'a> {
         )
     }
 
+    /// [`Self::attention`] over packed key and value planes, read where they lie — see
+    /// [`crate::op::KvPack`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_packed(
+        &mut self,
+        q: HirNodeId,
+        k: HirNodeId,
+        v: HirNodeId,
+        mask: HirNodeId,
+        num_heads: usize,
+        head_dim: usize,
+        kv_pack: crate::op::KvPack,
+        shape: Shape,
+    ) -> HirNodeId {
+        self.0.mir(
+            crate::ops::attention::attention_packed_op(num_heads, head_dim, kv_pack),
+            vec![q, k, v, mask],
+            shape,
+        )
+    }
+
+    /// Pack one f32 row into the form a resident plane holds it in — see [`crate::op::KvPack`].
+    pub fn kv_pack(&mut self, row: HirNodeId, pack: crate::op::KvPack, shape: Shape) -> HirNodeId {
+        self.0.mir(crate::Op::KvPack { pack }, vec![row], shape)
+    }
+
     /// Additive attention bias `[batch, num_heads, query_len, key_len]`.
     pub fn attention_bias(
         &mut self,

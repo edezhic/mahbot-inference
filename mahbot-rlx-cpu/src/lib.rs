@@ -45,6 +45,7 @@ pub mod im2col;
 pub mod int_storage;
 pub mod intrinsics;
 pub mod kernels;
+pub mod kv_pack;
 pub mod moe_residency;
 pub mod moe_topk_capture;
 pub mod naive;

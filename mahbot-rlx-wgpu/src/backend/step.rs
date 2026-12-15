@@ -12,12 +12,12 @@ use crate::kernels::{
     FusedResidualLnParams, FusedResidualLnTeeParams, FusedResidualRmsNormParams, FusedSwiGLUParams,
     GatedDeltaNetParams, GatedResidualParams, GatherAxisParams, GatherPackedParams, GatherParams,
     GroupNormParams, GroupedMatmulParams, GruParams, Im2Col2dParams, IndexingNdParams,
-    LayerNorm2dParams, LayerNormParams, LstmParams, Mamba2Params, MatmulQkvParams,
-    MatmulStridedParams, NarrowConcatParams, NarrowSplitParams, NormRopeParams, Pool1dParams,
-    Pool2dParams, Pool3dParams, QuantI8Params, ReduceParams, ResizeNearest2xParams, ReverseParams,
-    RnnParams, RopeParams, RoundToFormatParams, SampleParams, ScaledLowpParams, ScatterAddParams,
-    SelectiveScanParams, SnakeBetaParams, SoftmaxParams, TopKParams, TransposeParams, UnaryParams,
-    WelchPeaksGpuParams, WhereParams,
+    KvPackParams, KvRead, LayerNorm2dParams, LayerNormParams, LstmParams, Mamba2Params,
+    MatmulQkvParams, MatmulStridedParams, NarrowConcatParams, NarrowSplitParams, NormRopeParams,
+    Pool1dParams, Pool2dParams, Pool3dParams, QuantI8Params, ReduceParams, ResizeNearest2xParams,
+    ReverseParams, RnnParams, RopeParams, RoundToFormatParams, SampleParams, ScaledLowpParams,
+    ScatterAddParams, SelectiveScanParams, SnakeBetaParams, SoftmaxParams, TopKParams,
+    TransposeParams, UnaryParams, WelchPeaksGpuParams, WhereParams,
 };
 
 use super::RowMove;
@@ -371,11 +371,18 @@ pub(crate) enum Step {
         /// causal-window step writes its own `3` there for the entry's in-band test, and the fused
         /// entry reads that same `3`.
         band: bool,
-        /// Whether K/V are a plane the graph declared half — the fused entries then run the module
-        /// whose `kv_at` unpacks a word. The uniform cannot carry it: the width is settled when the
-        /// module is validated, so the variant is picked here.
-        half: bool,
+        /// Whether K/V are a plane the graph declared narrow — half, two elements a word, or packed,
+        /// one code a byte — the fused entries then run the module whose `kv_at` reads that width.
+        /// The uniform cannot carry it: the width is settled when the module is validated, so the
+        /// variant is picked here.
+        kv: KvRead,
         mask_buf: Option<wgpu::Buffer>,
+    },
+    /// One f32 row into a resident plane's packed form. `pack` picks the module the step was
+    /// lowered against: its head width and block are the module's own literals.
+    KvPack {
+        params: KvPackParams,
+        pack: mahbot_rlx_ir::op::KvPack,
     },
     Rope {
         params: RopeParams,
@@ -985,6 +992,8 @@ impl Step {
             // Strides are fixed at compile time from the full shapes.
             Step::MatmulStrided { .. } => false,
             Step::CastF32ToF16 { .. } => true,
+            // The pack's only extent is a row's block count, a width rather than a bucket axis.
+            Step::KvPack { .. } => false,
             // Attention: WGSL kernel uses `seq_q_stride`/`seq_k_stride` (full extent, set at compile time) for
             // per-(batch, head) offset math, and `params.seq_q`/`params.seq_k` for loop bounds only.
             Step::Attention { .. } => true,
@@ -1081,6 +1090,7 @@ pub(crate) fn step_name(step: &Step) -> &'static str {
         Step::GatherPacked { .. } => "gather_packed",
         Step::Attention { band: true, .. } => "attention_band",
         Step::Attention { .. } => "attention",
+        Step::KvPack { .. } => "kv_pack",
         Step::Rope { .. } => "rope",
         Step::NormRope { .. } => "norm_rope",
         Step::Expand { .. } => "expand",

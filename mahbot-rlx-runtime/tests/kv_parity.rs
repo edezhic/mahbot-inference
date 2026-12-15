@@ -265,3 +265,294 @@ fn cpu_row_reads_stay_in_bounds() {
         "nothing bound yet"
     );
 }
+
+/// A packed plane read where it lies must answer what the same rows at 32 bits answer: the codes are
+/// the values at eight bits a element with a scale a block, so the two agree to the quantisation and
+/// no further. This is the only test that runs the pack kernel and the packed attention read at
+/// once, on both backends, and a wrong block or head stride shows up as a difference no scale
+/// explains.
+#[test]
+fn a_packed_plane_answers_what_the_same_rows_at_32_bits_answer() {
+    let _gpu = common::serialize_gpu();
+    const HEADS: usize = 2;
+    const HD: usize = 128;
+    const BLOCK: usize = 32;
+    const ROWS: usize = 1;
+    let pack = mahbot_rlx_ir::op::KvPack {
+        block: BLOCK,
+        head_dim: HD,
+        kv_heads: HEADS,
+    };
+    let width = HEADS * HD;
+    let f = |d: &[usize]| Shape::new(d, F);
+    // A row with a wide range of magnitudes in every block, so a scale taken from the wrong block or
+    // a code read at the wrong offset cannot pass.
+    let rows = |seed: f32| -> Vec<f32> {
+        (0..ROWS * width)
+            .map(|i| {
+                let block = (i % HD) / BLOCK;
+                seed * (1.0 + block as f32) * if i % 2 == 0 { 1.0 } else { -0.5 }
+            })
+            .collect()
+    };
+    let (k, v) = (rows(0.75), rows(0.25));
+    let q: Vec<f32> = (0..width)
+        .map(|i| ((i * 7 % 23) as f32 - 11.0) / 11.0)
+        .collect();
+    let mask = vec![1.0f32; ROWS];
+
+    let mut wide = Graph::new("attention_wide");
+    let k_w = wide.input("k", f(&[1, ROWS, width]));
+    let v_w = wide.input("v", f(&[1, ROWS, width]));
+    let q_w = wide.input("q", f(&[1, 1, width]));
+    let m_w = wide.input("mask", f(&[1, ROWS]));
+    let out_w = wide.attention(q_w, k_w, v_w, m_w, HEADS, HD, f(&[1, 1, width]));
+    wide.set_outputs(vec![out_w]);
+
+    let mut packed = Graph::new("attention_packed");
+    let k_p = packed.input("k", f(&[1, 1, width]));
+    let v_p = packed.input("v", f(&[1, 1, width]));
+    let q_p = packed.input("q", f(&[1, 1, width]));
+    let m_p = packed.input("m", f(&[1, 1, ROWS]));
+    let row = |g: &mut Graph, x| {
+        g.add_node(
+            Op::KvPack { pack },
+            vec![x],
+            Shape::new(&[1, 1, pack.row_bytes()], DType::U8),
+        )
+    };
+    let kc = row(&mut packed, k_p);
+    let vc = row(&mut packed, v_p);
+    let out_p = packed.add_node(
+        Op::Attention {
+            num_heads: HEADS,
+            head_dim: HD,
+            v_head_dim: None,
+            mask_kind: mahbot_rlx_ir::op::MaskKind::Custom,
+            score_scale: None,
+            attn_logit_softcap: None,
+            kv_pack: Some(pack),
+        },
+        vec![q_p, kc, vc, m_p],
+        f(&[1, 1, width]),
+    );
+    packed.set_outputs(vec![out_p]);
+
+    for (name, dev) in devices() {
+        let mut wide_c = Session::new(dev).compile(wide.clone());
+        let want = wide_c
+            .run(&[("k", &k), ("v", &v), ("q", &q), ("mask", &mask)])
+            .remove(0);
+        let mut packed_c = Session::new(dev).compile(packed.clone());
+        let got = packed_c
+            .run(&[("k", &k), ("v", &v), ("q", &q), ("m", &mask)])
+            .remove(0);
+        assert_eq!(
+            got.len(),
+            want.len(),
+            "{name}: the packed read answered another shape"
+        );
+        // Eight bits with a scale a block is ~7 bits of mantissa on the row's own range, so the two
+        // answers differ by the quantisation and not more.
+        for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+            assert!(
+                (a - b).abs() <= 0.02 * b.abs().max(1.0),
+                "{name}: element {i} answered {a} where the 32-bit plane answered {b}"
+            );
+        }
+    }
+}
+
+/// Attention over an `F16` K/V plane must answer what the same rows at 32 bits answer: the row is
+/// cast from f32 and appended so the planner keeps the plane at two bytes an element, and a wrong
+/// half width or lane stride shows up as a difference no f16 rounding explains.
+#[test]
+fn a_half_plane_answers_what_the_same_rows_at_32_bits_answer() {
+    let _gpu = common::serialize_gpu();
+    const HEADS: usize = 2;
+    const HD: usize = 128;
+    const ROWS: usize = 4;
+    const QROWS: usize = 1;
+    let width = HEADS * HD;
+    let f = |d: &[usize]| Shape::new(d, F);
+    // A row with a wide range of magnitudes in every block, so a wrong element width or lane
+    // stride cannot pass for rounding.
+    let rows = |seed: f32| -> Vec<f32> {
+        (0..ROWS * width)
+            .map(|i| {
+                let block = (i % HD) / 32;
+                seed * (1.0 + block as f32) * if i % 2 == 0 { 1.0 } else { -0.25 }
+            })
+            .collect()
+    };
+    let (k, v) = (rows(0.75), rows(0.25));
+    let q: Vec<f32> = (0..QROWS * width)
+        .map(|i| ((i * 7 % 23) as f32 - 11.0) / 11.0)
+        .collect();
+    let mask = vec![1.0f32; ROWS];
+
+    let mut wide = Graph::new("attention_wide");
+    let k_w = wide.input("k", f(&[1, ROWS, width]));
+    let v_w = wide.input("v", f(&[1, ROWS, width]));
+    let q_w = wide.input("q", f(&[1, QROWS, width]));
+    let m_w = wide.input("mask", f(&[1, ROWS]));
+    let out_w = wide.attention(q_w, k_w, v_w, m_w, HEADS, HD, f(&[1, QROWS, width]));
+    wide.set_outputs(vec![out_w]);
+
+    let mut half = Graph::new("attention_half");
+    // The cache holds the first `ROWS - 1` rows as halves and the last row is cast from f32 and
+    // appended, so the planner keeps both the cast row and the plane at two bytes an element.
+    let k_cache = half.input("k_cache", Shape::new(&[1, ROWS, width], DType::F16));
+    let v_cache = half.input("v_cache", Shape::new(&[1, ROWS, width], DType::F16));
+    let k_row = half.input("k_row", f(&[1, 1, width]));
+    let v_row = half.input("v_row", f(&[1, 1, width]));
+    let k_row_h = half.cast(k_row, DType::F16);
+    let v_row_h = half.cast(v_row, DType::F16);
+    let k_h = half.add_node(
+        Op::KvAppend {
+            axis: 1,
+            pos: ROWS - 1,
+        },
+        vec![k_cache, k_row_h],
+        Shape::new(&[1, ROWS, width], DType::F16),
+    );
+    let v_h = half.add_node(
+        Op::KvAppend {
+            axis: 1,
+            pos: ROWS - 1,
+        },
+        vec![v_cache, v_row_h],
+        Shape::new(&[1, ROWS, width], DType::F16),
+    );
+    let q_h = half.input("q", f(&[1, QROWS, width]));
+    let m_h = half.input("mask", f(&[1, ROWS]));
+    let out_h = half.attention(q_h, k_h, v_h, m_h, HEADS, HD, f(&[1, QROWS, width]));
+    half.set_outputs(vec![out_h]);
+
+    let last_row = |plane: &[f32]| plane[(ROWS - 1) * width..].to_vec();
+    for (name, dev) in devices() {
+        let mut wide_c = Session::new(dev).compile(wide.clone());
+        let want = wide_c
+            .run(&[("k", &k), ("v", &v), ("q", &q), ("mask", &mask)])
+            .remove(0);
+        let mut half_c = Session::new(dev).compile(half.clone());
+        let got = half_c
+            .run(&[
+                ("k_cache", &k),
+                ("v_cache", &v),
+                ("k_row", &last_row(&k)),
+                ("v_row", &last_row(&v)),
+                ("q", &q),
+                ("mask", &mask),
+            ])
+            .remove(0);
+        assert_eq!(
+            got.len(),
+            want.len(),
+            "{name}: the half read answered another shape"
+        );
+        // f16 carries eleven mantissa bits, well inside the 2% the packed case allows.
+        for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+            assert!(
+                (a - b).abs() <= 0.02 * b.abs().max(1.0),
+                "{name}: element {i} answered {a} where the 32-bit plane answered {b}"
+            );
+        }
+    }
+}
+
+/// A packed plane read by more than one query row must answer what the same rows at 32 bits
+/// answer: one query row only takes the decode entry, so a multi-row query is what runs the plain
+/// packed attention walk and its per-row key positions.
+#[test]
+fn a_multi_row_packed_query_answers_what_the_same_rows_at_32_bits_answer() {
+    let _gpu = common::serialize_gpu();
+    const HEADS: usize = 2;
+    const HD: usize = 128;
+    const BLOCK: usize = 32;
+    const ROWS: usize = 1;
+    const QROWS: usize = 4;
+    let pack = mahbot_rlx_ir::op::KvPack {
+        block: BLOCK,
+        head_dim: HD,
+        kv_heads: HEADS,
+    };
+    let width = HEADS * HD;
+    let f = |d: &[usize]| Shape::new(d, F);
+    let rows = |seed: f32| -> Vec<f32> {
+        (0..ROWS * width)
+            .map(|i| {
+                let block = (i % HD) / BLOCK;
+                seed * (1.0 + block as f32) * if i % 2 == 0 { 1.0 } else { -0.5 }
+            })
+            .collect()
+    };
+    let (k, v) = (rows(0.75), rows(0.25));
+    let q: Vec<f32> = (0..QROWS * width)
+        .map(|i| ((i * 7 % 23) as f32 - 11.0) / 11.0)
+        .collect();
+    let mask = vec![1.0f32; ROWS];
+
+    let mut wide = Graph::new("attention_wide");
+    let k_w = wide.input("k", f(&[1, ROWS, width]));
+    let v_w = wide.input("v", f(&[1, ROWS, width]));
+    let q_w = wide.input("q", f(&[1, QROWS, width]));
+    let m_w = wide.input("mask", f(&[1, ROWS]));
+    let out_w = wide.attention(q_w, k_w, v_w, m_w, HEADS, HD, f(&[1, QROWS, width]));
+    wide.set_outputs(vec![out_w]);
+
+    let mut packed = Graph::new("attention_packed");
+    let k_p = packed.input("k", f(&[1, ROWS, width]));
+    let v_p = packed.input("v", f(&[1, ROWS, width]));
+    let q_p = packed.input("q", f(&[1, QROWS, width]));
+    let m_p = packed.input("m", f(&[1, 1, ROWS]));
+    let row = |g: &mut Graph, x| {
+        g.add_node(
+            Op::KvPack { pack },
+            vec![x],
+            Shape::new(&[1, ROWS, pack.row_bytes()], DType::U8),
+        )
+    };
+    let kc = row(&mut packed, k_p);
+    let vc = row(&mut packed, v_p);
+    let out_p = packed.add_node(
+        Op::Attention {
+            num_heads: HEADS,
+            head_dim: HD,
+            v_head_dim: None,
+            mask_kind: mahbot_rlx_ir::op::MaskKind::Custom,
+            score_scale: None,
+            attn_logit_softcap: None,
+            kv_pack: Some(pack),
+        },
+        vec![q_p, kc, vc, m_p],
+        f(&[1, QROWS, width]),
+    );
+    packed.set_outputs(vec![out_p]);
+
+    // The graphics many-row dense route reads K/V as f32 words and refuses a narrow plane; the
+    // fused entry is the one that reads a packed plane, and the multi-row query is here to reach it.
+    let _no_decompose =
+        mahbot_rlx_ir::env::RuntimeOverrides::install(Some(("RLX_WGPU_NO_ATTN_DECOMPOSE", "1")));
+    for (name, dev) in devices() {
+        let mut wide_c = Session::new(dev).compile(wide.clone());
+        let want = wide_c
+            .run(&[("k", &k), ("v", &v), ("q", &q), ("mask", &mask)])
+            .remove(0);
+        let mut packed_c = Session::new(dev).compile(packed.clone());
+        let got = packed_c
+            .run(&[("k", &k), ("v", &v), ("q", &q), ("m", &mask)])
+            .remove(0);
+        assert_eq!(
+            got.len(),
+            want.len(),
+            "{name}: the packed read answered another shape"
+        );
+        for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+            assert!(
+                (a - b).abs() <= 0.02 * b.abs().max(1.0),
+                "{name}: element {i} answered {a} where the 32-bit plane answered {b}"
+            );
+        }
+    }
+}

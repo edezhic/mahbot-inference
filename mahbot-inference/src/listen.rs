@@ -1157,7 +1157,7 @@ impl<'a> Clip<'a> {
             for l in 0..self.cfg.layers {
                 graph
                     .runner
-                    .write_plane_rows_range(l..l + 1, &read(l..l + 1)?)?;
+                    .write_plane_rows_range(l..l + 1, self.hkv, &read(l..l + 1)?)?;
             }
             graph.runner.register_plane_feeds(self.cfg.layers)?;
         }
@@ -1245,7 +1245,7 @@ impl<'a> Clip<'a> {
                 let t = report::Stopwatch::start();
                 let mut grown = decode_graph(&self.pair, cap)?;
                 build_ms += t.ms();
-                grown.runner.write_plane_rows(cfg.layers, &rows)?;
+                grown.runner.write_plane_rows(cfg.layers, hkv, &rows)?;
                 mask = graphs::resident_mask(written, cap);
                 decode = Shared::new(grown);
                 capacity = cap;

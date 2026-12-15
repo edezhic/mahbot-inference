@@ -29,6 +29,7 @@ fn one_row() -> (Graph, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
             mask_kind: MaskKind::Custom,
             score_scale: None,
             attn_logit_softcap: None,
+            kv_pack: None,
         },
         vec![q, k, v, mask],
         Shape::new(&[1, 1, h, d], DType::F32),

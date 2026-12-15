@@ -599,7 +599,9 @@ impl Synthesis {
             .read_plane_rows(self.cfg.layers, capacity, self.hkv)?;
         drop(graph);
         let mut compiled = self.compile_body(grown)?;
-        compiled.runner.write_plane_rows(self.cfg.layers, &rows)?;
+        compiled
+            .runner
+            .write_plane_rows(self.cfg.layers, self.hkv, &rows)?;
         Ok((grown, compiled, graphs::resident_mask(capacity, grown)))
     }
 

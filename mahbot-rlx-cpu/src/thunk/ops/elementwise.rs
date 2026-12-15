@@ -1842,6 +1842,20 @@ pub(crate) fn exec_kv_append(t: &Thunk, base: *mut u8) {
     }
 }
 
+/// [`Thunk::KvPack`]: one row packed into a resident plane's head-major byte row — each head's
+/// `head_dim` codes, then its `head_dim/block` little-endian `f16` scales.
+pub(crate) fn exec_kv_pack(t: &Thunk, base: *mut u8) {
+    let Thunk::KvPack { src, dst, pack } = t else {
+        unreachable!()
+    };
+    unsafe {
+        let row =
+            std::slice::from_raw_parts(base.add(*src) as *const f32, pack.head_dim * pack.kv_heads);
+        let out = std::slice::from_raw_parts_mut(base.add(*dst), pack.row_bytes());
+        crate::kv_pack::pack_row(*pack, row, out);
+    }
+}
+
 /// [`Thunk::DynamicUpdateSlice`]: the rows at the runtime `start`, in place.
 pub(crate) fn exec_dynamic_update_slice(t: &Thunk, base: *mut u8) {
     let Thunk::DynamicUpdateSlice {

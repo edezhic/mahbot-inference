@@ -158,68 +158,95 @@ pub(crate) fn name(device: Device) -> &'static str {
     if device == Device::Cpu { "cpu" } else { "gpu" }
 }
 
-/// `MAHBOT_KV_WIDTH`: `wide` selects the exact 32-bit generation cache as the reference arm; the
-/// shipped half-width cache is `narrow` (the default).
+/// The generation cache's representation: the exact 32-bit cache, half width, or eight bits an
+/// element. One choice a plane is told, and one both sides of a cache share.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Cache {
+    Wide,
+    Half,
+    Packed,
+}
+
+impl Cache {
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Wide => "wide",
+            Self::Half => "half",
+            Self::Packed => "packed",
+        }
+    }
+}
+
+/// `MAHBOT_KV_WIDTH` names the representation a take uses: `wide` is the exact 32-bit cache and the
+/// reference the other two are compared against, `narrow` is half width, `packed` is eight bits an
+/// element. Naming it at all selects an arm, so the take writes no record.
 const KV_WIDTH: &str = "MAHBOT_KV_WIDTH";
 
-/// Whether the 32-bit reference cache is selected, and whether the variable named it at all.
-pub(crate) fn kv_width_resolved() -> Result<(bool, bool)> {
+/// The representation the variable selected, and whether it named one at all.
+pub(crate) fn kv_width_resolved() -> Result<(Cache, bool)> {
     kv_width_of(std::env::var_os(KV_WIDTH))
 }
 
-pub(crate) fn kv_width_of(value: Option<OsString>) -> Result<(bool, bool)> {
+pub(crate) fn kv_width_of(value: Option<OsString>) -> Result<(Cache, bool)> {
     let Some(value) = value else {
-        return Ok((false, false));
+        return Ok((Cache::Packed, false));
     };
-    match value.to_string_lossy().trim().to_ascii_lowercase().as_str() {
-        "narrow" => Ok((false, true)),
-        "wide" => Ok((true, true)),
+    let cache = match value.to_string_lossy().trim().to_ascii_lowercase().as_str() {
+        "narrow" => Cache::Half,
+        "packed" => Cache::Packed,
+        "wide" => Cache::Wide,
         other => bail!(
-            "{KV_WIDTH} `{other}` is not `narrow` (the shipped half-width cache) or `wide` (the \
-             reference 32-bit cache)"
+            "{KV_WIDTH} `{other}` is not `narrow` (half width), `packed` (eight bits an element) or \
+             `wide` (the reference 32-bit cache)"
         ),
-    }
+    };
+    Ok((cache, true))
 }
 
-/// Whether the generation cache is being held at 32 bits — the reference arm, or the announced
-/// fallback on a device that cannot hold a half plane. A width decision that failed is that error,
-/// not a silent `wide`.
+/// The representation the generation cache is held at. A representation that could not be settled
+/// is that error, not a silent fallback.
 #[doc(hidden)]
-pub fn wide_cache() -> Result<bool> {
-    half_planes().map(|half| !half)
+pub fn cache() -> Result<Cache> {
+    static CACHE: OnceLock<Cache> = OnceLock::new();
+    if let Some(&cache) = CACHE.get() {
+        return Ok(cache);
+    }
+    let cache = decide_cache()?;
+    let _ = CACHE.set(cache);
+    Ok(cache)
 }
 
-/// The generation cache's width, settled once per process. A plane is told its width by the graph,
-/// and the device is known by the time the generation graphs are built (the prompt pass compiles
-/// first), so the capability is decided here: half (f16) where the device can hold a plane narrower
-/// than the arena's other slots, the 32-bit cache otherwise — announced with the device and the
-/// reason, because a fallback take is not a record of the narrow path.
-pub(crate) fn half_planes() -> Result<bool> {
-    static HALF: OnceLock<bool> = OnceLock::new();
-    if let Some(&half) = HALF.get() {
-        return Ok(half);
-    }
-    let half = decide_half_planes()?;
-    let _ = HALF.set(half);
-    Ok(half)
-}
-
-fn decide_half_planes() -> Result<bool> {
-    if kv_width_resolved()?.0 {
-        eprintln!(
-            "{}the generation cache is held at 32 bits: {KV_WIDTH}=wide selects the reference arm",
-            prefix()
-        );
-        return Ok(false);
-    }
-    if asked().map_err(|message| anyhow!("{message}"))? == Asked::Cpu
+/// The graph and the device are settled by the time the generation graphs are built — the prompt
+/// pass compiles first — so the representation is decided here: eight bits where the device can
+/// unpack a half, because the plane's scales are halves and the codes are read beside them, and the
+/// 32-bit cache otherwise. A named arm the device cannot unpack falls back the same way. Both
+/// fallbacks are announced with the device and the reason, because a take that fell back is not a
+/// take of the shipped path.
+fn decide_cache() -> Result<Cache> {
+    let (named, given) = kv_width_resolved()?;
+    let capable = asked().map_err(|message| anyhow!("{message}"))? == Asked::Cpu
         || of() == Device::Cpu
         || !mahbot_rlx_wgpu::is_available()
-    {
-        return Ok(true);
+        || mahbot_rlx_wgpu::half_storage_supported();
+    if given {
+        if capable || named == Cache::Wide {
+            eprintln!(
+                "{}the generation cache is held at {}: {KV_WIDTH} selects the arm",
+                prefix(),
+                named.text()
+            );
+            return Ok(named);
+        }
+        eprintln!(
+            "{}the generation cache is held at wide: {KV_WIDTH} names {} and this device cannot \
+             unpack a half",
+            prefix(),
+            named.text()
+        );
+        return Ok(Cache::Wide);
     }
-    if mahbot_rlx_wgpu::half_storage_supported() {
-        return Ok(true);
+    if capable {
+        return Ok(Cache::Packed);
     }
     // The switch and the adapter are two different reasons for the same wide cache; naming the
     // wrong one would send a reader looking for a capability the device has.
@@ -233,7 +260,7 @@ fn decide_half_planes() -> Result<bool> {
         prefix(),
         name(of())
     );
-    Ok(false)
+    Ok(Cache::Wide)
 }
 
 pub(crate) fn compile(graph: &Graph) -> Result<CompiledGraph> {

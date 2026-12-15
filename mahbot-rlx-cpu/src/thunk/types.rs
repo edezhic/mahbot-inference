@@ -1113,6 +1113,9 @@ pub enum Thunk {
         bhsd: bool,
         /// K and V are stored as packed halves: the route reads them at the width their slots hold.
         kv_half: bool,
+        /// `Some` when K and V are packed planes — one signed code per element and one `f16` scale a
+        /// block — read where they lie rather than widened back to f32.
+        kv_pack: Option<mahbot_rlx_ir::op::KvPack>,
     },
     /// RoPE (rotary position embeddings). `src_row_stride` is elements per source row (defaults to `hidden`
     /// for the standalone case; set to `qkv_axis * inner` when the thunk fusion pass below rewires Rope to
@@ -1241,6 +1244,13 @@ pub enum Thunk {
         seq_cap: u32,
         pos: u32,
         inner_bytes: u32,
+    },
+    /// Pack one row into a resident plane's [`mahbot_rlx_ir::op::KvPack`] form: each head's codes, then
+    /// its `f16` scales, at the plane's head-major byte offsets.
+    KvPack {
+        src: usize,
+        dst: usize,
+        pack: mahbot_rlx_ir::op::KvPack,
     },
     /// `Op::DynamicUpdateSlice`: `rows` rows of `row_bytes` from `src` into `dst` (the operand's own slot,
     /// `extent` rows a slice) at the offset the one-element `start` holds when it runs, clamped to `[0,
@@ -1864,6 +1874,7 @@ pub(crate) fn thunk_read_offsets(t: &Thunk) -> Vec<usize> {
             v
         }
         Thunk::Attention { q, k, v, mask, .. } => vec![*q, *k, *v, *mask],
+        Thunk::KvPack { src, .. } => vec![*src],
         Thunk::Fft1dQ { src, .. } => vec![*src],
         Thunk::Rope { src, cos, sin, .. } => vec![*src, *cos, *sin],
         Thunk::FusedAttnBlock {

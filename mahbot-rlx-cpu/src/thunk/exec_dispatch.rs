@@ -1978,6 +1978,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                 bhsd,
                 kv_heads,
                 kv_half,
+                kv_pack,
             } => {
                 let (b, q_s, k_s, nh, dh) = (
                     *batch as usize,
@@ -2057,90 +2058,118 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                         };
                     }
 
-                    // ── A half K/V plane: the same arithmetic, read where it lies ──
-                    if *kv_half {
-                        // The slot is 64-byte aligned, so its halves are an aligned `u16` slice
-                        // whose length is the element count the plan gave the plane.
-                        let k16 = sl_typed::<u16>(*k, base, k_len);
-                        let v16 = sl_typed::<u16>(*v, base, v_len);
-                        let q_addr = q_data.as_ptr() as usize;
-                        let k_addr = k16.as_ptr() as usize;
-                        let v_addr = v16.as_ptr() as usize;
-                        let o_addr = out_data.as_mut_ptr() as usize;
-                        // Per-`(batch, head)` lane starts: a `[B, H, S, D]` tile is dense and a
-                        // `[B, S, H, D]` one strides by the parent row.
+                    // ── A narrow K/V plane — f16 halves or packed codes — read where it lies ──
+                    if kv_pack.is_some() || *kv_half {
+                        // One lane-stride derivation in bytes for both widths: a half element is two
+                        // bytes, a packed head its codes and scales and a row its heads.
+                        let (
+                            k_addr,
+                            v_addr,
+                            k_batch,
+                            k_head,
+                            k_stride,
+                            v_batch,
+                            v_head,
+                            v_stride,
+                            pack_hd,
+                            pack_block,
+                        ) = if let Some(pack) = kv_pack {
+                            // A packed slot is bytes: the checked slice spans the plane's rows, as
+                            // the half path's does, and its address is the field the route reads.
+                            let k_bytes = sl_typed::<u8>(*k, base, k_len);
+                            let v_bytes = sl_typed::<u8>(*v, base, v_len);
+                            let head_bytes = pack.head_bytes();
+                            (
+                                k_bytes.as_ptr() as usize,
+                                v_bytes.as_ptr() as usize,
+                                k_s * krs,
+                                head_bytes,
+                                krs,
+                                k_s * vrs,
+                                head_bytes,
+                                vrs,
+                                pack.head_dim,
+                                pack.block,
+                            )
+                        } else {
+                            // The slot is 64-byte aligned, so its halves are an aligned `u16` slice
+                            // whose length is the element count the plan gave the plane.
+                            let k16 = sl_typed::<u16>(*k, base, k_len);
+                            let v16 = sl_typed::<u16>(*v, base, v_len);
+                            let (k_batch, k_head, k_stride) = if bhsd {
+                                (nkv * k_s * dh * 2, k_s * dh * 2, dh * 2)
+                            } else {
+                                (k_s * krs * 2, dh * 2, krs * 2)
+                            };
+                            let (v_batch, v_head, v_stride) = if bhsd {
+                                (nkv * k_s * dh_v * 2, k_s * dh_v * 2, dh_v * 2)
+                            } else {
+                                (k_s * vrs * 2, dh_v * 2, vrs * 2)
+                            };
+                            (
+                                k16.as_ptr() as usize,
+                                v16.as_ptr() as usize,
+                                k_batch,
+                                k_head,
+                                k_stride,
+                                v_batch,
+                                v_head,
+                                v_stride,
+                                dh,
+                                1,
+                            )
+                        };
                         let (q_batch, q_head) = if bhsd {
                             (nh * q_s * dh, q_s * dh)
                         } else {
                             (q_s * qrs, dh)
-                        };
-                        let (k_batch, k_head) = if bhsd {
-                            (nkv * k_s * dh, k_s * dh)
-                        } else {
-                            (k_s * krs, dh)
-                        };
-                        let (v_batch, v_head) = if bhsd {
-                            (nkv * k_s * dh_v, k_s * dh_v)
-                        } else {
-                            (k_s * vrs, dh_v)
                         };
                         let (o_batch, o_head, o_step) = if bhsd {
                             (nh * q_s * dh_v, q_s * dh_v, dh_v)
                         } else {
                             (q_s * hs_v, dh_v, hs_v)
                         };
-                        crate::pool::par_for(b * nh, 1, &|off, cnt| {
-                            let mut scores = vec![0f32; k_s];
-                            for idx in off..off + cnt {
-                                let (bi, hi) = (idx / nh, idx % nh);
-                                let kv_hi = hi / group; // GQA/MQA: shared KV head
-                                let q_lane = (q_addr as *const f32).add(bi * q_batch + hi * q_head);
-                                let k_lane =
-                                    (k_addr as *const u16).add(bi * k_batch + kv_hi * k_head);
-                                let v_lane =
-                                    (v_addr as *const u16).add(bi * v_batch + kv_hi * v_head);
-                                let o_lane = (o_addr as *mut f32).add(bi * o_batch + hi * o_head);
-                                for qi in 0..q_s {
-                                    let q = std::slice::from_raw_parts(q_lane.add(qi * qrs), dh);
-                                    let pos = q_offset + qi;
-                                    // The keys this row may read; the mask below stands down every
-                                    // key outside the span the softmax and the value walk see.
-                                    let (lo, k_hi) = key_span(pos, k_s, *mask_kind, floors[bi]);
-                                    scalar_key_dots::<true>(
-                                        q,
-                                        k_lane,
-                                        krs,
-                                        lo,
-                                        k_hi,
-                                        scores.as_mut_slice(),
-                                        scale,
-                                    );
-                                    // `scores` is indexed by absolute key, so `lo` only bounded
-                                    // the dots above.
-                                    mask_score_row(
-                                        scores.as_mut_slice(),
-                                        *mask_kind,
-                                        mask_data,
-                                        (bi * k_s, (bi * nh + hi) * q_s * k_s + qi * k_s),
-                                        pos,
-                                        mask_thr,
-                                        mask_neg,
-                                    );
-                                    softcap_softmax(scores.as_mut_slice(), *softcap, k_s);
-                                    let o = std::slice::from_raw_parts_mut(
-                                        o_lane.add(qi * o_step),
-                                        dh_v,
-                                    );
-                                    value_weights::<true>(
-                                        scores.as_slice(),
-                                        v_lane,
-                                        vrs,
-                                        o,
-                                        score_thr,
-                                    );
-                                }
-                            }
-                        });
+                        let geom = NarrowAttn {
+                            q_addr: q_data.as_ptr() as usize,
+                            k_addr,
+                            v_addr,
+                            o_addr: out_data.as_mut_ptr() as usize,
+                            q_batch,
+                            q_head,
+                            k_batch,
+                            k_head,
+                            k_stride,
+                            v_batch,
+                            v_head,
+                            v_stride,
+                            o_batch,
+                            o_head,
+                            o_step,
+                            tasks: b * nh,
+                            q_s,
+                            k_s,
+                            nh,
+                            group,
+                            dh,
+                            dh_v,
+                            qrs,
+                            q_offset,
+                            hd: pack_hd,
+                            block: pack_block,
+                            scale,
+                            softcap: *softcap,
+                            score_thr,
+                            mask_kind: *mask_kind,
+                            mask_data,
+                            mask_thr,
+                            mask_neg,
+                            floors: floors.as_slice(),
+                        };
+                        if kv_pack.is_some() {
+                            geom.run::<true>();
+                        } else {
+                            geom.run::<false>();
+                        }
                         continue;
                     }
 
@@ -3218,6 +3247,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
             Thunk::FusedSwiGLU { .. } => exec_fused_swi_g_l_u(thunk, base),
             Thunk::Concat { .. } => exec_concat(thunk, base),
             Thunk::KvAppend { .. } => exec_kv_append(thunk, base),
+            Thunk::KvPack { .. } => exec_kv_pack(thunk, base),
             Thunk::DynamicUpdateSlice { .. } => exec_dynamic_update_slice(thunk, base),
             Thunk::ConcatF64 { .. } => exec_concat_f64(thunk, base),
             Thunk::ConcatHalf { .. } => exec_concat_half(thunk, base),
@@ -4441,6 +4471,186 @@ unsafe fn value_weights<const HALF: bool>(
     }
 }
 
+/// `scores[ki] = scale · Σ_d q[d]·code·scale` over the keys `[lo, hi)` of a packed plane, with
+/// `k_lane` this head's first byte and each row `head_dim` codes then its `f16` scales. The block's
+/// scale multiplies the block's products once, not once an element.
+#[inline(always)]
+unsafe fn packed_key_dots(
+    q: &[f32],
+    k_lane: *const u8,
+    krs: usize,
+    lo: usize,
+    hi: usize,
+    head_dim: usize,
+    block: usize,
+    scores: &mut [f32],
+    scale: f32,
+) {
+    for ki in lo..hi {
+        let row = k_lane.add(ki * krs);
+        let mut dot = 0f32;
+        for b in 0..head_dim / block {
+            let mut acc = 0f32;
+            for d in b * block..(b + 1) * block {
+                acc += q[d] * (*row.add(d) as i8 as f32);
+            }
+            let s = half::f16::from_bits(*(row.add(head_dim + b * 2) as *const u16)).to_f32();
+            dot += acc * s;
+        }
+        scores[ki] = dot * scale;
+    }
+}
+
+/// `o[d] = Σ_ki scores[ki]·code·scale` over the keys whose score clears `thr` of a packed plane,
+/// with `v_lane` this head's first byte; the block's scale multiplies the block's products once.
+#[inline(always)]
+unsafe fn packed_value_weights(
+    scores: &[f32],
+    v_lane: *const u8,
+    vrs: usize,
+    o: &mut [f32],
+    head_dim: usize,
+    block: usize,
+    thr: f32,
+) {
+    o.fill(0.0);
+    for (ki, &sc) in scores.iter().enumerate() {
+        if sc > thr {
+            let row = v_lane.add(ki * vrs);
+            for b in 0..head_dim / block {
+                let s =
+                    half::f16::from_bits(*(row.add(head_dim + b * 2) as *const u16)).to_f32() * sc;
+                for d in b * block..(b + 1) * block {
+                    o[d] += s * (*row.add(d) as i8 as f32);
+                }
+            }
+        }
+    }
+}
+
+/// The geometry a narrow K/V read walks — a half plane's two-byte elements or a packed plane's
+/// codes and scales. The K/V lane strides are in bytes so one route serves both widths; the
+/// query and output strides are element counts of the f32 they walk.
+struct NarrowAttn<'a> {
+    q_addr: usize,
+    k_addr: usize,
+    v_addr: usize,
+    o_addr: usize,
+    q_batch: usize,
+    q_head: usize,
+    k_batch: usize,
+    k_head: usize,
+    k_stride: usize,
+    v_batch: usize,
+    v_head: usize,
+    v_stride: usize,
+    o_batch: usize,
+    o_head: usize,
+    o_step: usize,
+    tasks: usize,
+    q_s: usize,
+    k_s: usize,
+    nh: usize,
+    group: usize,
+    dh: usize,
+    dh_v: usize,
+    qrs: usize,
+    q_offset: usize,
+    hd: usize,
+    block: usize,
+    scale: f32,
+    softcap: f32,
+    score_thr: f32,
+    mask_kind: mahbot_rlx_ir::op::MaskKind,
+    mask_data: &'a [f32],
+    mask_thr: f32,
+    mask_neg: f32,
+    floors: &'a [usize],
+}
+
+impl NarrowAttn<'_> {
+    /// One task per `(batch, head)`: `PACKED` picks the code-and-scale readers, monomorphised so
+    /// the inner loop carries no width test.
+    unsafe fn run<const PACKED: bool>(&self) {
+        crate::pool::par_for(self.tasks, 1, &|off, cnt| {
+            let mut scores = vec![0f32; self.k_s];
+            for idx in off..off + cnt {
+                let (bi, hi) = (idx / self.nh, idx % self.nh);
+                let kv_hi = hi / self.group; // GQA/MQA: shared KV head
+                let q_lane = (self.q_addr as *const f32).add(bi * self.q_batch + hi * self.q_head);
+                let k_lane =
+                    (self.k_addr as *const u8).add(bi * self.k_batch + kv_hi * self.k_head);
+                let v_lane =
+                    (self.v_addr as *const u8).add(bi * self.v_batch + kv_hi * self.v_head);
+                let o_lane = (self.o_addr as *mut f32).add(bi * self.o_batch + hi * self.o_head);
+                for qi in 0..self.q_s {
+                    let q = std::slice::from_raw_parts(q_lane.add(qi * self.qrs), self.dh);
+                    let pos = self.q_offset + qi;
+                    // The keys this row may read; everything else stays masked for the softmax and
+                    // the value walk, which skip a masked score.
+                    let (lo, k_hi) = key_span(pos, self.k_s, self.mask_kind, self.floors[bi]);
+                    if PACKED {
+                        packed_key_dots(
+                            q,
+                            k_lane,
+                            self.k_stride,
+                            lo,
+                            k_hi,
+                            self.hd,
+                            self.block,
+                            scores.as_mut_slice(),
+                            self.scale,
+                        );
+                    } else {
+                        scalar_key_dots::<true>(
+                            q,
+                            k_lane as *const u16,
+                            self.k_stride / 2,
+                            lo,
+                            k_hi,
+                            scores.as_mut_slice(),
+                            self.scale,
+                        );
+                    }
+                    mask_score_row(
+                        scores.as_mut_slice(),
+                        self.mask_kind,
+                        self.mask_data,
+                        (
+                            bi * self.k_s,
+                            (bi * self.nh + hi) * self.q_s * self.k_s + qi * self.k_s,
+                        ),
+                        pos,
+                        self.mask_thr,
+                        self.mask_neg,
+                    );
+                    softcap_softmax(scores.as_mut_slice(), self.softcap, self.k_s);
+                    let o = std::slice::from_raw_parts_mut(o_lane.add(qi * self.o_step), self.dh_v);
+                    if PACKED {
+                        packed_value_weights(
+                            scores.as_slice(),
+                            v_lane,
+                            self.v_stride,
+                            o,
+                            self.hd,
+                            self.block,
+                            self.score_thr,
+                        );
+                    } else {
+                        value_weights::<true>(
+                            scores.as_slice(),
+                            v_lane as *const u16,
+                            self.v_stride / 2,
+                            o,
+                            self.score_thr,
+                        );
+                    }
+                }
+            }
+        });
+    }
+}
+
 /// The mask a scalar route stands a finished score row down with: a `Custom` mask's hidden keys, a
 /// `Bias` mask's whole row, and the synthetic kinds' own edge. `offsets` are the row's `Custom` key
 /// offset and its `Bias` row offset, and `pos` the row's absolute key position.
@@ -4725,6 +4935,7 @@ mod score_scratch_tests {
             v_row_stride: 0,
             bhsd,
             kv_half: false,
+            kv_pack: None,
         }
     }
 

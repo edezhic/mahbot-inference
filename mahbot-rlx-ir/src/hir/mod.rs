@@ -986,4 +986,44 @@ mod tests {
         assert!(g.nodes().iter().any(|n| matches!(n.op, Op::MatMul)));
         assert_eq!(g.len(), 9);
     }
+
+    #[test]
+    fn hir_mut_attention_builders_lower_through_mir() {
+        use crate::Op;
+        use crate::op::KvPack;
+
+        let pack = KvPack {
+            block: 32,
+            head_dim: 64,
+            kv_heads: 2,
+        };
+        let mut hir = HirModule::new("attn");
+        let (plain, packed) = {
+            let mut b = HirMut::new(&mut hir);
+            let q = b.input("q", f32_shape(&[1, 4, 128]));
+            let k = b.input("k", f32_shape(&[1, 4, 128]));
+            let v = b.input("v", f32_shape(&[1, 4, 128]));
+            let m = b.input("m", f32_shape(&[4]));
+            let kp = b.input("kp", Shape::new(&[1, 4, pack.row_bytes()], DType::U8));
+            let vp = b.input("vp", Shape::new(&[1, 4, pack.row_bytes()], DType::U8));
+            let plain = b.attention(q, k, v, m, 2, 64, f32_shape(&[1, 4, 128]));
+            let packed = b.attention_packed(q, kp, vp, m, 2, 64, pack, f32_shape(&[1, 4, 128]));
+            (plain, packed)
+        };
+        hir.set_outputs(vec![plain, packed]);
+        let g = hir.lower_to_mir().expect("lower").into_graph();
+        assert!(
+            g.nodes()
+                .iter()
+                .any(|n| matches!(n.op, Op::Attention { kv_pack: None, .. }))
+        );
+        assert!(g.nodes().iter().any(|n| matches!(
+            n.op,
+            Op::Attention {
+                kv_pack: Some(_),
+                ..
+            }
+        )));
+        assert!(crate::verify::verify_all(&g).is_empty());
+    }
 }

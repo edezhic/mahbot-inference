@@ -24,12 +24,12 @@ use crate::kernels::{
     FusedResidualLnParams, FusedResidualLnTeeParams, FusedResidualRmsNormParams, FusedSwiGLUParams,
     GatedDeltaNetParams, GatedResidualParams, GatherAxisParams, GatherPackedParams, GatherParams,
     GroupNormParams, GroupedMatmulParams, GruParams, Im2Col2dParams, IndexingNdParams, Kernel,
-    LayerNorm2dParams, LayerNormParams, LstmParams, Mamba2Params, MatmulParams, MatmulQkvParams,
-    MatmulStridedParams, NarrowConcatParams, NarrowSplitParams, NormRopeParams, Pool1dParams,
-    Pool2dParams, Pool3dParams, QUANT_I8_MAX_CHAN, QuantI8Params, ReduceParams,
-    ResizeNearest2xParams, ReverseParams, RnnParams, RopeParams, RoundToFormatParams, SampleParams,
-    ScaledLowpParams, ScatterAddParams, SelectiveScanParams, SnakeBetaParams, SoftmaxParams,
-    TopKParams, TransposeParams, UnaryParams, WelchPeaksGpuParams, WhereParams,
+    KvPackParams, KvRead, LayerNorm2dParams, LayerNormParams, LstmParams, Mamba2Params,
+    MatmulParams, MatmulQkvParams, MatmulStridedParams, NarrowConcatParams, NarrowSplitParams,
+    NormRopeParams, Pool1dParams, Pool2dParams, Pool3dParams, QUANT_I8_MAX_CHAN, QuantI8Params,
+    ReduceParams, ResizeNearest2xParams, ReverseParams, RnnParams, RopeParams, RoundToFormatParams,
+    SampleParams, ScaledLowpParams, ScatterAddParams, SelectiveScanParams, SnakeBetaParams,
+    SoftmaxParams, TopKParams, TransposeParams, UnaryParams, WelchPeaksGpuParams, WhereParams,
     ada_layer_norm_kernel, argmax_kernel, attention_kernel, attention_mask_kernel,
     axial_rope2d_kernel, batch_elementwise_region_kernel, batch_norm_inference_kernel,
     binary_c64_kernel, binary_kernel, cast_f32_to_f16_kernel, cast_kernel, compare_kernel,
@@ -44,10 +44,10 @@ use crate::kernels::{
     fused_residual_rms_norm_kernel, fused_swiglu_kernel, gated_delta_net_kernel,
     gated_residual_kernel, gather_axis_kernel, gather_elements_kernel, gather_kernel,
     gather_nd_kernel, gather_packed_kernel, gather_split_kernel, group_norm_kernel,
-    grouped_matmul_kernel, gru_kernel, im2col2d_kernel, layer_norm2d_kernel, layernorm_kernel,
-    layernorm_vec4_kernel, lead_pack_uniform, lstm_kernel, mamba2_kernel, matmul_bf16w_kernel,
-    matmul_coop_f16_vulkan_active_kernel, matmul_coop_f32_active_kernel, matmul_coop16_kernel,
-    matmul_f16_compute_kernel, matmul_f16w_kernel, matmul_kernel,
+    grouped_matmul_kernel, gru_kernel, im2col2d_kernel, kv_pack_kernel, layer_norm2d_kernel,
+    layernorm_kernel, layernorm_vec4_kernel, lead_pack_uniform, lstm_kernel, mamba2_kernel,
+    matmul_bf16w_kernel, matmul_coop_f16_vulkan_active_kernel, matmul_coop_f32_active_kernel,
+    matmul_coop16_kernel, matmul_f16_compute_kernel, matmul_f16w_kernel, matmul_kernel,
     matmul_qkv_coop_f16_vk_active_kernel, matmul_qkv_coop_f32_kernel, matmul_qkv_kernel,
     matmul_wide_active_kernel, matmul_wide_kernel, narrow_kernel, narrow_split_kernel,
     narrow_vec4_kernel, norm_rope_kernel, pool1d_kernel, pool2d_kernel, pool3d_kernel,
@@ -1544,41 +1544,52 @@ fn compile_static_with(
         );
     }
     // Override slot lengths with the actual byte counts so readback returns the right element count
-    // (slots may be padded for alignment). A half slot's length is its two-byte elements exactly,
-    // as `finish_plan` records it: rounding it to a word would decode one element past an odd count
-    // instead of letting the readback refuse the region by name.
+    // (slots may be padded for alignment). A half or packed slot's length is its own elements at its
+    // own width exactly, as `finish_plan` records it: rounding it to a word would decode one element
+    // past an odd count instead of letting the readback refuse the region by name.
     for node in graph.nodes() {
-        let actual = if arena.is_half(node.id) {
-            node.shape.num_elements().unwrap_or(0) * 2
+        let actual = if arena.is_half(node.id) || arena.is_packed(node.id) {
+            node.shape.num_elements().unwrap_or(0) * arena.elem_bytes(node.id)
         } else {
-            crate::buffer::actual_slot_bytes(node, false)
+            crate::buffer::actual_slot_bytes(node, 4)
         };
         arena.set_actual_len(node.id, actual);
     }
     // A slot's width is the arena's, not the op's: a kernel indexes it as f32 words unless its op
-    // reads the width, so a half slot (two bytes per element) reaching any other one is read as
-    // words — garbage rather than a refusal. The ops that read the width are the pure views (which
-    // share their root's bytes), `Cast` (a row's narrow or widen), `KvAppend` (the row feed),
-    // `Attention` (K/V through `kv_at`) and the graph's own inputs and outputs. The unfuse
-    // half-activation pack is the one path whose ops read halves without saying so here, and it
-    // declares itself (`crate::unfuse::half_packed`).
+    // reads the width, so a half slot (two bytes per element) or a packed one (one) reaching any
+    // other one is read as words — garbage rather than a refusal. The ops that read the width are the
+    // pure views (which share their root's bytes), `Cast` (a row's narrow or widen), `KvAppend` (the
+    // row feed), `KvPack` (a row packed into its codes and scales), `Attention` (K/V through
+    // `kv_at`) and the graph's own inputs and outputs. The unfuse half-activation pack is the one
+    // path whose ops read halves without saying so here, and it declares itself
+    // (`crate::unfuse::half_packed`).
     if !crate::unfuse::half_packed() {
         for node in graph.nodes() {
-            let half = arena.is_half(node.id) || node.inputs.iter().any(|&id| arena.is_half(id));
-            if !half
+            let narrow = arena.is_half(node.id)
+                || arena.is_packed(node.id)
+                || node
+                    .inputs
+                    .iter()
+                    .any(|&id| arena.is_half(id) || arena.is_packed(id));
+            if !narrow
                 || mahbot_rlx_compile::memory::is_pure_view(&graph, node)
                 || matches!(
                     node.op,
-                    Op::Cast { .. } | Op::KvAppend { .. } | Op::Attention { .. } | Op::Input { .. }
+                    Op::Cast { .. }
+                        | Op::KvAppend { .. }
+                        | Op::KvPack { .. }
+                        | Op::Attention { .. }
+                        | Op::Input { .. }
                 )
                 || graph.outputs.contains(&node.id)
             {
                 continue;
             }
             panic!(
-                "mahbot-rlx-wgpu {:?} node={:?}: a half slot holds two bytes per element and this \
-                 op reads and writes f32 words — only the pure views, `Cast`, `KvAppend`, \
-                 `Attention`, `Input` and the graph's outputs may touch one",
+                "mahbot-rlx-wgpu {:?} node={:?}: a narrow slot holds two bytes per element for a \
+                 half plane and one for a packed one, and this op reads and writes f32 words — only \
+                 the pure views, `Cast`, `KvAppend`, `KvPack`, `Attention`, `Input` and the graph's \
+                 outputs may touch one",
                 node.op.kind(),
                 node.id,
             );
@@ -3833,6 +3844,12 @@ fn compile_static_with(
                 }
                 let src_half = arena.is_half(in_id);
                 let dst_half = arena.is_half(node.id);
+                assert!(
+                    !arena.is_packed(in_id) && !arena.is_packed(node.id),
+                    "mahbot-rlx-wgpu Op::Cast {src_dt:?}->{dst_dt:?} node={:?}: a packed plane holds \
+                     codes and `f16` scales, not the elements a cast converts",
+                    node.id
+                );
                 if src_half || dst_half {
                     // A half slot holds two bytes per element, so this is the one cast whose two
                     // sides differ in width. Half→half is a plain move; either direction between the
@@ -4435,6 +4452,79 @@ fn compile_static_with(
                     }
                 }
             }
+            Op::KvPack { pack } => {
+                // The row is f32 and the plane's row is one code a byte with an `f16` scale a block,
+                // so the two sides are in one window and the kernel reads and writes the arena it
+                // already holds. One invocation a block, each writing whole words it owns.
+                let in_id = node.inputs[0];
+                assert!(
+                    graph.node(in_id).shape.dtype() == mahbot_rlx_ir::DType::F32
+                        && !arena.is_packed(in_id)
+                        && !arena.is_half(in_id),
+                    "mahbot-rlx-wgpu Op::KvPack node={:?}: the pack reads an f32 row, and a narrow \
+                     slot is not one",
+                    node.id,
+                );
+                if let Some(message) = pack.geometry_error() {
+                    panic!("mahbot-rlx-wgpu Op::KvPack node={:?}: {message}", node.id);
+                }
+                let total = pack.kv_heads * (pack.head_dim / pack.block);
+                let elems = node.shape.num_elements().unwrap_or(0);
+                assert_eq!(
+                    elems,
+                    pack.row_bytes(),
+                    "mahbot-rlx-wgpu Op::KvPack node={:?}: the packed row is {elems} elements, not \
+                     the {} bytes the pack states",
+                    node.id,
+                    pack.row_bytes(),
+                );
+                let win_ids = [node.id, in_id];
+                let mut scratch = arena.scratch_off as u64;
+                let (mut base, mut size, _) = arena_multi_op_window(
+                    &dev.device,
+                    &arena,
+                    &graph,
+                    &param_offsets,
+                    &mut schedule,
+                    &mut scratch,
+                    &win_ids,
+                );
+                base = arena_bind_window_covering_scratch_if_needed(&arena, base, size, scratch);
+                let src_off = arena_off_in_bind_window_elems(
+                    &graph,
+                    &param_offsets,
+                    &dev.device,
+                    &arena,
+                    &mut schedule,
+                    &mut scratch,
+                    in_id,
+                    &mut base,
+                    &mut size,
+                );
+                let dst_off = arena_local_off_elems(&arena, node.id, base);
+                assert!(
+                    arena_tensor_in_window(&arena, node.id, base, size),
+                    "mahbot-rlx-wgpu Op::KvPack node={:?}: the packed row at {} lies outside the \
+                     bind window {base}+{size}",
+                    node.id,
+                    arena.offset(node.id),
+                );
+                let p = KvPackParams {
+                    src_off,
+                    dst_off,
+                    total: total as u32,
+                    _p0: 0,
+                };
+                schedule.push(Step::KvPack {
+                    params: p,
+                    pack: *pack,
+                });
+                let kernel = kv_pack_kernel(&dev.device, *pack);
+                let u = emit_uniform(std::mem::size_of::<KvPackParams>());
+                let bg = bind_arena_window(&dev.device, kernel, &arena, base, size, &u);
+                uniforms.push(u);
+                bind_groups.push(bg);
+            }
             Op::Concat { axis } => {
                 // Mel front-end framing: every input is a frame narrow (or a view of one) sliced out of one source
                 // at a uniform hop, so the whole concat is one strided read of that source.
@@ -4699,6 +4789,7 @@ fn compile_static_with(
                     head_dim: hd,
                     v_head_dim: hd_v,
                     nkv,
+                    pack,
                     packed_parent,
                     q_b,
                     q_h,
@@ -4730,10 +4821,12 @@ fn compile_static_with(
                 } = plan;
                 let scale = score_scale.unwrap_or(1.0_f32 / (hd as f32).sqrt());
                 let cap_bits = attn_logit_softcap.unwrap_or(0.0_f32).to_bits();
-                // A plane the graph declared f16 is two bytes per element inside the arena, and the
-                // kernel reads it through `kv_at`; every other arrangement below treats K/V as f32
-                // words, so it refuses one rather than reading halves as words.
+                // A plane the graph declared narrow is read at its own width inside the arena — f16
+                // elements two to a word, or a packed row's one code a byte — and the fused entries
+                // reach it through `kv_at`. Every other arrangement below hands K/V to an f32 kernel,
+                // so it refuses one rather than reading halves or codes as words.
                 let kv_half = arena.is_half(k_id) || arena.is_half(v_id);
+                let kv_packed = arena.is_packed(k_id) || arena.is_packed(v_id);
                 assert!(
                     !kv_half || arena.is_half(k_id) == arena.is_half(v_id),
                     "mahbot-rlx-wgpu Attention node={:?}: K and V are one plane's halves, so they \
@@ -4743,11 +4836,50 @@ fn compile_static_with(
                     v_id,
                 );
                 assert!(
-                    !kv_half || packed_parent.is_none(),
+                    pack.is_some() == kv_packed
+                        && (!kv_packed
+                            || (arena.is_packed(k_id)
+                                && arena.is_packed(v_id)
+                                && arena.elem_bytes(k_id) == arena.elem_bytes(v_id))),
+                    "mahbot-rlx-wgpu Attention node={:?}: K and V are one cache's rows, so they \
+                     share one representation — both packed exactly when the step states a pack, at \
+                     one width (k={:?} v={:?})",
+                    node.id,
+                    k_id,
+                    v_id,
+                );
+                assert!(
+                    [k_id, v_id].iter().all(|&id| (graph.node(id).shape.dtype()
+                        == mahbot_rlx_ir::DType::U8)
+                        == arena.is_packed(id)),
+                    "mahbot-rlx-wgpu Attention node={:?}: codes and words are not \
+                     interchangeable — a u8 plane is a packed plane (k={:?} v={:?})",
+                    node.id,
+                    k_id,
+                    v_id,
+                );
+                assert!(
+                    !(kv_half || kv_packed) || packed_parent.is_none(),
                     "mahbot-rlx-wgpu Attention node={:?}: the fused QKV parent is an f32 operand and \
-                     cannot be the half plane",
+                     cannot be the narrow plane",
                     node.id
                 );
+                // A packed plane's byte geometry is the plan's — it derives every stride of it from
+                // the pack, and asserts the row shape, head width and head grouping it rests on — so
+                // the only thing left to take from the pack here is the width the kernel reads.
+                let kv_read = match pack {
+                    Some(pack) => KvRead::Packed {
+                        head_dim: pack.head_dim as u32,
+                        block: pack.block as u32,
+                    },
+                    None => {
+                        if kv_half {
+                            KvRead::Half
+                        } else {
+                            KvRead::Wide
+                        }
+                    }
+                };
 
                 let mask_id = if mask_kind_id == 2 || mask_kind_id == 4 {
                     Some(node.inputs[3])
@@ -4899,7 +5031,7 @@ fn compile_static_with(
                 // Only the fused entries read a plane through `kv_at`; every other arrangement below
                 // hands K/V to an f32 kernel, so one it cannot read is refused here rather than
                 // silently read as words.
-                if kv_half {
+                if kv_half || kv_packed {
                     let route = if coop_taken {
                         Some("the dense cooperative route")
                     } else if decompose && route_fits {
@@ -4912,7 +5044,7 @@ fn compile_static_with(
                     if let Some(route) = route {
                         panic!(
                             "mahbot-rlx-wgpu Attention node={:?}: {route} reads K/V as f32 words \
-                             and cannot serve a half plane (k={:?} v={:?})",
+                             and cannot serve a narrow plane (k={:?} v={:?})",
                             node.id, k_id, v_id,
                         );
                     }
@@ -5612,7 +5744,7 @@ fn compile_static_with(
                 schedule.push(Step::Attention {
                     params: p,
                     band,
-                    half: kv_half,
+                    kv: kv_read,
                     mask_buf: None,
                 });
                 if let Some((tmp_byte, bytes)) = attn_scratch_copy {
@@ -5622,7 +5754,7 @@ fn compile_static_with(
                         bytes,
                     });
                 }
-                let ak = attention_kernel(&dev.device, kv_half);
+                let ak = attention_kernel(&dev.device, kv_read);
                 let u = emit_uniform(std::mem::size_of::<AttentionParams>());
                 let split_rows = batch.saturating_mul(heads);
                 let parts_bytes = attention_route::attention_parts_bytes_for_grid(split_rows, hd_v);

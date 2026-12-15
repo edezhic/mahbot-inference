@@ -63,10 +63,11 @@ pub mod verify;
 
 pub use async_copy::{AsyncCopy, BarrierToken, DoubleBuffer, SyncCopy};
 pub use attention_layout::{
-    AttentionGeom, AttentionLaunchStrides, attention_geom, attention_launch_strides,
-    cpu_attention_bshd, cpu_attention_packed_bshd_qkv, detect_packed_bshd_qkv_attention,
-    mask_strides_bhsd, mask_strides_for_shape, packed_bshd_narrow_elidable,
-    packed_bshd_qkv_strides, strides_bhsd, strides_bshd, strides_for_shape,
+    AttentionGeom, AttentionLaunchStrides, Rank4Layout, Rank4Undecided, attention_geom,
+    attention_launch_strides, cpu_attention_bshd, cpu_attention_packed_bshd_qkv,
+    detect_packed_bshd_qkv_attention, mask_strides_bhsd, mask_strides_for_shape,
+    packed_bshd_narrow_elidable, packed_bshd_qkv_strides, rank4_layout, strides_bhsd, strides_bshd,
+    strides_for_shape,
 };
 pub use capability::{N_KINDS, OpCaps, fused_kinds};
 pub use compose::{ComposeError, Part, Partition, Splice, Spliced};

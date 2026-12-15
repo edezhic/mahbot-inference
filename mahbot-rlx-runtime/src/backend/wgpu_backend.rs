@@ -113,6 +113,15 @@ impl ExecutableGraph for WgpuExecutableWrapper {
     ) -> bool {
         self.inner.write_gpu_handle_rows(name, row, row_elems, rows)
     }
+    fn write_gpu_handle_bytes(
+        &mut self,
+        name: &str,
+        row: usize,
+        row_bytes: usize,
+        bytes: &[u8],
+    ) -> bool {
+        self.inner.write_handle_bytes(name, row, row_bytes, bytes)
+    }
     fn register_kv_row_feed(
         &mut self,
         handle_name: &str,

@@ -42,6 +42,7 @@ pub const MATMUL_QKV_COOP_F16_VK_WIDEN_F32ACC_WGSL: &str =
     include_str!("matmul_qkv_coop_f16_vk_widen_f32acc.wgsl");
 pub const CAST_F32_TO_F16_WGSL: &str = include_str!("cast_f32_to_f16.wgsl");
 pub const CAST_ARENA_HALF_WGSL: &str = include_str!("cast_arena_half.wgsl");
+pub const KV_PACK_WGSL: &str = include_str!("kv_pack.wgsl");
 pub const RNG_PHILOX_WGSL: &str = include_str!("rng_philox.wgsl");
 pub const FUSED_SWIGLU_WGSL: &str = include_str!("fused_swiglu.wgsl");
 pub const FUSED_CONV_BIAS_ACT_WGSL: &str = include_str!("fused_conv_bias_act.wgsl");
@@ -861,6 +862,20 @@ pub struct CopyParams {
     pub out_stride: u32,
     pub _p0: u32,
     pub _p1: u32,
+}
+
+/// `kv_pack.wgsl`'s uniform. The two widths the kernel divides by are literals in its source, so this
+/// carries only where the row starts and ends.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct KvPackParams {
+    /// First element of the f32 row, in the source slot's own units.
+    pub src_off: u32,
+    /// First byte of the packed row, in the destination slot's.
+    pub dst_off: u32,
+    /// Blocks in the row: `kv_heads * head_dim / block`.
+    pub total: u32,
+    pub _p0: u32,
 }
 
 /// Uniform layout for the slab → arena move (`copy_from_slab.wgsl`). 16 bytes. The offsets are f32
@@ -2543,12 +2558,19 @@ static GATHER_AXIS: OnceLock<Kernel> = OnceLock::new();
 static GATHER_PACKED: OnceLock<Kernel> = OnceLock::new();
 static ATTENTION: OnceLock<Kernel> = OnceLock::new();
 static ATTENTION_HALF: OnceLock<Kernel> = OnceLock::new();
+/// The packed module, one per `(head_dim, block)`: both are substituted into its source.
+static ATTENTION_PACKED: OnceLock<Mutex<HashMap<(u32, u32), &'static Kernel>>> = OnceLock::new();
 static ATTENTION_DECODE_MERGE: OnceLock<Kernel> = OnceLock::new();
 static ATTENTION_DECODE: OnceLock<Kernel> = OnceLock::new();
 static ATTENTION_DECODE_HALF: OnceLock<Kernel> = OnceLock::new();
+static ATTENTION_DECODE_PACKED: OnceLock<Mutex<HashMap<(u32, u32), &'static Kernel>>> =
+    OnceLock::new();
 static ATTENTION_DECODE_ONLINE: OnceLock<Kernel> = OnceLock::new();
 static ATTENTION_DECODE_ONLINE_HALF: OnceLock<Kernel> = OnceLock::new();
+static ATTENTION_DECODE_ONLINE_PACKED: OnceLock<Mutex<HashMap<(u32, u32), &'static Kernel>>> =
+    OnceLock::new();
 static ATTENTION_MASK: OnceLock<Kernel> = OnceLock::new();
+static KV_PACK: OnceLock<Mutex<HashMap<(u32, u32), &'static Kernel>>> = OnceLock::new();
 static ROPE: OnceLock<Kernel> = OnceLock::new();
 static EXPAND: OnceLock<Kernel> = OnceLock::new();
 static REVERSE: OnceLock<Kernel> = OnceLock::new();
@@ -3948,72 +3970,176 @@ pub fn gather_axis_kernel(device: &wgpu::Device) -> &'static Kernel {
     })
 }
 
-/// The attention module whose `%KV_AT%` token is bound to the f32 word read, or to the half one for
-/// a step whose K/V plane holds two elements a word. Two modules rather than a branch inside one:
-/// `unpack2x16float` asks for `SHADER_F16_IN_F32` when naga validates the module, so a shared module
-/// would refuse to build on an adapter without that capability even for a step with no half plane —
-/// which is the fallback a wide run (`MAHBOT_KV_WIDTH=wide`) has to be able to take.
-fn attention_source(half: bool) -> String {
-    bind_kv_at(ATTENTION_WGSL, half)
+/// The width `attention.wgsl` reads K and V at, settled when its module is built rather than carried
+/// in the uniform: `Wide` reads one f32 a word, `Half` unpacks the two halves a word holds, and
+/// `Packed` decodes a resident plane's codes and `f16` scales where they lie. The two numbers a
+/// packed read divides by are literals in that module, so the module is cached by them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KvRead {
+    Wide,
+    Half,
+    Packed { head_dim: u32, block: u32 },
 }
 
-pub fn attention_kernel(device: &wgpu::Device, half: bool) -> &'static Kernel {
-    let cell = if half { &ATTENTION_HALF } else { &ATTENTION };
-    cell.get_or_init(|| {
-        build_kernel_3_with(
+/// The attention module whose `%KV_AT%` token is bound to the read `kv` names. Three modules rather
+/// than a branch inside one: `unpack2x16float` asks for `SHADER_F16_IN_F32` when naga validates the
+/// module, so a shared module would refuse to build on an adapter without that capability even for a
+/// step with no narrow plane — which is the fallback a wide run (`MAHBOT_KV_WIDTH=wide`) has to be
+/// able to take.
+fn attention_source(kv: KvRead) -> String {
+    bind_kv_at(ATTENTION_WGSL, kv)
+}
+
+pub fn attention_kernel(device: &wgpu::Device, kv: KvRead) -> &'static Kernel {
+    if let KvRead::Packed { head_dim, block } = kv {
+        return packed_attention_kernel(
+            &ATTENTION_PACKED,
             device,
-            if half {
-                "mahbot-rlx-wgpu attention half"
-            } else {
-                "mahbot-rlx-wgpu attention"
-            },
-            &attention_source(half),
+            "mahbot-rlx-wgpu attention packed",
             "attention",
-            false,
-        )
+            head_dim,
+            block,
+        );
+    }
+    let (cell, label) = match kv {
+        KvRead::Half => (&ATTENTION_HALF, "mahbot-rlx-wgpu attention half"),
+        _ => (&ATTENTION, "mahbot-rlx-wgpu attention"),
+    };
+    cell.get_or_init(|| {
+        build_kernel_3_with(device, label, &attention_source(kv), "attention", false)
     })
 }
 
-pub fn attention_decode_kernel(device: &wgpu::Device, half: bool) -> &'static Kernel {
-    let cell = if half {
-        &ATTENTION_DECODE_HALF
-    } else {
-        &ATTENTION_DECODE
+pub fn attention_decode_kernel(device: &wgpu::Device, kv: KvRead) -> &'static Kernel {
+    if let KvRead::Packed { head_dim, block } = kv {
+        return packed_attention_kernel(
+            &ATTENTION_DECODE_PACKED,
+            device,
+            "mahbot-rlx-wgpu attention_decode packed",
+            "attention_decode",
+            head_dim,
+            block,
+        );
+    }
+    let (cell, label) = match kv {
+        KvRead::Half => (
+            &ATTENTION_DECODE_HALF,
+            "mahbot-rlx-wgpu attention_decode half",
+        ),
+        _ => (&ATTENTION_DECODE, "mahbot-rlx-wgpu attention_decode"),
     };
     cell.get_or_init(|| {
         build_kernel_3_with(
             device,
-            if half {
-                "mahbot-rlx-wgpu attention_decode half"
-            } else {
-                "mahbot-rlx-wgpu attention_decode"
-            },
-            &attention_source(half),
+            label,
+            &attention_source(kv),
             "attention_decode",
             false,
         )
     })
 }
 
-pub fn attention_decode_online_kernel(device: &wgpu::Device, half: bool) -> &'static Kernel {
-    let cell = if half {
-        &ATTENTION_DECODE_ONLINE_HALF
-    } else {
-        &ATTENTION_DECODE_ONLINE
+pub fn attention_decode_online_kernel(device: &wgpu::Device, kv: KvRead) -> &'static Kernel {
+    if let KvRead::Packed { head_dim, block } = kv {
+        return packed_attention_kernel(
+            &ATTENTION_DECODE_ONLINE_PACKED,
+            device,
+            "mahbot-rlx-wgpu attention_decode_online packed",
+            "attention_decode_online",
+            head_dim,
+            block,
+        );
+    }
+    let (cell, label) = match kv {
+        KvRead::Half => (
+            &ATTENTION_DECODE_ONLINE_HALF,
+            "mahbot-rlx-wgpu attention_decode_online half",
+        ),
+        _ => (
+            &ATTENTION_DECODE_ONLINE,
+            "mahbot-rlx-wgpu attention_decode_online",
+        ),
     };
     cell.get_or_init(|| {
         build_kernel_3_with(
             device,
-            if half {
-                "mahbot-rlx-wgpu attention_decode_online half"
-            } else {
-                "mahbot-rlx-wgpu attention_decode_online"
-            },
-            &attention_source(half),
+            label,
+            &attention_source(kv),
             "attention_decode_online",
             false,
         )
     })
+}
+
+/// One packed attention entry point at `(head_dim, block)`, built once and cached: the pair is
+/// substituted into the module's source, so a second pair is a second module.
+fn packed_attention_kernel(
+    cache: &'static OnceLock<Mutex<HashMap<(u32, u32), &'static Kernel>>>,
+    device: &wgpu::Device,
+    label: &'static str,
+    entry_point: &'static str,
+    head_dim: u32,
+    block: u32,
+) -> &'static Kernel {
+    let mut built = cache
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(kernel) = built.get(&(head_dim, block)) {
+        return kernel;
+    }
+    let source = attention_source(KvRead::Packed { head_dim, block });
+    let kernel: &'static Kernel = Box::leak(Box::new(build_kernel_3_with(
+        device,
+        label,
+        &source,
+        entry_point,
+        false,
+    )));
+    built.insert((head_dim, block), kernel);
+    kernel
+}
+
+/// The in-arena pack: one f32 row into the codes and `f16` scales a resident plane holds. Cached by
+/// `(head_dim, block)` for the same reason the packed attention module is — both are substituted into
+/// the source, and the block a byte belongs to has to be a constant divide.
+pub fn kv_pack_kernel(device: &wgpu::Device, pack: mahbot_rlx_ir::op::KvPack) -> &'static Kernel {
+    // Four codes to a word is the whole of the write: a block that is not a multiple of four would
+    // leave its tail bytes unwritten, one that does not divide the head would straddle two heads, and
+    // an odd block count would pair the last block's scale with the next head's first codes.
+    if let Some(message) = pack.geometry_error() {
+        panic!("mahbot-rlx-wgpu kv_pack: a pack that {message}");
+    }
+    let (head_dim, block) = (pack.head_dim as u32, pack.block as u32);
+    let mut built = KV_PACK
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(kernel) = built.get(&(head_dim, block)) {
+        return kernel;
+    }
+    let source = bind_kv_pack(KV_PACK_WGSL, head_dim, block);
+    let kernel: &'static Kernel = Box::leak(Box::new(build_kernel(
+        device,
+        "mahbot-rlx-wgpu kv_pack",
+        &source,
+        "kv_pack",
+    )));
+    built.insert((head_dim, block), kernel);
+    kernel
+}
+
+/// Bind `kv_pack.wgsl`'s two width literals: the head the row is laid out in and the elements one
+/// scale covers.
+pub(crate) fn bind_kv_pack(body: &str, head_dim: u32, block: u32) -> String {
+    let out = body
+        .replace("%HEAD_DIM%", &head_dim.to_string())
+        .replace("%BLOCK%", &block.to_string());
+    assert!(
+        !out.contains("%HEAD_DIM%") && !out.contains("%BLOCK%"),
+        "a kv_pack marker survived its substitution"
+    );
+    out
 }
 
 pub fn attention_decode_merge_kernel(device: &wgpu::Device) -> &'static Kernel {
@@ -4021,7 +4147,7 @@ pub fn attention_decode_merge_kernel(device: &wgpu::Device) -> &'static Kernel {
         build_kernel_3_with(
             device,
             "mahbot-rlx-wgpu attention_decode_merge",
-            &attention_source(false),
+            &attention_source(KvRead::Wide),
             "attention_decode_merge",
             false,
         )
@@ -4033,7 +4159,7 @@ pub fn attention_mask_kernel(device: &wgpu::Device) -> &'static Kernel {
         build_kernel(
             device,
             "mahbot-rlx-wgpu attention_mask",
-            &attention_source(false),
+            &attention_source(KvRead::Wide),
             "attention_mask",
         )
     })
@@ -4255,17 +4381,29 @@ pub(crate) fn bind_band_stage(body: &str, stage: &str) -> String {
     out
 }
 
-/// Bind `attention.wgsl`'s `%KV_AT%` token to the body that reads K/V: the f32 word, or the half
-/// one, whose two elements share a word. One token rather than a uniform flag, because the width has
-/// to be settled when the module is validated — see [`attention_source`].
-pub(crate) fn bind_kv_at(body: &str, half: bool) -> String {
-    let read = if half {
-        "let h = base + i;\n    let pair = unpack2x16float(bitcast<u32>(arena[h >> 1u]));\n    \
-         return pair[h & 1u];"
-    } else {
-        "return arena[base + i];"
+/// Bind `attention.wgsl`'s `%KV_AT%` token to the body that reads K/V: the f32 word, the half one,
+/// whose two elements share a word, or a packed plane's code and `f16` scale. One token rather than a
+/// uniform flag, because the width has to be settled when the module is validated — see
+/// [`attention_source`] — and a packed read's block index has to be a constant divide.
+pub(crate) fn bind_kv_at(body: &str, kv: KvRead) -> String {
+    let read = match kv {
+        KvRead::Wide => "return arena[base + i];".to_string(),
+        KvRead::Half => "let h = base + i;\n    \
+                         let pair = unpack2x16float(bitcast<u32>(arena[h >> 1u]));\n    \
+                         return pair[h & 1u];"
+            .to_string(),
+        KvRead::Packed { head_dim, block } => format!(
+            // `base` and `i` are bytes here: a code is one byte, at `base + i`, and its block's scale
+            // sits `head_dim` bytes further on, one `f16` a block.
+            "let byte = base + i;\n    \
+             let code = (bitcast<u32>(arena[byte >> 2u]) >> ((byte & 3u) * 8u)) & 0xffu;\n    \
+             let signed = f32(bitcast<i32>(code << 24u) >> 24u);\n    \
+             let sb = base + {head_dim}u + (i / {block}u) * 2u;\n    \
+             let scale = unpack2x16float(bitcast<u32>(arena[sb >> 2u]) >> ((sb & 3u) * 8u)).x;\n    \
+             return signed * scale;"
+        ),
     };
-    let out = body.replace("%KV_AT%", read);
+    let out = body.replace("%KV_AT%", &read);
     assert!(
         !out.contains("%KV_AT%"),
         "a kv_at marker survived its substitution"
@@ -5450,7 +5588,7 @@ mod tests {
             super::ATTENTION_WGSL.contains("%KV_AT%"),
             "attention.wgsl keeps its `%KV_AT%` token, which `kernels::bind_kv_at` binds"
         );
-        let src = super::attention_source(false);
+        let src = super::attention_source(super::KvRead::Wide);
         let module = parse_kernel("attention.wgsl", &src);
         naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
@@ -5463,14 +5601,22 @@ mod tests {
     }
 
     #[test]
-    fn the_half_readers_parse_under_half_storage() {
-        // `unpack2x16float` and `pack2x16float` are what an f16 plane is read and written with, and
-        // naga asks for `SHADER_F16_IN_F32` the moment one appears — the same downlevel flag
+    fn the_narrow_readers_parse_under_half_storage() {
+        // `unpack2x16float` and `pack2x16float` are what a narrow plane is read and written with —
+        // two halves a word, or a packed row's `f16` scale beside its codes — and naga asks for
+        // `SHADER_F16_IN_F32` the moment one appears, the same downlevel flag
         // `device::half_storage_supported()` reports. The product builds no narrow graph without it.
-        let attention_half = super::attention_source(true);
+        let attention_half = super::attention_source(super::KvRead::Half);
+        let attention_packed = super::attention_source(super::KvRead::Packed {
+            head_dim: 128,
+            block: 32,
+        });
+        let kv_pack = super::bind_kv_pack(super::KV_PACK_WGSL, 128, 32);
         for (name, src) in [
-            ("attention.wgsl", attention_half.as_str()),
+            ("attention.wgsl (half)", attention_half.as_str()),
+            ("attention.wgsl (packed)", attention_packed.as_str()),
             ("cast_arena_half.wgsl", super::CAST_ARENA_HALF_WGSL),
+            ("kv_pack.wgsl", kv_pack.as_str()),
         ] {
             let module = parse_kernel(name, src);
             naga::valid::Validator::new(

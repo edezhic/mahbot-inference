@@ -469,12 +469,12 @@ pub(crate) fn record_run(mode: Mode) {
     }
     let readings = walk(label, &rows, marker, heavy.deadline(), bounds, name);
     print(&readings);
-    // A record must mean the half-width cache: a row that fell back to the 32-bit one (the device
-    // cannot hold a half plane) says so in its own reading, and the take is not a record.
-    let fell_back = readings
+    // A record must mean the shipped cache: a row whose cache is the 32-bit reference — fallen back
+    // to, or selected by `MAHBOT_KV_WIDTH` — says so in its own reading, and the take is not a record.
+    let reference_cache = readings
         .iter()
         .any(|reading| reading.detail.get(CACHE).and_then(Value::as_str) == Some(WIDE));
-    if fell_back {
+    if reference_cache {
         // A take already refused for another reason needs the fact, not a second header.
         if screened.is_empty() && !forced_unrecorded {
             refuse_record(label, &[WIDE_CACHE]);
@@ -486,7 +486,7 @@ pub(crate) fn record_run(mode: Mode) {
     if !complete {
         subset_note(label, readings.len(), total);
     }
-    let unscreened = screened.is_empty() && !forced_unrecorded && !fell_back;
+    let unscreened = screened.is_empty() && !forced_unrecorded && !reference_cache;
     let target = if complete && unscreened {
         record_for(label, &readings, record, processor_record)
     } else {
@@ -506,13 +506,12 @@ pub(crate) fn record_run(mode: Mode) {
 pub(crate) const NO_PROCESSOR_RECORD: &str =
     "this mode has no record for the cpu device — a processor take writes nothing";
 
-/// The reading's field naming the generation cache a take used, and the two values it can hold: the
-/// shipped half-width cache and the 32-bit fallback.
+/// The reading's field naming the representation a take used — `packed`, `half` or `wide` — and the
+/// value of the exact 32-bit reference arm.
 pub(crate) const CACHE: &str = "cache";
-pub(crate) const HALF: &str = "half";
 pub(crate) const WIDE: &str = "wide";
 pub(crate) const WIDE_CACHE: &str =
-    "the generation cache fell back to 32 bits — a record means the half-width path";
+    "the generation cache is the 32-bit reference — a record means the shipped packed path";
 
 fn record_for(
     label: &'static str,

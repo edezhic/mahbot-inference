@@ -65,7 +65,7 @@ fn a_rebuilt_cache_carries_the_live_rows_and_nothing_above_them() {
         .expect("the rebuild reads every layer's live rows");
     let mut to = build(grown);
     to.runner
-        .write_plane_rows(cfg.layers, &rows)
+        .write_plane_rows(cfg.layers, hkv, &rows)
         .expect("the rebuild writes every layer's live rows");
 
     // One read past the live rows answers both halves: what the rebuild carried, and that the

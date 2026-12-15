@@ -30,7 +30,7 @@ impl Pass for LowerAttention {
         if !graph
             .nodes()
             .iter()
-            .any(|n| matches!(n.op, Op::Attention { .. }))
+            .any(|n| matches!(n.op, Op::Attention { kv_pack: None, .. }))
         {
             return graph;
         }
@@ -46,6 +46,8 @@ impl Pass for LowerAttention {
                     mask_kind,
                     score_scale,
                     attn_logit_softcap,
+                    kv_pack: None,
+                    ..
                 } => lower_one(
                     &mut out,
                     &inputs,
@@ -347,6 +349,7 @@ mod tests {
                 mask_kind: mask,
                 score_scale: None,
                 attn_logit_softcap: None,
+                kv_pack: None,
             },
             ins,
             Shape::new(q_dims, DType::F32),
@@ -362,7 +365,7 @@ mod tests {
             !lowered
                 .nodes()
                 .iter()
-                .any(|n| matches!(n.op, Op::Attention { .. })),
+                .any(|n| matches!(n.op, Op::Attention { kv_pack: None, .. })),
             "attention left in the graph"
         );
         let got = run_cpu(&lowered, &feeds);
@@ -399,5 +402,40 @@ mod tests {
             Some(vec![1., 1., 0., 1., 0., 0.]),
         );
         check(&[1, 2, 3, 8], &[1, 2, 3, 8], 2, 8, MaskKind::Causal, None);
+    }
+
+    #[test]
+    fn a_packed_attention_is_left_for_the_backend() {
+        let pack = mahbot_rlx_ir::op::KvPack {
+            block: 32,
+            head_dim: 64,
+            kv_heads: 2,
+        };
+        let mut g = Graph::new("packed");
+        let q = g.input("q", Shape::new(&[1, 4, 128], DType::F32));
+        let k = g.input("k", Shape::new(&[1, 4, pack.row_bytes()], DType::U8));
+        let v = g.input("v", Shape::new(&[1, 4, pack.row_bytes()], DType::U8));
+        let m = g.input("m", Shape::new(&[4], DType::F32));
+        let a = g.attention_packed(
+            q,
+            k,
+            v,
+            m,
+            2,
+            64,
+            pack,
+            Shape::new(&[1, 4, 128], DType::F32),
+        );
+        g.set_outputs(vec![a]);
+        let before = g.len();
+        let out = LowerAttention.run(g);
+        assert_eq!(out.len(), before, "a packed attention must not decompose");
+        assert!(matches!(
+            out.node(out.outputs[0]).op,
+            Op::Attention {
+                kv_pack: Some(_),
+                ..
+            }
+        ));
     }
 }
