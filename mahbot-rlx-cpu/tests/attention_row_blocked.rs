@@ -2,15 +2,15 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Long-sequence attention (a score matrix past 4M, 2100 keys): batch 2, a key-padding mask, a spread
-//! of query rows, checked against an f64 reference that skips masked keys.
+//! Long-sequence attention (2100 keys, one 32-row block at a time): batch 2, a key-padding mask, a
+//! spread of query rows, checked against an f64 reference that skips masked keys.
 
 use mahbot_rlx_cpu::arena::Arena;
 use mahbot_rlx_cpu::thunk::{compile_thunks, execute_thunks};
 use mahbot_rlx_ir::{DType, Graph, Op, Shape};
 
 const B: usize = 2;
-const S: usize = 2100; // 2100² = 4.41M scores per head
+const S: usize = 2100;
 const NH: usize = 2;
 const DH: usize = 64;
 

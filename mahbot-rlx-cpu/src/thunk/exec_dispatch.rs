@@ -382,33 +382,84 @@ fn exec_in_pool() -> bool {
     *ON.get_or_init(|| mahbot_rlx_ir::env::flag_or("RLX_CPU_EXEC_IN_POOL", true))
 }
 
-/// Query rows one block of the BLAS route walks. A block reads `rows + window` keys, so a small
-/// block keeps that union close to what each of its rows can use, and 32 keeps the score block
-/// small enough to stay in cache.
+/// Query rows one block of either attention route walks. A windowed block reads `rows + window`
+/// keys; a whole-context block reads the whole key range, the mask standing down the keys above each
+/// row. 32 keeps a windowed block small enough to stay in cache.
 const SCORE_BLOCK_ROWS: usize = 32;
 
-/// The score block one `(batch, head)` of a thunk needs: the query block it walks and the widest key
-/// range one of those blocks reads.
-fn score_block(q_s: usize, k_s: usize, kind: mahbot_rlx_ir::op::MaskKind) -> (usize, usize) {
-    // A window at least as wide as the query leaves the whole matrix in one block: `key_span` still
-    // bounds each row (over a cache longer than the query they start above key 0), but one gemm over
-    // the full key range costs no more than blocks of it.
-    let mahbot_rlx_ir::op::MaskKind::SlidingWindow(w) = kind else {
-        return (q_s, k_s);
-    };
-    // A query longer than the cache has rows past its last key, and those read the whole range.
-    if q_s <= w || q_s > k_s {
-        return (q_s, k_s);
+/// The query rows one score block covers: `SCORE_BLOCK_ROWS`, unless the mask itself bounds the
+/// query — a `Bias` mask's branch needs the whole matrix, and a window at least as wide as the query
+/// keeps one gemm.
+fn score_rows(q_s: usize, kind: mahbot_rlx_ir::op::MaskKind) -> usize {
+    match kind {
+        mahbot_rlx_ir::op::MaskKind::Bias => q_s,
+        mahbot_rlx_ir::op::MaskKind::SlidingWindow(w) if q_s <= w => q_s,
+        _ => SCORE_BLOCK_ROWS.min(q_s),
     }
-    // The widest block is the one that starts one window in: its rows read `[0, w + rows)`.
-    let rows = SCORE_BLOCK_ROWS.min(q_s);
-    (rows, key_span(w + rows - 1, k_s, kind, 0).1)
 }
 
-/// Whether this thunk takes the NEON route — one batch and small shapes. That route walks whole rows,
-/// so its scratch is the full score matrix, where the BLAS route reads only one block's key span.
-fn whole_rows_route(b: usize, q_s: usize, k_s: usize) -> bool {
-    b == 1 && q_s.max(k_s) <= crate::config::RuntimeConfig::global().sdpa_seq_threshold
+/// The widest key range the BLAS arm reads for a block of `rows` — the slice it walks per
+/// `(batch, head)`. The NEON arm reads each row's own span and sizes itself from `k_s`.
+fn blas_keys(rows: usize, q_s: usize, k_s: usize, kind: mahbot_rlx_ir::op::MaskKind) -> usize {
+    match kind {
+        // The block starting one window in reads `[0, w + rows)`; a query past the cache's last key
+        // has rows that read the whole range.
+        mahbot_rlx_ir::op::MaskKind::SlidingWindow(w) if q_s > w && q_s <= k_s => {
+            key_span(w + rows - 1, k_s, kind, 0).1
+        }
+        _ => k_s,
+    }
+}
+
+/// Whether this thunk takes the NEON route — one batch and small shapes. It reads each row's span
+/// whole, one query block at a time, so its scratch is one block of rows by `k_s`.
+fn neon_route(b: usize, q_s: usize, k_s: usize, threshold: usize) -> bool {
+    b == 1 && q_s.max(k_s) <= threshold
+}
+
+/// The NEON arm's attention thunks executed since the last reset — the arm a test that raises
+/// `RLX_SDPA_THRESHOLD` must see run.
+static NEON_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn neon_route_runs() -> usize {
+    NEON_RUNS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The score scratch a schedule needs, in floats. The BLAS route keeps one block per `(batch, head)`
+/// because it walks them in parallel; the NEON route reuses one block across heads and blocks. So the
+/// scratch grows with the key count but not with the query's square — except the two arms that keep
+/// their whole `q_s × k_s` matrix: a `Bias` mask, whose branch adds the whole bias in one piece, and
+/// a window at least as wide as the query, whose row count the window bounds.
+fn score_scratch(thunks: &[Thunk], threshold: usize) -> usize {
+    thunks
+        .iter()
+        .filter_map(|t| match t {
+            Thunk::Attention {
+                batch,
+                seq,
+                kv_seq,
+                heads,
+                bhsd,
+                mask_kind,
+                ..
+            } if !*bhsd => {
+                let (b, q, k, h) = (
+                    *batch as usize,
+                    *seq as usize,
+                    *kv_seq as usize,
+                    *heads as usize,
+                );
+                let rows = score_rows(q, *mask_kind);
+                Some(if neon_route(b, q, k, threshold) {
+                    rows * k
+                } else {
+                    b * h * rows * blas_keys(rows, q, k, *mask_kind)
+                })
+            }
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
@@ -426,6 +477,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
     let mask_thr = schedule.mask_threshold;
     let mask_neg = schedule.mask_neg_inf;
     let score_thr = schedule.score_skip;
+    let sdpa_thr = crate::config::RuntimeConfig::global().sdpa_seq_threshold;
     let thunks = &schedule.thunks;
     let len = thunks.len();
 
@@ -443,45 +495,9 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
         .unwrap_or(0);
     let zero_bias = vec![0f32; max_h];
 
-    // Head-major attention gives each task its own k_s-long block: it needs no up-front scratch, which for
-    // long sequences would be gigabytes zeroed on every run.
-    let sdpa_need = thunks
-        .iter()
-        .filter_map(|t| match t {
-            Thunk::Attention {
-                batch,
-                seq,
-                kv_seq,
-                heads,
-                bhsd,
-                mask_kind,
-                ..
-            } => {
-                let (b, q, k, h) = (
-                    *batch as usize,
-                    *seq as usize,
-                    *kv_seq as usize,
-                    *heads as usize,
-                );
-                if *bhsd {
-                    Some(0)
-                } else {
-                    // The BLAS route reads one query block's key span; the NEON route walks whole rows
-                    // and needs the full matrix, which a block does not cover once the query is wider
-                    // than one. `rows * keys` is under `q * k` by construction.
-                    let (rows, keys) = score_block(q, k, *mask_kind);
-                    let per_head = if whole_rows_route(b, q, k) {
-                        q * k
-                    } else {
-                        rows * keys
-                    };
-                    Some(b * h * per_head)
-                }
-            }
-            _ => None,
-        })
-        .max()
-        .unwrap_or(0);
+    // Head-major attention gives each task its own k_s-long block and needs no up-front scratch; the
+    // flat routes keep one block of rows (see `score_scratch`).
+    let sdpa_need = score_scratch(thunks, sdpa_thr);
     let mut sdpa_scores = vec![0f32; sdpa_need];
     // The first key each batch's mask keeps, reused across attention thunks.
     let mut floors: Vec<usize> = Vec::new();
@@ -1991,8 +2007,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                 // stated against it.
                 let q_offset = k_s.saturating_sub(q_s);
                 // One score block per `(batch, head)` — the same geometry the scratch was sized for.
-                let (block, keys) = score_block(q_s, k_s, *mask_kind);
-                let ss = block * keys;
+                let block = score_rows(q_s, *mask_kind);
                 unsafe {
                     // Slice lengths cover the strided span.
                     let q_len = if bhsd {
@@ -2172,8 +2187,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                         && b == 1
                         && q_s == 1
                         && nh > 1
-                        && (k_s <= crate::config::RuntimeConfig::global().sdpa_seq_threshold
-                            || cfg!(not(rlx_cpu_blas)))
+                        && (k_s <= sdpa_thr || cfg!(not(rlx_cpu_blas)))
                         && *softcap == 0.0
                         && matches!(
                             mask_kind,
@@ -2237,10 +2251,13 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                     }
 
                     // ── Auto-select kernel: NEON dots vs strided BLAS ───
-                    if whole_rows_route(b, q_s, k_s) {
+                    if neon_route(b, q_s, k_s, sdpa_thr) {
                         // ── Sequential NEON path (zero overhead) ──
-                        // `sdpa_need` sized this for whole rows; `ss` is a block's span.
-                        let scores = &mut sdpa_scores[..q_s * k_s];
+                        // Whole rows, one block of query rows at a time: the block is all of the
+                        // scratch, reused across heads and blocks, so it grows with the key count,
+                        // not with the query's square.
+                        NEON_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let scores = &mut sdpa_scores[..block * k_s];
                         #[cfg(rlx_cpu_neon)]
                         let neon_chunks = dh / 4;
                         #[cfg(rlx_cpu_neon)]
@@ -2249,116 +2266,148 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                         for bi in 0..b {
                             for hi in 0..nh {
                                 let kv_hi = hi / group; // GQA/MQA: shared KV head
-                                // Q@K^T via strided NEON dot products
-                                for qi in 0..q_s {
-                                    let q_off = bi * q_s * qrs + qi * qrs + hi * dh;
-                                    let (k_lo, k_hi) =
-                                        key_span(q_offset + qi, k_s, *mask_kind, floors[bi]);
-                                    // `scores` is reused across heads, so the keys below a `Custom`
-                                    // mask's first visible key are the only ones the dot loop leaves
-                                    // unwritten; every other kind's span starts at 0, and the mask
-                                    // applied after the loop covers what lies above it.
-                                    if matches!(mask_kind, mahbot_rlx_ir::op::MaskKind::Custom) {
-                                        scores[qi * k_s..qi * k_s + k_lo].fill(mask_neg);
-                                    }
-                                    for ki in k_lo..k_hi {
-                                        let k_off = bi * k_s * krs + ki * krs + kv_hi * dh;
-                                        let mut dot = 0f32;
-                                        neon_or!(
-                                            {
-                                                use std::arch::aarch64::*;
-                                                let mut acc = vdupq_n_f32(0.0);
-                                                for c in 0..neon_chunks {
-                                                    let vq = vld1q_f32(
-                                                        q_data.as_ptr().add(q_off + c * 4),
-                                                    );
-                                                    let vk = vld1q_f32(
-                                                        k_data.as_ptr().add(k_off + c * 4),
-                                                    );
-                                                    acc = vfmaq_f32(acc, vq, vk);
-                                                }
-                                                dot = vaddvq_f32(acc);
-                                                for d in (neon_chunks * 4)..dh {
-                                                    dot += q_data[q_off + d] * k_data[k_off + d];
-                                                }
-                                            },
-                                            {
-                                                for d in 0..dh {
-                                                    dot += q_data[q_off + d] * k_data[k_off + d];
-                                                }
-                                            }
-                                        );
-                                        scores[qi * k_s + ki] = dot * scale;
-                                        // Inner-loop Custom mask check — Causal / SlidingWindow / None apply outside the loop below.
+                                let mut b0 = 0;
+                                while b0 < q_s {
+                                    let b1 = (b0 + block).min(q_s);
+                                    let rows = b1 - b0;
+                                    // Q@K^T via strided NEON dot products
+                                    for qi in b0..b1 {
+                                        let row = (qi - b0) * k_s;
+                                        let q_off = bi * q_s * qrs + qi * qrs + hi * dh;
+                                        let (k_lo, k_hi) =
+                                            key_span(q_offset + qi, k_s, *mask_kind, floors[bi]);
+                                        // The block is reused across heads and rows, so the keys below
+                                        // a `Custom` mask's first visible key are the only ones the
+                                        // dot loop leaves unwritten; every other kind's span starts at
+                                        // 0, and the mask applied after the loop covers what lies
+                                        // above it.
                                         if matches!(mask_kind, mahbot_rlx_ir::op::MaskKind::Custom)
-                                            && !mask_data.is_empty()
-                                            && mask_data[bi * k_s + ki] < mask_thr
                                         {
-                                            scores[qi * k_s + ki] = mask_neg;
+                                            scores[row..row + k_lo].fill(mask_neg);
                                         }
-                                    }
-                                }
-
-                                if matches!(mask_kind, mahbot_rlx_ir::op::MaskKind::Bias) {
-                                    let off = (bi * nh + hi) * q_s * k_s;
-                                    for i in 0..q_s * k_s {
-                                        scores[i] += mask_data[off + i];
-                                    }
-                                }
-                                apply_synthetic_mask(scores, q_s, k_s, q_offset, 0, *mask_kind);
-                                crate::kernels::neon_softmax(scores, q_s, k_s);
-
-                                // Score@V via strided NEON accumulation (zero-copy).
-                                for qi in 0..q_s {
-                                    let o_off = bi * q_s * hs_v + qi * hs_v + hi * dh_v;
-                                    // Zero output for this head position
-                                    for d in 0..dh_v {
-                                        out_data[o_off + d] = 0.0;
-                                    }
-                                    for ki in 0..k_s {
-                                        let sc = scores[qi * k_s + ki];
-                                        if sc > score_thr {
-                                            let v_off = bi * k_s * vrs + ki * vrs + kv_hi * dh_v;
+                                        for ki in k_lo..k_hi {
+                                            let k_off = bi * k_s * krs + ki * krs + kv_hi * dh;
+                                            let mut dot = 0f32;
                                             neon_or!(
                                                 {
                                                     use std::arch::aarch64::*;
-                                                    let vsc = vdupq_n_f32(sc);
-                                                    for c in 0..neon_chunks_v {
-                                                        let off = c * 4;
-                                                        let vo = vld1q_f32(
-                                                            out_data.as_ptr().add(o_off + off),
+                                                    let mut acc = vdupq_n_f32(0.0);
+                                                    for c in 0..neon_chunks {
+                                                        let vq = vld1q_f32(
+                                                            q_data.as_ptr().add(q_off + c * 4),
                                                         );
-                                                        let vv = vld1q_f32(
-                                                            v_data.as_ptr().add(v_off + off),
+                                                        let vk = vld1q_f32(
+                                                            k_data.as_ptr().add(k_off + c * 4),
                                                         );
-                                                        vst1q_f32(
-                                                            out_data.as_mut_ptr().add(o_off + off),
-                                                            vfmaq_f32(vo, vsc, vv),
-                                                        );
+                                                        acc = vfmaq_f32(acc, vq, vk);
                                                     }
-                                                    // scalar tail if dh_v not a multiple of 4
-                                                    for d in (neon_chunks_v * 4)..dh_v {
-                                                        out_data[o_off + d] +=
-                                                            sc * v_data[v_off + d];
+                                                    dot = vaddvq_f32(acc);
+                                                    for d in (neon_chunks * 4)..dh {
+                                                        dot +=
+                                                            q_data[q_off + d] * k_data[k_off + d];
                                                     }
                                                 },
                                                 {
-                                                    for d in 0..dh_v {
-                                                        out_data[o_off + d] +=
-                                                            sc * v_data[v_off + d];
+                                                    for d in 0..dh {
+                                                        dot +=
+                                                            q_data[q_off + d] * k_data[k_off + d];
                                                     }
                                                 }
                                             );
+                                            scores[row + ki] = dot * scale;
+                                            // Inner-loop Custom mask check — Causal / SlidingWindow / None apply outside the loop below.
+                                            if matches!(
+                                                mask_kind,
+                                                mahbot_rlx_ir::op::MaskKind::Custom
+                                            ) && !mask_data.is_empty()
+                                                && mask_data[bi * k_s + ki] < mask_thr
+                                            {
+                                                scores[row + ki] = mask_neg;
+                                            }
                                         }
                                     }
+
+                                    if matches!(mask_kind, mahbot_rlx_ir::op::MaskKind::Bias) {
+                                        let off = (bi * nh + hi) * q_s * k_s + b0 * k_s;
+                                        for i in 0..rows * k_s {
+                                            scores[i] += mask_data[off + i];
+                                        }
+                                    }
+                                    apply_synthetic_mask(
+                                        &mut scores[..rows * k_s],
+                                        rows,
+                                        k_s,
+                                        q_offset + b0,
+                                        0,
+                                        *mask_kind,
+                                    );
+                                    crate::kernels::neon_softmax(
+                                        &mut scores[..rows * k_s],
+                                        rows,
+                                        k_s,
+                                    );
+
+                                    // Score@V via strided NEON accumulation (zero-copy).
+                                    for qi in b0..b1 {
+                                        let row = (qi - b0) * k_s;
+                                        let o_off = bi * q_s * hs_v + qi * hs_v + hi * dh_v;
+                                        // Zero output for this head position
+                                        for d in 0..dh_v {
+                                            out_data[o_off + d] = 0.0;
+                                        }
+                                        for ki in 0..k_s {
+                                            let sc = scores[row + ki];
+                                            if sc > score_thr {
+                                                let v_off =
+                                                    bi * k_s * vrs + ki * vrs + kv_hi * dh_v;
+                                                neon_or!(
+                                                    {
+                                                        use std::arch::aarch64::*;
+                                                        let vsc = vdupq_n_f32(sc);
+                                                        for c in 0..neon_chunks_v {
+                                                            let off = c * 4;
+                                                            let vo = vld1q_f32(
+                                                                out_data.as_ptr().add(o_off + off),
+                                                            );
+                                                            let vv = vld1q_f32(
+                                                                v_data.as_ptr().add(v_off + off),
+                                                            );
+                                                            vst1q_f32(
+                                                                out_data
+                                                                    .as_mut_ptr()
+                                                                    .add(o_off + off),
+                                                                vfmaq_f32(vo, vsc, vv),
+                                                            );
+                                                        }
+                                                        // scalar tail if dh_v not a multiple of 4
+                                                        for d in (neon_chunks_v * 4)..dh_v {
+                                                            out_data[o_off + d] +=
+                                                                sc * v_data[v_off + d];
+                                                        }
+                                                    },
+                                                    {
+                                                        for d in 0..dh_v {
+                                                            out_data[o_off + d] +=
+                                                                sc * v_data[v_off + d];
+                                                        }
+                                                    }
+                                                );
+                                            }
+                                        }
+                                    }
+                                    b0 = b1;
                                 }
                             }
                         }
                     } else {
                         // ── Parallel strided BLAS path (high throughput) ──
                         // A block of query rows reads only the key range its own mask keeps: `[lo, hi)`
-                        // from the window kind and the mask's first visible key. With neither, the block
-                        // is every row and the range every key — the arithmetic this path always ran.
+                        // from the window kind and the mask's first visible key. A kind with no such
+                        // edge reads every key, a block of rows at a time — the same arithmetic and
+                        // the same keys, with the score buffer bounded by the block instead of the
+                        // query.
+                        let keys = blas_keys(block, q_s, k_s, *mask_kind);
+                        let ss = block * keys;
                         let total_work = b * nh;
                         let q_addr = q_data.as_ptr() as usize;
                         let k_addr = k_data.as_ptr() as usize;
@@ -2393,7 +2442,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                         key_span(q_offset + b1 - 1, k_s, *mask_kind, floors[bi]).1;
                                     let kn = hi_k - lo;
                                     // `key_span` never empties a span over a non-empty key sequence, and a
-                                    // block's union is what `score_block` sized.
+                                    // block's union is what `blas_keys` sized.
                                     debug_assert!(kn > 0 && kn <= keys);
                                     let rows = b1 - b0;
 
@@ -4482,6 +4531,71 @@ mod coalesce_tests {
         assert_eq!(
             coalesce_bcast_axes(&[128, 4, 1], &[4, 1, 0], &[0, 0, 0]).0,
             vec![512]
+        );
+    }
+}
+
+#[cfg(test)]
+mod score_scratch_tests {
+    use super::{Thunk, blas_keys, score_rows, score_scratch};
+    use mahbot_rlx_ir::op::MaskKind;
+
+    fn attention(seq: u32, kv_seq: u32, heads: u32, mask_kind: MaskKind, bhsd: bool) -> Thunk {
+        Thunk::Attention {
+            q: 0,
+            k: 0,
+            v: 0,
+            mask: 0,
+            out: 0,
+            batch: 1,
+            seq,
+            kv_seq,
+            heads,
+            kv_heads: heads,
+            head_dim: 128,
+            v_head_dim: 128,
+            mask_kind,
+            scale: 0.1,
+            softcap: 0.0,
+            q_row_stride: 0,
+            k_row_stride: 0,
+            v_row_stride: 0,
+            bhsd,
+        }
+    }
+
+    /// The whole-context prompt's score buffer is one block of query rows, whatever the prompt and
+    /// whatever the NEON threshold — never the prompt squared.
+    #[test]
+    fn a_whole_context_prompt_keeps_one_block() {
+        assert_eq!(score_rows(4095, MaskKind::Causal), 32);
+        assert_eq!(blas_keys(32, 4095, 4095, MaskKind::Causal), 4095);
+        let prompt = |threshold| {
+            score_scratch(
+                &[attention(4095, 4095, 16, MaskKind::Causal, false)],
+                threshold,
+            )
+        };
+        // 32 rows × 4095 keys × 16 heads, against the 16 × 4095² the whole matrix would take.
+        assert_eq!(prompt(32), 32 * 4095 * 16);
+        // A threshold wide enough to walk the prompt on the NEON route bounds it the same way, and
+        // that route reuses one block across heads.
+        assert_eq!(prompt(4096), 32 * 4095);
+        // The head-major route keeps one row's scores per task and asks for no up-front scratch.
+        assert_eq!(
+            score_scratch(&[attention(4095, 4095, 16, MaskKind::Causal, true)], 32),
+            0
+        );
+    }
+
+    /// A bias mask keeps its whole matrix: its branch adds all `q_s × k_s` entries in one piece.
+    #[test]
+    fn a_bias_mask_keeps_its_matrix() {
+        assert_eq!(score_rows(64, MaskKind::Bias), 64);
+        assert_eq!(blas_keys(64, 64, 64, MaskKind::Bias), 64);
+        assert_eq!(
+            score_scratch(&[attention(64, 64, 16, MaskKind::Bias, false)], 32),
+            64 * 64 * 16
         );
     }
 }

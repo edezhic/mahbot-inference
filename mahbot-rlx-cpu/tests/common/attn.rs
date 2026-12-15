@@ -93,6 +93,42 @@ pub fn val(seed: usize, i: usize) -> f32 {
     ((z >> 40) & 0xffff) as f32 / 65535.0 - 0.5
 }
 
+/// Softmax-weighted `V` for query row `qi` of head `hi` over the causal keys `0..=qi`, in f64: the
+/// keys above the row are the ones its mask hides, and a hidden key's weight is exactly zero.
+pub fn causal_row(
+    qd: &[f32],
+    kd: &[f32],
+    vd: &[f32],
+    hs: usize,
+    dh: usize,
+    qi: usize,
+    hi: usize,
+) -> Vec<f64> {
+    let scale = 1.0 / (dh as f64).sqrt();
+    let qrow = &qd[qi * hs + hi * dh..][..dh];
+    let sc: Vec<f64> = (0..=qi)
+        .map(|ki| {
+            let krow = &kd[ki * hs + hi * dh..][..dh];
+            qrow.iter()
+                .zip(krow)
+                .map(|(&a, &c)| a as f64 * c as f64)
+                .sum::<f64>()
+                * scale
+        })
+        .collect();
+    let mx = sc.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    let w: Vec<f64> = sc.iter().map(|&x| (x - mx).exp()).collect();
+    let z: f64 = w.iter().sum();
+    (0..dh)
+        .map(|d| {
+            (0..=qi)
+                .map(|ki| w[ki] * vd[ki * hs + hi * dh + d] as f64)
+                .sum::<f64>()
+                / z
+        })
+        .collect()
+}
+
 pub fn keyed(name: &str, n: usize) -> Vec<f32> {
     match name {
         "q" => (0..n).map(|i| val(1, i)).collect(),

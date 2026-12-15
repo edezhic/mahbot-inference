@@ -8,13 +8,18 @@
 //! Every route the product can take stops at the keys its mask hides, and the bound is that same
 //! mask: a `SlidingWindow(w)` kind reaches back `w` keys from the row, and a `Custom` mask's first
 //! visible key is where the walk starts. The BLAS route (the product's prompt and decode) walks the
-//! query in blocks and reads each block's `[lo, hi)` span; the NEON route (≤32 keys) and the
-//! head-major route read the same span a row at a time, with the keys outside it pre-filled as
-//! masked; the x86 live-key decode route compacts to the keys the mask keeps. Three paths
-//! deliberately read every key: the f64 reference kernels (`src/f64_kernels.rs`, the reproducible
-//! path), `Op::FusedAttentionBlock`, a prefill-only fused-qkv layout this family never emits, and
-//! `Thunk::FusedAttnBlock`, the thunk-level prefill fusion that rebuilds a matching
-//! QKV→rope→attention chain and asks for no span — none of them is a route a windowed layer takes.
+//! query in blocks of `SCORE_BLOCK_ROWS` rows and reads each block's `[lo, hi)` span; the NEON route
+//! (one batch, `max(q, k)` within `RLX_SDPA_THRESHOLD`) walks the same blocks and reads each row's
+//! span whole, with the keys outside it pre-filled as masked; the head-major route reads the span a
+//! row at a time; the x86 live-key decode route compacts to the keys the mask keeps. So the scratch
+//! is bounded by the block rather than by the query's square — a whole-context prompt that reads
+//! every key would otherwise be the largest term on the processor. A `Bias` mask keeps its
+//! `q_s × k_s` matrix — its branch adds the whole bias in one piece — and so does a window at least
+//! as wide as the query, which the window bounds. Three paths also read every key: the f64 reference
+//! kernels (`src/f64_kernels.rs`, the reproducible path); `Op::FusedAttentionBlock`, the prefill-only
+//! fused-qkv layout this family never emits; and `Thunk::FusedAttnBlock`, the thunk-level prefill
+//! fusion that rebuilds a matching QKV→rope→attention chain and asks for no span — none of them is a
+//! route a windowed layer takes.
 //!
 //! A bound changes how a row's summation groups — a block's span is one gemm and one softmax — but
 //! every key it leaves out is one the mask hides, and a hidden key's weight is exactly zero, so the
