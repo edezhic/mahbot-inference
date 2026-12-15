@@ -289,6 +289,14 @@ fn generation(row: &Row, text: &str, steps: usize, deadline: &Deadline) -> Resul
         ),
         ("text", json!(text)),
         ("warm_reread", json!(re_read)),
+        (
+            run::CACHE,
+            json!(if crate::device::wide_cache()? {
+                run::WIDE
+            } else {
+                run::HALF
+            }),
+        ),
     ]);
     if let Some(at) = moved {
         detail.insert("diverge".to_string(), json!(at));

@@ -1292,10 +1292,10 @@ pub enum ArenaWidthPolicy {
 
 /// The arena width policy a backend actually plans with: one fact, read by both the
 /// analysis in `mahbot_rlx_runtime::check` and the backend that does the planning, so
-/// the two cannot disagree about what a graph will cost. wgpu keeps an f32-uniform
-/// arena *by design* — it pairs it with a shadow f16 side-buffer indexed by the same
-/// logical element index — so [`ArenaWidthPolicy::Hybrid`] would be a layout change,
-/// not a free saving.
+/// the two cannot disagree about what a graph will cost. wgpu plans an f32-uniform
+/// arena and keeps a node out of it only where the op owns the layout
+/// ([`native_width_nodes`]): a plane a graph declares half holds two bytes per element
+/// there, and everything beside it stays four.
 pub const fn arena_width_policy(target: crate::fusion_pipeline::FusionTarget) -> ArenaWidthPolicy {
     use crate::fusion_pipeline::FusionTarget as T;
     match target {
@@ -1307,24 +1307,33 @@ pub const fn arena_width_policy(target: crate::fusion_pipeline::FusionTarget) ->
 
 /// Nodes that must keep their native packed width even under a widening policy, because the op —
 /// not the planner — owns the layout: `Op::Custom` kernels execute at the declared dtype, and
-/// `Op::KvAppend`'s dtype fixes the cache row stride. Closed over alias families, since a view
-/// and its root share bytes; empty unless the policy widens.
-fn native_width_nodes(
+/// `Op::KvAppend`'s dtype fixes the cache row stride. A resident plane declared f16 keeps its two
+/// bytes per element under the graphics path's f32-uniform arena too — the plane is told its width,
+/// and everything that sizes, plans or reads it follows that width. Closed over alias families,
+/// since a view and its root share bytes; empty unless the policy widens.
+pub fn native_width_nodes(
     graph: &Graph,
     policy: ArenaWidthPolicy,
 ) -> std::collections::HashSet<mahbot_rlx_ir::NodeId> {
     let mut seeds = std::collections::HashSet::new();
-    if !matches!(
+    let native_half = matches!(
         policy,
         ArenaWidthPolicy::NativeHalfWidened | ArenaWidthPolicy::NativeBf16Widened
-    ) {
+    );
+    if !native_half && policy != ArenaWidthPolicy::F32Uniform {
         return seeds;
     }
     for n in graph.nodes() {
-        if matches!(
+        // The graphics path widens everything but packed weights; a plane is the one activation
+        // that says otherwise, and it says so by its dtype.
+        let plane = policy == ArenaWidthPolicy::F32Uniform
+            && n.shape.dtype() == mahbot_rlx_ir::DType::F16
+            && matches!(n.op, mahbot_rlx_ir::Op::KvAppend { .. });
+        let owned = matches!(
             n.op,
             mahbot_rlx_ir::Op::Custom { .. } | mahbot_rlx_ir::Op::KvAppend { .. }
-        ) {
+        );
+        if owned && (plane || native_half) {
             seeds.insert(n.id);
             seeds.extend(n.inputs.iter().copied());
         }
@@ -1370,8 +1379,9 @@ fn node_slot_bytes(
     match policy {
         ArenaWidthPolicy::Native => native,
         ArenaWidthPolicy::F32Uniform => {
-            // packed / quantized WEIGHTS keep native (sub-4-B) width; all else f32.
-            if non_f32_param && !widened_param {
+            // packed / quantized WEIGHTS keep native (sub-4-B) width; a plane the graph declared
+            // narrow keeps its own width too; all else f32.
+            if keep_native || (non_f32_param && !widened_param) {
                 native
             } else {
                 f32_wide()

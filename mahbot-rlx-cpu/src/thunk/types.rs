@@ -1111,6 +1111,8 @@ pub enum Thunk {
         /// Memory layout flag. `false` (the historical default) → `[B, S, H, D]` row-major: per-head offset is
         /// `bi*S*H*D + si*H*D + hi*D`.
         bhsd: bool,
+        /// K and V are stored as packed halves: the route reads them at the width their slots hold.
+        kv_half: bool,
     },
     /// RoPE (rotary position embeddings). `src_row_stride` is elements per source row (defaults to `hidden`
     /// for the standalone case; set to `qkv_axis * inner` when the thunk fusion pass below rewires Rope to

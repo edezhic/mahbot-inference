@@ -748,14 +748,16 @@ fn param_lane_readable(dt: mahbot_rlx_ir::DType, elems: usize, slot_bytes: usize
     slot_bytes >= 4 * elems
 }
 
-/// Can every parameter operand of `node` be read as one f32 lane per element? Activations always
-/// are — the planner widens the sub-four-byte encodings at the boundary and `compile_static_inner`
-/// records the payload as `elems * 4` bytes for anything that is not complex — so only an operand
-/// the graph says is a parameter's storage is judged; an arena with no record for it is refused
-/// ([`param_lane_readable`] never sees a slot). [`crate::buffer::unstageable_reason`] answers a
-/// neighbouring question for the *generic* host route, whose staged read is wider than a lane for a
-/// declared `F64`/`I64`; its verdict on those is deliberately not mirrored here, because they
-/// really are one f32 lane per element in an eight-byte slot.
+/// Can every parameter operand of `node` be read as one f32 lane per element? Only an operand the
+/// graph says is a parameter's storage is judged: the typed upload widens a parameter to one f32
+/// lane and `compile_static_inner` records the payload as `elems * 4` bytes for anything that is not
+/// complex. An activation's width is its own slot's — the arena is f32-uniform by default, and a
+/// plane the graph declares half keeps a 2-byte slot — so it is not this predicate's question; an
+/// arena with no record for a parameter is refused ([`param_lane_readable`] never sees a slot).
+/// [`crate::buffer::unstageable_reason`] answers a neighbouring question for the *generic* host
+/// route, whose staged read is wider than a lane for a declared `F64`/`I64`; its verdict on those is
+/// deliberately not mirrored here, because they really are one f32 lane per element in an
+/// eight-byte slot.
 fn param_operands_are_lane_readable(
     graph: &Graph,
     arena: &Arena,
@@ -977,7 +979,7 @@ fn window_offsets(
     }
     for (&id, off) in ids.iter().zip(offsets.iter_mut()) {
         if arena_tensor_in_window(arena, id, base, size) {
-            *off = arena_local_off_f32(arena, id, base);
+            *off = arena_local_off_elems(arena, id, base);
         }
     }
     (base, size, offsets)
@@ -1518,13 +1520,12 @@ fn compile_static_with(
         } else {
             crate::buffer::compact_plan(&graph)
         };
-        Arena::from_compact_plan_split(&dev.device, base, &graph, claimed, true)
+        Arena::from_compact_plan_split(&dev.device, &graph, base, claimed, true)
     } else if packed_in_place {
-        Arena::from_compact_plan_split(&dev.device, plan, &graph, claimed, false)
+        Arena::from_compact_plan_split(&dev.device, &graph, plan, claimed, false)
     } else {
-        // This one never sees a graph, so its record is taken here: one recording per arena, both plans
-        // covered.
-        let mut flat = Arena::from_plan_with_scratch(&dev.device, &plan, claimed);
+        // This one's record is taken here: one recording per arena, both plans covered.
+        let mut flat = Arena::from_plan(&dev.device, &graph, &plan, claimed);
         flat.record_param_storage(&graph);
         flat
     };
@@ -1543,17 +1544,54 @@ fn compile_static_with(
         );
     }
     // Override slot lengths with the actual byte counts so readback returns the right element count
-    // (slots may be padded for alignment).
+    // (slots may be padded for alignment). A half slot's length is its two-byte elements exactly,
+    // as `finish_plan` records it: rounding it to a word would decode one element past an odd count
+    // instead of letting the readback refuse the region by name.
     for node in graph.nodes() {
-        arena.set_actual_len(node.id, crate::buffer::actual_slot_bytes(node));
+        let actual = if arena.is_half(node.id) {
+            node.shape.num_elements().unwrap_or(0) * 2
+        } else {
+            crate::buffer::actual_slot_bytes(node, false)
+        };
+        arena.set_actual_len(node.id, actual);
+    }
+    // A slot's width is the arena's, not the op's: a kernel indexes it as f32 words unless its op
+    // reads the width, so a half slot (two bytes per element) reaching any other one is read as
+    // words — garbage rather than a refusal. The ops that read the width are the pure views (which
+    // share their root's bytes), `Cast` (a row's narrow or widen), `KvAppend` (the row feed),
+    // `Attention` (K/V through `kv_at`) and the graph's own inputs and outputs. The unfuse
+    // half-activation pack is the one path whose ops read halves without saying so here, and it
+    // declares itself (`crate::unfuse::half_packed`).
+    if !crate::unfuse::half_packed() {
+        for node in graph.nodes() {
+            let half = arena.is_half(node.id) || node.inputs.iter().any(|&id| arena.is_half(id));
+            if !half
+                || mahbot_rlx_compile::memory::is_pure_view(&graph, node)
+                || matches!(
+                    node.op,
+                    Op::Cast { .. } | Op::KvAppend { .. } | Op::Attention { .. } | Op::Input { .. }
+                )
+                || graph.outputs.contains(&node.id)
+            {
+                continue;
+            }
+            panic!(
+                "mahbot-rlx-wgpu {:?} node={:?}: a half slot holds two bytes per element and this \
+                 op reads and writes f32 words — only the pure views, `Cast`, `KvAppend`, \
+                 `Attention`, `Input` and the graph's outputs may touch one",
+                node.op.kind(),
+                node.id,
+            );
+        }
     }
     drop(mark);
     mark = crate::compile_report::Phase::start("init");
 
-    // Initialize Constants directly into the arena. The wgpu arena is f32- uniform (4 bytes/elem;
-    // integer inputs are widened on upload), so integer and bool constants must be converted to f32
-    // here too — writing their raw bytes would corrupt them (e.g. the VITS sequence-mask `arange` i64
-    // const, 8 bytes/elem, read back as f32 garbage → all-zero mask → dead encoder).
+    // Initialize Constants directly into the arena. The arena is f32-uniform by default and a plane
+    // the graph declares half keeps a 2-byte slot; a constant is neither, so integer and bool
+    // constants must be converted to f32 here too — writing their raw bytes would corrupt them (e.g.
+    // the VITS sequence-mask `arange` i64 const, 8 bytes/elem, read back as f32 garbage → all-zero
+    // mask → dead encoder).
     for node in graph.nodes() {
         if let Op::Constant { data } = &node.op
             && arena.has(node.id)
@@ -2105,7 +2143,7 @@ fn compile_static_with(
             let out_off = off(node.id, &mut base, &mut size);
             let rebase = |id: NodeId, had: u32| -> u32 {
                 if arena_tensor_in_window(&arena, id, base, size) {
-                    arena_local_off_f32(&arena, id, base)
+                    arena_local_off_elems(&arena, id, base)
                 } else {
                     had
                 }
@@ -2349,7 +2387,7 @@ fn compile_static_with(
                     && b_bytes > arena_stage_cap()
                     && arena_tensor_in_window(&arena, b_id, base, size)
                 {
-                    arena_local_off_f32(&arena, b_id, base)
+                    arena_local_off_elems(&arena, b_id, base)
                 } else {
                     arena_off_in_bind_window(
                         &graph,
@@ -2364,12 +2402,12 @@ fn compile_static_with(
                     )
                 };
                 let a_off_f32 = if arena_tensor_in_window(&arena, a_id, base, size) {
-                    arena_local_off_f32(&arena, a_id, base)
+                    arena_local_off_elems(&arena, a_id, base)
                 } else {
                     a_off_f32
                 };
                 let b_off_f32 = if b_in_arena && arena_tensor_in_window(&arena, b_id, base, size) {
-                    arena_local_off_f32(&arena, b_id, base)
+                    arena_local_off_elems(&arena, b_id, base)
                 } else {
                     b_off_f32
                 };
@@ -2401,7 +2439,7 @@ fn compile_static_with(
                     c_batch_stride: c_bs,
                     a_off_f32,
                     b_off_f32,
-                    c_off_f32: arena_local_off_f32(&arena, node.id, base),
+                    c_off_f32: arena_local_off_elems(&arena, node.id, base),
                     has_bias: 0,
                     bias_off_f32: 0,
                     act_id: 0xFFFF,
@@ -2553,17 +2591,17 @@ fn compile_static_with(
                         &mut size,
                     );
                     let a_off = if arena_tensor_in_window(&arena, a_id, base, size) {
-                        arena_local_off_f32(&arena, a_id, base)
+                        arena_local_off_elems(&arena, a_id, base)
                     } else {
                         a_off
                     };
                     let b_off = if arena_tensor_in_window(&arena, b_id, base, size) {
-                        arena_local_off_f32(&arena, b_id, base)
+                        arena_local_off_elems(&arena, b_id, base)
                     } else {
                         b_off
                     };
                     let c_off = if arena_tensor_in_window(&arena, node.id, base, size) {
-                        arena_local_off_f32(&arena, node.id, base)
+                        arena_local_off_elems(&arena, node.id, base)
                     } else {
                         c_off
                     };
@@ -2667,17 +2705,17 @@ fn compile_static_with(
                     &mut size,
                 );
                 let a_off = if arena_tensor_in_window(&arena, a_id, base, size) {
-                    arena_local_off_f32(&arena, a_id, base)
+                    arena_local_off_elems(&arena, a_id, base)
                 } else {
                     a_off
                 };
                 let b_off = if arena_tensor_in_window(&arena, b_id, base, size) {
-                    arena_local_off_f32(&arena, b_id, base)
+                    arena_local_off_elems(&arena, b_id, base)
                 } else {
                     b_off
                 };
                 let c_off = if arena_tensor_in_window(&arena, node.id, base, size) {
-                    arena_local_off_f32(&arena, node.id, base)
+                    arena_local_off_elems(&arena, node.id, base)
                 } else {
                     c_off
                 };
@@ -2747,7 +2785,7 @@ fn compile_static_with(
                     );
                 }
                 let a_off = if a_in {
-                    arena_local_off_f32(&arena, a_id, base)
+                    arena_local_off_elems(&arena, a_id, base)
                 } else {
                     if a_len > crate::buffer::STAGED_OPERAND_MAX as u64 {
                         panic!(
@@ -2762,7 +2800,7 @@ fn compile_static_with(
                     ((a_dst.saturating_sub(base)) / 4) as u32
                 };
                 let b_off = if b_in {
-                    arena_local_off_f32(&arena, b_id, base)
+                    arena_local_off_elems(&arena, b_id, base)
                 } else {
                     if b_len > crate::buffer::STAGED_OPERAND_MAX as u64 {
                         panic!(
@@ -2780,7 +2818,7 @@ fn compile_static_with(
                     n: elems,
                     a_off,
                     b_off,
-                    c_off: arena_local_off_f32(&arena, node.id, base),
+                    c_off: arena_local_off_elems(&arena, node.id, base),
                     op: compare_op_id(*cop),
                     a_rep: 1,
                     a_len: 0,
@@ -2834,7 +2872,7 @@ fn compile_static_with(
                 let p = UnaryParams {
                     n: elems,
                     in_off,
-                    out_off: arena_local_off_f32(&arena, node.id, base),
+                    out_off: arena_local_off_elems(&arena, node.id, base),
                     op: activation_op_id(*act),
                 };
                 schedule.push(Step::Unary {
@@ -2879,7 +2917,7 @@ fn compile_static_with(
                     );
                 }
                 let cond_off = if cond_in {
-                    arena_local_off_f32(&arena, cond_id, base)
+                    arena_local_off_elems(&arena, cond_id, base)
                 } else {
                     if cond_len > crate::buffer::STAGED_OPERAND_MAX as u64 {
                         panic!("mahbot-rlx-wgpu: Where staging cond too large ({cond_len} bytes)");
@@ -2892,7 +2930,7 @@ fn compile_static_with(
                     ((cond_dst.saturating_sub(base)) / 4) as u32
                 };
                 let x_off = if x_in {
-                    arena_local_off_f32(&arena, x_id, base)
+                    arena_local_off_elems(&arena, x_id, base)
                 } else {
                     if x_len > crate::buffer::STAGED_OPERAND_MAX as u64 {
                         panic!("mahbot-rlx-wgpu: Where staging x too large ({x_len} bytes)");
@@ -2905,7 +2943,7 @@ fn compile_static_with(
                     ((x_dst.saturating_sub(base)) / 4) as u32
                 };
                 let y_off = if y_in {
-                    arena_local_off_f32(&arena, y_id, base)
+                    arena_local_off_elems(&arena, y_id, base)
                 } else {
                     if y_len > crate::buffer::STAGED_OPERAND_MAX as u64 {
                         panic!("mahbot-rlx-wgpu: Where staging y too large ({y_len} bytes)");
@@ -2922,7 +2960,7 @@ fn compile_static_with(
                     cond_off,
                     x_off,
                     y_off,
-                    out_off: arena_local_off_f32(&arena, node.id, base),
+                    out_off: arena_local_off_elems(&arena, node.id, base),
                     _p0: 0,
                     _p1: 0,
                     _p2: 0,
@@ -2967,7 +3005,7 @@ fn compile_static_with(
                     );
                 }
                 let a_off = if a_in {
-                    arena_local_off_f32(&arena, a_id, base)
+                    arena_local_off_elems(&arena, a_id, base)
                 } else {
                     if a_len > crate::buffer::STAGED_OPERAND_MAX as u64 {
                         panic!("mahbot-rlx-wgpu: Fma staging a too large ({a_len} bytes)");
@@ -2980,7 +3018,7 @@ fn compile_static_with(
                     ((a_dst.saturating_sub(base)) / 4) as u32
                 };
                 let b_off = if b_in {
-                    arena_local_off_f32(&arena, b_id, base)
+                    arena_local_off_elems(&arena, b_id, base)
                 } else {
                     if b_len > crate::buffer::STAGED_OPERAND_MAX as u64 {
                         panic!("mahbot-rlx-wgpu: Fma staging b too large ({b_len} bytes)");
@@ -2993,7 +3031,7 @@ fn compile_static_with(
                     ((b_dst.saturating_sub(base)) / 4) as u32
                 };
                 let c_off = if c_in {
-                    arena_local_off_f32(&arena, c_id, base)
+                    arena_local_off_elems(&arena, c_id, base)
                 } else {
                     if c_len > crate::buffer::STAGED_OPERAND_MAX as u64 {
                         panic!("mahbot-rlx-wgpu: Fma staging c too large ({c_len} bytes)");
@@ -3010,7 +3048,7 @@ fn compile_static_with(
                     a_off,
                     b_off,
                     c_off,
-                    out_off: arena_local_off_f32(&arena, node.id, base),
+                    out_off: arena_local_off_elems(&arena, node.id, base),
                     _p0: 0,
                     _p1: 0,
                     _p2: 0,
@@ -3078,7 +3116,7 @@ fn compile_static_with(
                 patch_region_cast_subs(chain, &mut chain_enc);
                 let tail =
                     mahbot_rlx_ir::encode_prologue_tail(*prologue, &slice_shape, *prologue_input);
-                let base_dst = arena_local_off_f32(&arena, node.id, base);
+                let base_dst = arena_local_off_elems(&arena, node.id, base);
                 let use_single = mahbot_rlx_ir::fk_batch_use_single_launch(n, *prologue);
                 if use_single {
                     let mut batch_input_offs = [0u32; 64];
@@ -3228,7 +3266,7 @@ fn compile_static_with(
                     len: elems,
                     num_inputs: *num_inputs,
                     num_steps: chain.len() as u32,
-                    dst_off: arena_local_off_f32(&arena, node.id, base),
+                    dst_off: arena_local_off_elems(&arena, node.id, base),
                     input_offs,
                     chain: chain_enc,
                     scalar_input_mask: *scalar_input_mask,
@@ -3313,7 +3351,7 @@ fn compile_static_with(
                     reduce_dim,
                     inner,
                     in_off,
-                    out_off: arena_local_off_f32(&arena, node.id, base),
+                    out_off: arena_local_off_elems(&arena, node.id, base),
                     op: reduce_op_id(*rop),
                     _p0: 0,
                     _p1: 0,
@@ -3377,12 +3415,12 @@ fn compile_static_with(
                     &mut size,
                 );
                 let in_off = if arena_tensor_in_window(&arena, in_id, base, size) {
-                    arena_local_off_f32(&arena, in_id, base)
+                    arena_local_off_elems(&arena, in_id, base)
                 } else {
                     in_off
                 };
                 let out_off = if arena_tensor_in_window(&arena, node.id, base, size) {
-                    arena_local_off_f32(&arena, node.id, base)
+                    arena_local_off_elems(&arena, node.id, base)
                 } else {
                     out_off
                 };
@@ -3495,31 +3533,31 @@ fn compile_static_with(
                     // Same stale-offset trap as FusedResidualLN: staging gamma/beta can widen `base`, leaving earlier
                     // locals pointing at the wrong stripe (zeros / wrong tensors).
                     let in_off = if arena_tensor_in_window(&arena, h_id, base, size) {
-                        arena_local_off_f32(&arena, h_id, base)
+                        arena_local_off_elems(&arena, h_id, base)
                     } else {
                         in_off
                     };
                     let residual_off = if arena_tensor_in_window(&arena, delta_id, base, size) {
-                        arena_local_off_f32(&arena, delta_id, base)
+                        arena_local_off_elems(&arena, delta_id, base)
                     } else {
                         residual_off
                     };
                     let sum_off = if arena_tensor_in_window(&arena, sum_id, base, size) {
-                        arena_local_off_f32(&arena, sum_id, base)
+                        arena_local_off_elems(&arena, sum_id, base)
                     } else {
                         sum_off
                     };
                     let gamma_off = if arena_tensor_in_window(&arena, gamma_id, base, size) {
-                        arena_local_off_f32(&arena, gamma_id, base)
+                        arena_local_off_elems(&arena, gamma_id, base)
                     } else {
                         gamma_off
                     };
                     let beta_off = if arena_tensor_in_window(&arena, beta_id, base, size) {
-                        arena_local_off_f32(&arena, beta_id, base)
+                        arena_local_off_elems(&arena, beta_id, base)
                     } else {
                         beta_off
                     };
-                    let ln_out_off = arena_local_off_f32(&arena, node.id, base);
+                    let ln_out_off = arena_local_off_elems(&arena, node.id, base);
                     let frl_tee_vec4 = crate::backend::norm_vec4_ok(
                         inner,
                         &[
@@ -3632,21 +3670,21 @@ fn compile_static_with(
                 // was resolved can widen or relocate `base`, leaving `in_off` pointing at the wrong stripe (reads
                 // zeros/garbage — this is the plain, non-tee LayerNorm/RmsNorm path used by every DiT block).
                 let in_off = if arena_tensor_in_window(&arena, in_id, base, size) {
-                    arena_local_off_f32(&arena, in_id, base)
+                    arena_local_off_elems(&arena, in_id, base)
                 } else {
                     in_off
                 };
                 let gamma_off = if arena_tensor_in_window(&arena, gamma_id, base, size) {
-                    arena_local_off_f32(&arena, gamma_id, base)
+                    arena_local_off_elems(&arena, gamma_id, base)
                 } else {
                     gamma_off
                 };
                 let beta_off = if arena_tensor_in_window(&arena, beta_id, base, size) {
-                    arena_local_off_f32(&arena, beta_id, base)
+                    arena_local_off_elems(&arena, beta_id, base)
                 } else {
                     beta_off
                 };
-                let out_off = arena_local_off_f32(&arena, node.id, base);
+                let out_off = arena_local_off_elems(&arena, node.id, base);
                 let vec4 =
                     crate::backend::norm_vec4_ok(inner, &[in_off, out_off, gamma_off, beta_off]);
                 let p = LayerNormParams {
@@ -3725,12 +3763,12 @@ fn compile_static_with(
                 );
                 // Re-resolve if staging relocated `base` (stale-offset trap).
                 let out_off = if arena_tensor_in_window(&arena, node.id, base, size) {
-                    arena_local_off_f32(&arena, node.id, base)
+                    arena_local_off_elems(&arena, node.id, base)
                 } else {
                     out_off
                 };
                 let in_off = if arena_tensor_in_window(&arena, in_id, base, size) {
-                    arena_local_off_f32(&arena, in_id, base)
+                    arena_local_off_elems(&arena, in_id, base)
                 } else {
                     in_off
                 };
@@ -3774,12 +3812,13 @@ fn compile_static_with(
             }
 
             Op::Cast { to } => {
-                // The wgpu arena is f32-uniform (every value stored as f32), so a Cast is a per-element re-encode
-                // of the already-f32 value. Three regimes, matching mahbot-rlx-cpu: * identity (mode 0): int→float
-                // / float→float / same-kind / Bool→num — the stored f32 already holds the right value, so the
-                // proven `BufferCopy` value-move suffices. * float→int (mode 1): must truncate toward zero and
-                // SATURATE to the destination int range (Rust `x as iN` semantics); a plain copy WRONGLY kept 3.7
-                // as 3.7.
+                // Every slot but a half plane holds f32 words, so a Cast there is a per-element re-encode of
+                // the already-f32 value; a half plane is the one whose two sides differ in width, and it is
+                // the branch below. Three regimes for the f32 ones, matching mahbot-rlx-cpu: * identity (mode
+                // 0): int→float / float→float / same-kind / Bool→num — the stored f32 already holds the right
+                // value, so the proven `BufferCopy` value-move suffices. * float→int (mode 1): must truncate
+                // toward zero and SATURATE to the destination int range (Rust `x as iN` semantics); a plain copy
+                // WRONGLY kept 3.7 as 3.7.
                 let in_id = node.inputs[0];
                 let src_dt = graph.node(in_id).shape.dtype();
                 let dst_dt = *to;
@@ -3791,6 +3830,91 @@ fn compile_static_with(
                          arena has no F64 storage and this backend does not \
                          demote it to f32 — run this cast on CPU/Metal"
                     );
+                }
+                let src_half = arena.is_half(in_id);
+                let dst_half = arena.is_half(node.id);
+                if src_half || dst_half {
+                    // A half slot holds two bytes per element, so this is the one cast whose two
+                    // sides differ in width. Half→half is a plain move; either direction between the
+                    // widths is a pass over the arena itself, since a widen-into-scratch would
+                    // defeat the width.
+                    let src = arena.offset(in_id);
+                    let dst = arena.offset(node.id);
+                    if src_half && dst_half {
+                        if src != dst {
+                            let bytes = arena.len_of(in_id).min(arena.len_of(node.id));
+                            schedule.push(Step::BufferCopy {
+                                src_byte_off: src as u64,
+                                dst_byte_off: dst as u64,
+                                bytes: bytes as u32,
+                            });
+                        }
+                        continue;
+                    }
+                    let mode = if dst_half { 1u32 } else { 2u32 };
+                    // The narrow pass writes one destination word per thread, so its element count
+                    // and its destination offset both have to pair up.
+                    assert!(
+                        mode == 2 || (elems.is_multiple_of(2) && dst.is_multiple_of(4)),
+                        "mahbot-rlx-wgpu Op::Cast {src_dt:?}->{dst_dt:?} node={:?}: a narrow of \
+                         {elems} elements at byte {dst} does not split into whole words",
+                        node.id
+                    );
+                    let win_ids = [node.id, in_id];
+                    let mut scratch = arena.scratch_off as u64;
+                    let (mut base, mut size, _) = arena_multi_op_window(
+                        &dev.device,
+                        &arena,
+                        &graph,
+                        &param_offsets,
+                        &mut schedule,
+                        &mut scratch,
+                        &win_ids,
+                    );
+                    base =
+                        arena_bind_window_covering_scratch_if_needed(&arena, base, size, scratch);
+                    let src_off = arena_off_in_bind_window_elems(
+                        &graph,
+                        &param_offsets,
+                        &dev.device,
+                        &arena,
+                        &mut schedule,
+                        &mut scratch,
+                        in_id,
+                        &mut base,
+                        &mut size,
+                    );
+                    let dst_off = arena_local_off_elems(&arena, node.id, base);
+                    assert!(
+                        arena_tensor_in_window(&arena, node.id, base, size),
+                        "mahbot-rlx-wgpu Op::Cast node={:?}: the destination slot at {} lies \
+                         outside the bind window {base}+{size}",
+                        node.id,
+                        arena.offset(node.id),
+                    );
+                    let Some(kernel) = crate::kernels::cast_arena_half_kernel(&dev.device) else {
+                        panic!(
+                            "mahbot-rlx-wgpu Op::Cast {src_dt:?}->{dst_dt:?} node={:?}: the adapter \
+                             holds no halves, so this graph's plane has nowhere to narrow to",
+                            node.id
+                        );
+                    };
+                    let p = CastF32ToF16Params {
+                        src_off,
+                        len: elems,
+                        dst_off,
+                        scale_bits: 0,
+                        mode,
+                        _p0: 0,
+                        _p1: 0,
+                        _p2: 0,
+                    };
+                    schedule.push(Step::CastF32ToF16 { params: p });
+                    let u = emit_uniform(std::mem::size_of::<CastF32ToF16Params>());
+                    let bg = bind_arena_window(&dev.device, kernel, &arena, base, size, &u);
+                    uniforms.push(u);
+                    bind_groups.push(bg);
+                    continue;
                 }
                 if src_dt.is_complex() || dst_dt.is_complex() {
                     if src_dt == dst_dt {
@@ -3847,7 +3971,7 @@ fn compile_static_with(
                     let p = ComplexCastParams {
                         n: elems,
                         in_off,
-                        out_off: arena_local_off_f32(&arena, node.id, base),
+                        out_off: arena_local_off_elems(&arena, node.id, base),
                         mode,
                         _p0: 0,
                         _p1: 0,
@@ -3922,7 +4046,7 @@ fn compile_static_with(
                     let p = CastParams {
                         n: elems,
                         in_off,
-                        out_off: arena_local_off_f32(&arena, node.id, base),
+                        out_off: arena_local_off_elems(&arena, node.id, base),
                         mode,
                         lo_bits: lo.to_bits(),
                         hi_bits: hi.to_bits(),
@@ -4215,12 +4339,12 @@ fn compile_static_with(
                     &mut size,
                 );
                 let in_off = if arena_tensor_in_window(&arena, in_id, base, size) {
-                    arena_local_off_f32(&arena, in_id, base)
+                    arena_local_off_elems(&arena, in_id, base)
                 } else {
                     in_off
                 };
                 let out_off = if arena_tensor_in_window(&arena, node.id, base, size) {
-                    arena_local_off_f32(&arena, node.id, base)
+                    arena_local_off_elems(&arena, node.id, base)
                 } else {
                     out_off
                 };
@@ -4268,7 +4392,7 @@ fn compile_static_with(
 
             Op::KvAppend { axis, pos } => {
                 let cache = graph.node(node.inputs[0]);
-                let inner_bytes = kv_row_bytes(&cache.shape, *axis);
+                let inner_bytes = kv_row_bytes(&arena, node.inputs[0], &cache.shape, *axis);
                 let outer = kv_row_outer(&cache.shape, *axis);
                 let stride = cache.shape.dim(*axis).unwrap_static() * inner_bytes;
                 let base = arena.offset(node.id);
@@ -4448,8 +4572,8 @@ fn compile_static_with(
                     if pair_ok(in_id) {
                         let (base, size) =
                             arena_window_for_nodes(&dev.device, &arena, &[node.id, in_id]);
-                        let in_off = arena_local_off_f32(&arena, in_id, base);
-                        let out_off = arena_local_off_f32(&arena, node.id, base);
+                        let in_off = arena_local_off_elems(&arena, in_id, base);
+                        let out_off = arena_local_off_elems(&arena, node.id, base);
                         let vec4 = vec4_move_ok(inner_lanes, in_off, out_off)
                             && vec4_axes_fit(inner_lanes, axis_in, outer, max_wg);
                         let p = NarrowConcatParams {
@@ -4488,7 +4612,7 @@ fn compile_static_with(
                         });
                         let (base, size) = arena_window_for_nodes(&dev.device, &arena, &[node.id]);
                         let in_off = ((dst.saturating_sub(base)) / 4) as u32;
-                        let out_off = arena_local_off_f32(&arena, node.id, base);
+                        let out_off = arena_local_off_elems(&arena, node.id, base);
                         let vec4 = vec4_move_ok(inner_lanes, in_off, out_off)
                             && vec4_axes_fit(inner_lanes, axis_in, outer, max_wg);
                         let p = NarrowConcatParams {
@@ -4606,6 +4730,24 @@ fn compile_static_with(
                 } = plan;
                 let scale = score_scale.unwrap_or(1.0_f32 / (hd as f32).sqrt());
                 let cap_bits = attn_logit_softcap.unwrap_or(0.0_f32).to_bits();
+                // A plane the graph declared f16 is two bytes per element inside the arena, and the
+                // kernel reads it through `kv_at`; every other arrangement below treats K/V as f32
+                // words, so it refuses one rather than reading halves as words.
+                let kv_half = arena.is_half(k_id) || arena.is_half(v_id);
+                assert!(
+                    !kv_half || arena.is_half(k_id) == arena.is_half(v_id),
+                    "mahbot-rlx-wgpu Attention node={:?}: K and V are one plane's halves, so they \
+                     share a width (k={:?} v={:?})",
+                    node.id,
+                    k_id,
+                    v_id,
+                );
+                assert!(
+                    !kv_half || packed_parent.is_none(),
+                    "mahbot-rlx-wgpu Attention node={:?}: the fused QKV parent is an f32 operand and \
+                     cannot be the half plane",
+                    node.id
+                );
 
                 let mask_id = if mask_kind_id == 2 || mask_kind_id == 4 {
                     Some(node.inputs[3])
@@ -4635,9 +4777,11 @@ fn compile_static_with(
                         arena_bind_window_covering_scratch_if_needed(&arena, base, size, scratch);
                 }
                 let rebase = |base: u64, size: u64, prev: (u32, u32, u32, u32, u32)| {
+                    // An operand's offset is in its own element units: f32 words, or a half plane's
+                    // two-byte elements, which is what `kv_at` indexes.
                     let read = |id: NodeId, off: u32| {
                         if arena_tensor_in_window(&arena, id, base, size) {
-                            arena_local_off_f32(&arena, id, base)
+                            arena_local_off_elems(&arena, id, base)
                         } else {
                             off
                         }
@@ -4645,7 +4789,7 @@ fn compile_static_with(
                     let (q, k, v, out, mask) = prev;
                     let (q, k, v) = if let Some((parent, head_width)) = packed_parent {
                         let p = if arena_tensor_in_window(&arena, parent, base, size) {
-                            arena_local_off_f32(&arena, parent, base)
+                            arena_local_off_elems(&arena, parent, base)
                         } else {
                             q
                         };
@@ -4674,7 +4818,7 @@ fn compile_static_with(
                                   scratch: &mut u64,
                                   base: &mut u64,
                                   size: &mut u64| {
-                        arena_off_in_bind_window(
+                        arena_off_in_bind_window_elems(
                             &graph,
                             &param_offsets,
                             &dev.device,
@@ -4751,6 +4895,27 @@ fn compile_static_with(
                 let coop_taken = coop_ok && route_fits;
                 if dense_coop && !coop_taken {
                     attention_dense_coop_declines += 1;
+                }
+                // Only the fused entries read a plane through `kv_at`; every other arrangement below
+                // hands K/V to an f32 kernel, so one it cannot read is refused here rather than
+                // silently read as words.
+                if kv_half {
+                    let route = if coop_taken {
+                        Some("the dense cooperative route")
+                    } else if decompose && route_fits {
+                        Some("the many-row dense route")
+                    } else if band {
+                        Some("the band route")
+                    } else {
+                        None
+                    };
+                    if let Some(route) = route {
+                        panic!(
+                            "mahbot-rlx-wgpu Attention node={:?}: {route} reads K/V as f32 words \
+                             and cannot serve a half plane (k={:?} v={:?})",
+                            node.id, k_id, v_id,
+                        );
+                    }
                 }
                 // A step the band kernel's admission refused keeps the arrangement it had — the dense square's fused
                 // walk, because the cooperative form was not booked for it, or the causal-window step's own route
@@ -5447,6 +5612,7 @@ fn compile_static_with(
                 schedule.push(Step::Attention {
                     params: p,
                     band,
+                    half: kv_half,
                     mask_buf: None,
                 });
                 if let Some((tmp_byte, bytes)) = attn_scratch_copy {
@@ -5456,7 +5622,7 @@ fn compile_static_with(
                         bytes,
                     });
                 }
-                let ak = attention_kernel(&dev.device);
+                let ak = attention_kernel(&dev.device, kv_half);
                 let u = emit_uniform(std::mem::size_of::<AttentionParams>());
                 let split_rows = batch.saturating_mul(heads);
                 let parts_bytes = attention_route::attention_parts_bytes_for_grid(split_rows, hd_v);
@@ -5637,7 +5803,7 @@ fn compile_static_with(
                     in_off,
                     cos_off,
                     sin_off,
-                    out_off: arena_local_off_f32(&arena, node.id, base),
+                    out_off: arena_local_off_elems(&arena, node.id, base),
                     last_dim: last as u32,
                     batch,
                     seq_stride: seq,
@@ -5790,12 +5956,12 @@ fn compile_static_with(
                     &mut size,
                 );
                 let in_off = if arena_tensor_in_window(&arena, in_id, base, size) {
-                    arena_local_off_f32(&arena, in_id, base)
+                    arena_local_off_elems(&arena, in_id, base)
                 } else {
                     in_off
                 };
                 let out_off = if arena_tensor_in_window(&arena, node.id, base, size) {
-                    arena_local_off_f32(&arena, node.id, base)
+                    arena_local_off_elems(&arena, node.id, base)
                 } else {
                     out_off
                 };
@@ -5925,7 +6091,7 @@ fn compile_static_with(
                 }
                 let in_off = if table_anchor && arena_tensor_in_window(&arena, table_id, base, size)
                 {
-                    arena_local_off_f32(&arena, table_id, base)
+                    arena_local_off_elems(&arena, table_id, base)
                 } else {
                     arena_off_in_bind_window(
                         &graph,
@@ -5950,7 +6116,7 @@ fn compile_static_with(
                     &mut base,
                     &mut size,
                 );
-                let out_off = arena_local_off_f32(&arena, node.id, base);
+                let out_off = arena_local_off_elems(&arena, node.id, base);
                 if *axis == 0 {
                     let table_shape = graph.node(table_id).shape.dims();
                     let idx_shape = graph.node(idx_id).shape.dims();
@@ -6200,7 +6366,7 @@ fn compile_static_with(
                         && b_bytes > arena_stage_cap()
                         && arena_tensor_in_window(&arena, b_id, base, size)
                     {
-                        arena_local_off_f32(&arena, b_id, base)
+                        arena_local_off_elems(&arena, b_id, base)
                     } else {
                         arena_off_in_bind_window(
                             &graph,
@@ -6360,7 +6526,7 @@ fn compile_static_with(
                         && b_bytes > arena_stage_cap()
                         && arena_tensor_in_window(&arena, b_id, base, size)
                     {
-                        arena_local_off_f32(&arena, b_id, base)
+                        arena_local_off_elems(&arena, b_id, base)
                     } else {
                         arena_off_in_bind_window(
                             &graph,
@@ -6430,7 +6596,7 @@ fn compile_static_with(
                         c_batch_stride: 0,
                         a_off_f32,
                         b_off_f32,
-                        c_off_f32: arena_local_off_f32(&arena, node.id, base),
+                        c_off_f32: arena_local_off_elems(&arena, node.id, base),
                         has_bias: 1,
                         bias_off_f32,
                         act_id,
@@ -6520,7 +6686,7 @@ fn compile_static_with(
                     let p = ArgmaxParams {
                         outer,
                         inner,
-                        in_off: arena_local_off_f32(&arena, in_id, 0),
+                        in_off: arena_local_off_elems(&arena, in_id, 0),
                         out_off: (arena.offset(node.id) / 4) as u32,
                         _p0: 0,
                         _p1: 0,
@@ -6537,7 +6703,7 @@ fn compile_static_with(
                     let p = SampleParams {
                         outer,
                         inner,
-                        in_off: arena_local_off_f32(&arena, in_id, 0),
+                        in_off: arena_local_off_elems(&arena, in_id, 0),
                         out_off: (arena.offset(node.id) / 4) as u32,
                         top_k: *top_k as u32,
                         top_p_bits: top_p.to_bits(),
@@ -8382,7 +8548,7 @@ fn compile_static_with(
                         groups: *groups as u32,
                         in_off,
                         w_off,
-                        out_off: arena_local_off_f32(&arena, node.id, base),
+                        out_off: arena_local_off_elems(&arena, node.id, base),
                         bias_off: 0,
                         has_bias: 0,
                         act: 0,
@@ -8511,7 +8677,7 @@ fn compile_static_with(
                     None => (0u32, 0u32),
                 };
                 let in_off = if two && arena_tensor_in_window(&arena, in_id, base, size) {
-                    arena_local_off_f32(&arena, in_id, base)
+                    arena_local_off_elems(&arena, in_id, base)
                 } else {
                     in_off
                 };
@@ -8529,8 +8695,8 @@ fn compile_static_with(
                     )
                 });
                 let out_off = match out_win {
-                    Some((b1, _)) => arena_local_off_f32(&arena, node.id, b1),
-                    None => arena_local_off_f32(&arena, node.id, base),
+                    Some((b1, _)) => arena_local_off_elems(&arena, node.id, b1),
+                    None => arena_local_off_elems(&arena, node.id, base),
                 };
                 let p3 = Conv3dParams {
                     n: in_shape[0].unwrap_static() as u32,
@@ -8714,7 +8880,7 @@ fn compile_static_with(
                         groups: groups_u,
                         in_off,
                         w_off,
-                        out_off: arena_local_off_f32(&arena, node.id, base),
+                        out_off: arena_local_off_elems(&arena, node.id, base),
                         bias_off: 0,
                         has_bias: 0,
                         act: 0,
@@ -8823,17 +8989,17 @@ fn compile_static_with(
                 // Same stale-offset trap as LayerNorm: staging gamma/beta can relocate or widen `base` after
                 // `in_off` was resolved, leaving it pointing into the wrong stripe.
                 let in_off = if arena_tensor_in_window(&arena, in_id, base, size) {
-                    arena_local_off_f32(&arena, in_id, base)
+                    arena_local_off_elems(&arena, in_id, base)
                 } else {
                     in_off
                 };
                 let gamma_off = if arena_tensor_in_window(&arena, gamma_id, base, size) {
-                    arena_local_off_f32(&arena, gamma_id, base)
+                    arena_local_off_elems(&arena, gamma_id, base)
                 } else {
                     gamma_off
                 };
                 let beta_off = if arena_tensor_in_window(&arena, beta_id, base, size) {
-                    arena_local_off_f32(&arena, beta_id, base)
+                    arena_local_off_elems(&arena, beta_id, base)
                 } else {
                     beta_off
                 };
@@ -8842,7 +9008,7 @@ fn compile_static_with(
                     groups_total: n * g,
                     group_elems: (c / g) * h * w,
                     in_off,
-                    out_off: arena_local_off_f32(&arena, node.id, out_win.map_or(base, |w| w.0)),
+                    out_off: arena_local_off_elems(&arena, node.id, out_win.map_or(base, |w| w.0)),
                     gamma_off,
                     beta_off,
                     eps_bits: eps.to_bits(),
@@ -8896,7 +9062,7 @@ fn compile_static_with(
                 });
                 if let Some(a) = act {
                     let (base, size) = arena_window_for_nodes(&dev.device, &arena, &[node.id]);
-                    let off = arena_local_off_f32(&arena, node.id, base);
+                    let off = arena_local_off_elems(&arena, node.id, base);
                     schedule.push(Step::Unary {
                         params: UnaryParams {
                             n: elems,
@@ -8988,7 +9154,7 @@ fn compile_static_with(
                         c,
                         hw: h * w,
                         in_off,
-                        out_off: arena_local_off_f32(&arena, node.id, base),
+                        out_off: arena_local_off_elems(&arena, node.id, base),
                         gamma_off,
                         beta_off,
                         eps_bits: eps.to_bits(),
@@ -9072,7 +9238,7 @@ fn compile_static_with(
                         h,
                         w,
                         in_off,
-                        out_off: arena_local_off_f32(&arena, node.id, base),
+                        out_off: arena_local_off_elems(&arena, node.id, base),
                         _p0: 0,
                         _p1: 0,
                     };
@@ -9340,7 +9506,7 @@ fn compile_static_with(
                         repeat_factor: *repeat_factor as u32,
                         theta: *theta,
                         in_off,
-                        out_off: arena_local_off_f32(&arena, node.id, base),
+                        out_off: arena_local_off_elems(&arena, node.id, base),
                         n_total: batch * seq * hidden,
                     };
                     schedule.push(Step::AxialRope2d { params: p });
@@ -9681,32 +9847,32 @@ fn compile_static_with(
                     &mut size,
                 );
                 let state_off = if arena_tensor_in_window(&arena, state, base, size) {
-                    arena_local_off_f32(&arena, state, base)
+                    arena_local_off_elems(&arena, state, base)
                 } else {
                     state_raw
                 };
                 let gate_off = if arena_tensor_in_window(&arena, gate, base, size) {
-                    arena_local_off_f32(&arena, gate, base)
+                    arena_local_off_elems(&arena, gate, base)
                 } else {
                     gate_raw
                 };
                 let rev_off = if arena_tensor_in_window(&arena, rev, base, size) {
-                    arena_local_off_f32(&arena, rev, base)
+                    arena_local_off_elems(&arena, rev, base)
                 } else {
                     rev_raw
                 };
                 let tw_re_off = if arena_tensor_in_window(&arena, tw_re, base, size) {
-                    arena_local_off_f32(&arena, tw_re, base)
+                    arena_local_off_elems(&arena, tw_re, base)
                 } else {
                     tw_re_raw
                 };
                 let tw_im_off = if arena_tensor_in_window(&arena, tw_im, base, size) {
-                    arena_local_off_f32(&arena, tw_im, base)
+                    arena_local_off_elems(&arena, tw_im, base)
                 } else {
                     tw_im_raw
                 };
                 let out_off = if arena_tensor_in_window(&arena, node.id, base, size) {
-                    arena_local_off_f32(&arena, node.id, base)
+                    arena_local_off_elems(&arena, node.id, base)
                 } else {
                     out_raw
                 };
@@ -9787,12 +9953,12 @@ fn compile_static_with(
                     &mut size,
                 );
                 let src_off = if arena_tensor_in_window(&arena, src, base, size) {
-                    arena_local_off_f32(&arena, src, base)
+                    arena_local_off_elems(&arena, src, base)
                 } else {
                     src_off
                 };
                 let dst_off = if arena_tensor_in_window(&arena, node.id, base, size) {
-                    arena_local_off_f32(&arena, node.id, base)
+                    arena_local_off_elems(&arena, node.id, base)
                 } else {
                     dst_off
                 };
@@ -9867,12 +10033,12 @@ fn compile_static_with(
                     &mut size,
                 );
                 let src_off = if arena_tensor_in_window(&arena, src, base, size) {
-                    arena_local_off_f32(&arena, src, base)
+                    arena_local_off_elems(&arena, src, base)
                 } else {
                     src_off
                 };
                 let dst_off = if arena_tensor_in_window(&arena, node.id, base, size) {
-                    arena_local_off_f32(&arena, node.id, base)
+                    arena_local_off_elems(&arena, node.id, base)
                 } else {
                     dst_off
                 };
@@ -9953,7 +10119,7 @@ fn compile_static_with(
                 let mut p = crate::kernels::DoubleSingleParams::from_plan(op, &plan);
                 p.a_off = a_off;
                 p.b_off = b_off;
-                p.out_off = arena_local_off_f32(&arena, node.id, base);
+                p.out_off = arena_local_off_elems(&arena, node.id, base);
                 schedule.push(Step::DoubleSingle { params: p });
                 let sk = crate::kernels::double_single_kernel(&dev.device);
                 let u = emit_uniform(std::mem::size_of::<crate::kernels::DoubleSingleParams>());
@@ -10019,7 +10185,7 @@ fn compile_static_with(
                     max_normal: format.max_normal,
                     in_off,
                     amax_off,
-                    out_off: arena_local_off_f32(&arena, node.id, base),
+                    out_off: arena_local_off_elems(&arena, node.id, base),
                     _pad: 0,
                 };
                 schedule.push(Step::RoundToFormat { params: p });
@@ -10107,7 +10273,7 @@ fn compile_static_with(
                         size,
                     );
                     if arena_tensor_in_window(&arena, id, *base, *size) {
-                        arena_local_off_f32(&arena, id, *base)
+                        arena_local_off_elems(&arena, id, *base)
                     } else {
                         off
                     }
@@ -10117,17 +10283,17 @@ fn compile_static_with(
                 let upd_off = local_off(upd_id, &mut base, &mut size);
                 let dst_off = local_off(node.id, &mut base, &mut size);
                 let data_off = if arena_tensor_in_window(&arena, data_id, base, size) {
-                    arena_local_off_f32(&arena, data_id, base)
+                    arena_local_off_elems(&arena, data_id, base)
                 } else {
                     data_off
                 };
                 let idx_off = if arena_tensor_in_window(&arena, idx_id, base, size) {
-                    arena_local_off_f32(&arena, idx_id, base)
+                    arena_local_off_elems(&arena, idx_id, base)
                 } else {
                     idx_off
                 };
                 let upd_off = if arena_tensor_in_window(&arena, upd_id, base, size) {
-                    arena_local_off_f32(&arena, upd_id, base)
+                    arena_local_off_elems(&arena, upd_id, base)
                 } else {
                     upd_off
                 };
@@ -10291,7 +10457,7 @@ fn compile_static_with(
                             "mahbot-rlx-wgpu strided_bmm: operand {id:?} outside the bind window"
                         );
                     }
-                    let local = |id| arena_local_off_f32(&arena, id, base);
+                    let local = |id| arena_local_off_elems(&arena, id, base);
                     let p = MatmulStridedParams {
                         m,
                         k: v.k,
@@ -10441,8 +10607,8 @@ fn compile_static_with(
                         rows,
                         blocks_per_row,
                         tbl_byte_off: (t_raw as u64 - t_base) as u32,
-                        idx_off: arena_local_off_f32(&arena, idx_id, 0),
-                        out_off: arena_local_off_f32(&arena, node.id, 0),
+                        idx_off: arena_local_off_elems(&arena, idx_id, 0),
+                        out_off: arena_local_off_elems(&arena, node.id, 0),
                         idx_bias: bias as f32,
                     };
                     schedule.push(Step::GatherPacked { params });
@@ -10764,34 +10930,34 @@ fn compile_static_with(
                     &mut base,
                     &mut size,
                 );
-                let out_off = arena_local_off_f32(&arena, node.id, base);
+                let out_off = arena_local_off_elems(&arena, node.id, base);
                 let in_off = if arena_tensor_in_window(&arena, x_id, base, size) {
-                    arena_local_off_f32(&arena, x_id, base)
+                    arena_local_off_elems(&arena, x_id, base)
                 } else {
                     in_off
                 };
                 let residual_off = if arena_tensor_in_window(&arena, r_id, base, size) {
-                    arena_local_off_f32(&arena, r_id, base)
+                    arena_local_off_elems(&arena, r_id, base)
                 } else {
                     residual_off
                 };
                 let bias_off = if arena_tensor_in_window(&arena, bias_id, base, size) {
-                    arena_local_off_f32(&arena, bias_id, base)
+                    arena_local_off_elems(&arena, bias_id, base)
                 } else {
                     bias_off
                 };
                 let gamma_off = if arena_tensor_in_window(&arena, g_id, base, size) {
-                    arena_local_off_f32(&arena, g_id, base)
+                    arena_local_off_elems(&arena, g_id, base)
                 } else {
                     gamma_off
                 };
                 let beta_off = if arena_tensor_in_window(&arena, b_id, base, size) {
-                    arena_local_off_f32(&arena, b_id, base)
+                    arena_local_off_elems(&arena, b_id, base)
                 } else {
                     beta_off
                 };
                 let out_off = if arena_tensor_in_window(&arena, node.id, base, size) {
-                    arena_local_off_f32(&arena, node.id, base)
+                    arena_local_off_elems(&arena, node.id, base)
                 } else {
                     out_off
                 };
@@ -10908,7 +11074,7 @@ fn compile_static_with(
                     bias_off,
                     gamma_off,
                     beta_off,
-                    out_off: arena_local_off_f32(&arena, node.id, base),
+                    out_off: arena_local_off_elems(&arena, node.id, base),
                     eps_bits: eps.to_bits(),
                     has_bias: if *has_bias { 1 } else { 0 },
                     _p0: 0,
@@ -10988,19 +11154,19 @@ fn compile_static_with(
                     &mut base,
                     &mut size,
                 );
-                let out_off = arena_local_off_f32(&arena, node.id, base);
+                let out_off = arena_local_off_elems(&arena, node.id, base);
                 let in_off = if arena_tensor_in_window(&arena, x_id, base, size) {
-                    arena_local_off_f32(&arena, x_id, base)
+                    arena_local_off_elems(&arena, x_id, base)
                 } else {
                     in_off
                 };
                 let scale_off = if arena_tensor_in_window(&arena, scale_id, base, size) {
-                    arena_local_off_f32(&arena, scale_id, base)
+                    arena_local_off_elems(&arena, scale_id, base)
                 } else {
                     scale_off
                 };
                 let shift_off = if arena_tensor_in_window(&arena, shift_id, base, size) {
-                    arena_local_off_f32(&arena, shift_id, base)
+                    arena_local_off_elems(&arena, shift_id, base)
                 } else {
                     shift_off
                 };
@@ -11089,19 +11255,19 @@ fn compile_static_with(
                     &mut base,
                     &mut size,
                 );
-                let out_off = arena_local_off_f32(&arena, node.id, base);
+                let out_off = arena_local_off_elems(&arena, node.id, base);
                 let x_off = if arena_tensor_in_window(&arena, x_id, base, size) {
-                    arena_local_off_f32(&arena, x_id, base)
+                    arena_local_off_elems(&arena, x_id, base)
                 } else {
                     x_off
                 };
                 let y_off = if arena_tensor_in_window(&arena, y_id, base, size) {
-                    arena_local_off_f32(&arena, y_id, base)
+                    arena_local_off_elems(&arena, y_id, base)
                 } else {
                     y_off
                 };
                 let gate_off = if arena_tensor_in_window(&arena, gate_id, base, size) {
-                    arena_local_off_f32(&arena, gate_id, base)
+                    arena_local_off_elems(&arena, gate_id, base)
                 } else {
                     gate_off
                 };

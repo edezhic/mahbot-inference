@@ -92,7 +92,7 @@ fn grouped_gemm_reads_a_parked_weight_from_the_weight_buffer() {
     );
     g.set_outputs(vec![ya, yb]);
     let plan = plan_memory_f32_uniform(&g, 16);
-    let plain = Arena::from_plan(&dev.device, &plan);
+    let plain = Arena::from_plan(&dev.device, &g, &plan, 0);
     let parked = parked_arena(dev, &g, pa);
     let (oa, ob) = (parked.offset(pa), parked.offset(pb));
     assert_eq!(
@@ -170,7 +170,7 @@ fn a_misaligned_x_window_is_not_read_as_vec4() {
         ),
     ] {
         let (g, x_in, w_id, y) = one_weight_graph(k, n, 1, w.len(), scheme);
-        let arena = Arena::from_plan(&dev.device, &plan_memory_f32_uniform(&g, 16));
+        let arena = Arena::from_plan(&dev.device, &g, &plan_memory_f32_uniform(&g, 16), 0);
         arena.write_bytes_range(&dev.queue, arena.offset(w_id), &w);
         let (x_off, w_off, y_off) = (arena.offset(x_in), arena.offset(w_id), arena.offset(y));
         let mis = x_off + 4;

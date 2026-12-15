@@ -1315,7 +1315,7 @@ impl Lane {
 ///
 /// This repeats what `graphs::body_lanes_chain_planes` decides, and the two must move together: a
 /// new host-written input left out of this list is counted as resident and inflates the budget by
-/// twice its bytes.
+/// its bytes.
 const HOST_INPUTS: [&str; 4] = ["x", "cos", "sin", "mask"];
 
 pub(crate) struct Lanes {
@@ -1346,7 +1346,7 @@ impl Lanes {
         graph.runner.register_plane_feeds(cfg.layers)?;
         // A resident handle is a graph input the pass does not write from the host: the planes, and
         // any state family beside them. Read off the graph rather than a formula, so a layer that
-        // keeps state is counted too.
+        // keeps state is counted too, and at the width the plan gives the slot.
         let resident: usize = graph
             .runner
             .graph
@@ -1354,12 +1354,16 @@ impl Lanes {
             .iter()
             .filter_map(|n| match &n.op {
                 mahbot_rlx_ir::Op::Input { name } if !HOST_INPUTS.contains(&name.as_str()) => {
-                    n.shape.num_elements()
+                    // The lane graph holds no native-width plane, so the processor's plan gives
+                    // every input at least a four-byte slot whatever width it declares.
+                    n.shape
+                        .num_elements()
+                        .map(|elems| elems * n.shape.dtype().size_bytes().max(4))
                 }
                 _ => None,
             })
             .sum();
-        let budget_mib = lanes::processor_budget_mib(resident * std::mem::size_of::<f32>());
+        let budget_mib = lanes::processor_budget_mib(resident);
         Ok(Self {
             graph,
             cfg,
@@ -1674,7 +1678,7 @@ fn lane_slot() -> &'static Mutex<Option<(Weak<Pair>, Arc<SharedLanes>)>> {
 /// in the same process happened to hit.
 ///
 /// A graph is only ever built into a machine with room for it, and only on the processor: there the
-/// graph is a further 437 MiB held twice, while the graphics device admits its lanes on its own price
+/// graph is a further 225 MiB held once, while the graphics device admits its lanes on its own price
 /// and behaves as it always has. The guard aborts a run that drops below
 /// [`crate::guard::MIN_FREE_PERCENT`], and a batch that was built first would take the reading with it.
 pub(crate) fn shared_lanes(pair: &Arc<Pair>, capacity: usize) -> Result<Arc<SharedLanes>> {
@@ -1702,8 +1706,9 @@ pub(crate) fn shared_lanes(pair: &Arc<Pair>, capacity: usize) -> Result<Arc<Shar
 /// figure it pays when it does — the processor's admission, where the graphics device's is
 /// [`crate::lanes::price`].
 ///
-/// A resident plane is held twice on the processor, so a batch there states a fixed budget
-/// ([`SharedLanes::budget_mib`]) where the graphics device prices a row per millisecond.
+/// A resident plane is held once on the processor, as on the graphics device, so a batch there
+/// states a fixed budget ([`SharedLanes::budget_mib`]) where the graphics device prices a row per
+/// millisecond.
 /// It is admitted on one rung filling the width, because that is the unit a batch is formed in — a
 /// recording whose pieces are spread thinner than that holds no batch and must not hold the planes —
 /// and on the multi-row multiply covering every packed matrix the decoder walks at the lane width,

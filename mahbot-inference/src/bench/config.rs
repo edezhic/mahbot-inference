@@ -104,6 +104,7 @@ pub(crate) struct BenchConfig {
     pub voices: usize,
     pub swap_growth_mib: u64,
     pub host_arm: bool,
+    pub width_arm: bool,
 }
 
 impl BenchConfig {
@@ -117,6 +118,12 @@ impl BenchConfig {
         }
         if self.host_arm {
             reasons.push("MAHBOT_HOST_F16 selects the host-width A/B arm");
+        }
+        if self.width_arm {
+            reasons.push("MAHBOT_KV_WIDTH selects the generation-cache width arm");
+        }
+        if mahbot_rlx_ir::env::var("RLX_WGPU_NO_F16_STORAGE").is_some() {
+            reasons.push("RLX_WGPU_NO_F16_STORAGE forces the generation cache's wide fallback");
         }
         reasons.extend(crate::run::bound_reasons(
             self.timeout_secs,
@@ -204,6 +211,8 @@ impl BenchConfig {
         let swap_growth_mib = crate::guard::swap_growth_ceiling(&env).map_err(Refused::new)?;
         let (_, host_arm) =
             crate::host_width::resolved_of(env("MAHBOT_HOST_F16")).map_err(Refused::new)?;
+        let (_, width_arm) =
+            crate::device::kv_width_of(env("MAHBOT_KV_WIDTH")).map_err(Refused::new)?;
 
         Ok(Self {
             mode,
@@ -222,6 +231,7 @@ impl BenchConfig {
             voices,
             swap_growth_mib,
             host_arm,
+            width_arm,
         })
     }
 }

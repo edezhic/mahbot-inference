@@ -402,7 +402,7 @@ fn a_zero_length_parameter_still_builds_a_split_arena() {
         mahbot_rlx_compile::memory::BufferSlot { offset: 0, size: 0 },
     );
     let arena =
-        mahbot_rlx_wgpu::buffer::Arena::from_compact_plan_split(&dev.device, plan, &g, 0, true);
+        mahbot_rlx_wgpu::buffer::Arena::from_compact_plan_split(&dev.device, &g, plan, 0, true);
     assert!(
         arena.size > 0,
         "a zero-length parameter must not block a split arena"

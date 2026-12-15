@@ -13,13 +13,12 @@
 //!
 //! - The graphics device prices a batch at [`PRICE_CEILING`] added MiB per millisecond of row removed,
 //!   which is [`price`]'s figure and the one the phase line prints.
-//! - The processor holds a resident plane twice — the backend's host mirror and the arena — so it
-//!   admits a batch on a rung filling [`MIN_LANES`], on the multi-row multiply covering every packed
-//!   linear the decoder walks, and on a machine with room for the graph. What it pays is stated
-//!   rather than compared: the lane graph's own resident inputs, held twice — 437 MiB at six lanes on
-//!   the pair's own shapes, paid once per process and held for the pair's lifetime — and the phase
-//!   line prints it. `listen::processor_admission` is that decision, and it is settled before the
-//!   front end runs.
+//! - The processor admits a batch on a rung filling [`MIN_LANES`], on the multi-row multiply
+//!   covering every packed linear the decoder walks, and on a machine with room for the graph. What
+//!   it pays is stated rather than compared: the lane graph's own resident inputs, held once — the
+//!   same planes the graphics device pays for, 225 MiB at six lanes on the pair's own shapes, paid
+//!   once per process and held for the pair's lifetime — and the phase line prints it.
+//!   `listen::processor_admission` is that decision, and it is settled before the front end runs.
 //!
 //! Measured on an M3 Pro (11 cores, 5-worker pool) reading the pinned 318 s recording through the
 //! processor, alternating rounds, the tree before and after the multi-row multiply — phase lines from
@@ -63,19 +62,17 @@ pub const PRICE_CEILING: f64 = 0.05;
 const ARENA_MIB: f64 = 14.0;
 
 /// What a batch's resident state costs the processor, in MiB, from the bytes its lane graph holds:
-/// a resident handle is kept twice there — the backend's host mirror and the arena slot — plus the
-/// scratch. Read off the graph rather than a formula, so a layer that keeps state beside its keys
-/// and values is counted too.
+/// one copy in the arena, plus the scratch. Read off the graph rather than a formula, so a layer
+/// that keeps state beside its keys and values is counted too.
 ///
-/// Measured on an M3 Pro against the pair's own shapes: 437 MiB at six lanes and `RUNG_CAPACITY`,
-/// against the 225 MiB the graphics device pays for the same planes, whose handle has no host mirror.
-/// The long row's resting footprint rises by more than this — 684 MiB to 1.35 GiB measured, peak 1.54
-/// to 2.19 GiB — because each rung's prompt graph is a further arena that this platform never returns
-/// to the OS. That part is one arena per rung that batches rather than a budget, and a longer
-/// recording has more rungs; over the pinned recording it is the rest of the ~700 MiB rise.
+/// Measured on an M3 Pro against the pair's own shapes: 225 MiB at six lanes and `RUNG_CAPACITY`,
+/// the same planes the graphics device pays for, whose handle also has one copy. The long row's
+/// resting footprint rises by more than this — because each rung's prompt graph is a further arena
+/// that this platform never returns to the OS. That part is one arena per rung that batches rather
+/// than a budget, and a longer recording has more rungs.
 #[must_use]
 pub(crate) fn processor_budget_mib(resident_bytes: usize) -> f64 {
-    2.0 * resident_bytes as f64 / (1024.0 * 1024.0) + ARENA_MIB
+    resident_bytes as f64 / (1024.0 * 1024.0) + ARENA_MIB
 }
 
 // **Frozen at the pre-change take**, not re-derived: batching is priced to save 3.4 of a six-lane

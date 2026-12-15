@@ -467,13 +467,26 @@ pub(crate) fn record_run(mode: Mode) {
     if !screened.is_empty() {
         refuse_record(label, &screened);
     }
-    let unscreened = screened.is_empty() && !forced_unrecorded;
     let readings = walk(label, &rows, marker, heavy.deadline(), bounds, name);
     print(&readings);
+    // A record must mean the half-width cache: a row that fell back to the 32-bit one (the device
+    // cannot hold a half plane) says so in its own reading, and the take is not a record.
+    let fell_back = readings
+        .iter()
+        .any(|reading| reading.detail.get(CACHE).and_then(Value::as_str) == Some(WIDE));
+    if fell_back {
+        // A take already refused for another reason needs the fact, not a second header.
+        if screened.is_empty() && !forced_unrecorded {
+            refuse_record(label, &[WIDE_CACHE]);
+        } else {
+            refuse_reason(label, WIDE_CACHE);
+        }
+    }
     let complete = readings.len() == total;
     if !complete {
         subset_note(label, readings.len(), total);
     }
+    let unscreened = screened.is_empty() && !forced_unrecorded && !fell_back;
     let target = if complete && unscreened {
         record_for(label, &readings, record, processor_record)
     } else {
@@ -492,6 +505,14 @@ pub(crate) fn record_run(mode: Mode) {
 
 pub(crate) const NO_PROCESSOR_RECORD: &str =
     "this mode has no record for the cpu device — a processor take writes nothing";
+
+/// The reading's field naming the generation cache a take used, and the two values it can hold: the
+/// shipped half-width cache and the 32-bit fallback.
+pub(crate) const CACHE: &str = "cache";
+pub(crate) const HALF: &str = "half";
+pub(crate) const WIDE: &str = "wide";
+pub(crate) const WIDE_CACHE: &str =
+    "the generation cache fell back to 32 bits — a record means the half-width path";
 
 fn record_for(
     label: &'static str,
@@ -646,6 +667,7 @@ fn screening_reasons(
     host_arm: bool,
     lanes_arm: bool,
     language_arm: bool,
+    width_arm: bool,
 ) -> Vec<&'static str> {
     let mut reasons = bound_reasons(
         bounds.timeout_secs,
@@ -664,6 +686,9 @@ fn screening_reasons(
     if language_arm {
         reasons.push("MAHBOT_LANGUAGE selects the recording-language A/B arm");
     }
+    if width_arm {
+        reasons.push("MAHBOT_KV_WIDTH selects the generation-cache width arm");
+    }
     reasons
 }
 
@@ -674,6 +699,7 @@ pub(crate) fn screening(label: &str, bounds: Bounds) -> Vec<&'static str> {
         host_arm(label),
         lanes_arm(label),
         language_arm(label),
+        width_arm(label),
     );
     // The engines' own switches are A/B arms too: a take under one is no more a record witness than
     // one under a `MAHBOT_*` arm.
@@ -689,6 +715,10 @@ pub(crate) fn screening(label: &str, bounds: Bounds) -> Vec<&'static str> {
         (
             "RLX_CPU_SHARED_WEIGHTS",
             "RLX_CPU_SHARED_WEIGHTS selects the processor weight-sharing A/B arm",
+        ),
+        (
+            "RLX_WGPU_NO_F16_STORAGE",
+            "RLX_WGPU_NO_F16_STORAGE forces the generation cache's wide fallback",
         ),
     ] {
         if mahbot_rlx_ir::env::var(name).is_some() {
@@ -738,11 +768,20 @@ fn language_arm(label: &str) -> bool {
     resolved_or_exit(label, crate::transcribe::resolved()).1
 }
 
+fn width_arm(label: &str) -> bool {
+    resolved_or_exit(label, crate::device::kv_width_resolved()).1
+}
+
 pub(crate) fn refuse_record(label: &str, reasons: &[&str]) {
     for reason in reasons {
-        eprintln!("{label}: screened: {reason}");
+        refuse_reason(label, reason);
     }
     eprintln!("{label}: a screened run writes no record");
+}
+
+/// One refusal reason, for a take that has already said it writes no record.
+fn refuse_reason(label: &str, reason: &str) {
+    eprintln!("{label}: screened: {reason}");
 }
 
 #[cfg(test)]
@@ -795,22 +834,26 @@ mod tests {
             max_rss_mib: crate::guard::DEFAULT_MAX_RSS_MIB,
             swap_growth_mib: crate::guard::MAX_SWAP_GROWTH_MIB,
         };
-        assert!(screening_reasons(shipped, false, false, false, false).is_empty());
+        assert!(screening_reasons(shipped, false, false, false, false, false).is_empty());
         assert_eq!(
-            screening_reasons(shipped, true, false, false, false),
+            screening_reasons(shipped, true, false, false, false, false),
             vec!["MAHBOT_TAIL_GROUP selects the encoder-tail A/B arm"]
         );
         assert_eq!(
-            screening_reasons(shipped, false, true, false, false),
+            screening_reasons(shipped, false, true, false, false, false),
             vec!["MAHBOT_HOST_F16 selects the host-width A/B arm"]
         );
         assert_eq!(
-            screening_reasons(shipped, false, false, true, false),
+            screening_reasons(shipped, false, false, true, false, false),
             vec!["MAHBOT_LANES selects the decode-lane A/B arm"]
         );
         assert_eq!(
-            screening_reasons(shipped, false, false, false, true),
+            screening_reasons(shipped, false, false, false, true, false),
             vec!["MAHBOT_LANGUAGE selects the recording-language A/B arm"]
+        );
+        assert_eq!(
+            screening_reasons(shipped, false, false, false, false, true),
+            vec!["MAHBOT_KV_WIDTH selects the generation-cache width arm"]
         );
     }
 

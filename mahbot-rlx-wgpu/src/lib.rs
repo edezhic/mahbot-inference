@@ -62,4 +62,4 @@ pub fn is_available() -> bool {
 }
 
 pub use buffer::{arena_binding_limit, planned_arena_bytes, planned_largest_tensor_bytes};
-pub use device::{shader_f16_supported, wgpu_device};
+pub use device::{half_storage_supported, shader_f16_supported, wgpu_device};

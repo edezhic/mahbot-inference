@@ -674,7 +674,7 @@ impl CompiledGraph {
         ok
     }
 
-    /// [`Self::bind_gpu_handle`] does not apply.
+    /// Write `rows` into the handle starting at `row`, each row `row_elems` wide.
     pub fn write_gpu_handle_rows(
         &mut self,
         name: &str,

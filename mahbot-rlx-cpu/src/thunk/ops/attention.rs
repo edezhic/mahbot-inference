@@ -245,6 +245,21 @@ pub(crate) fn compile_attention(
         let nkv = (k_numel / (batch.max(1) * kv_seq.max(1) * (*head_dim).max(1))).max(1) as u32;
         let kv_hs = nkv * *head_dim as u32;
         let kv_hs_v = nkv * v_head_dim as u32; // V rows are v_head_dim-wide
+        // The plane's own width: a packed half cache is read where it lies, and a slot the plan
+        // widened is read as the f32 it holds.
+        let (k_dtype, v_dtype) = (k_shape.dtype(), graph.node(node.inputs[2]).shape.dtype());
+        let half = |dt: mahbot_rlx_ir::DType| dt == mahbot_rlx_ir::DType::F16;
+        let bf16 = |dt: mahbot_rlx_ir::DType| dt == mahbot_rlx_ir::DType::BF16;
+        let (k_wide, v_wide) = (
+            slot_is_widened(graph, arena, node.inputs[1]),
+            slot_is_widened(graph, arena, node.inputs[2]),
+        );
+        if bf16(k_dtype) || bf16(v_dtype) || half(k_dtype) != half(v_dtype) || k_wide != v_wide {
+            panic!(
+                "attention node {} reads a {k_dtype:?} key plane and a {v_dtype:?} value plane, and its plan stores the pair at one width, f32 or f16",
+                node.id.0
+            );
+        }
         Thunk::Attention {
             q: node_offset(arena, node.inputs[0]),
             k: node_offset(arena, node.inputs[1]),
@@ -266,6 +281,7 @@ pub(crate) fn compile_attention(
             k_row_stride: kv_hs,
             v_row_stride: kv_hs_v,
             bhsd,
+            kv_half: half(k_dtype) && !k_wide,
         }
     }
 }

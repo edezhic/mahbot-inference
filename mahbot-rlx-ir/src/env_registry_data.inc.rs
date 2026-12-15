@@ -48,6 +48,15 @@
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
+        name: "RLX_WGPU_NO_F16_STORAGE",
+        group: "wgpu",
+        summary: "Pretend the adapter cannot hold 16-bit storage, so a resident plane keeps the 32-bit cache (the announced fallback)",
+        kind: EnvKind::Bool,
+        stability: EnvStability::Bisect,
+        aliases: &[],
+        layer: EnvLayer::Backend("wgpu"),
+    },
+    EnvVarEntry {
         name: "RLX_WGPU_GEMV_COLS",
         group: "wgpu",
         summary: "Pin columns per workgroup for wgpu decode GEMV (64 / 32 / 16 / 8)",
@@ -869,7 +878,7 @@
     EnvVarEntry {
         name: "RLX_WGPU_HALF_ACTIVATIONS",
         group: "wgpu",
-        summary: "Store conv3d/group-norm activations as packed f16 (half the arena; f32 math, labels may differ slightly)",
+        summary: "Store conv3d/group-norm activations as packed f16 (half the arena; f32 math, labels may differ slightly; a graph that already declares f16 is left alone)",
         kind: EnvKind::Bool,
         stability: EnvStability::Public,
         aliases: &[],

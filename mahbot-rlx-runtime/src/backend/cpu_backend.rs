@@ -485,8 +485,9 @@ struct CpuExecutable {
     input_slots: Vec<(String, usize, usize, DType)>,
     /// Output (byte_offset, num_elements). dtype is in node_dtypes.
     output_slots: Vec<(usize, usize)>,
-    /// Persistent buffer handles (KV-cache, optimizer state, etc.).
+    /// Persistent buffer handles the arena does not hold — the only copy of those.
     handles: HashMap<String, Vec<f32>>,
+    /// Handles whose graph input has an arena slot: that slot is their only copy.
     arena_handles: std::collections::HashSet<String>,
     kv_row_feeds: Vec<(String, usize, Option<NonZeroUsize>)>,
     /// State blocks fed back after a step: handle, output.
@@ -724,6 +725,15 @@ impl CpuExecutable {
         Some(unsafe { read_as_f32(buf.as_ptr().add(off), dtype, len) })
     }
 
+    /// The arena slot that is the only copy of `name`, for a handle that has one.
+    fn arena_slot(&self, name: &str) -> Option<NodeId> {
+        if !self.arena_handles.contains(name) {
+            return None;
+        }
+        let &id = self.input_ids.get(name)?;
+        self.arena.has_buffer(id).then_some(id)
+    }
+
     fn execute(&mut self, inputs: &[(&str, &[f32])]) {
         self.restore_arena_baseline();
         let handle_names: Vec<String> = self
@@ -775,15 +785,8 @@ impl CpuExecutable {
     /// Apply moves whose ranges were checked while they were read.
     fn commit_moves(&mut self, moves: Vec<(String, usize, Vec<f32>)>) {
         for (handle, at, block) in moves {
-            if let Some(mirror) = self.handles.get_mut(&handle)
-                && let Some(slot) = mirror.get_mut(at..at + block.len())
-            {
-                slot.copy_from_slice(&block);
-                if self.arena_handles.contains(&handle)
-                    && let Some(&id) = self.input_ids.get(&handle)
-                {
-                    self.write_input_elems(id, at, &block);
-                }
+            if let Some(id) = self.arena_slot(&handle) {
+                self.write_input_elems(id, at, &block);
             }
         }
     }
@@ -937,38 +940,43 @@ impl ExecutableGraph for CpuExecutable {
     // ── Resident KV ─────────────────────────────────────────────────────
 
     fn bind_gpu_handle(&mut self, name: &str, data: &[f32]) -> bool {
-        self.bind_handle(name, data);
-        if let Some(&id) = self.input_ids.get(name)
-            && self.arena.has_buffer(id)
+        if let Some(id) = self
+            .input_ids
+            .get(name)
+            .copied()
+            .filter(|&id| self.arena.has_buffer(id))
         {
             self.write_input(id, data);
+            self.handles.remove(name);
             if self.arena_handles.insert(name.to_string()) {
                 self.keep_ranges = None;
             }
+            return true;
         }
-        true
+        self.bind_handle(name, data)
     }
 
     fn has_gpu_handle(&self, name: &str) -> bool {
-        self.handles.contains_key(name)
+        self.arena_slot(name).is_some() || self.handles.contains_key(name)
     }
 
     fn read_gpu_handle(&self, name: &str) -> Option<Vec<f32>> {
-        self.read_handle(name)
+        match self.arena_slot(name) {
+            Some(id) => Some(self.read_output(id)),
+            None => self.handles.get(name).cloned(),
+        }
     }
 
-    /// The processor's resident figure: its arena plus the host mirror of every handle, which is
-    /// what a resident plane costs here.
+    /// The processor's resident figure: its arena alone, because an arena-resident handle lives
+    /// there and nowhere else.
     fn wgpu_arena_bytes(&self) -> Option<u64> {
-        let mirrors: usize = self
-            .handles
-            .values()
-            .map(|m| m.len() * std::mem::size_of::<f32>())
-            .sum();
-        Some((self.arena.size() + mirrors) as u64)
+        Some(self.arena.size() as u64)
     }
 
     fn read_gpu_handle_row(&self, name: &str, row: usize, row_inner: usize) -> Option<Vec<f32>> {
+        if let Some(id) = self.arena_slot(name) {
+            return self.read_node_elems(id, row.checked_mul(row_inner)?, row_inner);
+        }
         let h = self.handles.get(name)?;
         let start = row.checked_mul(row_inner)?;
         h.get(start..start.checked_add(row_inner)?)
@@ -1000,12 +1008,8 @@ impl ExecutableGraph for CpuExecutable {
         if end > extent {
             return false;
         }
-        let mirror = self.handles.entry(name.to_string()).or_default();
-        if mirror.len() < extent {
-            mirror.resize(extent, 0.0);
-        }
-        mirror[start..end].copy_from_slice(rows);
         self.write_input_elems(id, start, rows);
+        self.handles.remove(name);
         if self.arena_handles.insert(name.to_string()) {
             self.keep_ranges = None;
         }
@@ -1034,15 +1038,8 @@ impl ExecutableGraph for CpuExecutable {
                 continue;
             };
             let dst_row = ring.map_or(dst_row, |r| dst_row % r.get());
-            if let Some(dst) = self.handles.get_mut(handle)
-                && let Some(slot) = dst.get_mut(dst_row * row_elems..(dst_row + 1) * row_elems)
-            {
-                slot.copy_from_slice(&row);
-                if self.arena_handles.contains(handle)
-                    && let Some(&id) = self.input_ids.get(handle)
-                {
-                    self.write_input_elems(id, dst_row * row_elems, &row);
-                }
+            if let Some(id) = self.arena_slot(handle) {
+                self.write_input_elems(id, dst_row * row_elems, &row);
             }
         }
         self.kv_row_feeds = feeds;
@@ -1075,25 +1072,18 @@ impl ExecutableGraph for CpuExecutable {
             let Some(&out_id) = self.graph.outputs.get(*out_idx) else {
                 return false;
             };
-            let Some(&in_id) = self.input_ids.get(handle.as_str()) else {
+            let Some(in_id) = self.arena_slot(handle) else {
                 return false;
             };
-            let Some(mirror) = self.handles.get(handle) else {
-                return false;
-            };
-            if !self.arena.has_buffer(out_id) || !self.arena.has_buffer(in_id) {
+            if !self.arena.has_buffer(out_id) {
                 return false;
             }
-            // A row past what the node declares, or past what the mirror holds, is refused rather
-            // than copied from or into whatever the arena holds beside the slots — the same rule
-            // the reads use, so a row the feed copies is a row they answer.
-            let limit = self
-                .graph
-                .node(in_id)
-                .shape
-                .num_elements()
-                .unwrap_or(0)
-                .min(mirror.len());
+            // A row past what the node declares is refused rather than copied from or into whatever
+            // the arena holds beside the slots — the same rule the reads use, so a row the feed
+            // copies is a row they answer.
+            let Some(limit) = self.graph.node(in_id).shape.num_elements() else {
+                return false;
+            };
             for (b, &dst_first) in dst_rows.iter().enumerate() {
                 let Some(src_at) = b
                     .checked_mul(src_seq_cap)
@@ -1144,31 +1134,26 @@ impl ExecutableGraph for CpuExecutable {
         true
     }
 
-    /// Copy each registered block into its handle: the host mirror always, and the arena slot too
-    /// when the handle is resident there. The block is the handle's own shape, so every lane's rows
-    /// move untouched.
+    /// Copy each registered block into its arena slot. The block is the handle's own shape, so
+    /// every lane's rows move untouched.
     fn feed_state(&mut self) -> bool {
         if self.state_feeds.is_empty() {
             return false;
         }
         let mut moves: Vec<(String, usize, Vec<f32>)> = Vec::with_capacity(self.state_feeds.len());
         for (handle, out_idx) in &self.state_feeds {
-            let (Some(&out_id), Some(&in_id)) = (
-                self.graph.outputs.get(*out_idx),
-                self.input_ids.get(handle.as_str()),
-            ) else {
+            let (Some(&out_id), Some(in_id)) =
+                (self.graph.outputs.get(*out_idx), self.arena_slot(handle))
+            else {
                 return false;
             };
-            let Some(mirror) = self.handles.get(handle) else {
-                return false;
-            };
-            if !self.arena.has_buffer(out_id) || !self.arena.has_buffer(in_id) {
+            if !self.arena.has_buffer(out_id) {
                 return false;
             }
             let Some(span) = self.graph.node(in_id).shape.num_elements() else {
                 return false;
             };
-            if span == 0 || span > mirror.len() {
+            if span == 0 {
                 return false;
             }
             let Some(block) = self.read_node_elems(out_id, 0, span) else {
@@ -1682,12 +1667,12 @@ mod tests {
         assert_eq!(
             exe.read_gpu_handle_row("kv", 0, width).unwrap(),
             vec![0.0; width],
-            "the row the write did not touch is the zero the mirror was grown with"
+            "the row the write did not touch is still the zero the arena started with"
         );
         assert_eq!(
             exe.read_gpu_handle_row("kv", 1, width).unwrap(),
             vec![5.0, 6.0, 7.0, 8.0],
-            "the mirror holds the row that was written"
+            "the arena holds the row that was written"
         );
         let mut want = vec![0.0; width];
         want.extend_from_slice(&[5.0, 6.0, 7.0, 8.0]);

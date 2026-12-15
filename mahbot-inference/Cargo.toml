@@ -164,3 +164,7 @@ required-features = ["hand-run"]
 [[test]]
 name = "generation"
 required-features = ["hand-run"]
+
+[[test]]
+name = "plane_cost"
+required-features = ["hand-run"]

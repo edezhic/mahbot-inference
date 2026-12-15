@@ -255,6 +255,10 @@ pub fn is_half(node: &mahbot_rlx_ir::Node) -> bool {
     half_packed() && node.shape.dtype() == mahbot_rlx_ir::DType::F16
 }
 
+/// Pack f32 activations to half width when `RLX_WGPU_HALF_ACTIVATIONS` asks for it. A graph that
+/// already declares F16 or BF16 is left as it is — this pass rewrites a whole f32 graph and has no
+/// rule for a mixed one — so the switch does not apply to a graph whose own planes are half, such as
+/// the generation step graph.
 pub fn maybe_pack_half(g: Graph) -> Graph {
     set_half_packed(false);
     if mahbot_rlx_ir::env::flag("RLX_WGPU_STRIPE_VERBOSE") {

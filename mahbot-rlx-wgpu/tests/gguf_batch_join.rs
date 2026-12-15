@@ -693,7 +693,9 @@ fn a_packed_multiply_shares_the_enclosing_batch_and_the_host_leg_still_reads_bac
     let dev = mahbot_rlx_wgpu::wgpu_device().expect("the device gate above passed");
     let arena = mahbot_rlx_wgpu::buffer::Arena::from_plan(
         &dev.device,
+        &dg,
         &mahbot_rlx_compile::memory::plan_memory_f32_uniform(&dg, 16),
+        0,
     );
     let x_bytes: Vec<u8> = feed(d_k, 0.023)
         .iter()

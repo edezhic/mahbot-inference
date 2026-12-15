@@ -463,6 +463,13 @@ pub fn coop_discrete_backend() -> bool {
         .unwrap_or(false)
 }
 
+/// Whether a resident plane can be held as packed f16 in the arena: the shader compiler must admit
+/// 16-bit floats inside 32-bit arithmetic (`unpack2x16float`/`pack2x16float`), and the switch that
+/// forces the wide fallback must be unset.
+pub fn half_storage_supported() -> bool {
+    !mahbot_rlx_ir::env::flag("RLX_WGPU_NO_F16_STORAGE") && shader_f16_in_f32_supported()
+}
+
 pub fn shader_f16_supported() -> bool {
     wgpu_device()
         .map(|d| d.device.features().contains(wgpu::Features::SHADER_F16))

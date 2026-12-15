@@ -41,6 +41,7 @@ pub const MATMUL_QKV_COOP_F16_VK_F32ACC_WGSL: &str =
 pub const MATMUL_QKV_COOP_F16_VK_WIDEN_F32ACC_WGSL: &str =
     include_str!("matmul_qkv_coop_f16_vk_widen_f32acc.wgsl");
 pub const CAST_F32_TO_F16_WGSL: &str = include_str!("cast_f32_to_f16.wgsl");
+pub const CAST_ARENA_HALF_WGSL: &str = include_str!("cast_arena_half.wgsl");
 pub const RNG_PHILOX_WGSL: &str = include_str!("rng_philox.wgsl");
 pub const FUSED_SWIGLU_WGSL: &str = include_str!("fused_swiglu.wgsl");
 pub const FUSED_CONV_BIAS_ACT_WGSL: &str = include_str!("fused_conv_bias_act.wgsl");
@@ -2492,6 +2493,7 @@ static MATMUL_COOP_F16_VULKAN_F32ACC: OnceLock<Option<Kernel>> = OnceLock::new()
 static MATMUL_COOP_F16_VULKAN_F32ACC_32: OnceLock<Option<Kernel>> = OnceLock::new();
 static MATMUL_COOP_F16_VULKAN_WIDEN_F32ACC: OnceLock<Option<Kernel>> = OnceLock::new();
 static CAST_F32_TO_F16: OnceLock<Kernel> = OnceLock::new();
+static CAST_ARENA_HALF: OnceLock<Kernel> = OnceLock::new();
 static BINARY: OnceLock<Kernel> = OnceLock::new();
 static SNAKE_BETA: OnceLock<Kernel> = OnceLock::new();
 static BINARY_C64: OnceLock<Kernel> = OnceLock::new();
@@ -2540,9 +2542,12 @@ static GATHER_SPLIT: OnceLock<Kernel> = OnceLock::new();
 static GATHER_AXIS: OnceLock<Kernel> = OnceLock::new();
 static GATHER_PACKED: OnceLock<Kernel> = OnceLock::new();
 static ATTENTION: OnceLock<Kernel> = OnceLock::new();
+static ATTENTION_HALF: OnceLock<Kernel> = OnceLock::new();
 static ATTENTION_DECODE_MERGE: OnceLock<Kernel> = OnceLock::new();
 static ATTENTION_DECODE: OnceLock<Kernel> = OnceLock::new();
+static ATTENTION_DECODE_HALF: OnceLock<Kernel> = OnceLock::new();
 static ATTENTION_DECODE_ONLINE: OnceLock<Kernel> = OnceLock::new();
+static ATTENTION_DECODE_ONLINE_HALF: OnceLock<Kernel> = OnceLock::new();
 static ATTENTION_MASK: OnceLock<Kernel> = OnceLock::new();
 static ROPE: OnceLock<Kernel> = OnceLock::new();
 static EXPAND: OnceLock<Kernel> = OnceLock::new();
@@ -3225,6 +3230,22 @@ pub fn cast_f32_to_f16_kernel(device: &wgpu::Device) -> Option<&'static Kernel> 
             "mahbot-rlx-wgpu cast_f32_to_f16",
             CAST_F32_TO_F16_WGSL,
             "cast_f32_to_f16",
+        )
+    }))
+}
+
+/// The in-arena half cast: one arena bound once, a f32 slot on one side and a half slot on the other.
+/// `None` where the adapter cannot hold halves at all — the product builds no such graph there.
+pub fn cast_arena_half_kernel(device: &wgpu::Device) -> Option<&'static Kernel> {
+    if !crate::device::half_storage_supported() {
+        return None;
+    }
+    Some(CAST_ARENA_HALF.get_or_init(|| {
+        build_kernel(
+            device,
+            "mahbot-rlx-wgpu cast_arena_half",
+            CAST_ARENA_HALF_WGSL,
+            "cast_arena_half",
         )
     }))
 }
@@ -3927,36 +3948,68 @@ pub fn gather_axis_kernel(device: &wgpu::Device) -> &'static Kernel {
     })
 }
 
-pub fn attention_kernel(device: &wgpu::Device) -> &'static Kernel {
-    ATTENTION.get_or_init(|| {
+/// The attention module whose `%KV_AT%` token is bound to the f32 word read, or to the half one for
+/// a step whose K/V plane holds two elements a word. Two modules rather than a branch inside one:
+/// `unpack2x16float` asks for `SHADER_F16_IN_F32` when naga validates the module, so a shared module
+/// would refuse to build on an adapter without that capability even for a step with no half plane —
+/// which is the fallback a wide run (`MAHBOT_KV_WIDTH=wide`) has to be able to take.
+fn attention_source(half: bool) -> String {
+    bind_kv_at(ATTENTION_WGSL, half)
+}
+
+pub fn attention_kernel(device: &wgpu::Device, half: bool) -> &'static Kernel {
+    let cell = if half { &ATTENTION_HALF } else { &ATTENTION };
+    cell.get_or_init(|| {
         build_kernel_3_with(
             device,
-            "mahbot-rlx-wgpu attention",
-            ATTENTION_WGSL,
+            if half {
+                "mahbot-rlx-wgpu attention half"
+            } else {
+                "mahbot-rlx-wgpu attention"
+            },
+            &attention_source(half),
             "attention",
             false,
         )
     })
 }
 
-pub fn attention_decode_kernel(device: &wgpu::Device) -> &'static Kernel {
-    ATTENTION_DECODE.get_or_init(|| {
+pub fn attention_decode_kernel(device: &wgpu::Device, half: bool) -> &'static Kernel {
+    let cell = if half {
+        &ATTENTION_DECODE_HALF
+    } else {
+        &ATTENTION_DECODE
+    };
+    cell.get_or_init(|| {
         build_kernel_3_with(
             device,
-            "mahbot-rlx-wgpu attention_decode",
-            ATTENTION_WGSL,
+            if half {
+                "mahbot-rlx-wgpu attention_decode half"
+            } else {
+                "mahbot-rlx-wgpu attention_decode"
+            },
+            &attention_source(half),
             "attention_decode",
             false,
         )
     })
 }
 
-pub fn attention_decode_online_kernel(device: &wgpu::Device) -> &'static Kernel {
-    ATTENTION_DECODE_ONLINE.get_or_init(|| {
+pub fn attention_decode_online_kernel(device: &wgpu::Device, half: bool) -> &'static Kernel {
+    let cell = if half {
+        &ATTENTION_DECODE_ONLINE_HALF
+    } else {
+        &ATTENTION_DECODE_ONLINE
+    };
+    cell.get_or_init(|| {
         build_kernel_3_with(
             device,
-            "mahbot-rlx-wgpu attention_decode_online",
-            ATTENTION_WGSL,
+            if half {
+                "mahbot-rlx-wgpu attention_decode_online half"
+            } else {
+                "mahbot-rlx-wgpu attention_decode_online"
+            },
+            &attention_source(half),
             "attention_decode_online",
             false,
         )
@@ -3968,7 +4021,7 @@ pub fn attention_decode_merge_kernel(device: &wgpu::Device) -> &'static Kernel {
         build_kernel_3_with(
             device,
             "mahbot-rlx-wgpu attention_decode_merge",
-            ATTENTION_WGSL,
+            &attention_source(false),
             "attention_decode_merge",
             false,
         )
@@ -3980,7 +4033,7 @@ pub fn attention_mask_kernel(device: &wgpu::Device) -> &'static Kernel {
         build_kernel(
             device,
             "mahbot-rlx-wgpu attention_mask",
-            ATTENTION_WGSL,
+            &attention_source(false),
             "attention_mask",
         )
     })
@@ -4198,6 +4251,24 @@ pub(crate) fn bind_band_stage(body: &str, stage: &str) -> String {
     assert!(
         !out.contains("%STAGE%"),
         "a band stage marker survived its substitution"
+    );
+    out
+}
+
+/// Bind `attention.wgsl`'s `%KV_AT%` token to the body that reads K/V: the f32 word, or the half
+/// one, whose two elements share a word. One token rather than a uniform flag, because the width has
+/// to be settled when the module is validated — see [`attention_source`].
+pub(crate) fn bind_kv_at(body: &str, half: bool) -> String {
+    let read = if half {
+        "let h = base + i;\n    let pair = unpack2x16float(bitcast<u32>(arena[h >> 1u]));\n    \
+         return pair[h & 1u];"
+    } else {
+        "return arena[base + i];"
+    };
+    let out = body.replace("%KV_AT%", read);
+    assert!(
+        !out.contains("%KV_AT%"),
+        "a kv_at marker survived its substitution"
     );
     out
 }
@@ -5367,6 +5438,47 @@ mod tests {
                  numbers live in one file and a drift between them would leave a row's \
                  tail unread"
             );
+        }
+    }
+
+    #[test]
+    fn the_f32_attention_module_validates_without_half_storage() {
+        // The wide fallback has to be able to build attention on an adapter without
+        // `SHADER_F16_IN_F32`: the f32 rendering validates under the WebGPU baseline, and the raw
+        // source is not a module at all — a build from it would ship the token as WGSL.
+        assert!(
+            super::ATTENTION_WGSL.contains("%KV_AT%"),
+            "attention.wgsl keeps its `%KV_AT%` token, which `kernels::bind_kv_at` binds"
+        );
+        let src = super::attention_source(false);
+        let module = parse_kernel("attention.wgsl", &src);
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| {
+            panic!("the f32 K/V attention module must validate under the WebGPU baseline: {e:?}")
+        });
+    }
+
+    #[test]
+    fn the_half_readers_parse_under_half_storage() {
+        // `unpack2x16float` and `pack2x16float` are what an f16 plane is read and written with, and
+        // naga asks for `SHADER_F16_IN_F32` the moment one appears — the same downlevel flag
+        // `device::half_storage_supported()` reports. The product builds no narrow graph without it.
+        let attention_half = super::attention_source(true);
+        for (name, src) in [
+            ("attention.wgsl", attention_half.as_str()),
+            ("cast_arena_half.wgsl", super::CAST_ARENA_HALF_WGSL),
+        ] {
+            let module = parse_kernel(name, src);
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{name} must validate under half storage: {e:?}"));
         }
     }
 

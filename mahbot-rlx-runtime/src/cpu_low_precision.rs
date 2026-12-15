@@ -259,10 +259,16 @@ fn promote(graph: Graph, keep: Keep) -> Graph {
         }
         match consumers.get(&id) {
             None => true,
-            Some(cs) => cs.iter().all(|&c| {
-                let cn = graph.node(c);
-                is_lowp_layout_op(&cn.op) && matches!(cn.shape.dtype(), DType::F16 | DType::BF16)
-            }),
+            Some(cs) => {
+                // An `Op::Attention` reads its K/V operands at the width they declare, so a plane
+                // it reads stays lowp as a layout op's operand does.
+                cs.iter().all(|&c| {
+                    let cn = graph.node(c);
+                    matches!(cn.op, Op::Attention { .. })
+                        || (is_lowp_layout_op(&cn.op)
+                            && matches!(cn.shape.dtype(), DType::F16 | DType::BF16))
+                })
+            }
         }
     };
     let mut kept_lowp: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
@@ -277,7 +283,19 @@ fn promote(graph: Graph, keep: Keep) -> Graph {
                 kept_lowp.contains(&i)
                     || matches!(graph.node(i).shape.dtype(), DType::F16 | DType::BF16)
             });
-        let keep_dtype = is_boundary || is_layout_of_lowp;
+        // A narrowing cast feeds a plane the layout ops write at half width, so it stays lowp too.
+        let is_lowp_cast = matches!(
+            node.op,
+            Op::Cast {
+                to: DType::F16 | DType::BF16
+            }
+        ) && consumers.get(&node.id).is_some_and(|cs| {
+            cs.iter().all(|&c| {
+                let cn = graph.node(c);
+                is_lowp_layout_op(&cn.op) && matches!(cn.shape.dtype(), DType::F16 | DType::BF16)
+            })
+        });
+        let keep_dtype = is_boundary || is_layout_of_lowp || is_lowp_cast;
         let shape = if keep_dtype {
             node.shape.clone()
         } else {
@@ -290,7 +308,7 @@ fn promote(graph: Graph, keep: Keep) -> Graph {
             Op::Constant { data } => Op::Constant {
                 data: widen_constant_bytes(data, node.shape.dtype()),
             },
-            Op::Cast { to } => Op::Cast {
+            Op::Cast { to } if !keep_dtype => Op::Cast {
                 to: promote_dtype(*to),
             },
             other => other.clone(),
@@ -330,6 +348,65 @@ mod tests {
                 node.shape.dtype(),
                 dt,
                 "{dt:?}: KvAppend was promoted away from its cache's dtype"
+            );
+        }
+    }
+
+    #[test]
+    fn a_half_row_cast_and_the_plane_attention_reads_stay_half() {
+        for dt in [DType::F16, DType::BF16] {
+            let mut g = Graph::new("plane");
+            // The resident plane, read by attention at the width it declares.
+            let k = g.input("k", Shape::new(&[1, 8, 4], dt));
+            let v = g.input("v", Shape::new(&[1, 8, 4], dt));
+            let q = g.input("q", Shape::new(&[1, 1, 2, 4], DType::F32));
+            let mask = g.input("mask", Shape::new(&[1, 8], DType::F32));
+            let attn = g.add_node(
+                Op::Attention {
+                    num_heads: 2,
+                    head_dim: 4,
+                    v_head_dim: None,
+                    mask_kind: mahbot_rlx_ir::op::MaskKind::Causal,
+                    score_scale: None,
+                    attn_logit_softcap: None,
+                },
+                vec![q, k, v, mask],
+                Shape::new(&[1, 1, 2, 4], DType::F32),
+            );
+            // The row a step appends: the f32 projection narrowed to the plane's width.
+            let proj = g.input("proj", Shape::new(&[1, 1, 4], DType::F32));
+            let row = g.add_node(Op::Cast { to: dt }, vec![proj], Shape::new(&[1, 1, 4], dt));
+            let appended = g.add_node(
+                Op::KvAppend { axis: 1, pos: 3 },
+                vec![k, row],
+                Shape::new(&[1, 8, 4], dt),
+            );
+            g.set_outputs(vec![attn, appended]);
+
+            let promoted = promote_to_f32_keeping_half_weights(g);
+            let dtype = |name: &str| {
+                promoted
+                    .nodes()
+                    .iter()
+                    .find(|n| matches!(&n.op, Op::Input { name: n } if n == name))
+                    .map(|n| n.shape.dtype())
+            };
+            assert_eq!(dtype("k"), Some(dt), "{dt:?}: the plane attention reads");
+            assert_eq!(dtype("v"), Some(dt), "{dt:?}: the value plane");
+            let cast = promoted
+                .nodes()
+                .iter()
+                .find(|n| matches!(n.op, Op::Cast { .. }))
+                .expect("the row cast survived");
+            assert_eq!(
+                cast.op,
+                Op::Cast { to: dt },
+                "{dt:?}: the narrowing cast was widened"
+            );
+            assert_eq!(
+                promoted.node(promoted.outputs[1]).shape.dtype(),
+                dt,
+                "{dt:?}: the append was promoted away from its cache's dtype"
             );
         }
     }

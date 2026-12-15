@@ -58,7 +58,7 @@ fn sharded_from_plan_stripes_and_reserves_stage() {
             (2, shard_cap + slot, 4096),
         ],
     );
-    let arena = Arena::from_plan(device, &plan);
+    let arena = Arena::from_plan(device, &Graph::new("synthetic"), &plan, 0);
     assert!(
         arena.is_sharded(),
         "expected sharded arena (logical {} > shard cap {})",
@@ -96,7 +96,7 @@ fn bind_spec_stays_inside_one_shard() {
         .max(256);
     let slot = usable - 4096;
     let plan = fake_plan(shard_cap * 2, &[(0, 0, slot), (1, shard_cap, 4096)]);
-    let arena = Arena::from_plan(device, &plan);
+    let arena = Arena::from_plan(device, &Graph::new("synthetic"), &plan, 0);
     assert!(arena.is_sharded());
     let spec = arena.bind_spec_for_nodes(device, &[NodeId(0)]);
     assert_eq!(spec.local_base, 0);
@@ -118,12 +118,14 @@ fn binds_whole_at_base_zero_covers_striping_limit_and_u32_words() {
     let shard_cap = effective_shard_cap(device);
     let striped = Arena::from_plan(
         device,
+        &Graph::new("synthetic"),
         &fake_plan(shard_cap * 2, &[(0, 0, shard_cap - 4096)]),
+        0,
     );
     assert!(striped.is_sharded());
     assert!(!striped.binds_whole_at_base_zero(u64::MAX));
     let plan = fake_plan(4096, &[(0, 0, 4096)]);
-    let mut arena = Arena::from_plan(device, &plan);
+    let mut arena = Arena::from_plan(device, &Graph::new("synthetic"), &plan, 0);
     assert!(!arena.is_sharded());
     assert!(arena.binds_whole_at_base_zero(4096));
     assert!(!arena.binds_whole_at_base_zero(2048));

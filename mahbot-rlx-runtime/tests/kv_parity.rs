@@ -52,6 +52,42 @@ fn kv_append_writes_exactly_one_row_on_every_backend() {
     }
 }
 
+/// A cache declared half must be *planned* half on every backend, not widened back to 32 bits by the arena,
+/// and it must still hand back the row it was given. Values are chosen exact in f16, so the round trip is
+/// bit-for-bit.
+#[test]
+fn a_half_width_cache_is_planned_half_and_round_trips_on_every_backend() {
+    let _gpu = common::serialize_gpu();
+    const CAP: usize = 64;
+    const W: usize = 64;
+    const POS: usize = 40;
+    let cache: Vec<f32> = (0..CAP * W).map(|i| (i % 1024) as f32).collect();
+    let row: Vec<f32> = (0..W).map(|i| 1000.0 + i as f32).collect();
+    let mut full = cache.clone();
+    full[POS * W..POS * W + W].copy_from_slice(&row);
+    let want = full[..(POS + 1) * W].to_vec();
+    for (name, dev) in devices() {
+        let mut wide = Session::new(dev).compile(kv_graph(F, 1, CAP, W, POS));
+        let wide_bytes = wide.arena_bytes().expect("the backend reports no arena");
+        assert_eq!(
+            wide.run(&[("cache", &cache), ("row", &row)]).remove(0),
+            want,
+            "{name}: the wide cache wrote the wrong row"
+        );
+        let mut half = Session::new(dev).compile(kv_graph(DType::F16, 1, CAP, W, POS));
+        let half_bytes = half.arena_bytes().expect("the backend reports no arena");
+        assert_eq!(
+            half.run(&[("cache", &cache), ("row", &row)]).remove(0),
+            want,
+            "{name}: the half cache did not round-trip"
+        );
+        assert!(
+            half_bytes < wide_bytes,
+            "{name}: the half cache was re-widened by the arena ({half_bytes} B held, {wide_bytes} B wide)"
+        );
+    }
+}
+
 #[test]
 fn kv_append_uses_the_cache_stride_not_the_output_stride() {
     let _gpu = common::serialize_gpu();

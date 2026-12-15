@@ -1977,6 +1977,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                 v_row_stride,
                 bhsd,
                 kv_heads,
+                kv_half,
             } => {
                 let (b, q_s, k_s, nh, dh) = (
                     *batch as usize,
@@ -2026,8 +2027,6 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                         b * k_s * vrs
                     };
                     let q_data = sl(*q, base, q_len);
-                    let k_data = sl(*k, base, k_len);
-                    let v_data = sl(*v, base, v_len);
                     let mask_data: &[f32] = match mask_kind {
                         mahbot_rlx_ir::op::MaskKind::Custom => sl(*mask, base, b * k_s),
                         mahbot_rlx_ir::op::MaskKind::Bias => sl(*mask, base, b * nh * q_s * k_s),
@@ -2057,6 +2056,98 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                             _ => 0,
                         };
                     }
+
+                    // ── A half K/V plane: the same arithmetic, read where it lies ──
+                    if *kv_half {
+                        // The slot is 64-byte aligned, so its halves are an aligned `u16` slice
+                        // whose length is the element count the plan gave the plane.
+                        let k16 = sl_typed::<u16>(*k, base, k_len);
+                        let v16 = sl_typed::<u16>(*v, base, v_len);
+                        let q_addr = q_data.as_ptr() as usize;
+                        let k_addr = k16.as_ptr() as usize;
+                        let v_addr = v16.as_ptr() as usize;
+                        let o_addr = out_data.as_mut_ptr() as usize;
+                        // Per-`(batch, head)` lane starts: a `[B, H, S, D]` tile is dense and a
+                        // `[B, S, H, D]` one strides by the parent row.
+                        let (q_batch, q_head) = if bhsd {
+                            (nh * q_s * dh, q_s * dh)
+                        } else {
+                            (q_s * qrs, dh)
+                        };
+                        let (k_batch, k_head) = if bhsd {
+                            (nkv * k_s * dh, k_s * dh)
+                        } else {
+                            (k_s * krs, dh)
+                        };
+                        let (v_batch, v_head) = if bhsd {
+                            (nkv * k_s * dh_v, k_s * dh_v)
+                        } else {
+                            (k_s * vrs, dh_v)
+                        };
+                        let (o_batch, o_head, o_step) = if bhsd {
+                            (nh * q_s * dh_v, q_s * dh_v, dh_v)
+                        } else {
+                            (q_s * hs_v, dh_v, hs_v)
+                        };
+                        crate::pool::par_for(b * nh, 1, &|off, cnt| {
+                            let mut scores = vec![0f32; k_s];
+                            for idx in off..off + cnt {
+                                let (bi, hi) = (idx / nh, idx % nh);
+                                let kv_hi = hi / group; // GQA/MQA: shared KV head
+                                let q_lane = (q_addr as *const f32).add(bi * q_batch + hi * q_head);
+                                let k_lane =
+                                    (k_addr as *const u16).add(bi * k_batch + kv_hi * k_head);
+                                let v_lane =
+                                    (v_addr as *const u16).add(bi * v_batch + kv_hi * v_head);
+                                let o_lane = (o_addr as *mut f32).add(bi * o_batch + hi * o_head);
+                                for qi in 0..q_s {
+                                    let q = std::slice::from_raw_parts(q_lane.add(qi * qrs), dh);
+                                    let pos = q_offset + qi;
+                                    // The keys this row may read; the mask below stands down every
+                                    // key outside the span the softmax and the value walk see.
+                                    let (lo, k_hi) = key_span(pos, k_s, *mask_kind, floors[bi]);
+                                    scalar_key_dots::<true>(
+                                        q,
+                                        k_lane,
+                                        krs,
+                                        lo,
+                                        k_hi,
+                                        scores.as_mut_slice(),
+                                        scale,
+                                    );
+                                    // `scores` is indexed by absolute key, so `lo` only bounded
+                                    // the dots above.
+                                    mask_score_row(
+                                        scores.as_mut_slice(),
+                                        *mask_kind,
+                                        mask_data,
+                                        (bi * k_s, (bi * nh + hi) * q_s * k_s + qi * k_s),
+                                        pos,
+                                        mask_thr,
+                                        mask_neg,
+                                    );
+                                    softcap_softmax(scores.as_mut_slice(), *softcap, k_s);
+                                    let o = std::slice::from_raw_parts_mut(
+                                        o_lane.add(qi * o_step),
+                                        dh_v,
+                                    );
+                                    value_weights::<true>(
+                                        scores.as_slice(),
+                                        v_lane,
+                                        vrs,
+                                        o,
+                                        score_thr,
+                                    );
+                                }
+                            }
+                        });
+                        continue;
+                    }
+
+                    // A full K/V plane holds one `f32` per element; the half route above read its own
+                    // two-byte slot, and forming these slices there would run past it.
+                    let k_data = sl(*k, base, k_len);
+                    let v_data = sl(*v, base, v_len);
 
                     // ── [B, H, S, D]: the same arithmetic, a query row at a time ──
                     if bhsd {
@@ -2106,47 +2197,30 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                         scale,
                                     );
                                 } else {
-                                    let k_head_base = kv * k_s * dh;
-                                    for ki in lo..k_hi {
-                                        let k_base = k_head_base + ki * dh;
-                                        let mut dot = 0f32;
-                                        for d in 0..dh {
-                                            dot += q_data[q_base + d] * k_data[k_base + d];
-                                        }
-                                        scores[ki] = dot * scale;
-                                    }
-                                }
-                                if matches!(mask_kind, mahbot_rlx_ir::op::MaskKind::Custom)
-                                    && !mask_data.is_empty()
-                                {
-                                    for (ki, s) in scores.iter_mut().enumerate() {
-                                        if mask_data[bi * k_s + ki] < mask_thr {
-                                            *s = mask_neg;
-                                        }
-                                    }
-                                }
-                                if matches!(mask_kind, mahbot_rlx_ir::op::MaskKind::Bias) {
-                                    let m_off = u * k_s;
-                                    for ki in 0..k_s {
-                                        scores[ki] += mask_data[m_off + ki];
-                                    }
+                                    // The full plane's scalar read: the half route's own walk.
+                                    scalar_key_dots::<false>(
+                                        &q_data[q_base..q_base + dh],
+                                        k_data.as_ptr().add(kv * k_s * dh) as *const u16,
+                                        dh,
+                                        lo,
+                                        k_hi,
+                                        scores.as_mut_slice(),
+                                        scale,
+                                    );
                                 }
                                 // `scores` is indexed by absolute key, so the mask's column 0 is key 0;
                                 // `lo` only bounded the dots above.
-                                apply_synthetic_mask_row(
+                                mask_score_row(
                                     scores.as_mut_slice(),
-                                    q_offset + qi,
-                                    0,
-                                    mask_neg,
                                     *mask_kind,
+                                    mask_data,
+                                    (bi * k_s, u * k_s),
+                                    q_offset + qi,
+                                    mask_thr,
+                                    mask_neg,
                                 );
                                 // Gemma 2 attention logit soft-cap (post-mask, pre-softmax).
-                                if *softcap > 0.0 {
-                                    for s in scores.iter_mut() {
-                                        *s = *softcap * (*s / *softcap).tanh();
-                                    }
-                                }
-                                crate::kernels::neon_softmax(&mut scores, 1, k_s);
+                                softcap_softmax(scores.as_mut_slice(), *softcap, k_s);
                                 // score @ V — V and the output are dh_v-wide per head, and this task owns this output row.
                                 let o = std::slice::from_raw_parts_mut(
                                     (o_addr as *mut f32).add(u * dh_v),
@@ -2157,15 +2231,13 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                     let v_head = &v_data[v_head_base..v_head_base + k_s * dh_v];
                                     head_major_weights(scores.as_slice(), v_head, o, score_thr);
                                 } else {
-                                    o.fill(0.0);
-                                    for (ki, &sc) in scores.iter().enumerate() {
-                                        if sc > score_thr {
-                                            let v_base = v_head_base + ki * dh_v;
-                                            for (d, od) in o.iter_mut().enumerate() {
-                                                *od += sc * v_data[v_base + d];
-                                            }
-                                        }
-                                    }
+                                    value_weights::<false>(
+                                        scores.as_slice(),
+                                        v_data.as_ptr().add(v_head_base) as *const u16,
+                                        dh_v,
+                                        o,
+                                        score_thr,
+                                    );
                                 }
                             }
                         };
@@ -4318,6 +4390,97 @@ fn head_major_weights(scores: &[f32], v: &[f32], o: &mut [f32], thr: f32) {
     }
 }
 
+/// One K/V element as a float: a half plane's slot holds `f16` bits, a full plane's the float itself.
+#[inline(always)]
+unsafe fn kv_elem<const HALF: bool>(lane: *const u16, i: usize) -> f32 {
+    if HALF {
+        half::f16::from_bits(*lane.add(i)).to_f32()
+    } else {
+        *(lane as *const f32).add(i)
+    }
+}
+
+/// `scores[ki] = scale · Σ_d q[d]·k[ki·krs + d]` over the keys `[lo, hi)`, with `k_lane` this head's
+/// first K element and `dh = q.len()`.
+#[inline(always)]
+unsafe fn scalar_key_dots<const HALF: bool>(
+    q: &[f32],
+    k_lane: *const u16,
+    krs: usize,
+    lo: usize,
+    hi: usize,
+    scores: &mut [f32],
+    scale: f32,
+) {
+    for ki in lo..hi {
+        let mut dot = 0f32;
+        for (d, &qd) in q.iter().enumerate() {
+            dot += qd * kv_elem::<HALF>(k_lane, ki * krs + d);
+        }
+        scores[ki] = dot * scale;
+    }
+}
+
+/// `o[d] = Σ_ki scores[ki]·v[ki·vrs + d]` over the keys whose score clears `thr` — the scalar walk
+/// [`head_major_weights`] is the blocked form of, with `v_lane` this head's first V element.
+#[inline(always)]
+unsafe fn value_weights<const HALF: bool>(
+    scores: &[f32],
+    v_lane: *const u16,
+    vrs: usize,
+    o: &mut [f32],
+    thr: f32,
+) {
+    o.fill(0.0);
+    for (ki, &sc) in scores.iter().enumerate() {
+        if sc > thr {
+            for (d, od) in o.iter_mut().enumerate() {
+                *od += sc * kv_elem::<HALF>(v_lane, ki * vrs + d);
+            }
+        }
+    }
+}
+
+/// The mask a scalar route stands a finished score row down with: a `Custom` mask's hidden keys, a
+/// `Bias` mask's whole row, and the synthetic kinds' own edge. `offsets` are the row's `Custom` key
+/// offset and its `Bias` row offset, and `pos` the row's absolute key position.
+#[inline(always)]
+fn mask_score_row(
+    scores: &mut [f32],
+    kind: mahbot_rlx_ir::op::MaskKind,
+    data: &[f32],
+    offsets: (usize, usize),
+    pos: usize,
+    thr: f32,
+    neg: f32,
+) {
+    let (custom, bias) = offsets;
+    if matches!(kind, mahbot_rlx_ir::op::MaskKind::Custom) && !data.is_empty() {
+        for (ki, s) in scores.iter_mut().enumerate() {
+            if data[custom + ki] < thr {
+                *s = neg;
+            }
+        }
+    }
+    if matches!(kind, mahbot_rlx_ir::op::MaskKind::Bias) {
+        for (ki, s) in scores.iter_mut().enumerate() {
+            *s += data[bias + ki];
+        }
+    }
+    apply_synthetic_mask_row(scores, pos, 0, neg, kind);
+}
+
+/// The soft-cap and the softmax a route runs on a finished score row.
+#[inline(always)]
+fn softcap_softmax(scores: &mut [f32], softcap: f32, k_s: usize) {
+    if softcap > 0.0 {
+        for s in scores.iter_mut() {
+            *s = softcap * (*s / softcap).tanh();
+        }
+    }
+    crate::kernels::neon_softmax(scores, 1, k_s);
+}
+
 /// `dots[j] = Σ_d q[d]·k[keys[j]·stride + off + d]`, summed in `d` order with one multiply and one add
 /// per term — exactly the scalar loop `dot += q[d] * k[d]`, so bit-identical to it.
 #[cfg(rlx_cpu_x86)]
@@ -4561,6 +4724,7 @@ mod score_scratch_tests {
             k_row_stride: 0,
             v_row_stride: 0,
             bhsd,
+            kv_half: false,
         }
     }
 

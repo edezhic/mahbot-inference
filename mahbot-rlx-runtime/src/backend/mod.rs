@@ -663,7 +663,7 @@ pub trait ExecutableGraph: Send {
     }
 
     /// The backend's resident bytes: the arena's planned size on the graphics device, the arena
-    /// plus the host mirror of every handle on the processor, which keeps resident state twice.
+    /// alone on the processor, which holds a resident handle there and nowhere else.
     fn wgpu_arena_bytes(&self) -> Option<u64> {
         None
     }

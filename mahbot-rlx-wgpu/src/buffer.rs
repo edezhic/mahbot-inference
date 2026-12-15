@@ -662,9 +662,12 @@ pub(crate) fn weight_param_bytes(dt: mahbot_rlx_ir::DType, ne: usize) -> usize {
     }
 }
 
-fn act_slot_bytes(node: &mahbot_rlx_ir::Node) -> usize {
+/// Bytes one slot occupies at its own width: two per element, rounded up to a word, for a half
+/// slot, four for every f32-uniform one. `half` is the caller's set — [`half_nodes`] is the only
+/// source of it, and it already folds `crate::unfuse::is_half` in.
+fn act_slot_bytes(node: &mahbot_rlx_ir::Node, half: bool) -> usize {
     let ne = node.shape.num_elements().unwrap_or(0).max(1);
-    if crate::unfuse::is_half(node) {
+    if half {
         (ne * 2).div_ceil(4) * 4
     } else {
         ne * 4
@@ -675,7 +678,7 @@ fn act_slot_bytes(node: &mahbot_rlx_ir::Node) -> usize {
 /// every lane (`C64` two words, `C128` four) instead of one, and an empty tensor holds nothing (the
 /// planner still gives it a word; this record must not). What `compile` writes as the slot's length
 /// and what a scratch claim for a copy of that slot must book, from one expression.
-pub(crate) fn actual_slot_bytes(node: &mahbot_rlx_ir::Node) -> usize {
+pub(crate) fn actual_slot_bytes(node: &mahbot_rlx_ir::Node, half: bool) -> usize {
     let Some(ne) = node.shape.num_elements() else {
         return 0;
     };
@@ -684,8 +687,25 @@ pub(crate) fn actual_slot_bytes(node: &mahbot_rlx_ir::Node) -> usize {
     } else if node.shape.dtype().is_complex() {
         ne * node.shape.dtype().size_bytes()
     } else {
-        act_slot_bytes(node)
+        act_slot_bytes(node, half)
     }
+}
+
+/// The nodes whose slots hold two bytes per element: the planner's native-width families — a
+/// resident plane, the row it appends and every view of either — and whatever `unfuse` packed half.
+pub(crate) fn half_nodes(graph: &Graph) -> HashSet<NodeId> {
+    let mut half = mahbot_rlx_compile::memory::native_width_nodes(
+        graph,
+        mahbot_rlx_compile::memory::ArenaWidthPolicy::F32Uniform,
+    );
+    half.extend(
+        graph
+            .nodes()
+            .iter()
+            .filter(|node| crate::unfuse::is_half(node))
+            .map(|node| node.id),
+    );
+    half
 }
 
 fn plan_node_slots(plan: &MemoryPlan) -> HashMap<NodeId, usize> {
@@ -1051,20 +1071,27 @@ fn snap_plan_to_shards(plan: &mut MemoryPlan, shard_cap: usize) {
     snap_plan_to_shards_ex(plan, shard_cap, shard_stage_reserve());
 }
 
-/// The arena's byte width of one element of `dt`: one f32 lane for every real/int/bool dtype, the
-/// dtype's own width only for complex. `DType::size_bytes` is therefore the wrong stride for
-/// everything but complex — it would stride an F16 cache by 2 bytes through a buffer laid out 4
-/// bytes per element and leave half the row stale.
+/// The arena's byte width of one element of a slot that is not a half plane: one f32 lane for every
+/// real/int/bool dtype, the dtype's own width only for complex. `DType::size_bytes` is therefore the
+/// wrong stride for everything but complex — the arena is f32-uniform by default and widens a
+/// sub-four-byte dtype on upload, while a plane the graph declares half keeps a 2-byte slot and its
+/// width comes from the arena's own record ([`Arena::elem_bytes`]), not from this.
 pub(crate) fn arena_elem_bytes(dt: mahbot_rlx_ir::DType) -> usize {
     if dt.is_complex() { dt.size_bytes() } else { 4 }
 }
 
-pub(crate) fn kv_row_bytes(shape: &Shape, axis: usize) -> usize {
+pub(crate) fn kv_row_bytes(arena: &Arena, id: NodeId, shape: &Shape, axis: usize) -> usize {
     let elems: usize = (axis + 1..shape.rank())
         .map(|i| shape.dim(i).unwrap_static())
         .product::<usize>()
         .max(1);
-    elems * arena_elem_bytes(shape.dtype())
+    let bytes = elems * arena.elem_bytes(id);
+    assert!(
+        bytes.is_multiple_of(4),
+        "mahbot-rlx-wgpu: one row of {shape:?} is {bytes} bytes, not a multiple of four — a \
+         device copy cannot move it"
+    );
+    bytes
 }
 
 pub(crate) fn kv_row_dst(base: usize, pos: usize, row_bytes: usize) -> usize {
@@ -1131,6 +1158,9 @@ pub struct Arena {
     /// weight params whose IR dtype is BF16 that would otherwise widen to f32 in `buffer`.
     pub bf16_weight_buffer: Option<wgpu::Buffer>,
     pub bf16_packed_nodes: HashSet<NodeId>,
+    /// The nodes whose slot holds two bytes per element — a resident plane and its views. Every
+    /// offset this arena hands a uniform is in these units for such a node.
+    pub(crate) half: HashSet<NodeId>,
     pub offsets: HashMap<NodeId, usize>,
     pub lens: HashMap<NodeId, usize>,
     pub size: usize,
@@ -1320,33 +1350,38 @@ fn refused_once(scope: u64, note: impl FnOnce() -> String) {
 }
 
 impl Arena {
-    pub fn from_plan_with_scratch(
+    /// A flat arena over `plan`, with `scratch_bytes` of tail past its slots. The graph comes in with
+    /// the plan because a slot's width is the graph's to declare: [`Self::finish_plan`] records two
+    /// bytes per element for a half plane and four for everything else, and an arena built without
+    /// that record would record four over a 2-byte slot.
+    pub fn from_plan(
         device: &wgpu::Device,
+        graph: &Graph,
         plan: &MemoryPlan,
         scratch_bytes: usize,
     ) -> Self {
-        if scratch_bytes == 0 {
-            return Self::from_plan(device, plan);
-        }
-        // Round up to 16 for storage-binding alignment.
-        let scratch_aligned = scratch_bytes.div_ceil(16) * 16;
-        let mut grown = plan.clone();
-        grown.arena_size = plan.arena_size + scratch_aligned;
-        let mut arena = Self::from_plan(device, &grown);
-        arena.scratch_bytes = scratch_aligned;
-        arena.scratch_off = arena.size.saturating_sub(scratch_aligned);
-        assert!(
-            cfg!(target_pointer_width = "64") || arena.size <= WEIGHT_BUF_TAG,
-            "mahbot-rlx-wgpu: the scratch zone ends at {:.2} GiB; a 32-bit target addresses \
-             the arena below 3 GiB only (the top 1 GiB of offsets is the weight buffer's)",
-            arena.size as f64 / (1u64 << 30) as f64,
-        );
+        let mut arena = if scratch_bytes == 0 {
+            Self::allocate(device, plan)
+        } else {
+            // Round up to 16 for storage-binding alignment.
+            let scratch_aligned = scratch_bytes.div_ceil(16) * 16;
+            let mut grown = plan.clone();
+            grown.arena_size = plan.arena_size + scratch_aligned;
+            let mut arena = Self::allocate(device, &grown);
+            arena.scratch_bytes = scratch_aligned;
+            arena.scratch_off = arena.size.saturating_sub(scratch_aligned);
+            assert!(
+                cfg!(target_pointer_width = "64") || arena.size <= WEIGHT_BUF_TAG,
+                "mahbot-rlx-wgpu: the scratch zone ends at {:.2} GiB; a 32-bit target addresses \
+                 the arena below 3 GiB only (the top 1 GiB of offsets is the weight buffer's)",
+                arena.size as f64 / (1u64 << 30) as f64,
+            );
+            arena
+        };
+        arena.half = half_nodes(graph);
         arena
     }
 
-    /// Build an arena from a memory plan. Allocates one big buffer when the plan fits
-    /// `max_buffer_size`; otherwise stripes the logical range across multiple ≤4 GiB shards
-    /// ([`Self::extra_shards`]).
     fn refuse_or_warn_about_sharding(logical: usize, shards: usize, cap: usize) {
         if !mahbot_rlx_ir::env::flag("RLX_WGPU_ALLOW_SHARD") {
             panic!(
@@ -1378,9 +1413,12 @@ impl Arena {
         );
     }
 
-    pub fn from_plan(device: &wgpu::Device, plan: &MemoryPlan) -> Self {
-        // "weight-tagged off without weight_buffer"), so every byte of every
-        // tensor, not just its start, must lie below it.
+    /// Allocate `plan`'s bytes: one buffer when the plan fits `max_buffer_size`, otherwise the
+    /// logical range striped across multiple ≤4 GiB shards ([`Self::extra_shards`]). [`Self::from_plan`]
+    /// is the caller, and it is where a slot's width is recorded — this half only allocates.
+    fn allocate(device: &wgpu::Device, plan: &MemoryPlan) -> Self {
+        // A 32-bit target addresses the arena with the top 1 GiB reserved for weight-tagged
+        // offsets, so every byte of every tensor — not just its start — must lie below it.
         if cfg!(not(target_pointer_width = "64")) {
             let top = plan
                 .assignments
@@ -1610,6 +1648,7 @@ impl Arena {
             f16_mirror,
             bf16_weight_buffer: None,
             bf16_packed_nodes: HashSet::new(),
+            half: HashSet::new(),
             offsets,
             lens,
             size,
@@ -1628,7 +1667,7 @@ impl Arena {
     }
 
     pub fn from_plan_split(device: &wgpu::Device, graph: &Graph, scratch_bytes: usize) -> Self {
-        Self::from_compact_plan_split(device, compact_plan(graph), graph, scratch_bytes, true)
+        Self::from_compact_plan_split(device, graph, compact_plan(graph), scratch_bytes, true)
     }
 
     /// Build an arena that keeps large params in a SEPARATE `weight_buffer` so the activation arena
@@ -1636,8 +1675,8 @@ impl Arena {
     /// NVIDIA's ~2 GiB storage bind virtual-shards the act arena and matmul panics.
     pub fn from_compact_plan_split(
         device: &wgpu::Device,
-        mut plan: MemoryPlan,
         graph: &Graph,
+        mut plan: MemoryPlan,
         scratch_bytes: usize,
         global_share: bool,
     ) -> Self {
@@ -1658,6 +1697,7 @@ impl Arena {
              must leave them unassigned (`compact_plan`)"
         );
         let a = 16usize;
+        let half = half_nodes(graph);
         let mut weight_offsets: HashMap<NodeId, usize> = HashMap::new();
         let mut weight_cursor = 0usize;
         let mut tail = plan.arena_size;
@@ -1871,7 +1911,7 @@ impl Arena {
                     id,
                     mahbot_rlx_compile::memory::BufferSlot {
                         offset: root_slot.offset + off,
-                        size: act_slot_bytes(graph.node(id)),
+                        size: act_slot_bytes(graph.node(id), half.contains(&id)),
                     },
                 );
             }
@@ -1881,7 +1921,7 @@ impl Arena {
             if plan.assignments.contains_key(&node.id) || weight_offsets.contains_key(&node.id) {
                 continue;
             }
-            let bytes = act_slot_bytes(node);
+            let bytes = act_slot_bytes(node, half.contains(&node.id));
             tail = tail.div_ceil(a) * a;
             plan.assignments.insert(
                 node.id,
@@ -1921,7 +1961,7 @@ impl Arena {
                 mahbot_rlx_ir::env::flag("RLX_WGPU_ALL_PARAMS_WEIGHT"),
             );
         }
-        let mut arena = Self::from_plan_with_scratch(device, &plan, scratch_aligned);
+        let mut arena = Self::from_plan(device, graph, &plan, scratch_aligned);
         if let Some(allocation) = weight_allocation {
             arena.weight_buffer = allocation.shards.first().cloned();
             arena.weight_extra_shards = allocation.shards[1..].to_vec();
@@ -2380,6 +2420,20 @@ impl Arena {
         Some((own.0.min(root.0), own.1.max(root.1)))
     }
 
+    /// The arena's byte width of one element of `id`'s slot: two for a half plane, four for every
+    /// f32-uniform slot. This is the one width fact the run path and the lowering read — a complex
+    /// tensor's lanes are counted where its dtype is at hand ([`Self::finish_plan`]), and it is
+    /// never half.
+    #[must_use]
+    pub(crate) fn elem_bytes(&self, id: NodeId) -> usize {
+        if self.is_half(id) { 2 } else { 4 }
+    }
+
+    #[must_use]
+    pub(crate) fn is_half(&self, id: NodeId) -> bool {
+        self.half.contains(&id)
+    }
+
     /// Finish the arena's plan: record every node's actual byte length, then place each KV append's row
     /// on the cache row it is copied to. One entry because the order between the two is a contract, not
     /// a preference: the placement judges a row's length from [`Self::lens`], and both must run on a
@@ -2387,8 +2441,12 @@ impl Arena {
     /// after that writes at pre-move offsets.
     pub(crate) fn finish_plan(&mut self, graph: &Graph, max_binding: u64) -> usize {
         for node in graph.nodes() {
-            let actual =
-                node.shape.num_elements().unwrap_or(0) * arena_elem_bytes(node.shape.dtype());
+            let width = if self.is_half(node.id) {
+                2
+            } else {
+                arena_elem_bytes(node.shape.dtype())
+            };
+            let actual = node.shape.num_elements().unwrap_or(0) * width;
             self.set_actual_len(node.id, actual);
         }
         let in_place = self
@@ -2433,7 +2491,12 @@ impl Arena {
             let Some(&base) = self.offsets.get(&node.id) else {
                 continue;
             };
-            let row_bytes = kv_row_bytes(&graph.node(node.inputs[0]).shape, axis);
+            let row_bytes = kv_row_bytes(
+                self,
+                node.inputs[0],
+                &graph.node(node.inputs[0]).shape,
+                axis,
+            );
             let dst = kv_row_dst(base, pos, row_bytes);
             let root = storage_root(graph, graph.node(node.inputs[0])).id;
             // An append over more than one outer row writes `outer` strided rows, not one, so its interval is
@@ -2553,14 +2616,18 @@ impl Arena {
         self.lens.insert(id, bytes);
     }
 
-    /// Write f32 data into the node's slot. An upload never materialises the mirror: writing it is not
-    /// reading it.
+    /// Write f32 data into the node's slot, narrowing it when the slot holds halves. An upload never
+    /// materialises the mirror: writing it is not reading it.
     pub fn write_f32(&self, queue: &wgpu::Queue, id: NodeId, data: &[f32]) {
         let off = self.offset(id);
         // PACKED-BF16 params live ONLY in `bf16_weight_buffer`; do not widen them into the f32 arena slot.
         // Safety net for any f32-path upload (e.g. deferred-graph pending replay) of a packed param.
         if self.bf16_packed_nodes.contains(&id) && !is_weight_off(off) {
             self.write_bf16_packed_at(queue, off, data);
+            return;
+        }
+        if self.elem_bytes(id) == 2 {
+            self.write_bytes_range(queue, off, &f32_to_half_bytes(off, data));
             return;
         }
         let bytes: &[u8] = bytemuck::cast_slice(data);
@@ -2581,9 +2648,8 @@ impl Arena {
 
     /// Record, per byte offset, what a *parameter's* storage holds from there on: the bytes
     /// [`Self::param_storage_at`] answers with — what the host route's staged read of an operand there
-    /// has to fit — and the encoding it names for that operand. `from_plan_split` (it has the graph,
-    /// which the plan does not carry) and `compile_static_inner`, for the arena
-    /// `from_plan_with_scratch` builds — that constructor never sees a graph.
+    /// has to fit — and the encoding it names for that operand. `from_plan_split` and
+    /// `compile_static_inner` both call it on the arena they just built.
     pub(crate) fn record_param_storage(&mut self, graph: &Graph) {
         self.param_slots.extend(param_storage_bounds(
             graph,
@@ -2953,7 +3019,8 @@ impl TinyReadbackStaging {
 }
 
 pub fn use_tiny_readback(layout: &ReadbackLayout, num_outputs: usize) -> bool {
-    num_outputs == 1 && layout.total_bytes <= 16
+    // The tiny path decodes its whole staging as f32 words, so a half slot never takes it.
+    num_outputs == 1 && layout.total_bytes <= 16 && layout.widths.first() == Some(&4)
 }
 
 pub fn decode_tiny_mapped_f32(staging: &wgpu::Buffer, len: usize) -> Vec<f32> {
@@ -3026,9 +3093,24 @@ fn align4(n: usize) -> usize {
     (n + 3) & !3
 }
 
+/// A region `copy_buffer_to_buffer` can move: `COPY_BUFFER_ALIGNMENT` is four bytes and a half
+/// region is two bytes an element, so its start and its length must both be whole words. The write
+/// side ([`f32_to_half_bytes`]) refuses the same two by the same rule.
+fn half_region_is_whole_words(off: usize, len: usize, width: usize) {
+    assert!(
+        width != 2 || (off.is_multiple_of(4) && len.is_multiple_of(4)),
+        "mahbot-rlx-wgpu: a half region of {len} bytes at arena byte {off} is not a 4-byte \
+         multiple — `copy_buffer_to_buffer` moves whole words, so a half region is read two \
+         elements at a time"
+    );
+}
+
 #[derive(Debug, Clone)]
 pub struct ReadbackLayout {
     pub regions: Vec<(usize, usize)>,
+    /// Each region's element width in the arena: four for an f32 word, two for a half plane, whose
+    /// bytes widen on the way out so every readback answers f32.
+    pub widths: Vec<usize>,
     pub total_bytes: usize,
 }
 
@@ -3037,26 +3119,35 @@ impl ReadbackLayout {
         if ids.is_empty() {
             return Self {
                 regions: Vec::new(),
+                widths: Vec::new(),
                 total_bytes: 0,
             };
         }
         if ids.len() == 1 {
             let len = arena.len_of(ids[0]);
+            let width = arena.elem_bytes(ids[0]);
+            half_region_is_whole_words(arena.offset(ids[0]), len, width);
             return Self {
                 regions: vec![(0, len)],
+                widths: vec![width],
                 total_bytes: len,
             };
         }
         let mut regions = Vec::with_capacity(ids.len());
+        let mut widths = Vec::with_capacity(ids.len());
         let mut total = 0usize;
         for &id in ids {
             let len = arena.len_of(id);
+            let width = arena.elem_bytes(id);
+            half_region_is_whole_words(arena.offset(id), len, width);
             let start = total;
             total = align4(start + len);
             regions.push((start, len));
+            widths.push(width);
         }
         Self {
             regions,
+            widths,
             total_bytes: total,
         }
     }
@@ -3128,12 +3219,7 @@ fn map_readback_f32_after_submit(
     receiver.recv().unwrap().unwrap();
 
     let view = slice.get_mapped_range().expect("buffer slice mapped");
-    let bytes = &view[..];
-    let mut outs = Vec::with_capacity(layout.regions.len());
-    for &(start, len) in &layout.regions {
-        let chunk = &bytes[start..start + len];
-        outs.push(bytemuck::cast_slice::<u8, f32>(chunk).to_vec());
-    }
+    let outs = decode_regions(&view[..], layout);
     drop(view);
     staging.unmap();
     outs
@@ -3149,15 +3235,56 @@ pub fn decode_mapped_readback_f32(
     let total = layout.total_bytes;
     let slice = staging.slice(..total as u64);
     let view = slice.get_mapped_range().expect("buffer slice mapped");
-    let bytes = &view[..];
-    let mut outs = Vec::with_capacity(layout.regions.len());
-    for &(start, len) in &layout.regions {
-        let chunk = &bytes[start..start + len];
-        outs.push(bytemuck::cast_slice::<u8, f32>(chunk).to_vec());
-    }
+    let outs = decode_regions(&view[..], layout);
     drop(view);
     staging.unmap();
     outs
+}
+
+/// One answer per region, decoded at that region's own width: an f32 word region reads as it lies,
+/// a half region widens.
+fn decode_regions(bytes: &[u8], layout: &ReadbackLayout) -> Vec<Vec<f32>> {
+    layout
+        .regions
+        .iter()
+        .zip(&layout.widths)
+        .map(|(&(start, len), &width)| {
+            let chunk = &bytes[start..start + len];
+            if width == 2 {
+                half_bytes_to_f32(chunk)
+            } else {
+                bytemuck::cast_slice::<u8, f32>(chunk).to_vec()
+            }
+        })
+        .collect()
+}
+
+/// What a half slot receives for `values` written at arena byte `off`: the one narrowing every write
+/// into one goes through, and the one place the 4-byte multiple `Queue::write_buffer` requires is
+/// refused by name. A half slot's offset is a whole word by construction and its length is two bytes
+/// an element, so an odd count or an odd start is the write's own — wgpu's validation panic would
+/// name neither.
+pub(crate) fn f32_to_half_bytes(off: usize, values: &[f32]) -> Vec<u8> {
+    let bytes: Vec<u8> = values
+        .iter()
+        .flat_map(|&v| half::f16::from_f32(v).to_bits().to_le_bytes())
+        .collect();
+    assert!(
+        off.is_multiple_of(4) && bytes.len().is_multiple_of(4),
+        "mahbot-rlx-wgpu: {} half elements at arena byte {off} are {} bytes, not a 4-byte \
+         multiple from a 4-byte start — `Queue::write_buffer` moves whole words, so a half slot \
+         is written two elements at a time",
+        values.len(),
+        bytes.len(),
+    );
+    bytes
+}
+
+fn half_bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .chunks_exact(2)
+        .map(|b| half::f16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32())
+        .collect()
 }
 
 pub fn read_f32_pooled(
@@ -3169,6 +3296,12 @@ pub fn read_f32_pooled(
 ) -> Vec<f32> {
     let off = arena.offset(id);
     let len = arena.len_of(id);
+    if arena.elem_bytes(id) == 2 {
+        // A half slot is read as bytes and widened: the copy below moves a 4-byte multiple, which a
+        // half slot's length need not be, and the answer is one f32 per element either way.
+        let bytes = arena.read_bytes_range(device, queue, off, align4(len));
+        return half_bytes_to_f32(&bytes[..len]);
+    }
     let n_elems = len / 4;
     if n_elems == 0 {
         return Vec::new();
@@ -3210,6 +3343,14 @@ pub fn read_f32_many_pooled(
     if ids.is_empty() {
         return Vec::new();
     }
+    // The mapped batch layout answers f32 words; a half slot's bytes in it would be read as two
+    // words per element, so one half request answers every id one at a time.
+    if ids.iter().any(|&id| arena.elem_bytes(id) == 2) {
+        return ids
+            .iter()
+            .map(|&id| read_f32_pooled(arena, device, queue, id, staging))
+            .collect();
+    }
     let layout = ReadbackLayout::for_nodes(arena, ids);
     ReadbackStaging::prepare(device, staging, layout.total_bytes);
     let staging_buf = staging.as_ref().expect("staging").buffer().clone();
@@ -3224,11 +3365,13 @@ pub fn read_f32_many_pooled(
 }
 
 impl Arena {
+    /// Each range is `(byte offset, byte length, element width)` — four for an f32 word, two for a
+    /// half plane, whose bytes widen on the way out.
     pub fn read_f32_ranges(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        ranges: &[(usize, usize)],
+        ranges: &[(usize, usize, usize)],
     ) -> Vec<Vec<f32>> {
         if ranges.is_empty() {
             return Vec::new();
@@ -3237,12 +3380,15 @@ impl Arena {
         // must be COPY_BUFFER_ALIGNMENT-aligned.
         let mut layout = ReadbackLayout {
             regions: Vec::with_capacity(ranges.len()),
+            widths: Vec::with_capacity(ranges.len()),
             total_bytes: 0,
         };
-        for &(_, len) in ranges {
+        for &(off, len, width) in ranges {
+            half_region_is_whole_words(off, len, width);
             let start = layout.total_bytes;
             layout.total_bytes = align4(start + len);
             layout.regions.push((start, len));
+            layout.widths.push(width);
         }
         let staging = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("mahbot-rlx-wgpu range readback"),
@@ -3253,7 +3399,7 @@ impl Arena {
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("mahbot-rlx-wgpu range readback enc"),
         });
-        for (&(off, len), &(dst, _)) in ranges.iter().zip(layout.regions.iter()) {
+        for (&(off, len, _), &(dst, _)) in ranges.iter().zip(layout.regions.iter()) {
             self.encode_range_copies(&mut enc, &staging, off, dst, len);
         }
         crate::backend::note_device_submit();
@@ -3480,7 +3626,12 @@ mod tests {
     #[test]
     fn the_f16_mirror_is_planned_before_it_is_allocated() {
         let Some(dev) = test_device() else { return };
-        let arena = Arena::from_plan(&dev.device, &plan_of(&[(NodeId(0), 0, 4096)]));
+        let arena = Arena::from_plan(
+            &dev.device,
+            &Graph::new("f16_mirror"),
+            &plan_of(&[(NodeId(0), 0, 4096)]),
+            0,
+        );
         if arena.f16_mirror.planned.is_none() {
             eprintln!("skip: this adapter or switch refuses an f16 mirror");
             return;
@@ -3622,6 +3773,57 @@ mod stripe_bound_tests {
             },
             "a single-buffer geometry must never be refused, however many bind windows it spans"
         );
+    }
+
+    /// The plane, the row it appends and every view of either keep two bytes per element; the f32
+    /// projection the row is cast from does not, because a cast that changes width is not a view.
+    #[test]
+    fn a_plane_and_its_appended_row_keep_native_width_and_their_source_does_not() {
+        use mahbot_rlx_ir::{DType, Op};
+        let mut g = Graph::new("decode step");
+        let proj = g.input("proj", Shape::new(&[1, 1, 8], DType::F32));
+        let flat = g.add_node(
+            Op::Reshape {
+                new_shape: vec![1, 1, 8],
+            },
+            vec![proj],
+            Shape::new(&[1, 1, 8], DType::F32),
+        );
+        let cast = g.add_node(
+            Op::Cast { to: DType::F16 },
+            vec![flat],
+            Shape::new(&[1, 1, 8], DType::F16),
+        );
+        let plane = g.input("k0", Shape::new(&[1, 4, 8], DType::F16));
+        let append = g.add_node(
+            Op::KvAppend { axis: 1, pos: 4 },
+            vec![plane, cast],
+            Shape::new(&[1, 4, 8], DType::F16),
+        );
+        let row = g.add_node(
+            Op::Reshape {
+                new_shape: vec![1, 8],
+            },
+            vec![cast],
+            Shape::new(&[1, 8], DType::F16),
+        );
+        g.set_outputs(vec![append, row]);
+
+        let half = half_nodes(&g);
+        for (what, id) in [
+            ("the plane", plane),
+            ("the cast", cast),
+            ("the append", append),
+            ("the row the feed copies", row),
+        ] {
+            assert!(half.contains(&id), "{what} holds two bytes per element");
+        }
+        for (what, id) in [
+            ("the projection", proj),
+            ("the f32 reshape under the cast", flat),
+        ] {
+            assert!(!half.contains(&id), "{what} is an f32 slot");
+        }
     }
 }
 

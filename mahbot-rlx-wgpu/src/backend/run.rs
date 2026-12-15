@@ -265,16 +265,16 @@ impl WgpuExecutable {
             let Some(span) = self.graph.node(in_id).shape.num_elements() else {
                 return false;
             };
-            let (Some((src_off, _)), Some((dst_off, _))) = (
+            let (Some((src_off, src_bytes)), Some((dst_off, dst_bytes))) = (
                 self.arena_span_range(out_id, 0, span),
                 self.arena_span_range(in_id, 0, span),
             ) else {
                 return false;
             };
-            let Some(bytes) = span.checked_mul(std::mem::size_of::<f32>()) else {
+            if src_bytes != dst_bytes {
                 return false;
-            };
-            batch.push((src_off, dst_off, bytes));
+            }
+            batch.push((src_off, dst_off, src_bytes));
         }
         self.commit_copies(dev, &batch);
         for (name, _) in &self.state_feeds {
@@ -314,6 +314,7 @@ impl WgpuExecutable {
         struct Move {
             src_off: usize,
             dst_off: usize,
+            bytes: usize,
             no_op: bool,
         }
         let mut moves: Vec<Move> = Vec::with_capacity(self.kv_row_feeds.len() * dst_rows.len());
@@ -329,13 +330,18 @@ impl WgpuExecutable {
             if !held {
                 return false;
             }
+            // A feed moves bytes, so the row it copies and the row it lands on have to be the same
+            // width — the graph's own shape rule keeps a plane and its row one dtype.
+            if self.arena.elem_bytes(out_id) != self.arena.elem_bytes(in_id) {
+                return false;
+            }
             // A row past what its node declares is refused rather than copied from or into whatever the arena
             // holds beside the slots — the same rule the reads use, so a row the feed copies is a row they
             // answer.
             for (b, &dst_first) in dst_rows.iter().enumerate() {
                 let dst = feed.ring.map_or(dst_first, |ring| dst_first % ring.get());
                 let (src_at, dst_at) = (b * src_seq_cap + src_row, b * dst_seq_cap + dst);
-                let (Some((src_off, _)), Some((dst_off, _))) = (
+                let (Some((src_off, src_bytes)), Some((dst_off, _))) = (
                     self.arena_row_range(out_id, src_at, row_elems),
                     self.arena_row_range(in_id, dst_at, row_elems),
                 ) else {
@@ -344,15 +350,15 @@ impl WgpuExecutable {
                 moves.push(Move {
                     src_off,
                     dst_off,
+                    bytes: src_bytes,
                     no_op: in_id == out_id && src_at == dst_at,
                 });
             }
         }
-        let bytes = row_elems * std::mem::size_of::<f32>();
         let batch: Vec<(usize, usize, usize)> = moves
             .iter()
             .filter(|m| !m.no_op)
-            .map(|m| (m.src_off, m.dst_off, bytes))
+            .map(|m| (m.src_off, m.dst_off, m.bytes))
             .collect();
         self.commit_copies(dev, &batch);
         for name in self.kv_row_feeds.keys() {
@@ -746,6 +752,15 @@ impl WgpuExecutable {
                 }
                 report.note_step(step);
                 match step {
+                    // Mode 0's uniform is written where the step is built — its f16 window is only
+                    // known there. The in-arena modes carry everything in their own params.
+                    Step::CastF32ToF16 { params } if params.mode != 0 => {
+                        dev.queue.write_buffer(
+                            &self.uniforms[gpu_ui],
+                            0,
+                            bytemuck::bytes_of(params),
+                        );
+                    }
                     Step::CastF32ToF16 { .. } => {}
                     Step::IndexingNd { params, .. } => {
                         dev.queue.write_buffer(
@@ -1480,10 +1495,22 @@ impl WgpuExecutable {
                         }
                         match step {
                             Step::CastF32ToF16 { params } => {
-                                if let Some(cast_k) = mm_cast {
+                                // Mode 0 is the side-buffer mirror (`cast_f32_to_f16`); the in-arena
+                                // modes read and write the one arena the bind group holds.
+                                let kernel = if params.mode == 0 {
+                                    mm_cast
+                                } else {
+                                    crate::kernels::cast_arena_half_kernel(&dev.device)
+                                };
+                                if let Some(cast_k) = kernel {
                                     pass.set_pipeline(&cast_k.pipeline);
                                     pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                    let (gx, gy, gz) = dispatch_dims(params.len, 64);
+                                    let n = if params.mode == 1 {
+                                        params.len / 2
+                                    } else {
+                                        params.len
+                                    };
+                                    let (gx, gy, gz) = dispatch_dims(n, 64);
                                     pass.dispatch_workgroups(gx, gy, gz);
                                 }
                             }
@@ -2349,7 +2376,9 @@ impl WgpuExecutable {
                                 let (gx, gy, gz) = dispatch_dims(total, 64);
                                 pass.dispatch_workgroups(gx, gy, gz);
                             }
-                            Step::Attention { params, band, .. } => {
+                            Step::Attention {
+                                params, band, half, ..
+                            } => {
                                 // Scale seq_q for grid dim; per-head strides come from seq_q_stride / seq_k_stride (full extent)
                                 // inside the WGSL.
                                 let seq_q_s = scale(params.seq_q);
@@ -2367,6 +2396,9 @@ impl WgpuExecutable {
                                     params.v_head_dim,
                                 );
                                 let band = *band;
+                                // The half plane's own module: the fused entries read K/V at the
+                                // width the graph declared, and the uniform cannot say which.
+                                let half = *half;
                                 let band_threads =
                                     band.then(|| attention_band_threads(&dev.device));
                                 let ak = if band {
@@ -2382,12 +2414,12 @@ impl WgpuExecutable {
                                     // scaled-multiply decode kernels, the variant is fetched where it is used rather than in the
                                     // prelude, which would compile the shader for graphs that never dispatch attention at all.
                                     if online {
-                                        attention_decode_online_kernel(&dev.device)
+                                        attention_decode_online_kernel(&dev.device, half)
                                     } else {
-                                        attention_decode_kernel(&dev.device)
+                                        attention_decode_kernel(&dev.device, half)
                                     }
                                 } else {
-                                    attention_kernel(&dev.device)
+                                    attention_kernel(&dev.device, half)
                                 };
                                 pass.set_pipeline(&ak.pipeline);
                                 pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);

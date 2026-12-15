@@ -1174,6 +1174,7 @@ pub fn lfm3_prompt(model: Arc<Model>, rows: usize) -> Result<BuiltModel> {
             rows,
             pass: Lfm3Pass::Prompt,
             capacity: 0,
+            narrow: false,
         })
         .output("hidden");
     flow.build(&mut weights).map_err(Into::into)
@@ -1192,6 +1193,7 @@ pub fn lfm3_step(model: Arc<Model>, capacity: usize) -> Result<BuiltModel> {
             rows: 1,
             pass: Lfm3Pass::Step,
             capacity,
+            narrow: crate::device::half_planes()?,
         })
         .output("hidden");
     flow.build(&mut weights).map_err(Into::into)
@@ -1283,9 +1285,10 @@ pub enum Lfm3Pass {
 /// A plane holds only the rows its mask can still show, plus the append's scratch row: a
 /// whole-context layer's `capacity + 1`, a windowed layer's `min(capacity, window + 1) + 1` — one
 /// ring of slots, so the key a step appends overwrites the key that just left the window and no
-/// copy or shift ever moves a row. A context row therefore costs `11 · 2 · 4 · 128 · 4 = 45,056`
-/// bytes on the graphics path (twice that on the processor, which keeps a host mirror of every plane
-/// beside the arena), and only the six whole-context layers' 24,576 of it remain. Skipping a key the
+/// copy or shift ever moves a row. A plane is told its width: at half width a context row costs
+/// `11 · 2 · 4 · 128 · 2 = 22,528` bytes on the graphics path, 12,288 of it in the six
+/// whole-context layers and the rest in the five windowed layers' rings, and a device that cannot
+/// hold a half plane keeps the 32-bit cache at twice that. Skipping a key the
 /// mask hides is exact — its weight is zero — but a wrapped plane hands the visible addends to the
 /// sum in the plane's order rather than the position's, so the rounding can move and a pinned answer
 /// with it; a call whose capacity is at most `window + 1` never wraps and answers exactly what it
@@ -1301,6 +1304,10 @@ pub struct Lfm3Stage {
     /// pass, which holds no plane. A plane holds every row of them its mask can still show, and the
     /// append's scratch row on top of those.
     pub capacity: usize,
+    /// Hold the resident planes at half width (f16) instead of the arena's 32-bit slot. A step's
+    /// keys and values are then converted as the append writes them, and attention reads halves; a
+    /// prompt pass never holds a plane, so it ignores this.
+    pub narrow: bool,
 }
 
 /// The mask one decode step reads: every key its window still shows, and the append's scratch row
@@ -1449,6 +1456,13 @@ impl LayerStage for Lfm3Stage {
         let cfg = model.lfm3();
         let (d, nh, hd) = (cfg.d, cfg.heads, cfg.head_dim);
         let (rows, step) = (self.rows, self.pass == Lfm3Pass::Step);
+        // A plane is told its width: the step's resident planes are the only tensors here that may
+        // hold less than the arena's 32-bit slot, and a prompt pass holds none.
+        let plane_dtype = if step && self.narrow {
+            DType::F16
+        } else {
+            DType::F32
+        };
         let eps = cfg.eps;
         let half = cfg.rope_dim / 2;
         let (w, ffn) = (cfg.conv_width, cfg.ffn);
@@ -1539,27 +1553,39 @@ impl LayerStage for Lfm3Stage {
                     let q = rotated(ctx, q, nh);
                     let k = rotated(ctx, k, kv_heads);
                     let v = emit::reshape(ctx, v.hir_id(), &[1, rows as i64, hkv as i64]);
-                    let (k_all, v_all) = if step {
+                    let (k_all, v_all, published) = if step {
                         let ring = ring_slots(self.capacity, window);
-                        let shape = Shape::new(
+                        let held = Shape::new(
                             &[1, ringed_plane_rows(self.capacity, window), hkv],
-                            DType::F32,
+                            plane_dtype,
                         );
                         let held = |ctx: &mut FlowCtx<'_>, class: &str| {
-                            emit::h(ctx).input(format!("{class}{plane}"), shape.clone())
+                            emit::h(ctx).input(format!("{class}{plane}"), held.clone())
                         };
                         let (kp, vp) = (held(ctx, "k"), held(ctx, "v"));
-                        let k_row = emit::reshape(ctx, k, &[1, 1, hkv as i64]);
-                        let v_row = emit::reshape(ctx, v, &[1, 1, hkv as i64]);
+                        // The appended row is converted once, as it is written: a half plane's append
+                        // is a raw copy over half the bytes, so the row is narrowed first.
+                        let row = |ctx: &mut FlowCtx<'_>, x: HirNodeId| {
+                            let row = emit::reshape(ctx, x, &[1, 1, hkv as i64]);
+                            if plane_dtype == DType::F16 {
+                                emit::h(ctx).cast(row, DType::F16)
+                            } else {
+                                row
+                            }
+                        };
+                        let k_row = row(ctx, k);
+                        let v_row = row(ctx, v);
                         // The append lands on the scratch row after the ring; the step's feed then
                         // copies it to the slot its position addresses — the one slot this step's
-                        // mask leaves out, which the next step marks.
+                        // mask leaves out, which the next step marks. The feed's source is the row
+                        // that was appended, so it moves at the plane's own width.
                         (
                             emit::h(ctx).kv_append(kp, k_row, 1, ring),
                             emit::h(ctx).kv_append(vp, v_row, 1, ring),
+                            (k_row, v_row),
                         )
                     } else {
-                        (k, v)
+                        (k, v, (k, v))
                     };
                     let shape = Shape::new(&[1, rows, nh * hd], DType::F32);
                     let a = match masks {
@@ -1588,12 +1614,15 @@ impl LayerStage for Lfm3Stage {
                     let a = emit::reshape(ctx, a, &[rows as i64, nh as i64, hd as i64]);
                     let a = emit::mul(ctx, a, g);
                     let a = emit::reshape(ctx, a, &[rows as i64, (nh * hd) as i64]);
-                    let row_shape = Shape::new(&[rows, hkv], DType::F32);
+                    let row_shape = Shape::new(&[rows, hkv], plane_dtype);
                     sides.push((
-                        emit::reshape(ctx, k, &[rows as i64, hkv as i64]),
+                        emit::reshape(ctx, published.0, &[rows as i64, hkv as i64]),
                         row_shape.clone(),
                     ));
-                    sides.push((emit::reshape(ctx, v, &[rows as i64, hkv as i64]), row_shape));
+                    sides.push((
+                        emit::reshape(ctx, published.1, &[rows as i64, hkv as i64]),
+                        row_shape,
+                    ));
                     emit::linear(
                         ctx,
                         &FlowValue::new(a, Shape::new(&[rows, nh * hd], DType::F32)),

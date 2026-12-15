@@ -150,7 +150,7 @@ impl WgpuExecutable {
             if dtype == mahbot_rlx_ir::DType::F32 {
                 let words = other
                     .arena
-                    .read_f32_ranges(&dev.device, &dev.queue, &[(src_off, len)])
+                    .read_f32_ranges(&dev.device, &dev.queue, &[(src_off, len, 4)])
                     .pop()
                     .expect("one answer per range asked");
                 self.set_param(name, &words);
@@ -441,8 +441,16 @@ impl WgpuExecutable {
         let Some(dev) = wgpu_device() else {
             return false;
         };
-        self.arena
-            .write_bytes_range(&dev.queue, off, bytemuck::cast_slice(rows));
+        if self.arena.elem_bytes(id) == 2 {
+            self.arena.write_bytes_range(
+                &dev.queue,
+                off,
+                &crate::buffer::f32_to_half_bytes(off, rows),
+            );
+        } else {
+            self.arena
+                .write_bytes_range(&dev.queue, off, bytemuck::cast_slice(rows));
+        }
         self.prepare_resident_gpu_handle(name)
     }
 }

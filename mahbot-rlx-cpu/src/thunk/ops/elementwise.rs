@@ -201,8 +201,8 @@ pub(crate) fn compile_cast(
                 dst,
                 len: len as u32,
             }
-        // A half-typed **activation** is stored widened to f32 (4 B/elem); only half **params** stay packed at
-        // 2 B.
+        // A half-typed slot the plan gave 4 B/elem holds f32 lanes, so its `Cast` rounds in place and the slot
+        // keeps its width; a plane the graph declares half keeps its 2-byte slot and its `Cast` narrows into it.
         } else if slot_is_widened(graph, arena, node.id)
             && matches!(
                 out_dtype,

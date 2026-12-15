@@ -34,11 +34,13 @@ fn the_generation_call_answers_the_pinned_tokens() {
     );
     assert!(!answer.text.is_empty(), "the tokens decode to text");
     let moved = reference::first_divergence(&answer.tokens, reference::STAND_GENERATION_TOKENS);
-    if device::settled() == "cpu" {
-        // The processor's arithmetic legitimately differs, so a moved token is reported, not failed.
+    // The pin is the half-width cache's answer; the processor's arithmetic and the 32-bit reference
+    // arm both legitimately differ from it, so a moved token there is reported, not failed.
+    if device::settled() == "cpu" || device::wide_cache().expect("a cache width") {
         if let Some(at) = moved {
             eprintln!(
-                "the processor's answer differs at token {at}: {} against the pinned {}",
+                "the {}'s answer differs at token {at}: {} against the pinned {}",
+                device::settled(),
                 answer.tokens[at],
                 reference::STAND_GENERATION_TOKENS[at]
             );
@@ -115,11 +117,13 @@ fn the_long_call_answers_the_pinned_tokens() {
         "the call asks for a fixed number of decode steps and the end marker does not shorten it"
     );
     let moved = reference::first_divergence(&answer.tokens, reference::LONG_CALL_TOKENS);
-    if device::settled() == "cpu" {
-        // The processor's arithmetic legitimately differs, so a moved token is reported, not failed.
+    // The pin is the half-width cache's answer; the processor and the 32-bit reference arm are
+    // reported where they differ, not failed.
+    if device::settled() == "cpu" || device::wide_cache().expect("a cache width") {
         if let Some(at) = moved {
             eprintln!(
-                "the processor's long-call answer differs at token {at}: {} against the pinned {}",
+                "the {}'s long-call answer differs at token {at}: {} against the pinned {}",
+                device::settled(),
                 answer.tokens[at],
                 reference::LONG_CALL_TOKENS[at]
             );

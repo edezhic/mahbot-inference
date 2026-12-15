@@ -180,6 +180,19 @@ struct Params {
 // do not split never touch it.
 @group(0) @binding(2) var<storage, read_write> attention_parts: array<f32>;
 
+// K and V are the one operand pair a step can declare narrow: a resident plane holds f16 elements
+// two to a word, so half-element index `h` lives in word `h >> 1` at lane `h & 1`. The width is the
+// module's, not the uniform's — `kernels::bind_kv_at` binds this one token to the f32 word read or to
+// the half one, and the two are separate modules because `unpack2x16float` asks for
+// `SHADER_F16_IN_F32` when naga validates the module: an adapter without it must still build the f32
+// module, which is the fallback a wide run needs. The half body unpacks the word rather than binding
+// a half-typed storage array, and `half_storage_supported()` gates the graph that reaches it, so the
+// product builds no narrow graph without it (`mahbot-inference/src/device.rs` falls back). Q, the
+// mask, the output and the partials are f32 words and never come through here.
+fn kv_at(base: u32, i: u32) -> f32 {
+    %KV_AT%
+}
+
 @compute @workgroup_size(64)
 fn attention(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) ngs: vec3<u32>) {
     let total = params.batch * params.heads * params.seq_q;
@@ -249,7 +262,7 @@ fn attention(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgro
         let k_base = k_bh + s * params.k_seq_stride;
         var score: f32 = 0.0;
         for (var d: u32 = 0u; d < hd; d = d + 1u) {
-            score = score + q_reg[d] * arena[k_base + d];
+            score = score + q_reg[d] * kv_at(k_base, d);
         }
         score = score * scale;
         // Only kinds 2 and 4 read the mask tensor, so the others must not
@@ -268,7 +281,7 @@ fn attention(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgro
         // V rows are `hd_v` wide (v_seq_stride already reflects that width).
         let v_base = v_bh + s * params.v_seq_stride;
         for (var d: u32 = 0u; d < hd_v; d = d + 1u) {
-            o[d] = e_old * o[d] + e_cur * arena[v_base + d];
+            o[d] = e_old * o[d] + e_cur * kv_at(v_base, d);
         }
         m = m_new;
     }
@@ -463,26 +476,26 @@ fn attention_decode(
                 var s14: f32 = 0.0;
                 var s15: f32 = 0.0;
                 for (var d: u32 = 0u; d < hd_unrolled; d = d + DECODE_UNROLL) {
-                    s0 = s0 + dec_q[d] * arena[k_base + d];
-                    s1 = s1 + dec_q[d + 1u] * arena[k_base + d + 1u];
-                    s2 = s2 + dec_q[d + 2u] * arena[k_base + d + 2u];
-                    s3 = s3 + dec_q[d + 3u] * arena[k_base + d + 3u];
-                    s4 = s4 + dec_q[d + 4u] * arena[k_base + d + 4u];
-                    s5 = s5 + dec_q[d + 5u] * arena[k_base + d + 5u];
-                    s6 = s6 + dec_q[d + 6u] * arena[k_base + d + 6u];
-                    s7 = s7 + dec_q[d + 7u] * arena[k_base + d + 7u];
-                    s8 = s8 + dec_q[d + 8u] * arena[k_base + d + 8u];
-                    s9 = s9 + dec_q[d + 9u] * arena[k_base + d + 9u];
-                    s10 = s10 + dec_q[d + 10u] * arena[k_base + d + 10u];
-                    s11 = s11 + dec_q[d + 11u] * arena[k_base + d + 11u];
-                    s12 = s12 + dec_q[d + 12u] * arena[k_base + d + 12u];
-                    s13 = s13 + dec_q[d + 13u] * arena[k_base + d + 13u];
-                    s14 = s14 + dec_q[d + 14u] * arena[k_base + d + 14u];
-                    s15 = s15 + dec_q[d + 15u] * arena[k_base + d + 15u];
+                    s0 = s0 + dec_q[d] * kv_at(k_base, d);
+                    s1 = s1 + dec_q[d + 1u] * kv_at(k_base, d + 1u);
+                    s2 = s2 + dec_q[d + 2u] * kv_at(k_base, d + 2u);
+                    s3 = s3 + dec_q[d + 3u] * kv_at(k_base, d + 3u);
+                    s4 = s4 + dec_q[d + 4u] * kv_at(k_base, d + 4u);
+                    s5 = s5 + dec_q[d + 5u] * kv_at(k_base, d + 5u);
+                    s6 = s6 + dec_q[d + 6u] * kv_at(k_base, d + 6u);
+                    s7 = s7 + dec_q[d + 7u] * kv_at(k_base, d + 7u);
+                    s8 = s8 + dec_q[d + 8u] * kv_at(k_base, d + 8u);
+                    s9 = s9 + dec_q[d + 9u] * kv_at(k_base, d + 9u);
+                    s10 = s10 + dec_q[d + 10u] * kv_at(k_base, d + 10u);
+                    s11 = s11 + dec_q[d + 11u] * kv_at(k_base, d + 11u);
+                    s12 = s12 + dec_q[d + 12u] * kv_at(k_base, d + 12u);
+                    s13 = s13 + dec_q[d + 13u] * kv_at(k_base, d + 13u);
+                    s14 = s14 + dec_q[d + 14u] * kv_at(k_base, d + 14u);
+                    s15 = s15 + dec_q[d + 15u] * kv_at(k_base, d + 15u);
                 }
                 score = (((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7))) + (((s8 + s9) + (s10 + s11)) + ((s12 + s13) + (s14 + s15)));
                 for (var d: u32 = hd_unrolled; d < a.hd; d = d + 1u) {
-                    score = score + dec_q[d] * arena[k_base + d];
+                    score = score + dec_q[d] * kv_at(k_base, d);
                 }
                 score = score * a.scale;
                 score = mask_score(score, a.cap, s, a.q_abs, params.mask_kind, params.window, mask_v);
@@ -537,22 +550,22 @@ fn attention_decode(
                 let w3 = w2 + params.v_seq_stride;
                 la = la + p0 + p1;
                 lb = lb + p2 + p3;
-                o0a = o0a + select(0.0, p0 * arena[w0 + d0], p0 != 0.0);
-                o0b = o0b + select(0.0, p1 * arena[w1 + d0], p1 != 0.0);
-                o0c = o0c + select(0.0, p2 * arena[w2 + d0], p2 != 0.0);
-                o0d = o0d + select(0.0, p3 * arena[w3 + d0], p3 != 0.0);
-                o1a = o1a + select(0.0, p0 * arena[w0 + d1c], (p0 != 0.0) && d1_in);
-                o1b = o1b + select(0.0, p1 * arena[w1 + d1c], (p1 != 0.0) && d1_in);
-                o1c = o1c + select(0.0, p2 * arena[w2 + d1c], (p2 != 0.0) && d1_in);
-                o1d = o1d + select(0.0, p3 * arena[w3 + d1c], (p3 != 0.0) && d1_in);
+                o0a = o0a + select(0.0, p0 * kv_at(w0, d0), p0 != 0.0);
+                o0b = o0b + select(0.0, p1 * kv_at(w1, d0), p1 != 0.0);
+                o0c = o0c + select(0.0, p2 * kv_at(w2, d0), p2 != 0.0);
+                o0d = o0d + select(0.0, p3 * kv_at(w3, d0), p3 != 0.0);
+                o1a = o1a + select(0.0, p0 * kv_at(w0, d1c), (p0 != 0.0) && d1_in);
+                o1b = o1b + select(0.0, p1 * kv_at(w1, d1c), (p1 != 0.0) && d1_in);
+                o1c = o1c + select(0.0, p2 * kv_at(w2, d1c), (p2 != 0.0) && d1_in);
+                o1d = o1d + select(0.0, p3 * kv_at(w3, d1c), (p3 != 0.0) && d1_in);
             }
             for (; t < n; t = t + 1u) {
                 let p = dec_scores[t];
                 let w = a.v_bh + (base + t) * params.v_seq_stride;
                 let live = p != 0.0;
                 la = la + p;
-                o0a = o0a + select(0.0, p * arena[w + d0], live);
-                o1a = o1a + select(0.0, p * arena[w + d1c], live && d1_in);
+                o0a = o0a + select(0.0, p * kv_at(w, d0), live);
+                o1a = o1a + select(0.0, p * kv_at(w, d1c), live && d1_in);
             }
             l = l + (la + lb);
             o0 = o0 + ((o0a + o0b) + (o0c + o0d));
@@ -673,26 +686,26 @@ fn attention_decode_online(
             var s14: f32 = 0.0;
             var s15: f32 = 0.0;
             for (var d: u32 = 0u; d < hd_unrolled; d = d + DECODE_UNROLL) {
-                s0 = s0 + dec_q[d] * arena[k_base + d];
-                s1 = s1 + dec_q[d + 1u] * arena[k_base + d + 1u];
-                s2 = s2 + dec_q[d + 2u] * arena[k_base + d + 2u];
-                s3 = s3 + dec_q[d + 3u] * arena[k_base + d + 3u];
-                s4 = s4 + dec_q[d + 4u] * arena[k_base + d + 4u];
-                s5 = s5 + dec_q[d + 5u] * arena[k_base + d + 5u];
-                s6 = s6 + dec_q[d + 6u] * arena[k_base + d + 6u];
-                s7 = s7 + dec_q[d + 7u] * arena[k_base + d + 7u];
-                s8 = s8 + dec_q[d + 8u] * arena[k_base + d + 8u];
-                s9 = s9 + dec_q[d + 9u] * arena[k_base + d + 9u];
-                s10 = s10 + dec_q[d + 10u] * arena[k_base + d + 10u];
-                s11 = s11 + dec_q[d + 11u] * arena[k_base + d + 11u];
-                s12 = s12 + dec_q[d + 12u] * arena[k_base + d + 12u];
-                s13 = s13 + dec_q[d + 13u] * arena[k_base + d + 13u];
-                s14 = s14 + dec_q[d + 14u] * arena[k_base + d + 14u];
-                s15 = s15 + dec_q[d + 15u] * arena[k_base + d + 15u];
+                s0 = s0 + dec_q[d] * kv_at(k_base, d);
+                s1 = s1 + dec_q[d + 1u] * kv_at(k_base, d + 1u);
+                s2 = s2 + dec_q[d + 2u] * kv_at(k_base, d + 2u);
+                s3 = s3 + dec_q[d + 3u] * kv_at(k_base, d + 3u);
+                s4 = s4 + dec_q[d + 4u] * kv_at(k_base, d + 4u);
+                s5 = s5 + dec_q[d + 5u] * kv_at(k_base, d + 5u);
+                s6 = s6 + dec_q[d + 6u] * kv_at(k_base, d + 6u);
+                s7 = s7 + dec_q[d + 7u] * kv_at(k_base, d + 7u);
+                s8 = s8 + dec_q[d + 8u] * kv_at(k_base, d + 8u);
+                s9 = s9 + dec_q[d + 9u] * kv_at(k_base, d + 9u);
+                s10 = s10 + dec_q[d + 10u] * kv_at(k_base, d + 10u);
+                s11 = s11 + dec_q[d + 11u] * kv_at(k_base, d + 11u);
+                s12 = s12 + dec_q[d + 12u] * kv_at(k_base, d + 12u);
+                s13 = s13 + dec_q[d + 13u] * kv_at(k_base, d + 13u);
+                s14 = s14 + dec_q[d + 14u] * kv_at(k_base, d + 14u);
+                s15 = s15 + dec_q[d + 15u] * kv_at(k_base, d + 15u);
             }
             score = (((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7))) + (((s8 + s9) + (s10 + s11)) + ((s12 + s13) + (s14 + s15)));
             for (var d: u32 = hd_unrolled; d < a.hd; d = d + 1u) {
-                score = score + dec_q[d] * arena[k_base + d];
+                score = score + dec_q[d] * kv_at(k_base, d);
             }
             score = score * a.scale;
             score = mask_score(score, a.cap, s, a.q_abs, params.mask_kind, params.window, mask_v);
@@ -715,25 +728,25 @@ fn attention_decode_online(
         l = e_old * l + e_cur;
         let v_base = a.v_bh + s * params.v_seq_stride;
         for (var d: u32 = 0u; d < hd_v_unrolled; d = d + DECODE_UNROLL) {
-            o[d] = e_old * o[d] + e_cur * arena[v_base + d];
-            o[d + 1u] = e_old * o[d + 1u] + e_cur * arena[v_base + d + 1u];
-            o[d + 2u] = e_old * o[d + 2u] + e_cur * arena[v_base + d + 2u];
-            o[d + 3u] = e_old * o[d + 3u] + e_cur * arena[v_base + d + 3u];
-            o[d + 4u] = e_old * o[d + 4u] + e_cur * arena[v_base + d + 4u];
-            o[d + 5u] = e_old * o[d + 5u] + e_cur * arena[v_base + d + 5u];
-            o[d + 6u] = e_old * o[d + 6u] + e_cur * arena[v_base + d + 6u];
-            o[d + 7u] = e_old * o[d + 7u] + e_cur * arena[v_base + d + 7u];
-            o[d + 8u] = e_old * o[d + 8u] + e_cur * arena[v_base + d + 8u];
-            o[d + 9u] = e_old * o[d + 9u] + e_cur * arena[v_base + d + 9u];
-            o[d + 10u] = e_old * o[d + 10u] + e_cur * arena[v_base + d + 10u];
-            o[d + 11u] = e_old * o[d + 11u] + e_cur * arena[v_base + d + 11u];
-            o[d + 12u] = e_old * o[d + 12u] + e_cur * arena[v_base + d + 12u];
-            o[d + 13u] = e_old * o[d + 13u] + e_cur * arena[v_base + d + 13u];
-            o[d + 14u] = e_old * o[d + 14u] + e_cur * arena[v_base + d + 14u];
-            o[d + 15u] = e_old * o[d + 15u] + e_cur * arena[v_base + d + 15u];
+            o[d] = e_old * o[d] + e_cur * kv_at(v_base, d);
+            o[d + 1u] = e_old * o[d + 1u] + e_cur * kv_at(v_base, d + 1u);
+            o[d + 2u] = e_old * o[d + 2u] + e_cur * kv_at(v_base, d + 2u);
+            o[d + 3u] = e_old * o[d + 3u] + e_cur * kv_at(v_base, d + 3u);
+            o[d + 4u] = e_old * o[d + 4u] + e_cur * kv_at(v_base, d + 4u);
+            o[d + 5u] = e_old * o[d + 5u] + e_cur * kv_at(v_base, d + 5u);
+            o[d + 6u] = e_old * o[d + 6u] + e_cur * kv_at(v_base, d + 6u);
+            o[d + 7u] = e_old * o[d + 7u] + e_cur * kv_at(v_base, d + 7u);
+            o[d + 8u] = e_old * o[d + 8u] + e_cur * kv_at(v_base, d + 8u);
+            o[d + 9u] = e_old * o[d + 9u] + e_cur * kv_at(v_base, d + 9u);
+            o[d + 10u] = e_old * o[d + 10u] + e_cur * kv_at(v_base, d + 10u);
+            o[d + 11u] = e_old * o[d + 11u] + e_cur * kv_at(v_base, d + 11u);
+            o[d + 12u] = e_old * o[d + 12u] + e_cur * kv_at(v_base, d + 12u);
+            o[d + 13u] = e_old * o[d + 13u] + e_cur * kv_at(v_base, d + 13u);
+            o[d + 14u] = e_old * o[d + 14u] + e_cur * kv_at(v_base, d + 14u);
+            o[d + 15u] = e_old * o[d + 15u] + e_cur * kv_at(v_base, d + 15u);
         }
         for (var d: u32 = hd_v_unrolled; d < a.hd_v; d = d + 1u) {
-            o[d] = e_old * o[d] + e_cur * arena[v_base + d];
+            o[d] = e_old * o[d] + e_cur * kv_at(v_base, d);
         }
         m = m_new;
     }

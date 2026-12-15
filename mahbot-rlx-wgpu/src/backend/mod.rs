@@ -25,6 +25,7 @@ use crate::kernels::{
 /// `Compare`/`Where`/`Fma` copy an out-of-window `Op::Param` into.
 pub(crate) fn compute_scratch_bytes(graph: &mahbot_rlx_ir::Graph) -> usize {
     let mut max_bytes = 0usize;
+    let half = crate::buffer::half_nodes(graph);
     for node in graph.nodes() {
         if matches!(
             &node.op,
@@ -73,7 +74,9 @@ pub(crate) fn compute_scratch_bytes(graph: &mahbot_rlx_ir::Graph) -> usize {
         {
             let mut bytes = 0usize;
             for &input in &node.inputs {
-                bytes += crate::buffer::actual_slot_bytes(graph.node(input)).div_ceil(256) * 256;
+                bytes += crate::buffer::actual_slot_bytes(graph.node(input), half.contains(&input))
+                    .div_ceil(256)
+                    * 256;
             }
             if bytes > max_bytes {
                 max_bytes = bytes;
@@ -882,7 +885,13 @@ pub fn reset_norm_vec4_count() {
 
 enum LocatedRow<'a> {
     Mirror(&'a [f32]),
-    Arena { byte_off: usize, len: usize },
+    /// A row in the arena: its byte offset and length, and the slot's element width — a half plane's
+    /// row is read as f16 and widened on the way out.
+    Arena {
+        byte_off: usize,
+        len: usize,
+        width: usize,
+    },
 }
 
 impl WgpuExecutable {
@@ -991,6 +1000,7 @@ impl WgpuExecutable {
             f16_mirror: crate::buffer::F16Mirror::refused(),
             bf16_weight_buffer: None,
             bf16_packed_nodes: std::collections::HashSet::new(),
+            half: std::collections::HashSet::new(),
             offsets: HashMap::new(),
             lens: HashMap::new(),
             size: 0,
@@ -1420,7 +1430,11 @@ impl WgpuExecutable {
             return Some(LocatedRow::Mirror(&mirror[start..end]));
         };
         let (byte_off, len) = self.arena_row_range(id, row, row_inner)?;
-        Some(LocatedRow::Arena { byte_off, len })
+        Some(LocatedRow::Arena {
+            byte_off,
+            len,
+            width: self.arena.elem_bytes(id),
+        })
     }
 
     fn row_bounds(row: usize, row_inner: usize) -> Option<(usize, usize)> {
@@ -1442,8 +1456,8 @@ impl WgpuExecutable {
         if start.checked_add(len)? > self.extent_elems(id) {
             return None;
         }
-        let f32_bytes = std::mem::size_of::<f32>();
-        Some((self.arena.offset(id) + start * f32_bytes, len * f32_bytes))
+        let width = self.arena.elem_bytes(id);
+        Some((self.arena.offset(id) + start * width, len * width))
     }
 
     pub fn read_gpu_handle_row(
@@ -1459,16 +1473,20 @@ impl WgpuExecutable {
 
     pub fn read_gpu_handle_rows(&self, rows: &[(&str, usize, usize)]) -> Vec<Option<Vec<f32>>> {
         let mut answers: Vec<Option<Vec<f32>>> = Vec::with_capacity(rows.len());
-        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let mut ranges: Vec<(usize, usize, usize)> = Vec::new();
         let mut slots: Vec<usize> = Vec::new();
         for &(name, row, row_inner) in rows {
             match self.locate_handle_row(name, row, row_inner) {
                 None => answers.push(None),
                 Some(LocatedRow::Mirror(mirror)) => answers.push(Some(mirror.to_vec())),
-                Some(LocatedRow::Arena { byte_off, len }) => {
+                Some(LocatedRow::Arena {
+                    byte_off,
+                    len,
+                    width,
+                }) => {
                     slots.push(answers.len());
                     answers.push(None);
-                    ranges.push((byte_off, len));
+                    ranges.push((byte_off, len, width));
                 }
             }
         }
@@ -1504,12 +1522,17 @@ impl WgpuExecutable {
         let (byte_off, len) = self.arena_row_range(id, row, row_inner)?;
         let dev = wgpu_device()?;
         self.arena
-            .read_f32_ranges(&dev.device, &dev.queue, &[(byte_off, len)])
+            .read_f32_ranges(
+                &dev.device,
+                &dev.queue,
+                &[(byte_off, len, self.arena.elem_bytes(id))],
+            )
             .pop()
     }
 
-    /// The extent the node behind `id` declares, in f32 elements, never more than `held` — the slot or
-    /// mirror that carries its rows: an unresolved shape leaves the carrier itself as the extent.
+    /// The extent the node behind `id` declares, in the slot's own elements, never more than `held` —
+    /// the slot or mirror that carries its rows: an unresolved shape leaves the carrier itself as the
+    /// extent.
     fn declared_extent_elems(&self, id: NodeId, held: usize) -> usize {
         self.graph
             .node(id)
@@ -1521,7 +1544,7 @@ impl WgpuExecutable {
 
     fn extent_elems(&self, id: NodeId) -> usize {
         let slot = if self.arena.has(id) {
-            self.arena.len_of(id) / std::mem::size_of::<f32>()
+            self.arena.len_of(id) / self.arena.elem_bytes(id)
         } else {
             0
         };
@@ -2230,16 +2253,19 @@ fn arena_window_for_nodes(dev: &wgpu::Device, arena: &Arena, ids: &[NodeId]) -> 
     (base, size)
 }
 
-fn arena_local_off_f32(arena: &Arena, id: NodeId, base: u64) -> u32 {
+/// A node's arena offset relative to `base`, in the slot's own element units — two-byte elements on
+/// a half plane, four elsewhere. The one offset helper: a kernel that reads halves is handed
+/// `byte offset / 2` from the same call that hands a word kernel `byte offset / 4`.
+fn arena_local_off_elems(arena: &Arena, id: NodeId, base: u64) -> u32 {
     let off = arena.offset(id);
     // A weight-buffer offset carries `WEIGHT_BUF_TAG` (bit 62) and indexes a *different buffer*. That
     // is how Qwen3-0.6B F32 on a >4 GiB arena produced an all-zero token embedding and emitted token
     // id 0 forever.
     assert!(
         !crate::buffer::is_weight_off(off),
-        "mahbot-rlx-wgpu: arena_local_off_f32 on weight-buffer node {id:?} (off={off:#x}) - stage it into the act window or bind the weight buffer separately"
+        "mahbot-rlx-wgpu: arena_local_off_elems on weight-buffer node {id:?} (off={off:#x}) - stage it into the act window or bind the weight buffer separately"
     );
-    (((off as u64).saturating_sub(base)) / 4) as u32
+    (((off as u64).saturating_sub(base)) / arena.elem_bytes(id) as u64) as u32
 }
 
 /// Split-binding embedding gather for >4 GiB arenas (see `Step::GatherSplit`). The table and the
@@ -2505,11 +2531,11 @@ fn arena_off_in_bind_window(
         // activations alone stay small (Qwen3-0.6B F32) hit the shortcut for
         // every weight it read.
         if !crate::buffer::is_weight_off(arena.offset(id)) {
-            return arena_local_off_f32(arena, id, b);
+            return arena_local_off_elems(arena, id, b);
         }
     }
     if arena_tensor_in_window(arena, id, *base, *size) {
-        arena_local_off_f32(arena, id, *base)
+        arena_local_off_elems(arena, id, *base)
     } else {
         let len = arena.len_of(id) as u64;
         if tensor_is_graph_param(graph, param_offsets, id) && len > max_binding {
@@ -2535,6 +2561,49 @@ fn arena_off_in_bind_window(
     }
 }
 
+/// [`arena_off_in_bind_window`] in the slot's own element units, for the one operand a kernel reads
+/// at a width other than f32's. A half slot outside the window is refused rather than staged: the
+/// stage would widen it into f32 scratch, which is the copy that width exists to avoid.
+fn arena_off_in_bind_window_elems(
+    graph: &Graph,
+    param_offsets: &HashMap<String, NodeId>,
+    device: &wgpu::Device,
+    arena: &Arena,
+    schedule: &mut Vec<Step>,
+    scratch: &mut u64,
+    id: NodeId,
+    base: &mut u64,
+    size: &mut u64,
+) -> u32 {
+    if !arena.is_half(id) {
+        return arena_off_in_bind_window(
+            graph,
+            param_offsets,
+            device,
+            arena,
+            schedule,
+            scratch,
+            id,
+            base,
+            size,
+        );
+    }
+    let max_binding = device.limits().max_storage_buffer_binding_size;
+    if let Some((b, s)) = arena_whole_arena_bind(arena, max_binding) {
+        *base = b;
+        *size = s;
+    }
+    assert!(
+        !crate::buffer::is_weight_off(arena.offset(id))
+            && arena_tensor_in_window(arena, id, *base, *size),
+        "mahbot-rlx-wgpu: half slot {id:?} ({} bytes at {}) lies outside the bind window {base}+{size} \
+         — a half slot is never staged",
+        arena.len_of(id),
+        arena.offset(id),
+    );
+    arena_local_off_elems(arena, id, *base)
+}
+
 fn arena_multi_op_window(
     dev: &wgpu::Device,
     arena: &Arena,
@@ -2551,7 +2620,7 @@ fn arena_multi_op_window(
     }
     let param_anchor = if arena.is_sharded() {
         // On striped arenas, never anchor on a far param — that leaves the op output outside the bound
-        // shard and `arena_local_off_f32` writes corrupt the wrong stripe.
+        // shard and `arena_local_off_elems` writes corrupt the wrong stripe.
         None
     } else if arena_span_bytes(arena, ids) > max_binding || arena_span_crosses_shard(arena, ids) {
         ids.iter()
@@ -2685,7 +2754,7 @@ fn arena_off_for_window(
     let src = arena.offset(id) as u64;
     let len = arena.len_of(id) as u64;
     if src >= base && src.saturating_add(len) <= base.saturating_add(size) {
-        arena_local_off_f32(arena, id, base)
+        arena_local_off_elems(arena, id, base)
     } else {
         arena_off_in_window_or_stage(
             arena,
@@ -2932,7 +3001,7 @@ fn arena_off_in_window_or_stage(
     }
     let src = src_tagged as u64;
     if src >= *base && src.saturating_add(len) <= (*base).saturating_add(*size) {
-        return arena_local_off_f32(arena, id, *base);
+        return arena_local_off_elems(arena, id, *base);
     }
     if len > arena_stage_cap() {
         panic!(
@@ -2957,7 +3026,7 @@ fn arena_off_in_window_or_stage(
             *base = win_shard * s;
             *size = s.min(max_binding).max(256);
             arena_clamp_bind_window(arena, base, size);
-            return arena_local_off_f32(arena, id, *base);
+            return arena_local_off_elems(arena, id, *base);
         }
         let stage_cap = crate::buffer::shard_stage_reserve() as u64;
         if len > stage_cap {
@@ -3027,7 +3096,7 @@ fn arena_off_in_window_or_stage(
         arena_clamp_bind_window(arena, base, size);
     }
     if arena_tensor_in_window(arena, id, *base, *size) {
-        arena_local_off_f32(arena, id, *base)
+        arena_local_off_elems(arena, id, *base)
     } else {
         ((dst.saturating_sub(*base)) / 4) as u32
     }
@@ -5042,6 +5111,10 @@ fn push_cast_f32_to_f16_step(
         len,
         dst_off: dst.map_or(src_off - f16_base_elem, |(_, off)| off),
         scale_bits,
+        mode: 0,
+        _p0: 0,
+        _p1: 0,
+        _p2: 0,
     };
     let u = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("mahbot-rlx-wgpu cast_f32_to_f16 uniform"),

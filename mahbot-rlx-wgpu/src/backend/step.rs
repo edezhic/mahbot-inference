@@ -30,6 +30,13 @@ pub(crate) struct CastF32ToF16Params {
     pub len: u32,
     pub dst_off: u32,
     pub scale_bits: u32,
+    /// 0 — a region of the f32 arena into an f16 buffer, scaled by `scale_bits`; 1 — an in-arena
+    /// narrow (f32 slot → half slot); 2 — an in-arena widen (half slot → f32 slot). The in-arena
+    /// modes are the only ones that read and write one buffer.
+    pub mode: u32,
+    pub _p0: u32,
+    pub _p1: u32,
+    pub _p2: u32,
 }
 unsafe impl bytemuck::Pod for CastF32ToF16Params {}
 unsafe impl bytemuck::Zeroable for CastF32ToF16Params {}
@@ -364,6 +371,10 @@ pub(crate) enum Step {
         /// causal-window step writes its own `3` there for the entry's in-band test, and the fused
         /// entry reads that same `3`.
         band: bool,
+        /// Whether K/V are a plane the graph declared half — the fused entries then run the module
+        /// whose `kv_at` unpacks a word. The uniform cannot carry it: the width is settled when the
+        /// module is validated, so the variant is picked here.
+        half: bool,
         mask_buf: Option<wgpu::Buffer>,
     },
     Rope {

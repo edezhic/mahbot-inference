@@ -174,7 +174,7 @@ fn one_row_slab_leg(
         g.outputs[0],
     );
     let plan = plan_memory_f32_uniform(g, 16);
-    let arena = Arena::from_plan_with_scratch(&dev.device, &plan, dequant_gguf_scratch_bytes(g));
+    let arena = Arena::from_plan(&dev.device, g, &plan, dequant_gguf_scratch_bytes(g));
     arena.write_bytes_range(&dev.queue, arena.offset(w), packed);
     arena.write_f32(&dev.queue, x_in, x);
     let (x_off, w_off, y_off) = (arena.offset(x_in), arena.offset(w), arena.offset(y));
@@ -220,7 +220,7 @@ fn a_slabless_arena_recomputes_on_the_host() {
         g.outputs[0],
     );
     let plan = plan_memory_f32_uniform(&g, 16);
-    let arena = Arena::from_plan_with_scratch(&dev.device, &plan, dequant_gguf_scratch_bytes(&g));
+    let arena = Arena::from_plan(&dev.device, &g, &plan, dequant_gguf_scratch_bytes(&g));
     arena.write_bytes_range(&dev.queue, arena.offset(w), &packed);
     arena.write_f32(&dev.queue, x_in, &x);
     let (x_off, w_off, y_off) = (arena.offset(x_in), arena.offset(w), arena.offset(y));
