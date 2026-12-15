@@ -121,13 +121,7 @@ pub const HALF_GENERATION_TOKENS: &[usize] = &[
 /// rather than the prompt's; the row below the window never wraps and reads the position's order.
 /// The graphics answer is the pin — the ringed decode steps' own answer — and the processor is
 /// compared, not failed, as everywhere else.
-pub const LONG_CALL_PARAGRAPH: &str = "A decoder layer of this family either attends or convolves. \
-     The layers that attend are of two kinds: one kind reads the whole context, the other reads a \
-     window of its last keys and nothing older. A call writes its prompt once and then appends one \
-     key a step, so the cache grows with the call while the window stays where the file put it. A \
-     layer that walks every key in that cache pays for keys its own window hides, and the longer \
-     the call runs the larger the share of the walk those keys take. The bound is the window the \
-     file declares, one entry per layer beside the width, and it includes the key being appended. ";
+pub const LONG_CALL_PARAGRAPH: &str = crate::generate::FILLER_PARAGRAPH;
 pub const LONG_CALL_REPEATS: usize = 4;
 pub const LONG_CALL_STEPS: usize = 8;
 pub const LONG_CALL_TEXT_SHA256: &str =

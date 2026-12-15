@@ -1437,6 +1437,31 @@ pub enum Lfm3Sides {
 }
 
 impl Lfm3Plan {
+    /// The resident cache's bytes at a context capacity: each attention layer's key and value
+    /// plane in the plane form's own representation — a windowed layer's ring stops at the
+    /// window — and each short convolution's state block.
+    pub fn state_bytes(&self, capacity: usize, form: PlaneForm) -> u64 {
+        let row = (form.row_elems * form.dtype.size_bytes()) as u64;
+        self.layers
+            .iter()
+            .map(|sides| match *sides {
+                Lfm3Sides::Attention { window, .. } => {
+                    2 * ringed_plane_rows(capacity, window) as u64 * row
+                }
+                Lfm3Sides::ShortConv { .. } => self.state_elems as u64 * 4,
+            })
+            .sum()
+    }
+
+    /// Host-side bytes the prompt needs at `rows`: the prompt's embedding rows and two copies of
+    /// the keys and values read back from the prompt pass — the pass's side outputs and the seeding
+    /// vectors built from them — which are live together until the planes are seeded.
+    pub fn host_prompt_bytes(&self, d: usize, rows: usize) -> u64 {
+        let embed = (rows * d * 4) as u64;
+        let readback = (2 * self.planes * rows * self.hkv * 4) as u64;
+        embed + 2 * readback
+    }
+
     /// The one derivation of the layout, refused when the file's attention layers disagree on the
     /// width of a key row: the resident planes hold one width, so a file that declares two is not
     /// something this cache can serve.
@@ -3044,6 +3069,7 @@ pub struct Runner {
     session: mahbot_rlx_runtime::CompiledGraph,
     pub graph: mahbot_rlx_ir::Graph,
     upload: Upload,
+    weights_bytes: u64,
 }
 
 #[doc(hidden)]
@@ -3085,6 +3111,7 @@ impl Runner {
         crate::packed::register();
         let mut session = crate::device::compile(&graph)?;
         let origins = emit::take_origins();
+        let mut weights_bytes = 0u64;
         let mut holds_bytes: std::collections::HashSet<&str> = std::collections::HashSet::new();
         let mut declared: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         let mut host_width_elems: std::collections::HashMap<&str, usize> =
@@ -3093,6 +3120,11 @@ impl Runner {
             let Op::Param { name } = &node.op else {
                 continue;
             };
+            // The model weights the graph declares, in the bytes the engine holds them at:
+            // synthetic parameters the build generated (a prompt's RoPE tables) are not weights.
+            if emit::is_model_weight(&origins, name) {
+                weights_bytes += node.shape.size_bytes().unwrap_or(0) as u64;
+            }
             let Some(elements) = node.shape.num_elements() else {
                 continue;
             };
@@ -3278,6 +3310,7 @@ impl Runner {
             session,
             graph,
             upload,
+            weights_bytes,
         })
     }
 
@@ -3295,6 +3328,11 @@ impl Runner {
 
     pub fn arena_bytes(&self) -> Option<u64> {
         self.session.arena_bytes()
+    }
+
+    /// The model weight bytes this graph's parameters declare, in resident form.
+    pub fn weights_bytes(&self) -> u64 {
+        self.weights_bytes
     }
 
     pub fn run(&mut self, inputs: &[(String, Vec<f32>)]) -> Vec<Vec<f32>> {
@@ -3757,6 +3795,10 @@ impl Compiled {
 
     pub fn arena_bytes(&self) -> Option<u64> {
         self.runner.arena_bytes()
+    }
+
+    pub fn weights_bytes(&self) -> u64 {
+        self.runner.weights_bytes()
     }
 }
 
@@ -4265,6 +4307,28 @@ mod tests {
         ring_slots, ringed_plane_rows, windows,
     };
 
+    fn lfm3_config(kinds: Vec<Lfm3Layer>) -> Lfm3Config {
+        Lfm3Config {
+            d: 8,
+            ffn: 16,
+            heads: 2,
+            head_dim: 4,
+            eps: 1e-5,
+            rope_base: 1e6,
+            rope_base_swa: 1e4,
+            rope_dim: 4,
+            window: 4,
+            conv_width: 3,
+            head: Head::Tied {
+                table: "token_embd.weight",
+                vocab: 32,
+            },
+            kinds,
+            rope_freqs: Vec::new(),
+            sampling: crate::loader::Sampling::default(),
+        }
+    }
+
     #[test]
     fn a_decode_mask_reads_the_keys_the_window_shows_and_the_scratch_row_only() {
         let causal = lfm3_step_mask(3, 8, None);
@@ -4321,26 +4385,7 @@ mod tests {
 
     #[test]
     fn the_plan_states_every_layer_and_refuses_mixed_key_widths() {
-        let config = |kinds| Lfm3Config {
-            d: 8,
-            ffn: 16,
-            heads: 2,
-            head_dim: 4,
-            eps: 1e-5,
-            rope_base: 1e6,
-            rope_base_swa: 1e4,
-            rope_dim: 4,
-            window: 4,
-            conv_width: 3,
-            head: Head::Tied {
-                table: "token_embd.weight",
-                vocab: 32,
-            },
-            kinds,
-            rope_freqs: Vec::new(),
-            sampling: crate::loader::Sampling::default(),
-        };
-        let plan = Lfm3Plan::of(&config(vec![
+        let plan = Lfm3Plan::of(&lfm3_config(vec![
             Lfm3Layer::ShortConv,
             Lfm3Layer::Attention {
                 kv_heads: 2,
@@ -4371,7 +4416,7 @@ mod tests {
             "every side the plan names is one output of the pass"
         );
         assert!(
-            Lfm3Plan::of(&config(vec![
+            Lfm3Plan::of(&lfm3_config(vec![
                 Lfm3Layer::Attention {
                     kv_heads: 1,
                     windowed: false,

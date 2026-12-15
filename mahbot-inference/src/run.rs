@@ -222,18 +222,18 @@ impl Reading {
         memory: Memory,
         detail: Map<String, Value>,
     ) -> Self {
-        let device = crate::device::of();
+        let device = crate::device::reading_device();
         Self {
             row: row.to_string(),
             cold_ms,
             warm_ms,
             memory,
-            device: crate::device::name(device).to_string(),
+            device: device.map_or("undecided", crate::device::name).to_string(),
             arrival: crate::device::arrival()
                 .map_or("", crate::device::Arrival::token)
                 .to_string(),
             detail,
-            pool: (device == mahbot_rlx_runtime::Device::Cpu)
+            pool: (device == Some(mahbot_rlx_runtime::Device::Cpu))
                 .then(mahbot_rlx_runtime::cpu_pool_width),
         }
     }
@@ -660,49 +660,46 @@ pub(crate) fn bound_reasons(timeout: u64, max_rss: u64, swap_growth: u64) -> Vec
     reasons
 }
 
-fn screening_reasons(
-    bounds: Bounds,
-    tail_arm: bool,
-    host_arm: bool,
-    lanes_arm: bool,
-    language_arm: bool,
-    width_arm: bool,
-) -> Vec<&'static str> {
-    let mut reasons = bound_reasons(
-        bounds.timeout_secs,
-        bounds.max_rss_mib,
-        bounds.swap_growth_mib,
-    );
-    if tail_arm {
-        reasons.push("MAHBOT_TAIL_GROUP selects the encoder-tail A/B arm");
-    }
-    if host_arm {
-        reasons.push("MAHBOT_HOST_F16 selects the host-width A/B arm");
-    }
-    if lanes_arm {
-        reasons.push("MAHBOT_LANES selects the decode-lane A/B arm");
-    }
-    if language_arm {
-        reasons.push("MAHBOT_LANGUAGE selects the recording-language A/B arm");
-    }
-    if width_arm {
-        reasons.push("MAHBOT_KV_WIDTH selects the generation-cache width arm");
-    }
-    reasons
+/// The A/B arms named in the environment and the reason each screens a record: one list for the
+/// stand and the wake-word bench so a new arm cannot screen one take and not the other.
+const ARMS: [(&str, &str); 6] = [
+    (
+        "MAHBOT_TAIL_GROUP",
+        "MAHBOT_TAIL_GROUP selects the encoder-tail A/B arm",
+    ),
+    (
+        "MAHBOT_HOST_F16",
+        "MAHBOT_HOST_F16 selects the host-width A/B arm",
+    ),
+    (
+        "MAHBOT_LANES",
+        "MAHBOT_LANES selects the decode-lane A/B arm",
+    ),
+    (
+        "MAHBOT_LANGUAGE",
+        "MAHBOT_LANGUAGE selects the recording-language A/B arm",
+    ),
+    (
+        "MAHBOT_KV_WIDTH",
+        "MAHBOT_KV_WIDTH selects the generation-cache width arm",
+    ),
+    (
+        "MAHBOT_PROMPT_TOKENS",
+        "MAHBOT_PROMPT_TOKENS selects a prompt-length take",
+    ),
+];
+
+pub(crate) fn arm_reasons(named: impl Fn(&str) -> bool) -> Vec<&'static str> {
+    ARMS.iter()
+        .filter(|(name, _)| named(name))
+        .map(|(_, reason)| *reason)
+        .collect()
 }
 
-pub(crate) fn screening(label: &str, bounds: Bounds) -> Vec<&'static str> {
-    let mut reasons = screening_reasons(
-        bounds,
-        tail_arm(label),
-        host_arm(label),
-        lanes_arm(label),
-        language_arm(label),
-        width_arm(label),
-    );
-    // The engines' own switches are A/B arms too: a take under one is no more a record witness than
-    // one under a `MAHBOT_*` arm.
-    for (name, reason) in [
+/// The engines' own switches are A/B arms too: a take under one is no more a record witness than
+/// one under a `MAHBOT_*` arm.
+pub(crate) fn engine_arm_reasons() -> Vec<&'static str> {
+    [
         (
             "RLX_GGUF_MR",
             "RLX_GGUF_MR selects the processor multi-row A/B arm",
@@ -719,11 +716,28 @@ pub(crate) fn screening(label: &str, bounds: Bounds) -> Vec<&'static str> {
             "RLX_WGPU_NO_F16_STORAGE",
             "RLX_WGPU_NO_F16_STORAGE forces the generation cache's wide fallback",
         ),
-    ] {
-        if mahbot_rlx_ir::env::var(name).is_some() {
-            reasons.push(reason);
-        }
-    }
+    ]
+    .into_iter()
+    .filter(|(name, _)| mahbot_rlx_ir::env::var(name).is_some())
+    .map(|(_, reason)| reason)
+    .collect()
+}
+
+pub(crate) fn screening(label: &str, bounds: Bounds) -> Vec<&'static str> {
+    // Resolve every arm so a malformed value is reported rather than read as unset.
+    let _ = resolved_or_exit(label, crate::listen::tail_group());
+    let _ = resolved_or_exit(label, crate::host_width::resolved());
+    let _ = resolved_or_exit(label, crate::lanes::resolved());
+    let _ = resolved_or_exit(label, crate::transcribe::resolved());
+    let _ = resolved_or_exit(label, crate::device::kv_width_resolved());
+    let _ = resolved_or_exit(label, crate::generate::prompt_tokens_resolved());
+    let mut reasons = bound_reasons(
+        bounds.timeout_secs,
+        bounds.max_rss_mib,
+        bounds.swap_growth_mib,
+    );
+    reasons.extend(arm_reasons(|name| std::env::var_os(name).is_some()));
+    reasons.extend(engine_arm_reasons());
     reasons
 }
 
@@ -749,26 +763,6 @@ pub(crate) fn asked_or_exit(label: &str) -> crate::device::Asked {
             std::process::exit(1);
         }
     }
-}
-
-fn tail_arm(label: &str) -> bool {
-    resolved_or_exit(label, crate::listen::tail_group()).1
-}
-
-fn host_arm(label: &str) -> bool {
-    resolved_or_exit(label, crate::host_width::resolved()).1
-}
-
-fn lanes_arm(label: &str) -> bool {
-    resolved_or_exit(label, crate::lanes::resolved()).1
-}
-
-fn language_arm(label: &str) -> bool {
-    resolved_or_exit(label, crate::transcribe::resolved()).1
-}
-
-fn width_arm(label: &str) -> bool {
-    resolved_or_exit(label, crate::device::kv_width_resolved()).1
 }
 
 pub(crate) fn refuse_record(label: &str, reasons: &[&str]) {
@@ -828,32 +822,10 @@ mod tests {
 
     #[test]
     fn a_route_switch_screens_the_run() {
-        let shipped = crate::guard::Bounds {
-            timeout_secs: crate::guard::DEFAULT_TIMEOUT_SECS,
-            max_rss_mib: crate::guard::DEFAULT_MAX_RSS_MIB,
-            swap_growth_mib: crate::guard::MAX_SWAP_GROWTH_MIB,
-        };
-        assert!(screening_reasons(shipped, false, false, false, false, false).is_empty());
-        assert_eq!(
-            screening_reasons(shipped, true, false, false, false, false),
-            vec!["MAHBOT_TAIL_GROUP selects the encoder-tail A/B arm"]
-        );
-        assert_eq!(
-            screening_reasons(shipped, false, true, false, false, false),
-            vec!["MAHBOT_HOST_F16 selects the host-width A/B arm"]
-        );
-        assert_eq!(
-            screening_reasons(shipped, false, false, true, false, false),
-            vec!["MAHBOT_LANES selects the decode-lane A/B arm"]
-        );
-        assert_eq!(
-            screening_reasons(shipped, false, false, false, true, false),
-            vec!["MAHBOT_LANGUAGE selects the recording-language A/B arm"]
-        );
-        assert_eq!(
-            screening_reasons(shipped, false, false, false, false, true),
-            vec!["MAHBOT_KV_WIDTH selects the generation-cache width arm"]
-        );
+        assert!(arm_reasons(|_| false).is_empty());
+        for (name, reason) in ARMS {
+            assert_eq!(arm_reasons(|given| given == name), vec![reason]);
+        }
     }
 
     #[test]

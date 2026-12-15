@@ -6,6 +6,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+use mahbot_rlx_compile::CapacityRefusal;
 use mahbot_rlx_ir::{Graph, NodeId, OpKind, VerifyError};
 
 use crate::{CompileOptions, CompiledGraph, Device, Session};
@@ -24,6 +25,8 @@ pub enum CompileError {
         op: OpKind,
         name: Option<String>,
     },
+    /// The graph does not fit the device's buffer admission at its current shape.
+    Capacity(CapacityRefusal),
     /// The backend panicked while compiling.
     Backend(String),
 }
@@ -70,6 +73,9 @@ impl std::fmt::Display for CompileError {
                     write!(f, " `{n}`")?;
                 }
                 write!(f, "); try another device")
+            }
+            CompileError::Capacity(refusal) => {
+                write!(f, "rlx: the device cannot hold this graph: {refusal}")
             }
             CompileError::Backend(msg) => write!(f, "rlx: backend compile failed: {msg}"),
         }
@@ -130,6 +136,9 @@ impl Session {
             std::panic::set_hook(prev);
         }
         r.map_err(|p| {
+            if let Some(refusal) = p.downcast_ref::<CapacityRefusal>() {
+                return CompileError::Capacity(refusal.clone());
+            }
             CompileError::Backend(
                 p.downcast_ref::<String>()
                     .cloned()

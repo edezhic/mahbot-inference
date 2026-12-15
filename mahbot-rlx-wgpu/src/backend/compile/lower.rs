@@ -868,14 +868,15 @@ fn assert_byte_offset_host_route(
         node.op.kind(),
         parked_operand_report(arena),
     );
-    assert!(
-        arena.size <= u32::MAX as usize,
-        "mahbot-rlx-wgpu: REFUSED ({:?} arena too large): the host step addresses its operands by 32-bit \
-         byte offsets into the activation arena and this arena is {} bytes, so its offsets would \
-         truncate. Shrink the arena, or {escape_hint}.",
-        node.op.kind(),
-        arena.size,
-    );
+    if arena.size > u32::MAX as usize {
+        crate::refuse_capacity(format!(
+            "mahbot-rlx-wgpu: REFUSED ({:?} arena too large): the host step addresses its operands by 32-bit \
+             byte offsets into the activation arena and this arena is {} bytes, so its offsets would \
+             truncate. Shrink the arena, or {escape_hint}.",
+            node.op.kind(),
+            arena.size,
+        ));
+    }
 }
 
 /// The refusal `arena_off_in_window_or_stage` makes about an operand of `Op::ConvTranspose2d`'s

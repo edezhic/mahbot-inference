@@ -61,5 +61,11 @@ pub fn is_available() -> bool {
     device::wgpu_device().is_some()
 }
 
+/// Refuse a graph the device's buffer limits cannot admit; the typed payload crosses the compile
+/// boundary as a capacity refusal rather than a message to parse.
+pub(crate) fn refuse_capacity(reason: String) -> ! {
+    std::panic::panic_any(mahbot_rlx_compile::CapacityRefusal::new(reason))
+}
+
 pub use buffer::{arena_binding_limit, planned_arena_bytes, planned_largest_tensor_bytes};
 pub use device::{half_storage_supported, shader_f16_supported, wgpu_device};

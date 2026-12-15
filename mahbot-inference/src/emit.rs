@@ -89,6 +89,12 @@ pub fn is_placeholder(key: &str) -> bool {
     })
 }
 
+/// Whether `name` is a parameter whose bytes came from a model file rather than one the build
+/// generated (a RoPE table, a zeros block).
+pub fn is_model_weight(origins: &HashMap<String, Arc<str>>, name: &str) -> bool {
+    origins.contains_key(bare_name(name))
+}
+
 fn note_host_width(key: &str, width: HostWidth) {
     let name = bare_name(key);
     HOST_WIDTH.with(|cell| {

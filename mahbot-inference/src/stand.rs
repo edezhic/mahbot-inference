@@ -14,7 +14,7 @@ use crate::bench::DetectionStream;
 use crate::cold;
 use crate::corpus;
 use crate::enrolment;
-use crate::generate::{Answer, Generator};
+use crate::generate::{Answer, Generator, Phases};
 use crate::guard::{Bounds, Deadline};
 use crate::listen::{self, Listener};
 use crate::loader::{self, Pair, Role};
@@ -216,12 +216,55 @@ fn measure(row: &Row, bounds: Bounds, deadline: &Deadline) -> Result<Reading> {
 }
 
 fn generation(row: &Row, text: &str, steps: usize, deadline: &Deadline) -> Result<Reading> {
+    let requested = crate::generate::prompt_tokens_resolved()?;
+    let lever = requested.is_some();
     let cache = cold::Cache::over_models_root()?;
     cache.evict()?;
     let t = Stopwatch::start();
     let mut generator = Generator::open()?;
     deadline.beat();
-    let cold = generator.generate_steps(text, steps)?;
+    let text = match requested {
+        Some(target) => match generator.text_for_prompt_rows(text, target) {
+            Ok(text) => text,
+            Err(error) => {
+                return Ok(refused_generation(
+                    row,
+                    t.ms(),
+                    format!("{error:#}"),
+                    target,
+                    steps,
+                ));
+            }
+        },
+        None => text.to_string(),
+    };
+    let rows = lever.then(|| generator.prompt_rows(&text));
+    if let Some(rows) = rows
+        && rows + steps > crate::generate::CONTEXT
+    {
+        let room = crate::generate::CONTEXT.saturating_sub(rows);
+        let reason = format!(
+            "a {rows}-token prompt leaves {room} token(s) of the {}-token context for the row's \
+             {steps} decode steps",
+            crate::generate::CONTEXT
+        );
+        let target = requested.expect("the prompt-length lever named a target");
+        return Ok(refused_generation(row, t.ms(), reason, target, steps));
+    }
+    let cold = match generator.generate_steps(&text, steps) {
+        Ok(answer) => answer,
+        Err(error) if lever && crate::generate::length_refused(&error) => {
+            let target = requested.expect("the prompt-length lever named a target");
+            return Ok(refused_generation(
+                row,
+                t.ms(),
+                format!("{error:#}"),
+                target,
+                steps,
+            ));
+        }
+        Err(error) => return Err(error),
+    };
     let cold_ms = t.ms();
     deadline.beat();
     // Both arms must answer the whole fixed step count: a short one measured less work than the
@@ -237,15 +280,10 @@ fn generation(row: &Row, text: &str, steps: usize, deadline: &Deadline) -> Resul
     };
     answered("cold", &cold)?;
     let opened = loader::take_opened();
-    // The processor's two graphs hold one copy of the weights; `report::Memory::take_held` says why
-    // the row counts what the process holds rather than its footprint. Graphics keeps the footprint.
-    let memory = match crate::device::of() {
-        mahbot_rlx_runtime::Device::Cpu => report::Memory::take_held(),
-        _ => report::Memory::take(),
-    };
+    let memory = generation_memory();
     let held = cache.reading(opened)?;
     let t = Stopwatch::start();
-    let warm = generator.generate_steps(text, steps)?;
+    let warm = generator.generate_steps(&text, steps)?;
     let warm_ms = t.ms();
     deadline.beat();
     let re_read = warm_checked(row, &cache, &held)?;
@@ -281,15 +319,33 @@ fn generation(row: &Row, text: &str, steps: usize, deadline: &Deadline) -> Resul
     if equal.is_none() && !same {
         eprintln!("stand: {}: {report}", row.name);
     }
+    let footprint = warm.footprint;
     let mut detail = run::detail([
+        ("prompt_rows", json!(footprint.prompt_rows)),
+        ("capacity", json!(footprint.capacity)),
         ("tokens", json!(warm.tokens.len())),
         (
             "digest",
             json!(format!("{:016x}", reference::token_digest(&warm.tokens))),
         ),
         ("text", json!(text)),
+        ("phases", json!(phases_line(&warm.phases))),
         ("warm_reread", json!(re_read)),
         (run::CACHE, json!(crate::device::cache()?.text())),
+        ("engine_weights", json!(report::human(footprint.weights))),
+        ("engine_state", json!(report::human(footprint.state))),
+        (
+            "engine_graph_prompt",
+            json!(report::human(footprint.prompt_graph)),
+        ),
+        (
+            "engine_graph_step",
+            json!(report::human(footprint.step_graph)),
+        ),
+        (
+            "engine_prompt_host",
+            json!(report::human(footprint.prompt_host)),
+        ),
     ]);
     if let Some(at) = moved {
         detail.insert("diverge".to_string(), json!(at));
@@ -302,6 +358,50 @@ fn generation(row: &Row, text: &str, steps: usize, deadline: &Deadline) -> Resul
         memory.finish(),
         detail,
     ))
+}
+
+/// The processor's two graphs hold one copy of the weights; `report::Memory::take_held` says why
+/// the row counts what the process holds rather than its footprint. Graphics keeps the footprint.
+/// A refusal can arrive before the first compile: without a graphics backend to settle on, the
+/// reading names the processor and its held basis; otherwise no device is settled and the reading
+/// says `undecided` with the process footprint.
+fn generation_memory() -> report::Memory {
+    match crate::device::reading_device() {
+        Some(mahbot_rlx_runtime::Device::Cpu) => report::Memory::take_held(),
+        _ => report::Memory::take(),
+    }
+}
+
+/// A prompt length the engine refused is reported as the refusal it is, in the row's own detail,
+/// rather than as a failed row: a take at another length measures where the bound lies. The detail
+/// names the target that was asked for as `requested_rows`; `prompt_rows` stays the actual count a
+/// successful take made.
+fn refused_generation(
+    row: &Row,
+    cold_ms: f64,
+    reason: String,
+    requested_rows: usize,
+    steps: usize,
+) -> Reading {
+    let memory = generation_memory();
+    let detail = run::detail([
+        ("refused", json!(reason)),
+        ("steps", json!(steps)),
+        ("requested_rows", json!(requested_rows)),
+    ]);
+    Reading::new(row.name, cold_ms, 0.0, memory.finish(), detail)
+}
+
+/// The warm call's split in the record's own time units: the pass over the prompt, the decoded
+/// steps, and the per-token cost derived from them.
+fn phases_line(phases: &Phases) -> String {
+    format!(
+        "prompt {} · decode {} over {} tokens · {}/token",
+        report::fmt_ms(phases.prompt_ms),
+        report::fmt_ms(phases.decode_ms),
+        phases.steps,
+        report::fmt_ms(phases.per_token_ms()),
+    )
 }
 
 fn warm_checked(row: &Row, cache: &cold::Cache, held: &cold::Held) -> Result<usize> {

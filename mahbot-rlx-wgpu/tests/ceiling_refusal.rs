@@ -36,8 +36,9 @@ fn striping_is_refused_loudly_at_plan_time_before_anything_executes() {
         panic!("striping was accepted instead of refused at plan time");
     };
     let msg = payload
-        .downcast_ref::<String>()
-        .cloned()
+        .downcast_ref::<mahbot_rlx_compile::CapacityRefusal>()
+        .map(|refusal| refusal.reason.clone())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
         .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
         .unwrap_or_default();
     assert!(

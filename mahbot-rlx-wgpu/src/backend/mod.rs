@@ -2227,10 +2227,10 @@ fn arena_window_for_nodes(dev: &wgpu::Device, arena: &Arena, ids: &[NodeId]) -> 
             let len = arena.len_of(id);
             details.push_str(&format!(" id={id:?}@{off}+{len};"));
         }
-        panic!(
+        crate::refuse_capacity(format!(
             "mahbot-rlx-wgpu: op needs {} bytes of arena span (>{});{}",
             span, max_binding, details
-        );
+        ));
     }
     let mut base = (lo / ALIGN) * ALIGN;
     // Bind only the byte span the op needs (not the full 4 GiB cap) so we don't slide the window to

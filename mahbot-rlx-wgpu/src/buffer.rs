@@ -615,7 +615,7 @@ fn bound_stripes(what: &str, size: usize, cap: usize) -> usize {
     }
     let size_mib = size as f64 / (1024.0 * 1024.0);
     let cap_mib = cap as f64 / (1024.0 * 1024.0);
-    panic!(
+    crate::refuse_capacity(format!(
         "mahbot-rlx-wgpu: REFUSED (pathological stripe geometry): {what} is {size_mib:.1} MiB and would \
          be striped into {shards} buffers of {cap_mib:.2} MiB — over the {MAX_SHARDS}-stripe \
          bound.\n\
@@ -624,7 +624,7 @@ fn bound_stripes(what: &str, size: usize, cap: usize) -> usize {
          \x20 The cap is RLX_WGPU_SHARD_CAP_MIB where that lever set one, and the adapter's own \
          max_buffer_size otherwise: raise or unset the lever if it is the cap, or keep the largest \
          intermediate under it."
-    );
+    ));
 }
 
 /// The allocated-buffer geometry of a logical arena at these caps, with the stripe bound
@@ -1042,14 +1042,14 @@ fn snap_plan_to_shards_ex(plan: &mut MemoryPlan, shard_cap: usize, stage_reserve
     let mut cursor = 0usize;
     for (old_off, size) in ordered {
         if size > shard_cap {
-            panic!(
+            crate::refuse_capacity(format!(
                 "mahbot-rlx-wgpu: tensor slot at byte {old_off} is {size} bytes \
                  ({:.2} GiB) — exceeds a whole buffer ({:.2} GiB shard cap). A \
                  single tensor cannot exceed one buffer; chunk the oversized op \
                  over its output dimension at the graph level.",
                 size as f64 / (1u64 << 30) as f64,
                 shard_cap as f64 / (1u64 << 30) as f64,
-            );
+            ));
         }
         cursor = cursor.div_ceil(16) * 16;
         let local = cursor % shard_cap;
@@ -1423,7 +1423,7 @@ impl Arena {
 
     fn refuse_or_warn_about_sharding(logical: usize, shards: usize, cap: usize) {
         if !mahbot_rlx_ir::env::flag("RLX_WGPU_ALLOW_SHARD") {
-            panic!(
+            crate::refuse_capacity(format!(
                 "mahbot-rlx-wgpu: REFUSED (striped activation arena): the arena needs {:.2} GiB and \
                  would be striped across {shards} buffers of {:.2} GiB.\n\
                  \x20 Striped arenas produce WRONG RESULTS on this backend, silently — on \
@@ -1434,7 +1434,7 @@ impl Arena {
                  warn-and-continue behaviour (unsupported — it warns on every use).",
                 logical as f64 / (1u64 << 30) as f64,
                 cap as f64 / (1u64 << 30) as f64,
-            );
+            ));
         }
         eprintln!(
             "mahbot-rlx-wgpu warning: the activation arena needs {:.2} GiB and is being striped \
@@ -1480,10 +1480,9 @@ impl Arena {
         // 256-byte alignment for storage-buffer bind offsets.
         let shard_cap = effective_shard_cap(device);
         let bind_shard_cap = (max_binding.min(max_buf) / 256) * 256;
-        assert!(
-            shard_cap >= 256,
-            "mahbot-rlx-wgpu: max_buffer_size too small"
-        );
+        if shard_cap < 256 {
+            crate::refuse_capacity("mahbot-rlx-wgpu: max_buffer_size too small".into());
+        }
         assert!(
             bind_shard_cap >= 256,
             "mahbot-rlx-wgpu: max_storage_binding too small"
@@ -1614,11 +1613,11 @@ impl Arena {
             ArenaStripes::Physical { shards: n_shards } => {
                 for (id, a) in &plan.assignments {
                     if a.size > shard_cap {
-                        panic!(
+                        crate::refuse_capacity(format!(
                             "mahbot-rlx-wgpu: node {id:?} slot {} bytes exceeds shard cap {} \
                          (max_buffer_size); shrink max_seq or split the graph",
                             a.size, shard_cap
-                        );
+                        ));
                     }
                     let end = a.offset.saturating_add(a.size.max(1));
                     if a.offset / shard_cap != (end - 1) / shard_cap {
@@ -2334,7 +2333,9 @@ impl Arena {
             }
             let span = hi.saturating_sub(lo).max(1);
             if span > max_binding {
-                panic!("mahbot-rlx-wgpu: op needs {span} bytes of arena span (>{max_binding})");
+                crate::refuse_capacity(format!(
+                    "mahbot-rlx-wgpu: op needs {span} bytes of arena span (>{max_binding})"
+                ));
             }
             let mut base = (lo / ALIGN) * ALIGN;
             let mut size = span.div_ceil(ALIGN) * ALIGN;
@@ -2373,7 +2374,9 @@ impl Arena {
         let shard_base = shard_lo * s;
         let span = hi.saturating_sub(lo).max(1);
         if span > max_binding {
-            panic!("mahbot-rlx-wgpu: op needs {span} bytes within a shard (>{max_binding})");
+            crate::refuse_capacity(format!(
+                "mahbot-rlx-wgpu: op needs {span} bytes within a shard (>{max_binding})"
+            ));
         }
         if self.extra_shards.is_empty() {
             let phys = (self.size as u64)
@@ -3801,6 +3804,11 @@ mod stripe_bound_tests {
             .downcast_ref::<String>()
             .cloned()
             .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+            .or_else(|| {
+                payload
+                    .downcast_ref::<mahbot_rlx_compile::CapacityRefusal>()
+                    .map(|refusal| refusal.reason.clone())
+            })
             .unwrap_or_default()
     }
 

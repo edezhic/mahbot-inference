@@ -318,11 +318,18 @@ fn decide(graph: &Graph) -> Result<CompiledGraph> {
 }
 
 fn no_device(graphics: Refusal, cpu: Refusal) -> anyhow::Error {
-    anyhow!(
+    let message = format!(
         "no device can run this graph: the graphics side said `{}`, and the processor said `{}`",
         graphics.reason(),
         cpu.error(Device::Cpu)
-    )
+    );
+    if matches!(
+        (&graphics, &cpu),
+        (Refusal::Capacity(_), Refusal::Capacity(_))
+    ) {
+        return anyhow::Error::new(mahbot_rlx_runtime::CapacityRefusal::new(message));
+    }
+    anyhow!(message)
 }
 
 #[doc(hidden)]
@@ -339,6 +346,12 @@ pub fn pin_gpu() {
         Some(Device::Gpu),
         "the device was settled before this pin, so this instrument did not pin its subject"
     );
+}
+
+/// The device a reading names when a refusal can arrive before the first compile: the settled
+/// device, or the processor when no graphics backend is available to be chosen in its place.
+pub(crate) fn reading_device() -> Option<Device> {
+    chosen().or_else(|| (!mahbot_rlx_runtime::is_available(Device::Gpu)).then_some(Device::Cpu))
 }
 
 #[doc(hidden)]
@@ -407,48 +420,73 @@ fn prefix() -> &'static str {
 enum Refusal {
     Absent,
     Refused(String),
+    Capacity(String),
 }
 
 impl Refusal {
     fn arrival(&self) -> Arrival {
         match self {
             Self::Absent => Arrival::Absent,
-            Self::Refused(_) => Arrival::Refused,
+            Self::Refused(_) | Self::Capacity(_) => Arrival::Refused,
         }
     }
 
     fn reason(&self) -> String {
         match self {
             Self::Absent => ABSENT.to_string(),
-            Self::Refused(message) => format!("{REFUSED}: {message}"),
+            Self::Refused(message) | Self::Capacity(message) => {
+                format!("{REFUSED}: {message}")
+            }
         }
     }
 
     fn error(&self, device: Device) -> anyhow::Error {
         let name = name(device);
-        let message = match self {
-            Self::Absent => format!("no usable {name} backend on this host"),
-            Self::Refused(message) => {
-                format!("the {name} backend could not compile this graph: {message}")
-            }
+        let suffix = if device == Device::Cpu {
+            ""
+        } else {
+            way_out(PINNED.load(Ordering::Relaxed))
         };
-        if device == Device::Cpu {
-            return anyhow!("{message}");
+        match self {
+            Self::Absent => anyhow!("no usable {name} backend on this host{suffix}"),
+            Self::Refused(message) => {
+                anyhow!("the {name} backend could not compile this graph: {message}{suffix}")
+            }
+            Self::Capacity(message) => {
+                anyhow::Error::new(mahbot_rlx_runtime::CapacityRefusal::new(format!(
+                    "the {name} backend could not compile this graph: {message}{suffix}"
+                )))
+            }
         }
-        anyhow!("{message}{}", way_out(PINNED.load(Ordering::Relaxed)))
     }
 }
 
 fn attempt(device: Device, graph: &Graph) -> std::result::Result<CompiledGraph, Refusal> {
+    // A typed capacity refusal is not a `String`/`&str` payload, so the default hook would print
+    // it as `Box<dyn Any>` beside the clean refusal that reaches the caller.
+    let quiet = cfg!(panic = "unwind");
+    let prev = quiet.then(std::panic::take_hook);
+    if quiet {
+        std::panic::set_hook(Box::new(|_| {}));
+    }
     let compiled = catch_unwind(AssertUnwindSafe(|| {
         if !mahbot_rlx_runtime::is_available(device) {
             return Err(Refusal::Absent);
         }
         Ok(Session::new(device).compile(graph.clone()))
     }));
+    if let Some(prev) = prev {
+        std::panic::set_hook(prev);
+    }
     match compiled {
         Ok(compiled) => compiled,
-        Err(payload) => Err(Refusal::Refused(panic_message(payload.as_ref()))),
+        Err(payload) => match payload
+            .as_ref()
+            .downcast_ref::<mahbot_rlx_runtime::CapacityRefusal>()
+        {
+            Some(refusal) => Err(Refusal::Capacity(refusal.reason.clone())),
+            None => Err(Refusal::Refused(panic_message(payload.as_ref()))),
+        },
     }
 }
 
@@ -513,6 +551,14 @@ mod tests {
         assert_eq!(
             refused.error(Device::Cpu).to_string(),
             "the cpu backend could not compile this graph: boom"
+        );
+        let capacity = Refusal::Capacity("the arena grew past the limit".into());
+        let typed = capacity.error(Device::Cpu);
+        assert!(
+            typed
+                .downcast_ref::<mahbot_rlx_runtime::CapacityRefusal>()
+                .is_some(),
+            "a capacity refusal stays typed across the device boundary: {typed}"
         );
         assert_eq!(way_out(false), WAY_OUT);
         assert_eq!(way_out(true), "");

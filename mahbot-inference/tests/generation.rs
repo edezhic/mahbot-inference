@@ -36,6 +36,47 @@ fn the_generation_call_answers_the_pinned_tokens() {
         "the row asks for a fixed number of decode steps and the end marker does not shorten it"
     );
     assert!(!answer.text.is_empty(), "the tokens decode to text");
+    assert_eq!(answer.phases.steps, GENERATION_STEPS);
+    assert!(
+        answer.phases.prompt_ms > 0.0 && answer.phases.decode_ms > 0.0,
+        "the prompt pass and the decoded steps each took time: {:?}",
+        answer.phases
+    );
+    let footprint = answer.footprint;
+    assert_eq!(
+        footprint.prompt_rows + GENERATION_STEPS,
+        footprint.capacity,
+        "the capacity covers the prompt and its decode steps: {footprint:?}"
+    );
+    assert!(
+        footprint.weights > 0
+            && footprint.state > 0
+            && footprint.prompt_graph > 0
+            && footprint.step_graph > 0
+            && footprint.prompt_host > 0,
+        "every memory figure is stated: {footprint:?}"
+    );
+    // The lever builds a prompt near its target without editing the row's fixed prompt.
+    let longer = generator
+        .text_for_prompt_rows(GENERATION_PROMPT, 131)
+        .expect("a longer prompt");
+    let rows = generator.prompt_rows(&longer);
+    assert!(
+        rows <= 131 && rows + 4 >= 131,
+        "the longer arrangement asks for 131 tokens and comes to {rows}"
+    );
+    assert!(
+        generator
+            .text_for_prompt_rows(GENERATION_PROMPT, mahbot_inference::generate::CONTEXT)
+            .is_err(),
+        "a prompt past the context bound is refused"
+    );
+    assert!(
+        generator
+            .text_for_prompt_rows(GENERATION_PROMPT, usize::MAX)
+            .is_err(),
+        "an absurd target is refused rather than overflowing the bound"
+    );
     let cache = device::cache().expect("a cache representation");
     let shipped = device::settled() != "cpu" && cache == device::Cache::Packed;
     quality(&answer, cache);
@@ -150,6 +191,25 @@ fn the_long_call_answers_the_pinned_tokens() {
         answer.tokens.len(),
         reference::LONG_CALL_STEPS,
         "the call asks for a fixed number of decode steps and the end marker does not shorten it"
+    );
+    assert_eq!(
+        answer.footprint.prompt_rows + reference::LONG_CALL_STEPS,
+        answer.footprint.capacity,
+        "the long call's capacity covers its prompt and steps: {:?}",
+        answer.footprint
+    );
+    assert!(
+        answer.footprint.prompt_rows > 256,
+        "the long prompt is past the family's window: {:?}",
+        answer.footprint
+    );
+    assert!(
+        answer.footprint.state > 0
+            && answer.footprint.prompt_host > 0
+            && answer.phases.per_token_ms() > 0.0,
+        "the long call states its cache, host prompt work and per-token time: {:?} / {:?}",
+        answer.footprint,
+        answer.phases
     );
     let cache = device::cache().expect("a cache representation");
     let shipped = device::settled() != "cpu" && cache == device::Cache::Packed;

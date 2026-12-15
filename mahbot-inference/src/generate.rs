@@ -12,19 +12,113 @@
 //! state behind; each decode step then runs one row against those, on the resident planes the
 //! runtime feeds back into itself.
 
+use std::ffi::OsString;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 
 use crate::device;
-use crate::graphs::{self, Compiled, Lfm3Plan, Lfm3Sides};
+use crate::graphs::{self, Compiled, Lfm3Plan, Lfm3Sides, PlaneForm};
 use crate::host;
 use crate::loader::{Lfm3Config, Model};
+use crate::report::Stopwatch;
 use crate::synth;
 use crate::tokenizer::{Decoder, Encoder};
 
 /// The prompt and the generation together: what the cache holds, and the whole of this version.
 pub const CONTEXT: usize = 4096;
+
+/// One call's warm-phase split: the pass over the prompt — its inputs prepared and the resident
+/// planes seeded — then the decoded steps with their own per-step host work. Times are milliseconds;
+/// the per-token figure comes from the decoded steps alone.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Phases {
+    pub prompt_ms: f64,
+    pub decode_ms: f64,
+    pub steps: usize,
+}
+
+impl Phases {
+    #[must_use]
+    pub fn per_token_ms(&self) -> f64 {
+        match self.steps {
+            0 => 0.0,
+            steps => self.decode_ms / steps as f64,
+        }
+    }
+}
+
+/// The generation path's own memory figures for one call, in bytes. They are engine figures and do
+/// not add up to the stand row's footprint: the resident planes live inside the step graph's arena,
+/// and on the processor a graph's arena also holds its weight slots. Each is named so a take at one
+/// prompt length can be read beside another.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Footprint {
+    /// Tokens in the prompt arrangement, markers included.
+    pub prompt_rows: usize,
+    /// The context capacity the call reaches: prompt rows plus decoded steps.
+    pub capacity: usize,
+    /// Model weight bytes bound to the graphs, once (both graphs share one scope). Synthetic
+    /// parameters the build generated — a prompt's RoPE tables — are not weights and are excluded.
+    pub weights: u64,
+    /// The resident key/value planes and short-convolution state blocks at this capacity, in the
+    /// plane form's own representation.
+    pub state: u64,
+    /// The prompt graph's arena bytes as the backend reports them.
+    pub prompt_graph: u64,
+    /// The step graph's arena bytes as the backend reports them.
+    pub step_graph: u64,
+    /// Host-side prompt work at this length: the prompt's embeddings, the keys and values read back
+    /// from the prompt pass, and the seeding vectors copied from them — two copies of the keys and
+    /// values are live together.
+    pub prompt_host: u64,
+}
+
+/// `MAHBOT_PROMPT_TOKENS` asks for a prompt length in tokens. Naming any length selects an A/B arm
+/// — a different prompt answers different tokens — so the take writes no record.
+const PROMPT_TOKENS: &str = "MAHBOT_PROMPT_TOKENS";
+
+/// Neutral prose the prompt-length lever pads with; its wording is irrelevant to the measurement.
+pub(crate) const FILLER_PARAGRAPH: &str = "A decoder layer of this family either attends or convolves. \
+     The layers that attend are of two kinds: one kind reads the whole context, the other reads a \
+     window of its last keys and nothing older. A call writes its prompt once and then appends one \
+     key a step, so the cache grows with the call while the window stays where the file put it. A \
+     layer that walks every key in that cache pays for keys its own window hides, and the longer \
+     the call runs the larger the share of the walk those keys take. The bound is the window the \
+     file declares, one entry per layer beside the width, and it includes the key being appended. ";
+
+/// The prompt length the variable asked for, if it named one.
+pub(crate) fn prompt_tokens_resolved() -> Result<Option<usize>> {
+    prompt_tokens_of(std::env::var_os(PROMPT_TOKENS))
+}
+
+pub(crate) fn prompt_tokens_of(value: Option<OsString>) -> Result<Option<usize>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let raw = value.to_string_lossy();
+    let tokens = raw.trim().parse::<usize>().map_err(|_| {
+        anyhow!(
+            "{PROMPT_TOKENS} `{}` is not a token count: name a positive whole number",
+            raw.trim()
+        )
+    })?;
+    if tokens == 0 {
+        bail!(
+            "{PROMPT_TOKENS} is 0: a prompt arrangement needs at least the markers it is made of"
+        );
+    }
+    Ok(Some(tokens))
+}
+
+/// Whether an error says the requested prompt length cannot be served — the device's own admission
+/// of the graphs at that length — rather than a failed build or run. A prompt-length take reports
+/// that as a refusal and still fails on anything else.
+pub(crate) fn length_refused(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<mahbot_rlx_runtime::CapacityRefusal>()
+        .is_some()
+}
 
 /// How a call picks its next token.
 #[derive(Clone, Copy, Debug)]
@@ -44,6 +138,10 @@ pub struct Answer {
     pub at_bound: bool,
     /// The gap that chose each token: `margins[i]` belongs to `tokens[i]`.
     pub margins: Vec<f32>,
+    /// Where this call's time went, prompt pass and decoded steps apart.
+    pub phases: Phases,
+    /// This call's engine-side memory figures at its prompt length.
+    pub footprint: Footprint,
 }
 
 /// What a call needs before anything is opened: text that carries a token, and a bound that asks for
@@ -168,6 +266,55 @@ impl Generator {
         ids
     }
 
+    /// The tokens the arrangement gives `text`, markers included.
+    pub fn prompt_rows(&self, text: &str) -> usize {
+        self.prompt(text).len()
+    }
+
+    /// Text whose arrangement comes as close as whole words allow to `rows` prompt tokens, starting
+    /// from `base` and padding with neutral filler words. A target below the arrangement `base`
+    /// already makes, or past the context bound, is refused.
+    pub fn text_for_prompt_rows(&self, base: &str, rows: usize) -> Result<String> {
+        if rows >= CONTEXT {
+            bail!(
+                "the prompt is {rows} tokens, past the {CONTEXT}-token context that covers the \
+                 prompt and the generation together"
+            );
+        }
+        let floor = self.prompt_rows(base);
+        if rows < floor {
+            bail!(
+                "a {rows}-token prompt is below the {floor}-token arrangement `{base}` makes, \
+                 markers included"
+            );
+        }
+        let words: Vec<&str> = FILLER_PARAGRAPH.split_whitespace().collect();
+        let text = |count: usize| {
+            let mut out = base.to_string();
+            for word in 0..count {
+                out.push(' ');
+                out.push_str(words[word % words.len()]);
+            }
+            out
+        };
+        // Adding a word never takes a token away, so the closest arrangement under the target is a
+        // binary search over how many filler words are there.
+        let (mut lo, mut hi) = (0usize, 1usize);
+        while self.prompt_rows(&text(hi)) <= rows {
+            lo = hi;
+            hi *= 2;
+        }
+        while lo + 1 < hi {
+            let mid = (lo + hi) / 2;
+            if self.prompt_rows(&text(mid)) <= rows {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        Ok(text(lo))
+    }
+
     /// One call: `max_new` tokens at most, stopping at the end marker, with the context bound
     /// covering the prompt and the generation together.
     pub fn generate(&mut self, text: &str, max_new: usize, mode: Mode) -> Result<Answer> {
@@ -206,15 +353,30 @@ impl Generator {
         let budget = steps.min(CONTEXT - rows);
         let capacity = rows + budget;
         let plan = Lfm3Plan::of(&self.cfg)?;
-        let embedded = self.embed(&prompt)?;
         self.build(rows, capacity)?;
         let (_, mut prefill) = self.prefill.take().expect("just built");
         let (_, mut step) = self.step.take().expect("just built");
         // The prompt pass compiled inside `build`, so the device is settled and the form read here
         // is the one the step graph was built with.
-        let form = graphs::PlaneForm::of(device::cache()?, plan.hkv, self.cfg.head_dim);
+        let form = PlaneForm::of(device::cache()?, plan.hkv, self.cfg.head_dim);
+        let footprint = Footprint {
+            prompt_rows: rows,
+            capacity,
+            // Both graphs are built over the same model under one sharing scope, so they declare
+            // the same model weights; the larger keeps the figure from under-reporting if a graph
+            // variant ever carries more.
+            weights: prefill.weights_bytes().max(step.weights_bytes()),
+            state: plan.state_bytes(capacity, form),
+            prompt_graph: prefill.arena_bytes().unwrap_or(0),
+            step_graph: step.arena_bytes().unwrap_or(0),
+            prompt_host: plan.host_prompt_bytes(self.cfg.d, rows),
+        };
         // A call that fails puts its graphs back: the next call must not pay for them again.
         let answer = (|| -> Result<Answer> {
+            // The prompt pass is its inputs, the pass itself, the first token's pick and the seeding
+            // of the resident planes the first step reads.
+            let prompt_clock = Stopwatch::start();
+            let embedded = self.embed(&prompt)?;
             let outs = prefill.run(&[("x".to_string(), embedded)]);
             let prompt_logits = outs
                 .get(plan.logits)
@@ -236,7 +398,9 @@ impl Generator {
             step.runner.write_lfm3_states(&plan, &outs)?;
             step.runner.register_lfm3_feeds(&plan, capacity)?;
             drop(outs);
+            let prompt_ms = prompt_clock.ms();
 
+            let decode_clock = Stopwatch::start();
             let mut generated: Vec<usize> = Vec::with_capacity(budget);
             let mut written = rows;
             let mut at_bound = true;
@@ -278,12 +442,20 @@ impl Generator {
                 let logits = out.into_iter().next().expect("one output was read");
                 (next, margin) = pick.next(&logits, &history, generated.len());
             }
+            let decode_ms = decode_clock.ms();
+            let phases = Phases {
+                prompt_ms,
+                decode_ms,
+                steps: generated.len(),
+            };
             let text = self.decoder.decode(&generated);
             Ok(Answer {
                 tokens: generated,
                 text,
                 at_bound,
                 margins,
+                phases,
+                footprint,
             })
         })();
         self.prefill = Some((rows, prefill));
@@ -298,7 +470,6 @@ impl Generator {
         let narrow = |table: Vec<f64>| table.into_iter().map(|v| v as f32).collect();
         (narrow(cos), narrow(sin))
     }
-
     fn embed(&self, ids: &[usize]) -> Result<Vec<f32>> {
         let picks: Vec<(usize, usize)> = ids.iter().map(|&id| (0, id)).collect();
         let rows = self
@@ -309,12 +480,16 @@ impl Generator {
 
     fn build(&mut self, rows: usize, capacity: usize) -> Result<()> {
         if !matches!(&self.prefill, Some((held, _)) if *held == rows) {
-            let built = graphs::lfm3_prompt(Arc::clone(&self.model), rows)?;
-            self.prefill = Some((rows, Compiled::new(built)?));
+            let compiled = crate::report::compiled(&format!("lfm3-prompt-{rows}"), || {
+                graphs::lfm3_prompt(Arc::clone(&self.model), rows)
+            })?;
+            self.prefill = Some((rows, compiled));
         }
         if !matches!(&self.step, Some((held, _)) if *held == capacity) {
-            let built = graphs::lfm3_step(Arc::clone(&self.model), capacity)?;
-            self.step = Some((capacity, Compiled::new(built)?));
+            let compiled = crate::report::compiled(&format!("lfm3-step-{capacity}"), || {
+                graphs::lfm3_step(Arc::clone(&self.model), capacity)
+            })?;
+            self.step = Some((capacity, compiled));
         }
         Self::note_route();
         Ok(())
@@ -337,5 +512,30 @@ impl Generator {
                 );
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{length_refused, prompt_tokens_of};
+
+    #[test]
+    fn the_prompt_length_lever_takes_a_positive_count() {
+        assert_eq!(prompt_tokens_of(None).expect("no lever"), None);
+        assert_eq!(
+            prompt_tokens_of(Some("1000".into())).expect("a count"),
+            Some(1000)
+        );
+        assert!(prompt_tokens_of(Some("0".into())).is_err());
+        assert!(prompt_tokens_of(Some("many".into())).is_err());
+    }
+
+    #[test]
+    fn only_a_typed_capacity_refusal_is_a_length_refusal() {
+        let capacity = anyhow::Error::new(mahbot_rlx_runtime::CapacityRefusal::new(
+            "the graph is too large",
+        ));
+        assert!(length_refused(&capacity));
+        assert!(!length_refused(&anyhow::anyhow!("the build failed")));
     }
 }

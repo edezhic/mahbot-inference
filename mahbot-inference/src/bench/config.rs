@@ -103,28 +103,19 @@ pub(crate) struct BenchConfig {
     pub phases: Phases,
     pub voices: usize,
     pub swap_growth_mib: u64,
-    pub host_arm: bool,
-    pub width_arm: bool,
+    pub arms: Vec<&'static str>,
 }
 
 impl BenchConfig {
     pub(crate) fn screened_reasons(&self) -> Vec<&'static str> {
-        let mut reasons = Vec::new();
+        let mut reasons = self.arms.clone();
         if !self.phases.is_full() {
             reasons.push("a subset of the phases is measured");
         }
         if self.voices != sets::NUM_VERIFICATION_VOICES {
             reasons.push("a subset of the verification voices is measured");
         }
-        if self.host_arm {
-            reasons.push("MAHBOT_HOST_F16 selects the host-width A/B arm");
-        }
-        if self.width_arm {
-            reasons.push("MAHBOT_KV_WIDTH selects the generation-cache width arm");
-        }
-        if mahbot_rlx_ir::env::var("RLX_WGPU_NO_F16_STORAGE").is_some() {
-            reasons.push("RLX_WGPU_NO_F16_STORAGE forces the generation cache's wide fallback");
-        }
+        reasons.extend(crate::run::engine_arm_reasons());
         reasons.extend(crate::run::bound_reasons(
             self.timeout_secs,
             self.max_rss_mib,
@@ -209,10 +200,10 @@ impl BenchConfig {
             None => sets::NUM_VERIFICATION_VOICES,
         };
         let swap_growth_mib = crate::guard::swap_growth_ceiling(&env).map_err(Refused::new)?;
-        let (_, host_arm) =
-            crate::host_width::resolved_of(env("MAHBOT_HOST_F16")).map_err(Refused::new)?;
-        let (_, width_arm) =
-            crate::device::kv_width_of(env("MAHBOT_KV_WIDTH")).map_err(Refused::new)?;
+        crate::host_width::resolved_of(env("MAHBOT_HOST_F16")).map_err(Refused::new)?;
+        crate::device::kv_width_of(env("MAHBOT_KV_WIDTH")).map_err(Refused::new)?;
+        crate::generate::prompt_tokens_of(env("MAHBOT_PROMPT_TOKENS")).map_err(Refused::new)?;
+        let arms = crate::run::arm_reasons(|name| env(name).is_some());
 
         Ok(Self {
             mode,
@@ -230,8 +221,7 @@ impl BenchConfig {
             phases,
             voices,
             swap_growth_mib,
-            host_arm,
-            width_arm,
+            arms,
         })
     }
 }

@@ -89,6 +89,7 @@ pub use device_policy::{
 };
 pub use graph_devices::{GraphDevices, graph_param_names};
 pub use io_check::{IoError, TensorInfo};
+pub use mahbot_rlx_compile::CapacityRefusal;
 /// Native low-precision GEMM config for [`CompileOptions::scaled_quant`].
 pub use mahbot_rlx_compile::scaled_quant_insert::ScaledQuantConfig;
 pub use mahbot_rlx_driver::{Buffer, BufferHandle, CommandStream, Device, DeviceArena, SyncStream};
