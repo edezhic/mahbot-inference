@@ -4,6 +4,48 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::thunk::*;
 
+/// The row count a multi-row `KvPack` or `KvUnpack` operates on, from static output and input
+/// shapes. A symbolic shape, a zero-width row, an uneven division, or disagreeing operands is
+/// refused rather than silently treated as one row.
+fn kv_rows(
+    op: &str,
+    output: &mahbot_rlx_ir::Shape,
+    output_row: usize,
+    input: &mahbot_rlx_ir::Shape,
+    input_row: usize,
+) -> usize {
+    let elements = |shape: &mahbot_rlx_ir::Shape, which: &str| {
+        shape.num_elements().unwrap_or_else(|| {
+            panic!("mahbot-rlx-cpu: {op} needs a static {which} row count; its shape is symbolic")
+        })
+    };
+    let output_total = elements(output, "output");
+    let input_total = elements(input, "input");
+    if output_row == 0 || input_row == 0 {
+        panic!("mahbot-rlx-cpu: {op} has a zero-width row");
+    }
+    if !output_total.is_multiple_of(output_row) {
+        panic!(
+            "mahbot-rlx-cpu: {op} output of {output_total} elements does not divide into \
+             {output_row}-element rows"
+        );
+    }
+    if !input_total.is_multiple_of(input_row) {
+        panic!(
+            "mahbot-rlx-cpu: {op} input of {input_total} elements does not divide into \
+             {input_row}-element rows"
+        );
+    }
+    let rows = output_total / output_row;
+    if input_total / input_row != rows {
+        panic!(
+            "mahbot-rlx-cpu: {op} output has {rows} rows but input has {}",
+            input_total / input_row
+        );
+    }
+    rows
+}
+
 /// Compile graph into thunk schedule.
 pub fn compile_thunks(graph: &Graph, arena: &Arena) -> ThunkSchedule {
     compile_thunks_with_rng(graph, arena, mahbot_rlx_ir::RngOptions::default())
@@ -289,11 +331,14 @@ pub fn compile_thunks_with_rng(
         };
         // An output may *produce* a narrow slot — its readback widens — but no op here may read
         // one as f32 words. `KvPack` is the one op that writes a narrow row from an f32 one, so it
-        // may write one but not read one.
+        // may write one but not read one; `Concat` over narrow rows copies bytes (`ConcatBytes` /
+        // `ConcatHalf`), so reading them is its own business.
         let allowed = matches!(
             node.op,
             Op::Cast { .. }
+                | Op::Concat { .. }
                 | Op::KvAppend { .. }
+                | Op::KvUnpack { .. }
                 | Op::Attention { .. }
                 | Op::Custom { .. }
                 | Op::Param { .. }
@@ -948,11 +993,40 @@ pub fn compile_thunks_with_rng(
                     inner_bytes: (inner * out.dtype().size_bytes().max(1)) as u32,
                 }
             }
-            Op::KvPack { pack } => Thunk::KvPack {
-                src: arena.byte_offset(node.inputs[0]),
-                dst: arena.byte_offset(node.id),
-                pack: *pack,
-            },
+            Op::KvPack { pack } => {
+                let row_bytes = pack.row_bytes();
+                let row_elems = pack.head_dim * pack.kv_heads;
+                let rows = kv_rows(
+                    "Op::KvPack",
+                    &node.shape,
+                    row_bytes,
+                    &graph.node(node.inputs[0]).shape,
+                    row_elems,
+                );
+                Thunk::KvPack {
+                    src: arena.byte_offset(node.inputs[0]),
+                    dst: arena.byte_offset(node.id),
+                    pack: *pack,
+                    rows: rows as u32,
+                }
+            }
+            Op::KvUnpack { pack } => {
+                let row_bytes = pack.row_bytes();
+                let row_elems = pack.head_dim * pack.kv_heads;
+                let rows = kv_rows(
+                    "Op::KvUnpack",
+                    &node.shape,
+                    row_elems,
+                    &graph.node(node.inputs[0]).shape,
+                    row_bytes,
+                );
+                Thunk::KvUnpack {
+                    src: arena.byte_offset(node.inputs[0]),
+                    dst: arena.byte_offset(node.id),
+                    pack: *pack,
+                    rows: rows as u32,
+                }
+            }
             Op::Custom { name, attrs, .. } => {
                 compile_custom(node, graph, arena, &matmul_fold, &rng_shared, rng)
             }
@@ -1733,6 +1807,11 @@ pub fn compile_thunks_with_rng(
                     head_dim,
                     v_head_dim,
                     mask_kind,
+                    mask_batch_stride,
+                    mask_head_stride,
+                    mask_query_stride,
+                    mask_key_stride,
+                    mask_elems,
                     scale,
                     softcap,
                     q_row_stride,
@@ -1764,6 +1843,12 @@ pub fn compile_thunks_with_rng(
                     let qrs = q_row_stride as usize;
                     let krs = k_row_stride as usize;
                     let vrs = v_row_stride as usize;
+                    let (m_b, m_h, m_q, m_k) = (
+                        mask_batch_stride as usize,
+                        mask_head_stride as usize,
+                        mask_query_stride as usize,
+                        mask_key_stride as usize,
+                    );
                     // honor Op::Attention::score_scale (e.g. Gemma 4 = 1.0)
                     Arc::new(move |base: *mut u8| unsafe {
                         // This closure reads K/V as f32; the match executor's half and packed routes are
@@ -1790,8 +1875,12 @@ pub fn compile_thunks_with_rng(
                         let k_d = sl(k, base, k_len);
                         let v_d = sl(v, base, v_len);
                         let m_d: &[f32] = match mask_kind {
-                            mahbot_rlx_ir::op::MaskKind::Custom => sl(mask, base, b * k_s),
-                            mahbot_rlx_ir::op::MaskKind::Bias => sl(mask, base, b * nh * q_s * k_s),
+                            mahbot_rlx_ir::op::MaskKind::Custom
+                            | mahbot_rlx_ir::op::MaskKind::Bias
+                                if mask_elems > 0 =>
+                            {
+                                sl(mask, base, mask_elems as usize)
+                            }
                             _ => &[],
                         };
                         let o_d = sl_mut(out, base, o_len);
@@ -1878,19 +1967,27 @@ pub fn compile_thunks_with_rng(
                                         }
                                     }
                                     mahbot_rlx_ir::op::MaskKind::Custom => {
-                                        for qi in 0..q_s {
-                                            for ki in 0..k_s {
-                                                if m_d[bi * k_s + ki] < mask_thr {
-                                                    sc[qi * k_s + ki] = mask_neg;
+                                        if !m_d.is_empty() {
+                                            let mask_row = bi * m_b + hi * m_h;
+                                            for qi in 0..q_s {
+                                                let row = mask_row + qi * m_q;
+                                                for ki in 0..k_s {
+                                                    if m_d[row + ki * m_k] < mask_thr {
+                                                        sc[qi * k_s + ki] = mask_neg;
+                                                    }
                                                 }
                                             }
                                         }
                                     }
                                     mahbot_rlx_ir::op::MaskKind::Bias => {
-                                        let per_bh = q_s * k_s;
-                                        let off = (bi * nh + hi) * per_bh;
-                                        for i in 0..per_bh {
-                                            sc[i] += m_d[off + i];
+                                        if !m_d.is_empty() {
+                                            let mask_row = bi * m_b + hi * m_h;
+                                            for qi in 0..q_s {
+                                                let row = mask_row + qi * m_q;
+                                                for ki in 0..k_s {
+                                                    sc[qi * k_s + ki] += m_d[row + ki * m_k];
+                                                }
+                                            }
                                         }
                                     }
                                 }

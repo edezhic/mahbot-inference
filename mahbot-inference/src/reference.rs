@@ -82,13 +82,11 @@ pub const STAND_WAKE_ACTIVE: WakeWitness = WakeWitness {
 /// and the text they decode to. The ids are pinned whole so a divergence can be reported where it
 /// is; the text is pinned by its digest, because it carries the model's own narrow spaces.
 ///
-/// The pin is the shipped packed cache's answer. It differs from the half-width cache's at one step
-/// of the row's 128 — step 73, where the largest logit led the next by 0.0009 and eight bits an
-/// element were enough to reorder them — and the half-width and 32-bit caches are compared against
-/// it as divergences, never as equality.
+/// The pin is the shipped packed cache's answer. This prompt is one fixed part, so the prompt split
+/// leaves it unchanged; the half-width cache and the 32-bit reference are compared against it as
+/// divergences, never as equality.
 pub const STAND_GENERATION_TEXT_SHA256: &str =
     "ee26a4cb75637dfec16fdacc72d6e5d273043f74bd0d44371ec468ff6028c63e";
-
 pub const STAND_GENERATION_TOKENS: &[usize] = &[
     597, 4695, 20589, 34, 496, 2992, 355, 229, 26, 1510, 229, 26, 8022, 969, 355, 267, 3547, 46917,
     3451, 22, 440, 5141, 355, 229, 28, 22, 1978, 589, 794, 5291, 29976, 22, 1672, 1303, 5141, 34,
@@ -102,7 +100,7 @@ pub const STAND_GENERATION_TOKENS: &[usize] = &[
 
 /// The half-width cache's answer — the pin before the cache went to eight bits, kept so a take under
 /// `MAHBOT_KV_WIDTH=narrow` is reported where it first differs from the shipped answer rather than
-/// failing on it.
+/// failing on it. It first differs from the shipped pin at token 73.
 pub const HALF_GENERATION_TOKENS: &[usize] = &[
     597, 4695, 20589, 34, 496, 2992, 355, 229, 26, 1510, 229, 26, 8022, 969, 355, 267, 3547, 46917,
     3451, 22, 440, 5141, 355, 229, 28, 22, 1978, 589, 794, 5291, 29976, 22, 1672, 1303, 5141, 34,
@@ -120,7 +118,10 @@ pub const HALF_GENERATION_TOKENS: &[usize] = &[
 /// rings here and their decode steps read the keys the window still shows in the plane's slot order
 /// rather than the prompt's; the row below the window never wraps and reads the position's order.
 /// The graphics answer is the pin — the ringed decode steps' own answer — and the processor is
-/// compared, not failed, as everywhere else.
+/// compared, not failed, as everywhere else. The fixed 256-row split agrees token for token with
+/// a single-chunk split on this 8-step call. Beyond it the processor's splits diverge by rounding
+/// (a 128-step decode differs at token 50 between the single 1024-row chunk and the 256/512-row
+/// splits), while the graphics path's splits still agree; that is reported, not hidden.
 pub const LONG_CALL_PARAGRAPH: &str = crate::generate::FILLER_PARAGRAPH;
 pub const LONG_CALL_REPEATS: usize = 4;
 pub const LONG_CALL_STEPS: usize = 8;

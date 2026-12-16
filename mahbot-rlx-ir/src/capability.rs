@@ -7,7 +7,7 @@
 use crate::op::{Op, OpKind};
 
 /// Number of [`OpKind`] variants.
-pub const N_KINDS: usize = 103;
+pub const N_KINDS: usize = 104;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OpCaps(u32);
@@ -115,6 +115,7 @@ impl OpKind {
         OpKind::Concat,
         OpKind::KvAppend,
         OpKind::KvPack,
+        OpKind::KvUnpack,
         OpKind::Expand,
         OpKind::Gather,
         OpKind::Reverse,
@@ -232,12 +233,12 @@ impl OpKind {
             If | While | Scan | CustomFn => OpCaps::NESTED_BODY,
             Quantize | Dequantize | RoundToFormat | DoubleSingle | TransformRegion | LayerNorm
             | LayerNorm2d | GroupNorm | BatchNormInference | RmsNorm | Attention | Rope
-            | AxialRope2d | Transpose | Narrow | Concat | KvAppend | KvPack | Gather | Reverse
-            | Pad | Slice | Roll | Clamp | Tile | Trilu | Histogram | Cumsum | CumProd | CumMax
-            | ArgMax | ArgMin | Pool | ComplexNormSq | Conjugate | ScatterAdd | ScatterNd
-            | ScatterElements | GatherNd | GatherElements | ScaledQuantize | ScaledQuantScale
-            | Custom | Fft | FftPocketFft | FftQ | FftButterflyStage | LogMel | WelchPeaks
-            | DynamicUpdateSlice => OpCaps::NONE,
+            | AxialRope2d | Transpose | Narrow | Concat | KvAppend | KvPack | KvUnpack | Gather
+            | Reverse | Pad | Slice | Roll | Clamp | Tile | Trilu | Histogram | Cumsum
+            | CumProd | CumMax | ArgMax | ArgMin | Pool | ComplexNormSq | Conjugate
+            | ScatterAdd | ScatterNd | ScatterElements | GatherNd | GatherElements
+            | ScaledQuantize | ScaledQuantScale | Custom | Fft | FftPocketFft | FftQ
+            | FftButterflyStage | LogMel | WelchPeaks | DynamicUpdateSlice => OpCaps::NONE,
         }
     }
 

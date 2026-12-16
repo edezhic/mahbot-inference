@@ -387,6 +387,41 @@ fn exec_in_pool() -> bool {
 /// row. 32 keeps a windowed block small enough to stay in cache.
 const SCORE_BLOCK_ROWS: usize = 32;
 
+/// The process-wide reusable attention score buffer: empty while an execution holds it, restored on
+/// drop, and released through [`clear_score_scratch`] with the other process caches. Nested
+/// executions see an empty slot and allocate their own.
+static SCORE_SCRATCH: std::sync::Mutex<Vec<f32>> = std::sync::Mutex::new(Vec::new());
+
+struct ScoreScratch(Vec<f32>);
+
+impl ScoreScratch {
+    fn take() -> Self {
+        let mut slot = SCORE_SCRATCH
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self(std::mem::take(&mut *slot))
+    }
+}
+
+impl Drop for ScoreScratch {
+    fn drop(&mut self) {
+        let mut slot = SCORE_SCRATCH
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.len() < self.0.len() {
+            *slot = std::mem::take(&mut self.0);
+        }
+    }
+}
+
+/// Release the reusable attention score scratch with the other process caches.
+pub fn clear_score_scratch() {
+    let mut slot = SCORE_SCRATCH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *slot = Vec::new();
+}
+
 /// The query rows one score block covers: `SCORE_BLOCK_ROWS`, unless the mask itself bounds the
 /// query — a `Bias` mask's branch needs the whole matrix, and a window at least as wide as the query
 /// keeps one gemm.
@@ -496,9 +531,15 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
     let zero_bias = vec![0f32; max_h];
 
     // Head-major attention gives each task its own k_s-long block and needs no up-front scratch; the
-    // flat routes keep one block of rows (see `score_scratch`).
+    // flat routes keep one block of rows (see `score_scratch`). The scratch is reused across calls
+    // instead of allocated and zeroed for every chunk: every flat route writes or masks every score
+    // entry it reads.
     let sdpa_need = score_scratch(thunks, sdpa_thr);
-    let mut sdpa_scores = vec![0f32; sdpa_need];
+    let mut score_scratch = ScoreScratch::take();
+    if score_scratch.0.len() < sdpa_need {
+        score_scratch.0.resize(sdpa_need, 0.0);
+    }
+    let sdpa_scores = &mut score_scratch.0[..sdpa_need];
     // The first key each batch's mask keeps, reused across attention thunks.
     let mut floors: Vec<usize> = Vec::new();
 
@@ -1970,6 +2011,11 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                 head_dim,
                 v_head_dim,
                 mask_kind,
+                mask_batch_stride,
+                mask_head_stride,
+                mask_query_stride,
+                mask_key_stride,
+                mask_elems,
                 scale,
                 softcap,
                 q_row_stride,
@@ -2005,6 +2051,12 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                 let bhsd = *bhsd;
                 let _ = (q_row_stride, k_row_stride, v_row_stride);
                 let scale = *scale;
+                let (m_b, m_h, m_q, m_k) = (
+                    *mask_batch_stride as usize,
+                    *mask_head_stride as usize,
+                    *mask_query_stride as usize,
+                    *mask_key_stride as usize,
+                );
                 // The absolute key position of query row `0`: a synthetic mask and a key span are both
                 // stated against it.
                 let q_offset = k_s.saturating_sub(q_s);
@@ -2029,8 +2081,11 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                     };
                     let q_data = sl(*q, base, q_len);
                     let mask_data: &[f32] = match mask_kind {
-                        mahbot_rlx_ir::op::MaskKind::Custom => sl(*mask, base, b * k_s),
-                        mahbot_rlx_ir::op::MaskKind::Bias => sl(*mask, base, b * nh * q_s * k_s),
+                        mahbot_rlx_ir::op::MaskKind::Custom | mahbot_rlx_ir::op::MaskKind::Bias
+                            if *mask_elems > 0 =>
+                        {
+                            sl(*mask, base, *mask_elems as usize)
+                        }
                         _ => &[],
                     };
                     let out_len = if bhsd {
@@ -2051,8 +2106,13 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                     }
                     for (bi, floor) in floors.iter_mut().enumerate().take(b) {
                         *floor = match mask_kind {
-                            mahbot_rlx_ir::op::MaskKind::Custom if !mask_data.is_empty() => {
-                                mask_floor(&mask_data[bi * k_s..][..k_s], mask_thr)
+                            mahbot_rlx_ir::op::MaskKind::Custom
+                                if !mask_data.is_empty() && m_q == 0 && m_h == 0 && m_k == 1 =>
+                            {
+                                let start = bi * m_b;
+                                mask_data
+                                    .get(start..start + k_s)
+                                    .map_or(0, |row| mask_floor(row, mask_thr))
                             }
                             _ => 0,
                         };
@@ -2163,6 +2223,10 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                             mask_data,
                             mask_thr,
                             mask_neg,
+                            mask_batch_stride: m_b,
+                            mask_head_stride: m_h,
+                            mask_query_stride: m_q,
+                            mask_key_stride: m_k,
                             floors: floors.as_slice(),
                         };
                         if kv_pack.is_some() {
@@ -2239,11 +2303,13 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                 }
                                 // `scores` is indexed by absolute key, so the mask's column 0 is key 0;
                                 // `lo` only bounded the dots above.
+                                let mask_row = bi * m_b + hi * m_h + qi * m_q;
                                 mask_score_row(
                                     scores.as_mut_slice(),
                                     *mask_kind,
                                     mask_data,
-                                    (bi * k_s, u * k_s),
+                                    mask_row,
+                                    m_k,
                                     q_offset + qi,
                                     mask_thr,
                                     mask_neg,
@@ -2294,6 +2360,9 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                             mask_kind,
                             mahbot_rlx_ir::op::MaskKind::Custom | mahbot_rlx_ir::op::MaskKind::None
                         )
+                        && m_h == 0
+                        && m_q == 0
+                        && m_k == 1
                     {
                         let custom = matches!(mask_kind, mahbot_rlx_ir::op::MaskKind::Custom)
                             && !mask_data.is_empty();
@@ -2375,6 +2444,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                     for qi in b0..b1 {
                                         let row = (qi - b0) * k_s;
                                         let q_off = bi * q_s * qrs + qi * qrs + hi * dh;
+                                        let mask_row = bi * m_b + hi * m_h + qi * m_q;
                                         let (k_lo, k_hi) =
                                             key_span(q_offset + qi, k_s, *mask_kind, floors[bi]);
                                         // The block is reused across heads and rows, so the keys below
@@ -2421,17 +2491,22 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                                 mask_kind,
                                                 mahbot_rlx_ir::op::MaskKind::Custom
                                             ) && !mask_data.is_empty()
-                                                && mask_data[bi * k_s + ki] < mask_thr
+                                                && mask_data[mask_row + ki * m_k] < mask_thr
                                             {
                                                 scores[row + ki] = mask_neg;
                                             }
                                         }
                                     }
 
-                                    if matches!(mask_kind, mahbot_rlx_ir::op::MaskKind::Bias) {
-                                        let off = (bi * nh + hi) * q_s * k_s + b0 * k_s;
-                                        for i in 0..rows * k_s {
-                                            scores[i] += mask_data[off + i];
+                                    if matches!(mask_kind, mahbot_rlx_ir::op::MaskKind::Bias)
+                                        && !mask_data.is_empty()
+                                    {
+                                        for qi in b0..b1 {
+                                            let row = (qi - b0) * k_s;
+                                            let mask_row = bi * m_b + hi * m_h + qi * m_q;
+                                            for ki in 0..k_s {
+                                                scores[row + ki] += mask_data[mask_row + ki * m_k];
+                                            }
                                         }
                                     }
                                     apply_synthetic_mask(
@@ -2565,35 +2640,54 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                     );
 
                                     match mask_kind {
-                                        mahbot_rlx_ir::op::MaskKind::Custom => {
-                                            let mask_bi = std::slice::from_raw_parts(
-                                                (m_addr as *const f32).add(bi * k_s + lo),
-                                                kn,
-                                            );
-                                            for ki in 0..kn {
-                                                if mask_bi[ki] < mask_thr {
-                                                    for qi in 0..rows {
-                                                        sc[qi * kn + ki] = mask_neg;
+                                        mahbot_rlx_ir::op::MaskKind::Custom
+                                            if !mask_data.is_empty() =>
+                                        {
+                                            if m_q == 0 && m_h == 0 && m_k == 1 {
+                                                let mask_bi = std::slice::from_raw_parts(
+                                                    (m_addr as *const f32).add(bi * m_b + lo),
+                                                    kn,
+                                                );
+                                                for ki in 0..kn {
+                                                    if mask_bi[ki] < mask_thr {
+                                                        for qi in 0..rows {
+                                                            sc[qi * kn + ki] = mask_neg;
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                for qi in 0..rows {
+                                                    let mask_row = (m_addr as *const f32)
+                                                        .add(bi * m_b + hi * m_h + (b0 + qi) * m_q);
+                                                    for ki in 0..kn {
+                                                        if *mask_row.add((lo + ki) * m_k) < mask_thr
+                                                        {
+                                                            sc[qi * kn + ki] = mask_neg;
+                                                        }
                                                     }
                                                 }
                                             }
                                         }
-                                        mahbot_rlx_ir::op::MaskKind::Bias => {
+                                        mahbot_rlx_ir::op::MaskKind::Bias
+                                            if !mask_data.is_empty() =>
+                                        {
                                             // A bias mask is never bounded, so the block's columns are
                                             // the bias matrix's own.
                                             debug_assert!(
                                                 lo == 0 && kn == k_s && rows == q_s,
                                                 "a bias mask's block is the whole matrix"
                                             );
-                                            let bias = std::slice::from_raw_parts(
-                                                (m_addr as *const f32)
-                                                    .add((bi * nh + hi) * q_s * k_s),
-                                                q_s * k_s,
-                                            );
-                                            for i in 0..q_s * k_s {
-                                                sc[i] += bias[i];
+                                            for qi in 0..rows {
+                                                let bias_row = (m_addr as *const f32)
+                                                    .add(bi * m_b + hi * m_h + (b0 + qi) * m_q);
+                                                let row = qi * kn;
+                                                for ki in 0..kn {
+                                                    sc[row + ki] += *bias_row.add((lo + ki) * m_k);
+                                                }
                                             }
                                         }
+                                        mahbot_rlx_ir::op::MaskKind::Custom
+                                        | mahbot_rlx_ir::op::MaskKind::Bias => {}
                                         _ => apply_synthetic_mask(
                                             sc,
                                             rows,
@@ -3248,6 +3342,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
             Thunk::Concat { .. } => exec_concat(thunk, base),
             Thunk::KvAppend { .. } => exec_kv_append(thunk, base),
             Thunk::KvPack { .. } => exec_kv_pack(thunk, base),
+            Thunk::KvUnpack { .. } => exec_kv_unpack(thunk, base),
             Thunk::DynamicUpdateSlice { .. } => exec_dynamic_update_slice(thunk, base),
             Thunk::ConcatF64 { .. } => exec_concat_f64(thunk, base),
             Thunk::ConcatHalf { .. } => exec_concat_half(thunk, base),
@@ -4565,6 +4660,10 @@ struct NarrowAttn<'a> {
     mask_data: &'a [f32],
     mask_thr: f32,
     mask_neg: f32,
+    mask_batch_stride: usize,
+    mask_head_stride: usize,
+    mask_query_stride: usize,
+    mask_key_stride: usize,
     floors: &'a [usize],
 }
 
@@ -4616,10 +4715,10 @@ impl NarrowAttn<'_> {
                         scores.as_mut_slice(),
                         self.mask_kind,
                         self.mask_data,
-                        (
-                            bi * self.k_s,
-                            (bi * self.nh + hi) * self.q_s * self.k_s + qi * self.k_s,
-                        ),
+                        bi * self.mask_batch_stride
+                            + hi * self.mask_head_stride
+                            + qi * self.mask_query_stride,
+                        self.mask_key_stride,
                         pos,
                         self.mask_thr,
                         self.mask_neg,
@@ -4652,29 +4751,29 @@ impl NarrowAttn<'_> {
 }
 
 /// The mask a scalar route stands a finished score row down with: a `Custom` mask's hidden keys, a
-/// `Bias` mask's whole row, and the synthetic kinds' own edge. `offsets` are the row's `Custom` key
-/// offset and its `Bias` row offset, and `pos` the row's absolute key position.
+/// `Bias` mask's whole row, and the synthetic kinds' own edge. `row` is the mask row base for the
+/// query and `key_stride` its key step, and `pos` the row's absolute key position.
 #[inline(always)]
 fn mask_score_row(
     scores: &mut [f32],
     kind: mahbot_rlx_ir::op::MaskKind,
     data: &[f32],
-    offsets: (usize, usize),
+    row: usize,
+    key_stride: usize,
     pos: usize,
     thr: f32,
     neg: f32,
 ) {
-    let (custom, bias) = offsets;
     if matches!(kind, mahbot_rlx_ir::op::MaskKind::Custom) && !data.is_empty() {
         for (ki, s) in scores.iter_mut().enumerate() {
-            if data[custom + ki] < thr {
+            if data[row + ki * key_stride] < thr {
                 *s = neg;
             }
         }
     }
-    if matches!(kind, mahbot_rlx_ir::op::MaskKind::Bias) {
+    if matches!(kind, mahbot_rlx_ir::op::MaskKind::Bias) && !data.is_empty() {
         for (ki, s) in scores.iter_mut().enumerate() {
-            *s += data[bias + ki];
+            *s += data[row + ki * key_stride];
         }
     }
     apply_synthetic_mask_row(scores, pos, 0, neg, kind);
@@ -4936,6 +5035,11 @@ mod score_scratch_tests {
             bhsd,
             kv_half: false,
             kv_pack: None,
+            mask_batch_stride: 0,
+            mask_head_stride: 0,
+            mask_query_stride: 0,
+            mask_key_stride: 1,
+            mask_elems: 0,
         }
     }
 

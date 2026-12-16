@@ -74,7 +74,8 @@ fn parse() -> Result<Args> {
 }
 
 fn run(args: Args) -> Result<()> {
-    // The refusal comes before the open: a call that cannot be made must not cost a model.
+    // A malformed request is refused before the model is opened; the capacity refusal needs the
+    // opened model's declared context and planned weight floor.
     check_request(&args.text, args.max)?;
     let mut generator = Generator::open()?;
     let answer = generator.generate(&args.text, args.max, args.mode)?;
@@ -84,7 +85,7 @@ fn run(args: Args) -> Result<()> {
         match produced < args.max {
             true => eprintln!(
                 "mahbot-generate: the answer ran to its {produced}-token bound, the {} asked for \
-                 reduced to fit the context",
+                 reduced to fit the declared context",
                 args.max
             ),
             false => eprintln!("mahbot-generate: the answer ran to its {produced}-token bound"),

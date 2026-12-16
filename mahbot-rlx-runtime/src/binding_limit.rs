@@ -44,3 +44,22 @@ pub fn binding_largest_tensor_bytes(graph: &Graph, device: Device) -> Option<usi
         }
     }
 }
+
+/// Pre-compile arena bytes for `graph` on `device`. The graph is consumed so the graphics planner
+/// needs no clone of a throwaway forecast graph. Model weight bytes are counted on the caller's
+/// side from the same build origins `Runner::weights_bytes` uses, so a generated parameter is not
+/// misreported as a weight.
+pub fn planned_graph_bytes(graph: Graph, device: Device) -> u64 {
+    match device {
+        #[cfg(feature = "gpu")]
+        Device::Gpu => mahbot_rlx_wgpu::planned_arena_bytes(graph) as u64,
+        _ => {
+            #[cfg(feature = "cpu")]
+            let alignment = mahbot_rlx_cpu::config::RuntimeConfig::global().arena_alignment;
+            #[cfg(not(feature = "cpu"))]
+            let alignment = 64;
+            mahbot_rlx_compile::memory::plan_memory_native_in_order(&graph, alignment).arena_size
+                as u64
+        }
+    }
+}

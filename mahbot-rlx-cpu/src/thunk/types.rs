@@ -1081,7 +1081,7 @@ pub enum Thunk {
         op_seed: Option<f32>,
     },
     /// Attention SDPA. `mask` is the offset of the optional mask tensor (only meaningful when `mask_kind ==
-    /// MaskKind::Custom`); other kinds synthesize the mask in-kernel.
+    /// MaskKind::Custom` or `MaskKind::Bias`); other kinds synthesize the mask in-kernel.
     Attention {
         q: usize,
         k: usize,
@@ -1101,6 +1101,13 @@ pub enum Thunk {
         /// asymmetric attention (V read + output write use this; Q/K scores still use `head_dim`).
         v_head_dim: u32,
         mask_kind: mahbot_rlx_ir::op::MaskKind,
+        /// Mask strides for `(batch, head, query, key)`, from `mask_strides_for_shape`.
+        mask_batch_stride: u32,
+        mask_head_stride: u32,
+        mask_query_stride: u32,
+        mask_key_stride: u32,
+        /// Elements of the full mask tensor (`0` when there is no mask).
+        mask_elems: u32,
         /// Softmax score scale (`Op::Attention::score_scale`).
         scale: f32,
         /// Attention logit soft-cap (`Op::Attention::attn_logit_softcap`).
@@ -1245,12 +1252,20 @@ pub enum Thunk {
         pos: u32,
         inner_bytes: u32,
     },
-    /// Pack one row into a resident plane's [`mahbot_rlx_ir::op::KvPack`] form: each head's codes, then
-    /// its `f16` scales, at the plane's head-major byte offsets.
+    /// Pack `rows` consecutive rows into a resident plane's [`mahbot_rlx_ir::op::KvPack`] form: each
+    /// head's codes, then its `f16` scales, at the plane's head-major byte offsets.
     KvPack {
         src: usize,
         dst: usize,
         pack: mahbot_rlx_ir::op::KvPack,
+        rows: u32,
+    },
+    /// Unpack `rows` packed rows back to f32 elements.
+    KvUnpack {
+        src: usize,
+        dst: usize,
+        pack: mahbot_rlx_ir::op::KvPack,
+        rows: u32,
     },
     /// `Op::DynamicUpdateSlice`: `rows` rows of `row_bytes` from `src` into `dst` (the operand's own slot,
     /// `extent` rows a slice) at the offset the one-element `start` holds when it runs, clamped to `[0,
@@ -1875,6 +1890,7 @@ pub(crate) fn thunk_read_offsets(t: &Thunk) -> Vec<usize> {
         }
         Thunk::Attention { q, k, v, mask, .. } => vec![*q, *k, *v, *mask],
         Thunk::KvPack { src, .. } => vec![*src],
+        Thunk::KvUnpack { src, .. } => vec![*src],
         Thunk::Fft1dQ { src, .. } => vec![*src],
         Thunk::Rope { src, cos, sin, .. } => vec![*src, *cos, *sin],
         Thunk::FusedAttnBlock {

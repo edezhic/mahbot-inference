@@ -1344,6 +1344,34 @@ pub fn native_width_nodes(
             seeds.extend(n.inputs.iter().copied());
         }
     }
+    if policy == ArenaWidthPolicy::F32Uniform {
+        // A packed chunk concatenates the resident plane with the chunk's packed rows before
+        // unpacking them for attention. Those U8 rows and the concatenation keep one byte an
+        // element too, without pulling unrelated U8 activations into narrow slots.
+        loop {
+            let mut added = false;
+            for n in graph.nodes() {
+                if n.shape.dtype() != mahbot_rlx_ir::DType::U8
+                    || !matches!(n.op, mahbot_rlx_ir::Op::Concat { .. })
+                    || !n.inputs.iter().any(|&id| {
+                        seeds.contains(&id) || seeds.contains(&resolve_view_root(graph, id).0)
+                    })
+                {
+                    continue;
+                }
+                added |= seeds.insert(n.id);
+                for &id in &n.inputs {
+                    if graph.node(id).shape.dtype() == mahbot_rlx_ir::DType::U8 {
+                        added |= seeds.insert(id);
+                        added |= seeds.insert(resolve_view_root(graph, id).0);
+                    }
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+    }
     if seeds.is_empty() {
         return seeds;
     }

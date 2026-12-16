@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use std::any::Any;
+use std::cell::Cell;
 use std::ffi::OsString;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,7 +18,7 @@ const VAR: &str = "MAHBOT_DEVICE";
 pub(crate) const FORCED_GPU: &str = "MAHBOT_DEVICE=gpu";
 pub(crate) const FORCED_CPU: &str = "MAHBOT_DEVICE=cpu";
 pub(crate) const ABSENT: &str = "no usable graphics device";
-pub(crate) const REFUSED: &str = "the graphics layer refused the first graph";
+pub(crate) const REFUSED: &str = "the graphics layer refused a graph";
 const WAY_OUT: &str = " — set MAHBOT_DEVICE=cpu to run this machine on the processor";
 pub(crate) const DEQUANT_CACHE: &str = "RLX_DEQUANT_CACHE";
 
@@ -27,10 +28,19 @@ fn way_out(pinned: bool) -> &'static str {
     if pinned { "" } else { WAY_OUT }
 }
 
-// The device is decided once per process, at the first compile: a failure after that is a product
-// error naming `MAHBOT_DEVICE`, not a reason to switch devices mid-run.
+// The device is settled before the generation path builds its graphs (by `resolve` or the call's
+// admission) or at the first compile elsewhere. Under automatic choice a graphics compile failure
+// that is not capacity-driven may switch to the processor once, announced, when the caller rebuilds
+// as generation does; any other later failure is a product error naming `MAHBOT_DEVICE`, not a
+// reason to switch devices mid-run.
 static ASKED: OnceLock<Asked> = OnceLock::new();
 static CHOSEN: OnceLock<Device> = OnceLock::new();
+/// A switch made after the planned device refused a graph on the automatic path; it wins over
+/// `CHOSEN` so the fallback is announced rather than a silent error.
+static SWITCHED: OnceLock<Device> = OnceLock::new();
+static SWITCHING: Mutex<()> = Mutex::new(());
+static CACHE: Mutex<Option<(Device, Cache)>> = Mutex::new(None);
+static CACHE_ARM_ANNOUNCED: Mutex<Option<Cache>> = Mutex::new(None);
 static PREFIX: OnceLock<String> = OnceLock::new();
 static DECIDING: Mutex<()> = Mutex::new(());
 static PINNED: AtomicBool = AtomicBool::new(false);
@@ -74,7 +84,55 @@ pub(crate) fn asked() -> std::result::Result<Asked, String> {
 }
 
 fn chosen() -> Option<Device> {
-    CHOSEN.get().copied()
+    SWITCHED.get().copied().or_else(|| CHOSEN.get().copied())
+}
+
+thread_local! {
+    /// Panics raised on this thread while probing or compiling are suppressed by the one hook this
+    /// module installs; every other thread's panics still reach the previous hook.
+    static QUIET_PANIC: Cell<bool> = const { Cell::new(false) };
+    /// Whether the caller commits to rebuilding every graph it owns if a graphics compile failure
+    /// switches the automatic choice to the processor (generation's atomic build).
+    static FALLBACK_ALLOWED: Cell<bool> = const { Cell::new(false) };
+}
+
+struct FlagRestore<'a>(&'a Cell<bool>, bool);
+
+impl Drop for FlagRestore<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.1);
+    }
+}
+
+/// Run `f` with automatic GPU→CPU fallback enabled for graph compiles on this thread. Callers use
+/// this only when they discard and rebuild their whole graph set if the device switches.
+pub(crate) fn with_fallback_allowed<T>(f: impl FnOnce() -> T) -> T {
+    FALLBACK_ALLOWED.with(|allowed| {
+        let _guard = FlagRestore(allowed, allowed.replace(true));
+        f()
+    })
+}
+
+fn fallback_allowed() -> bool {
+    FALLBACK_ALLOWED.with(Cell::get)
+}
+
+/// `catch_unwind` with this thread's panic message suppressed by a hook installed once and chained
+/// to whatever hook was already in place. A concurrent panic on another thread keeps its message.
+pub(crate) fn catch_quiet<T>(f: impl FnOnce() -> T) -> std::result::Result<T, Box<dyn Any + Send>> {
+    static INSTALLED: OnceLock<()> = OnceLock::new();
+    INSTALLED.get_or_init(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if !QUIET_PANIC.with(Cell::get) {
+                previous(info);
+            }
+        }));
+    });
+    QUIET_PANIC.with(|quiet| {
+        let _guard = FlagRestore(quiet, quiet.replace(true));
+        catch_unwind(AssertUnwindSafe(f))
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -82,6 +140,9 @@ pub(crate) enum Arrival {
     Forced(Device),
     Absent,
     Refused,
+    /// The automatic choice settled on the processor because the call's planned figures fit
+    /// there and not the graphics device's limits.
+    Fit,
 }
 
 impl Arrival {
@@ -91,6 +152,7 @@ impl Arrival {
             Self::Forced(_) => FORCED_GPU,
             Self::Absent => ABSENT,
             Self::Refused => REFUSED,
+            Self::Fit => "the call fits the processor, not the graphics device's limits",
         }
     }
 
@@ -100,6 +162,7 @@ impl Arrival {
             Self::Forced(_) => "forced-gpu",
             Self::Absent => "absent",
             Self::Refused => "refused",
+            Self::Fit => "fit-cpu",
         }
     }
 
@@ -109,6 +172,7 @@ impl Arrival {
             "forced-gpu" => Some(Self::Forced(Device::Gpu)),
             "absent" => Some(Self::Absent),
             "refused" => Some(Self::Refused),
+            "fit-cpu" => Some(Self::Fit),
             _ => None,
         }
     }
@@ -160,7 +224,7 @@ pub(crate) fn name(device: Device) -> &'static str {
 
 /// The generation cache's representation: the exact 32-bit cache, half width, or eight bits an
 /// element. One choice a plane is told, and one both sides of a cache share.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Cache {
     Wide,
     Half,
@@ -203,17 +267,73 @@ pub(crate) fn kv_width_of(value: Option<OsString>) -> Result<(Cache, bool)> {
     Ok((cache, true))
 }
 
-/// The representation the generation cache is held at. A representation that could not be settled
-/// is that error, not a silent fallback.
+/// The representation the generation cache is held at on the current device. The entry is keyed by
+/// the device, so an automatic fallback to the processor re-decides it for the processor rather than
+/// keeping the graphics device's choice.
 #[doc(hidden)]
 pub fn cache() -> Result<Cache> {
-    static CACHE: OnceLock<Cache> = OnceLock::new();
-    if let Some(&cache) = CACHE.get() {
+    let device = of();
+    let mut held = CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((held_device, cache)) = *held
+        && held_device == device
+    {
         return Ok(cache);
     }
     let cache = decide_cache()?;
-    let _ = CACHE.set(cache);
+    *held = Some((device, cache));
     Ok(cache)
+}
+
+/// Whether `device` can hold the generation cache at eight bits an element (a packed row's scales
+/// are halves, so the plane needs half storage).
+fn cache_capable(device: Device, asked: Asked) -> bool {
+    asked == Asked::Cpu
+        || device == Device::Cpu
+        || !mahbot_rlx_wgpu::is_available()
+        || mahbot_rlx_wgpu::half_storage_supported()
+}
+
+/// The cache representation a candidate device would hold the planes in, from the same capability
+/// test `decide_cache` uses, without settling the device or announcing a choice.
+pub(crate) fn cache_for(device: Device, asked: Asked) -> Result<Cache> {
+    let (named, given) = kv_width_resolved()?;
+    Ok(cache_choice(named, given, cache_capable(device, asked)))
+}
+
+fn cache_choice(named: Cache, given: bool, capable: bool) -> Cache {
+    if given {
+        if capable || named == Cache::Wide {
+            named
+        } else {
+            Cache::Wide
+        }
+    } else if capable {
+        Cache::Packed
+    } else {
+        Cache::Wide
+    }
+}
+
+pub(crate) fn chosen_device() -> Option<Device> {
+    chosen()
+}
+
+/// Settle the automatic choice on the processor because the call fits there and not the graphics
+/// device's limits, announced with that reason.
+pub(crate) fn settle_cpu_for_fit(reason: &str) {
+    settle(Device::Cpu, Some(reason), Some(Arrival::Fit));
+}
+
+/// Settle the automatic choice on the processor because no usable graphics device was found.
+pub(crate) fn settle_cpu_absent() {
+    settle(Device::Cpu, Some(ABSENT), Some(Arrival::Absent));
+}
+
+/// Settle the automatic choice on the graphics device because the call fits it.
+pub(crate) fn settle_gpu_auto() {
+    settle(Device::Gpu, None, None);
 }
 
 /// The graph and the device are settled by the time the generation graphs are built — the prompt
@@ -224,26 +344,30 @@ pub fn cache() -> Result<Cache> {
 /// take of the shipped path.
 fn decide_cache() -> Result<Cache> {
     let (named, given) = kv_width_resolved()?;
-    let capable = asked().map_err(|message| anyhow!("{message}"))? == Asked::Cpu
-        || of() == Device::Cpu
-        || !mahbot_rlx_wgpu::is_available()
-        || mahbot_rlx_wgpu::half_storage_supported();
+    let capable = cache_capable(of(), asked().map_err(|message| anyhow!("{message}"))?);
+    let chosen = cache_choice(named, given, capable);
     if given {
-        if capable || named == Cache::Wide {
-            eprintln!(
-                "{}the generation cache is held at {}: {KV_WIDTH} selects the arm",
-                prefix(),
-                named.text()
-            );
-            return Ok(named);
+        let mut announced = CACHE_ARM_ANNOUNCED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *announced != Some(chosen) {
+            if chosen == named {
+                eprintln!(
+                    "{}the generation cache is held at {}: {KV_WIDTH} selects the arm",
+                    prefix(),
+                    named.text()
+                );
+            } else {
+                eprintln!(
+                    "{}the generation cache is held at wide: {KV_WIDTH} names {} and this device \
+                     cannot unpack a half",
+                    prefix(),
+                    named.text()
+                );
+            }
+            *announced = Some(chosen);
         }
-        eprintln!(
-            "{}the generation cache is held at wide: {KV_WIDTH} names {} and this device cannot \
-             unpack a half",
-            prefix(),
-            named.text()
-        );
-        return Ok(Cache::Wide);
+        return Ok(chosen);
     }
     if capable {
         return Ok(Cache::Packed);
@@ -285,10 +409,48 @@ pub(crate) fn compile(graph: &Graph) -> Result<CompiledGraph> {
             Ok(compiled)
         }
         Asked::Auto => match chosen() {
-            Some(device) => attempt(device, graph).map_err(|r| r.error(device)),
+            Some(Device::Gpu) => match attempt(Device::Gpu, graph) {
+                Ok(compiled) => Ok(compiled),
+                Err(refusal) if !matches!(refusal, Refusal::Capacity(_)) && fallback_allowed() => {
+                    let reason = refusal.reason(&graph.name);
+                    if !fallback_cpu(&reason, refusal.arrival()) {
+                        return Err(refusal.error(Device::Gpu));
+                    }
+                    match attempt(Device::Cpu, graph) {
+                        Ok(compiled) => Ok(compiled),
+                        Err(cpu) => Err(no_device(refusal, cpu, &graph.name)),
+                    }
+                }
+                Err(refusal) => Err(refusal.error(Device::Gpu)),
+            },
+            Some(Device::Cpu) => attempt(Device::Cpu, graph).map_err(|r| r.error(Device::Cpu)),
             None => decide(graph),
         },
     }
+}
+
+/// The automatic path's announced fallback: the planned graphics device could not compile a graph
+/// for a reason other than capacity, so the processor is settled and named. A caller arriving while
+/// or after the switch joins it and builds on the processor; a pinned device never switches.
+fn fallback_cpu(reason: &str, arrival: Arrival) -> bool {
+    let _switching = SWITCHING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if PINNED.load(Ordering::Relaxed) {
+        return false;
+    }
+    if SWITCHED.get().copied() == Some(Device::Cpu) {
+        return true;
+    }
+    if CHOSEN.get().copied() != Some(Device::Gpu) {
+        return false;
+    }
+    let _ = SWITCHED.set(Device::Cpu);
+    let _ = ARRIVAL.set(arrival);
+    disable_dequant_cache();
+    crate::release_graphics_memory();
+    eprintln!("{}device cpu — {reason}", prefix());
+    true
 }
 
 fn decide(graph: &Graph) -> Result<CompiledGraph> {
@@ -306,21 +468,21 @@ fn decide(graph: &Graph) -> Result<CompiledGraph> {
         Err(refusal) => {
             settle(
                 Device::Cpu,
-                Some(&refusal.reason()),
+                Some(&refusal.reason(&graph.name)),
                 Some(refusal.arrival()),
             );
             match attempt(Device::Cpu, graph) {
                 Ok(compiled) => Ok(compiled),
-                Err(cpu) => Err(no_device(refusal, cpu)),
+                Err(cpu) => Err(no_device(refusal, cpu, &graph.name)),
             }
         }
     }
 }
 
-fn no_device(graphics: Refusal, cpu: Refusal) -> anyhow::Error {
+fn no_device(graphics: Refusal, cpu: Refusal, graph: &str) -> anyhow::Error {
     let message = format!(
         "no device can run this graph: the graphics side said `{}`, and the processor said `{}`",
-        graphics.reason(),
+        graphics.reason(graph),
         cpu.error(Device::Cpu)
     );
     if matches!(
@@ -431,11 +593,11 @@ impl Refusal {
         }
     }
 
-    fn reason(&self) -> String {
+    fn reason(&self, graph: &str) -> String {
         match self {
             Self::Absent => ABSENT.to_string(),
             Self::Refused(message) | Self::Capacity(message) => {
-                format!("{REFUSED}: {message}")
+                format!("the graphics layer refused `{graph}`: {message}")
             }
         }
     }
@@ -464,20 +626,12 @@ impl Refusal {
 fn attempt(device: Device, graph: &Graph) -> std::result::Result<CompiledGraph, Refusal> {
     // A typed capacity refusal is not a `String`/`&str` payload, so the default hook would print
     // it as `Box<dyn Any>` beside the clean refusal that reaches the caller.
-    let quiet = cfg!(panic = "unwind");
-    let prev = quiet.then(std::panic::take_hook);
-    if quiet {
-        std::panic::set_hook(Box::new(|_| {}));
-    }
-    let compiled = catch_unwind(AssertUnwindSafe(|| {
+    let compiled = catch_quiet(|| {
         if !mahbot_rlx_runtime::is_available(device) {
             return Err(Refusal::Absent);
         }
         Ok(Session::new(device).compile(graph.clone()))
-    }));
-    if let Some(prev) = prev {
-        std::panic::set_hook(prev);
-    }
+    });
     match compiled {
         Ok(compiled) => compiled,
         Err(payload) => match payload
@@ -538,15 +692,50 @@ mod tests {
     }
 
     #[test]
+    fn automatic_fallback_switches_once_and_a_second_caller_joins() {
+        // Device settlement is process-global; run the probe in a fresh child test binary so other
+        // unit tests in this process keep their unsettled device.
+        const CHILD: &str = "MAHBOT_AUTOMATIC_FALLBACK_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(
+                std::env::current_exe().expect("this test's own binary"),
+            )
+            .args([
+                "--exact",
+                "device::tests::automatic_fallback_switches_once_and_a_second_caller_joins",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .env_remove(VAR)
+            .env_remove("MAHBOT_KV_WIDTH")
+            .status()
+            .expect("spawn the fallback test child");
+            assert!(status.success());
+            return;
+        }
+        let _ = ASKED.set(Asked::Auto);
+        settle_gpu_auto();
+        assert_eq!(chosen(), Some(Device::Gpu));
+        assert!(fallback_cpu(ABSENT, Arrival::Absent));
+        assert_eq!(chosen(), Some(Device::Cpu));
+        assert_eq!(arrival(), Some(Arrival::Absent));
+        assert_eq!(cache().expect("the processor cache"), Cache::Packed);
+        assert!(fallback_cpu("a later failure", Arrival::Refused));
+        assert_eq!(chosen(), Some(Device::Cpu));
+        assert_eq!(arrival(), Some(Arrival::Absent));
+    }
+
+    #[test]
     fn a_refusal_states_what_it_refused_and_names_the_way_out() {
-        assert_eq!(Refusal::Absent.reason(), ABSENT);
+        assert_eq!(Refusal::Absent.reason("lfm3_step_8"), ABSENT);
+        assert_eq!(Refusal::Absent.arrival(), Arrival::Absent);
         let absent = Refusal::Absent.error(Device::Cpu).to_string();
         assert!(!absent.contains(VAR), "{absent}");
 
         let refused = Refusal::Refused("boom".into());
         assert_eq!(
-            refused.reason(),
-            "the graphics layer refused the first graph: boom"
+            refused.reason("lfm3_step_8"),
+            "the graphics layer refused `lfm3_step_8`: boom"
         );
         assert_eq!(
             refused.error(Device::Cpu).to_string(),
@@ -585,7 +774,8 @@ mod tests {
             Ok(_) => panic!("the {device:?} side compiled an op no registry knows"),
             Err(refusal) => refusal,
         };
-        let message = no_device(refused(Device::Gpu), refused(Device::Cpu)).to_string();
+        let message =
+            no_device(refused(Device::Gpu), refused(Device::Cpu), "no-kernel").to_string();
         assert!(
             message.starts_with("no device can run this graph"),
             "{message}"

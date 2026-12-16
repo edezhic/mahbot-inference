@@ -43,6 +43,7 @@ pub const MATMUL_QKV_COOP_F16_VK_WIDEN_F32ACC_WGSL: &str =
 pub const CAST_F32_TO_F16_WGSL: &str = include_str!("cast_f32_to_f16.wgsl");
 pub const CAST_ARENA_HALF_WGSL: &str = include_str!("cast_arena_half.wgsl");
 pub const KV_PACK_WGSL: &str = include_str!("kv_pack.wgsl");
+pub const KV_UNPACK_WGSL: &str = include_str!("kv_unpack.wgsl");
 pub const RNG_PHILOX_WGSL: &str = include_str!("rng_philox.wgsl");
 pub const FUSED_SWIGLU_WGSL: &str = include_str!("fused_swiglu.wgsl");
 pub const FUSED_CONV_BIAS_ACT_WGSL: &str = include_str!("fused_conv_bias_act.wgsl");
@@ -869,13 +870,29 @@ pub struct CopyParams {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct KvPackParams {
-    /// First element of the f32 row, in the source slot's own units.
+    /// First element of the f32 rows, in the source slot's own units.
     pub src_off: u32,
-    /// First byte of the packed row, in the destination slot's.
+    /// First byte of the packed rows, in the destination slot's.
     pub dst_off: u32,
-    /// Blocks in the row: `kv_heads * head_dim / block`.
+    /// Blocks in one row: `kv_heads * head_dim / block`.
     pub total: u32,
+    /// Rows the invocation set packs.
+    pub rows: u32,
+}
+
+/// Uniform layout for the packed → f32 unpack (`kv_unpack.wgsl`). 32 bytes. `src_off` is a byte
+/// offset and `dst_off` an f32 element offset, both from the bound window's base.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct KvUnpackParams {
+    pub src_off: u32,
+    pub dst_off: u32,
+    pub total: u32,
+    pub row_bytes: u32,
+    pub row_elems: u32,
     pub _p0: u32,
+    pub _p1: u32,
+    pub _p2: u32,
 }
 
 /// Uniform layout for the slab → arena move (`copy_from_slab.wgsl`). 16 bytes. The offsets are f32
@@ -2571,6 +2588,7 @@ static ATTENTION_DECODE_ONLINE_PACKED: OnceLock<Mutex<HashMap<(u32, u32), &'stat
     OnceLock::new();
 static ATTENTION_MASK: OnceLock<Kernel> = OnceLock::new();
 static KV_PACK: OnceLock<Mutex<HashMap<(u32, u32), &'static Kernel>>> = OnceLock::new();
+static KV_UNPACK: OnceLock<Mutex<HashMap<(u32, u32), &'static Kernel>>> = OnceLock::new();
 static ROPE: OnceLock<Kernel> = OnceLock::new();
 static EXPAND: OnceLock<Kernel> = OnceLock::new();
 static REVERSE: OnceLock<Kernel> = OnceLock::new();
@@ -4129,6 +4147,30 @@ pub fn kv_pack_kernel(device: &wgpu::Device, pack: mahbot_rlx_ir::op::KvPack) ->
     kernel
 }
 
+/// The in-arena unpack: packed resident rows back to the f32 values their codes and scales state.
+pub fn kv_unpack_kernel(device: &wgpu::Device, pack: mahbot_rlx_ir::op::KvPack) -> &'static Kernel {
+    if let Some(message) = pack.geometry_error() {
+        panic!("mahbot-rlx-wgpu kv_unpack: a pack that {message}");
+    }
+    let (head_dim, block) = (pack.head_dim as u32, pack.block as u32);
+    let mut built = KV_UNPACK
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(kernel) = built.get(&(head_dim, block)) {
+        return kernel;
+    }
+    let source = bind_kv_pack(KV_UNPACK_WGSL, head_dim, block);
+    let kernel: &'static Kernel = Box::leak(Box::new(build_kernel(
+        device,
+        "mahbot-rlx-wgpu kv_unpack",
+        &source,
+        "kv_unpack",
+    )));
+    built.insert((head_dim, block), kernel);
+    kernel
+}
+
 /// Bind `kv_pack.wgsl`'s two width literals: the head the row is laid out in and the elements one
 /// scale covers.
 pub(crate) fn bind_kv_pack(body: &str, head_dim: u32, block: u32) -> String {
@@ -5612,11 +5654,13 @@ mod tests {
             block: 32,
         });
         let kv_pack = super::bind_kv_pack(super::KV_PACK_WGSL, 128, 32);
+        let kv_unpack = super::bind_kv_pack(super::KV_UNPACK_WGSL, 128, 32);
         for (name, src) in [
             ("attention.wgsl (half)", attention_half.as_str()),
             ("attention.wgsl (packed)", attention_packed.as_str()),
             ("cast_arena_half.wgsl", super::CAST_ARENA_HALF_WGSL),
             ("kv_pack.wgsl", kv_pack.as_str()),
+            ("kv_unpack.wgsl", kv_unpack.as_str()),
         ] {
             let module = parse_kernel(name, src);
             naga::valid::Validator::new(

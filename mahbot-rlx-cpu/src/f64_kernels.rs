@@ -288,6 +288,18 @@ impl CpuKernel for AttentionF64 {
             MaskKind::Custom | MaskKind::Bias => inputs[3].expect_f64("attention mask")?,
             _ => &[][..],
         };
+        let (m_b, m_h, m_q, m_k) = match self.mask_kind {
+            MaskKind::Custom | MaskKind::Bias => {
+                let (mb, mh, mq, mk) = mahbot_rlx_ir::mask_strides_for_shape(
+                    inputs[3].shape().dims(),
+                    nh as u32,
+                    qs as u32,
+                    ks as u32,
+                );
+                (mb as usize, mh as usize, mq as usize, mk as usize)
+            }
+            _ => (0, 0, 0, 1),
+        };
         let cfg = crate::config::RuntimeConfig::global();
         let (thr, neg) = (
             cfg.mask_binary_threshold as f64,
@@ -305,9 +317,10 @@ impl CpuKernel for AttentionF64 {
                     for (ki, sc) in scores.iter_mut().enumerate() {
                         let kr = &k[at(bi, kh, ki, nkv, dh, ks)..][..dh];
                         let mut s = qr.iter().zip(kr).map(|(a, b)| a * b).sum::<f64>() * self.scale;
+                        let mask_row = bi * m_b + h * m_h + qi * m_q;
                         match self.mask_kind {
-                            MaskKind::Custom if mask[bi * ks + ki] < thr => s = neg,
-                            MaskKind::Bias => s += mask[((bi * nh + h) * qs + qi) * ks + ki],
+                            MaskKind::Custom if mask[mask_row + ki * m_k] < thr => s = neg,
+                            MaskKind::Bias => s += mask[mask_row + ki * m_k],
                             MaskKind::Causal if ki > abs_q => s = neg,
                             MaskKind::SlidingWindow(w)
                                 if ki > abs_q || ki < abs_q.saturating_sub(w) =>

@@ -95,6 +95,23 @@ pub fn is_model_weight(origins: &HashMap<String, Arc<str>>, name: &str) -> bool 
     origins.contains_key(bare_name(name))
 }
 
+/// The file-backed model-weight bytes of the build whose origins are current on this thread. This
+/// is the same test [`crate::graphs::Runner::weights_bytes`] applies when it compiles; generated
+/// parameters stay with graph work on both the planned and compiled sides.
+pub(crate) fn built_weights_bytes(graph: &mahbot_rlx_ir::Graph) -> u64 {
+    let origins = peek_origins().unwrap_or_default();
+    graph
+        .nodes()
+        .iter()
+        .filter_map(|node| match &node.op {
+            Op::Param { name } if is_model_weight(&origins, name) => {
+                Some(node.shape.size_bytes().unwrap_or(0) as u64)
+            }
+            _ => None,
+        })
+        .sum()
+}
+
 fn note_host_width(key: &str, width: HostWidth) {
     let name = bare_name(key);
     HOST_WIDTH.with(|cell| {

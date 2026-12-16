@@ -24,13 +24,13 @@ use crate::kernels::{
     FusedResidualLnParams, FusedResidualLnTeeParams, FusedResidualRmsNormParams, FusedSwiGLUParams,
     GatedDeltaNetParams, GatedResidualParams, GatherAxisParams, GatherPackedParams, GatherParams,
     GroupNormParams, GroupedMatmulParams, GruParams, Im2Col2dParams, IndexingNdParams, Kernel,
-    KvPackParams, KvRead, LayerNorm2dParams, LayerNormParams, LstmParams, Mamba2Params,
-    MatmulParams, MatmulQkvParams, MatmulStridedParams, NarrowConcatParams, NarrowSplitParams,
-    NormRopeParams, Pool1dParams, Pool2dParams, Pool3dParams, QUANT_I8_MAX_CHAN, QuantI8Params,
-    ReduceParams, ResizeNearest2xParams, ReverseParams, RnnParams, RopeParams, RoundToFormatParams,
-    SampleParams, ScaledLowpParams, ScatterAddParams, SelectiveScanParams, SnakeBetaParams,
-    SoftmaxParams, TopKParams, TransposeParams, UnaryParams, WelchPeaksGpuParams, WhereParams,
-    ada_layer_norm_kernel, argmax_kernel, attention_kernel, attention_mask_kernel,
+    KvPackParams, KvRead, KvUnpackParams, LayerNorm2dParams, LayerNormParams, LstmParams,
+    Mamba2Params, MatmulParams, MatmulQkvParams, MatmulStridedParams, NarrowConcatParams,
+    NarrowSplitParams, NormRopeParams, Pool1dParams, Pool2dParams, Pool3dParams, QUANT_I8_MAX_CHAN,
+    QuantI8Params, ReduceParams, ResizeNearest2xParams, ReverseParams, RnnParams, RopeParams,
+    RoundToFormatParams, SampleParams, ScaledLowpParams, ScatterAddParams, SelectiveScanParams,
+    SnakeBetaParams, SoftmaxParams, TopKParams, TransposeParams, UnaryParams, WelchPeaksGpuParams,
+    WhereParams, ada_layer_norm_kernel, argmax_kernel, attention_kernel, attention_mask_kernel,
     axial_rope2d_kernel, batch_elementwise_region_kernel, batch_norm_inference_kernel,
     binary_c64_kernel, binary_kernel, cast_f32_to_f16_kernel, cast_kernel, compare_kernel,
     complex_cast_kernel, complex_norm_sq_kernel, concat_kernel, concat_many_kernel,
@@ -44,19 +44,19 @@ use crate::kernels::{
     fused_residual_rms_norm_kernel, fused_swiglu_kernel, gated_delta_net_kernel,
     gated_residual_kernel, gather_axis_kernel, gather_elements_kernel, gather_kernel,
     gather_nd_kernel, gather_packed_kernel, gather_split_kernel, group_norm_kernel,
-    grouped_matmul_kernel, gru_kernel, im2col2d_kernel, kv_pack_kernel, layer_norm2d_kernel,
-    layernorm_kernel, layernorm_vec4_kernel, lead_pack_uniform, lstm_kernel, mamba2_kernel,
-    matmul_bf16w_kernel, matmul_coop_f16_vulkan_active_kernel, matmul_coop_f32_active_kernel,
-    matmul_coop16_kernel, matmul_f16_compute_kernel, matmul_f16w_kernel, matmul_kernel,
-    matmul_qkv_coop_f16_vk_active_kernel, matmul_qkv_coop_f32_kernel, matmul_qkv_kernel,
-    matmul_wide_active_kernel, matmul_wide_kernel, narrow_kernel, narrow_split_kernel,
-    narrow_vec4_kernel, norm_rope_kernel, pool1d_kernel, pool2d_kernel, pool3d_kernel,
-    quantize_i8_kernel, reduce_kernel, resize_nearest2x_kernel, reverse_kernel, rnn_kernel,
-    rope_kernel, round_to_format_kernel, sample_kernel, scaled_matmul_decode_kernel,
-    scaled_quant_scale_kernel, scaled_quantize_kernel, scatter_add_kernel, scatter_elements_kernel,
-    scatter_nd_reduce_kernel, selective_scan_kernel, snake_beta_kernel, softmax_kernel,
-    topk_kernel, transpose_kernel, transpose_vec4_kernel, unary_f16_mirror_kernel, unary_kernel,
-    welch_peaks_gpu_kernel, where_kernel,
+    grouped_matmul_kernel, gru_kernel, im2col2d_kernel, kv_pack_kernel, kv_unpack_kernel,
+    layer_norm2d_kernel, layernorm_kernel, layernorm_vec4_kernel, lead_pack_uniform, lstm_kernel,
+    mamba2_kernel, matmul_bf16w_kernel, matmul_coop_f16_vulkan_active_kernel,
+    matmul_coop_f32_active_kernel, matmul_coop16_kernel, matmul_f16_compute_kernel,
+    matmul_f16w_kernel, matmul_kernel, matmul_qkv_coop_f16_vk_active_kernel,
+    matmul_qkv_coop_f32_kernel, matmul_qkv_kernel, matmul_wide_active_kernel, matmul_wide_kernel,
+    narrow_kernel, narrow_split_kernel, narrow_vec4_kernel, norm_rope_kernel, pool1d_kernel,
+    pool2d_kernel, pool3d_kernel, quantize_i8_kernel, reduce_kernel, resize_nearest2x_kernel,
+    reverse_kernel, rnn_kernel, rope_kernel, round_to_format_kernel, sample_kernel,
+    scaled_matmul_decode_kernel, scaled_quant_scale_kernel, scaled_quantize_kernel,
+    scatter_add_kernel, scatter_elements_kernel, scatter_nd_reduce_kernel, selective_scan_kernel,
+    snake_beta_kernel, softmax_kernel, topk_kernel, transpose_kernel, transpose_vec4_kernel,
+    unary_f16_mirror_kernel, unary_kernel, welch_peaks_gpu_kernel, where_kernel,
 };
 use mahbot_rlx_gpu_dispatch::indexing::{KernelKind as IndexKind, Reduction as IndexReduction};
 use mahbot_rlx_ir::dynamic::{
@@ -1560,10 +1560,10 @@ fn compile_static_with(
     // reads the width, so a half slot (two bytes per element) or a packed one (one) reaching any
     // other one is read as words — garbage rather than a refusal. The ops that read the width are the
     // pure views (which share their root's bytes), `Cast` (a row's narrow or widen), `KvAppend` (the
-    // row feed), `KvPack` (a row packed into its codes and scales), `Attention` (K/V through
-    // `kv_at`) and the graph's own inputs and outputs. The unfuse half-activation pack is the one
-    // path whose ops read halves without saying so here, and it declares itself
-    // (`crate::unfuse::half_packed`).
+    // row feed), `KvPack` (a row packed into its codes and scales), `Concat` (packed rows at word
+    // granularity), `Attention` (K/V through `kv_at`), and the graph's own inputs and outputs. The
+    // unfuse half-activation pack is the one path whose ops read halves without saying so here, and
+    // it declares itself (`crate::unfuse::half_packed`).
     if !crate::unfuse::half_packed() {
         for node in graph.nodes() {
             let narrow = arena.is_half(node.id)
@@ -1579,6 +1579,8 @@ fn compile_static_with(
                     Op::Cast { .. }
                         | Op::KvAppend { .. }
                         | Op::KvPack { .. }
+                        | Op::KvUnpack { .. }
+                        | Op::Concat { .. }
                         | Op::Attention { .. }
                         | Op::Input { .. }
                 )
@@ -1589,8 +1591,8 @@ fn compile_static_with(
             panic!(
                 "mahbot-rlx-wgpu {:?} node={:?}: a narrow slot holds two bytes per element for a \
                  half plane and one for a packed one, and this op reads and writes f32 words — only \
-                 the pure views, `Cast`, `KvAppend`, `KvPack`, `Attention`, `Input` and the graph's \
-                 outputs may touch one",
+                 the pure views, `Cast`, `KvAppend`, `KvPack`, `KvUnpack`, `Concat`, `Attention`, \
+                 `Input` and the graph's outputs may touch one",
                 node.op.kind(),
                 node.id,
             );
@@ -4471,13 +4473,23 @@ fn compile_static_with(
                 }
                 let total = pack.kv_heads * (pack.head_dim / pack.block);
                 let elems = node.shape.num_elements().unwrap_or(0);
-                assert_eq!(
-                    elems,
-                    pack.row_bytes(),
-                    "mahbot-rlx-wgpu Op::KvPack node={:?}: the packed row is {elems} elements, not \
-                     the {} bytes the pack states",
+                let row_bytes = pack.row_bytes();
+                let rows = elems / row_bytes;
+                assert!(
+                    rows >= 1 && elems == rows * row_bytes,
+                    "mahbot-rlx-wgpu Op::KvPack node={:?}: {elems} elements are not a whole number \
+                     of {row_bytes}-byte rows",
                     node.id,
-                    pack.row_bytes(),
+                );
+                let in_elems = graph.node(in_id).shape.num_elements().unwrap_or(0);
+                assert_eq!(
+                    in_elems,
+                    rows * pack.head_dim * pack.kv_heads,
+                    "mahbot-rlx-wgpu Op::KvPack node={:?}: the source holds {in_elems} elements, \
+                     not the {} the {rows} rows of {}-element heads state",
+                    node.id,
+                    rows * pack.head_dim * pack.kv_heads,
+                    pack.head_dim,
                 );
                 let win_ids = [node.id, in_id];
                 let mut scratch = arena.scratch_off as u64;
@@ -4514,7 +4526,7 @@ fn compile_static_with(
                     src_off,
                     dst_off,
                     total: total as u32,
-                    _p0: 0,
+                    rows: rows as u32,
                 };
                 schedule.push(Step::KvPack {
                     params: p,
@@ -4522,6 +4534,98 @@ fn compile_static_with(
                 });
                 let kernel = kv_pack_kernel(&dev.device, *pack);
                 let u = emit_uniform(std::mem::size_of::<KvPackParams>());
+                let bg = bind_arena_window(&dev.device, kernel, &arena, base, size, &u);
+                uniforms.push(u);
+                bind_groups.push(bg);
+            }
+            Op::KvUnpack { pack } => {
+                let in_id = node.inputs[0];
+                assert!(
+                    graph.node(in_id).shape.dtype() == mahbot_rlx_ir::DType::U8
+                        && arena.is_packed(in_id),
+                    "mahbot-rlx-wgpu Op::KvUnpack node={:?}: the unpack reads a packed row, and a \
+                     wide slot is not one",
+                    node.id,
+                );
+                if let Some(message) = pack.geometry_error() {
+                    panic!("mahbot-rlx-wgpu Op::KvUnpack node={:?}: {message}", node.id);
+                }
+                let row_bytes = pack.row_bytes();
+                let row_elems = pack.head_dim * pack.kv_heads;
+                let elems = node.shape.num_elements().unwrap_or(0);
+                let rows = elems / row_elems;
+                assert!(
+                    rows >= 1 && elems == rows * row_elems,
+                    "mahbot-rlx-wgpu Op::KvUnpack node={:?}: {elems} elements are not a whole \
+                     number of {row_elems}-element rows",
+                    node.id,
+                );
+                let in_elems = graph.node(in_id).shape.num_elements().unwrap_or(0);
+                assert_eq!(
+                    in_elems,
+                    rows * row_bytes,
+                    "mahbot-rlx-wgpu Op::KvUnpack node={:?}: the source holds {in_elems} bytes, \
+                     not the {} the {rows} rows state",
+                    node.id,
+                    rows * row_bytes,
+                );
+                let win_ids = [node.id, in_id];
+                let mut scratch = arena.scratch_off as u64;
+                let (mut base, mut size, _) = arena_multi_op_window(
+                    &dev.device,
+                    &arena,
+                    &graph,
+                    &param_offsets,
+                    &mut schedule,
+                    &mut scratch,
+                    &win_ids,
+                );
+                base = arena_bind_window_covering_scratch_if_needed(&arena, base, size, scratch);
+                let src_off = arena_off_in_bind_window_elems(
+                    &graph,
+                    &param_offsets,
+                    &dev.device,
+                    &arena,
+                    &mut schedule,
+                    &mut scratch,
+                    in_id,
+                    &mut base,
+                    &mut size,
+                );
+                let dst_off = arena_off_in_bind_window_elems(
+                    &graph,
+                    &param_offsets,
+                    &dev.device,
+                    &arena,
+                    &mut schedule,
+                    &mut scratch,
+                    node.id,
+                    &mut base,
+                    &mut size,
+                );
+                assert!(
+                    arena_tensor_in_window(&arena, node.id, base, size),
+                    "mahbot-rlx-wgpu Op::KvUnpack node={:?}: the unpacked rows at {} lie outside \
+                     the bind window {base}+{size}",
+                    node.id,
+                    arena.offset(node.id),
+                );
+                let p = KvUnpackParams {
+                    src_off,
+                    dst_off,
+                    total: elems as u32,
+                    row_bytes: row_bytes as u32,
+                    row_elems: row_elems as u32,
+                    _p0: 0,
+                    _p1: 0,
+                    _p2: 0,
+                };
+                schedule.push(Step::KvUnpack {
+                    params: p,
+                    pack: *pack,
+                });
+                let kernel = kv_unpack_kernel(&dev.device, *pack);
+                let u = emit_uniform(std::mem::size_of::<KvUnpackParams>());
                 let bg = bind_arena_window(&dev.device, kernel, &arena, base, size, &u);
                 uniforms.push(u);
                 bind_groups.push(bg);
@@ -4569,7 +4673,44 @@ fn compile_static_with(
                     mahbot_rlx_ir::DType::C128 => 4,
                     _ => 1,
                 };
-                let inner_lanes = inner * lanes;
+                let packed = node.shape.dtype() == mahbot_rlx_ir::DType::U8;
+                if packed {
+                    assert!(
+                        node.inputs.iter().all(|&id| {
+                            graph.node(id).shape.dtype() == mahbot_rlx_ir::DType::U8
+                                && arena.is_packed(id)
+                        }) && arena.is_packed(node.id),
+                        "mahbot-rlx-wgpu Op::Concat node={:?}: a packed concat has U8 packed inputs \
+                         and output",
+                        node.id,
+                    );
+                }
+                // Packed rows are moved at f32-word granularity: one word holds four bytes, so the
+                // kernel's inner extent and offsets are in words while the axis sizes stay rows.
+                let inner_lanes = if packed {
+                    assert!(
+                        inner.is_multiple_of(4),
+                        "mahbot-rlx-wgpu Op::Concat node={:?}: a packed inner row of {inner} bytes \
+                         is not a whole number of f32 words",
+                        node.id,
+                    );
+                    inner / 4
+                } else {
+                    inner * lanes
+                };
+                let word_off = |off: u32| -> u32 {
+                    if packed {
+                        assert!(
+                            off.is_multiple_of(4),
+                            "mahbot-rlx-wgpu Op::Concat node={:?}: packed offset {off} is not \
+                             word aligned",
+                            node.id,
+                        );
+                        off / 4
+                    } else {
+                        off
+                    }
+                };
                 let max_binding = dev.device.limits().max_storage_buffer_binding_size;
                 let once = is_static_weight_tensor(&graph, node.id, &mut static_weight_memo);
                 let sched_before = schedule.len();
@@ -4617,12 +4758,12 @@ fn compile_static_with(
                     let mut ins = [[0u32; 4]; crate::kernels::CONCAT_MANY_MAX];
                     let mut start = 0u32;
                     for (i, &axis_n) in axis_in.iter().enumerate() {
-                        ins[i] = [offs[1 + i], axis_n, start, 0];
+                        ins[i] = [word_off(offs[1 + i]), axis_n, start, 0];
                         start += axis_n;
                     }
                     let p = ConcatManyParams {
-                        inner,
-                        out_off: offs[0],
+                        inner: inner_lanes,
+                        out_off: word_off(offs[0]),
                         count: axis_in.len() as u32,
                         _pad: 0,
                         ins,
@@ -4660,15 +4801,26 @@ fn compile_static_with(
                     let in_total: u32 = in_shape.iter().map(|d| d.unwrap_static() as u32).product();
                     let numel = graph.node(in_id).shape.num_elements().unwrap_or(0) as u32;
                     let in_bytes = arena.len_of(in_id) as u64;
+                    let total_units = if packed {
+                        assert!(
+                            in_total.is_multiple_of(4),
+                            "mahbot-rlx-wgpu Op::Concat node={:?}: packed input {in_id:?} holds \
+                             {in_total} bytes, not whole f32 words",
+                            node.id,
+                        );
+                        in_total / 4
+                    } else {
+                        in_total * lanes
+                    };
                     if pair_ok(in_id) {
                         let (base, size) =
                             arena_window_for_nodes(&dev.device, &arena, &[node.id, in_id]);
-                        let in_off = arena_local_off_elems(&arena, in_id, base);
-                        let out_off = arena_local_off_elems(&arena, node.id, base);
+                        let in_off = word_off(arena_local_off_elems(&arena, in_id, base));
+                        let out_off = word_off(arena_local_off_elems(&arena, node.id, base));
                         let vec4 = vec4_move_ok(inner_lanes, in_off, out_off)
                             && vec4_axes_fit(inner_lanes, axis_in, outer, max_wg);
                         let p = NarrowConcatParams {
-                            total: in_total * lanes,
+                            total: total_units,
                             outer,
                             inner: inner_lanes,
                             axis_in_size: axis_in,
@@ -4703,11 +4855,11 @@ fn compile_static_with(
                         });
                         let (base, size) = arena_window_for_nodes(&dev.device, &arena, &[node.id]);
                         let in_off = ((dst.saturating_sub(base)) / 4) as u32;
-                        let out_off = arena_local_off_elems(&arena, node.id, base);
+                        let out_off = word_off(arena_local_off_elems(&arena, node.id, base));
                         let vec4 = vec4_move_ok(inner_lanes, in_off, out_off)
                             && vec4_axes_fit(inner_lanes, axis_in, outer, max_wg);
                         let p = NarrowConcatParams {
-                            total: in_total * lanes,
+                            total: total_units,
                             outer,
                             inner: inner_lanes,
                             axis_in_size: axis_in,
@@ -4727,6 +4879,31 @@ fn compile_static_with(
                         let bg = bind_arena_window(&dev.device, cck, &arena, base, size, &u);
                         uniforms.push(u);
                         bind_groups.push(bg);
+                    } else if packed {
+                        // Packed rows are raw bytes: copy each input's contiguous row span directly,
+                        // since the f32 host concat would read `numel` words at four times the size.
+                        let src_base = arena.offset(in_id);
+                        let dst_base = arena.offset(node.id);
+                        let row_bytes = (axis_in as usize).saturating_mul(inner as usize);
+                        assert!(
+                            row_bytes <= u32::MAX as usize,
+                            "mahbot-rlx-wgpu Op::Concat node={:?}: packed row span {row_bytes} bytes \
+                             does not fit a copy step",
+                            node.id,
+                        );
+                        for o in 0..outer as usize {
+                            let src = src_base + o.saturating_mul(row_bytes);
+                            let dst = dst_base
+                                + (o.saturating_mul(axis_out as usize) + start_pos as usize)
+                                    .saturating_mul(inner as usize);
+                            if src != dst && row_bytes > 0 {
+                                schedule.push(Step::BufferCopy {
+                                    src_byte_off: src as u64,
+                                    dst_byte_off: dst as u64,
+                                    bytes: row_bytes as u32,
+                                });
+                            }
+                        }
                     } else {
                         // Complex: the sharded host fallback copies f32 LANES, so each input's element count scales by
                         // `lanes` (C64=2/ C128=4).

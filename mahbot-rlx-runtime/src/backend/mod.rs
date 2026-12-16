@@ -304,6 +304,15 @@ pub trait ExecutableGraph: Send {
         }
     }
 
+    /// Like [`Self::run_read_outputs`] but returns each requested output's raw bytes and dtype.
+    fn run_read_output_bytes(
+        &mut self,
+        _inputs: &[(&str, &[f32])],
+        read_indices: &[usize],
+    ) -> Vec<Option<(Vec<u8>, mahbot_rlx_ir::DType)>> {
+        read_indices.iter().map(|_| None).collect()
+    }
+
     fn set_sample_seeds(&mut self, _seeds: &[u64]) -> bool {
         false
     }

@@ -448,6 +448,10 @@ name = "numeric_helpers_range"
 required-features = ["hand-run"]
 
 [[test]]
+name = "packed_u8_concat"
+required-features = ["hand-run"]
+
+[[test]]
 name = "parked_weight_matmul_over_bind_cap"
 required-features = ["hand-run"]
 

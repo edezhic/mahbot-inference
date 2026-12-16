@@ -39,6 +39,7 @@ pub const SUPPORTED_OPS: &[mahbot_rlx_ir::OpKind] = {
         Concat,
         KvAppend,
         KvPack,
+        KvUnpack,
         DynamicUpdateSlice,
         Expand,
         Gather,

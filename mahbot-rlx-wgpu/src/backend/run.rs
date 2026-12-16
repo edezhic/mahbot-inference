@@ -769,6 +769,13 @@ impl WgpuExecutable {
                             bytemuck::bytes_of(params),
                         );
                     }
+                    Step::KvUnpack { params, .. } => {
+                        dev.queue.write_buffer(
+                            &self.uniforms[gpu_ui],
+                            0,
+                            bytemuck::bytes_of(params),
+                        );
+                    }
                     Step::IndexingNd { params, .. } => {
                         dev.queue.write_buffer(
                             &self.uniforms[gpu_ui],
@@ -1523,6 +1530,14 @@ impl WgpuExecutable {
                             }
                             Step::KvPack { params, pack } => {
                                 let kernel = crate::kernels::kv_pack_kernel(&dev.device, *pack);
+                                pass.set_pipeline(&kernel.pipeline);
+                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
+                                let (gx, gy, gz) =
+                                    dispatch_dims(params.total.saturating_mul(params.rows), 64);
+                                pass.dispatch_workgroups(gx, gy, gz);
+                            }
+                            Step::KvUnpack { params, pack } => {
+                                let kernel = crate::kernels::kv_unpack_kernel(&dev.device, *pack);
                                 pass.set_pipeline(&kernel.pipeline);
                                 pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
                                 let (gx, gy, gz) = dispatch_dims(params.total, 64);
@@ -3453,8 +3468,12 @@ impl WgpuExecutable {
                     continue;
                 }
                 let gpu_schedule_done = step_i >= self.schedule.len();
-                let skip_readback =
-                    mahbot_rlx_ir::env::flag("RLX_BENCH_DISPATCH_ONLY") || self.dispatch_only;
+                let skip_readback = mahbot_rlx_ir::env::flag("RLX_BENCH_DISPATCH_ONLY")
+                    || self.dispatch_only
+                    || self
+                        .pending_read_indices
+                        .as_ref()
+                        .is_some_and(|indices| indices.is_empty());
                 let defer_tail = gpu_schedule_done && self.schedule.iter().any(step_is_tail_host);
                 let mut fused_readback: Option<(
                     ReadbackLayout,

@@ -82,6 +82,7 @@ fn the_generation_file_declares_itself() {
     assert_eq!((c.heads, c.head_dim, c.heads * c.head_dim), (16, 128, c.d));
     assert_eq!((c.rope_base, c.rope_base_swa, c.rope_dim), (1e6, 1e4, 128));
     assert_eq!((c.window, c.conv_width), (256, 7));
+    assert_eq!(c.context_length, 262_144);
     assert_eq!(
         c.head,
         Head::Tied {
@@ -199,6 +200,26 @@ fn a_declaration_that_disagrees_with_the_tensors_is_refused() {
         "{error}"
     );
     patch(&mut file, rows, &128_000u64.to_le_bytes());
+
+    // The generation path's context declarations: a changed value is read as the bound, and a
+    // file that declares no `lfm3.context_length` is refused by name.
+    const CONTEXT_KEY: &str = "lfm3.context_length";
+    let context = at(&header, CONTEXT_KEY);
+    let context_value = context + CONTEXT_KEY.len() as u64 + 4;
+    patch(&mut file, context_value, &8192u32.to_le_bytes());
+    let bound = Model::open(path)
+        .expect("the copy with another context opens")
+        .lfm3()
+        .context_length;
+    assert_eq!(bound, 8192, "the file's declared context is the bound");
+    patch(&mut file, context_value, &262_144u32.to_le_bytes());
+    patch(&mut file, context, b"lfm3.context_lengtX");
+    let error = refused(path);
+    assert!(
+        error.contains("lfm3.context_length") && error.contains("does not declare"),
+        "{error}"
+    );
+    patch(&mut file, context, CONTEXT_KEY.as_bytes());
 
     // The restored copy opens: every refusal above was its patch, not the copy.
     Model::open(path).expect("the restored copy opens");

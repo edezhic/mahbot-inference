@@ -1530,6 +1530,22 @@ impl WgpuExecutable {
             )
             .pop()
     }
+    /// Raw bytes of an output slot, for a caller that reads a packed output whose bytes have no f32
+    /// reading. Mirrors [`Self::read_output_row`]'s slot: the planner places a view on its root's.
+    pub fn read_output_bytes(&self, out_idx: usize) -> Option<(Vec<u8>, mahbot_rlx_ir::DType)> {
+        let id = *self.graph.outputs.get(out_idx)?;
+        if !self.arena.has(id) {
+            return None;
+        }
+        let off = self.arena.offset(id);
+        let len = self.arena.len_of(id);
+        let dev = wgpu_device()?;
+        Some((
+            self.arena
+                .read_bytes_range(&dev.device, &dev.queue, off, len),
+            self.graph.node(id).shape.dtype(),
+        ))
+    }
 
     /// The extent the node behind `id` declares, in the slot's own elements, never more than `held` —
     /// the slot or mirror that carries its rows: an unresolved shape leaves the carrier itself as the

@@ -35,6 +35,27 @@ pub fn pack_row(pack: KvPack, src: &[f32], dst: &mut [u8]) {
     }
 }
 
+/// The exact inverse of [`pack_row`]: each code is read as its signed 8-bit value times the block's
+/// f16 scale, the value every packed reader computes for that element.
+pub fn unpack_row(pack: KvPack, src: &[u8], dst: &mut [f32]) {
+    let (block, head_dim, heads) = (pack.block, pack.head_dim, pack.kv_heads);
+    let head_bytes = pack.head_bytes();
+    for head in 0..heads {
+        let row = &src[head * head_bytes..][..head_bytes];
+        for b in 0..head_dim / block {
+            let scale = half::f16::from_bits(u16::from_le_bytes([
+                row[head_dim + b * 2],
+                row[head_dim + b * 2 + 1],
+            ]))
+            .to_f32();
+            for d in b * block..(b + 1) * block {
+                let code = row[d] as i8 as f32;
+                dst[head * head_dim + d] = code * scale;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

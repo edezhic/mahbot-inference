@@ -239,10 +239,33 @@ pub(crate) fn compile_attention(
                 false,
             )
         };
+        let (m_b, m_h, m_q, m_k, m_elems) = if matches!(
+            mask_kind,
+            mahbot_rlx_ir::op::MaskKind::Custom | mahbot_rlx_ir::op::MaskKind::Bias
+        ) && node.inputs.len() > 3
+        {
+            let mask_shape = &graph.node(node.inputs[3]).shape;
+            let (mb, mh, mq, mk) = mahbot_rlx_ir::mask_strides_for_shape(
+                mask_shape.dims(),
+                *num_heads as u32,
+                seq as u32,
+                kv_seq as u32,
+            );
+            (
+                mb,
+                mh,
+                mq,
+                mk,
+                mask_shape.num_elements().unwrap_or(0) as u32,
+            )
+        } else {
+            (0, 0, 0, 1, 0)
+        };
         let mask_off = if matches!(
             mask_kind,
             mahbot_rlx_ir::op::MaskKind::Custom | mahbot_rlx_ir::op::MaskKind::Bias
-        ) {
+        ) && node.inputs.len() > 3
+        {
             node_offset(arena, node.inputs[3])
         } else {
             0
@@ -333,6 +356,11 @@ pub(crate) fn compile_attention(
             head_dim: *head_dim as u32,
             v_head_dim: v_head_dim as u32,
             mask_kind: *mask_kind,
+            mask_batch_stride: m_b,
+            mask_head_stride: m_h,
+            mask_query_stride: m_q,
+            mask_key_stride: m_k,
+            mask_elems: m_elems,
             scale: score_scale.unwrap_or((*head_dim as f32).powf(-0.5)),
             softcap: attn_logit_softcap.unwrap_or(0.0),
             // Defaults: each input is its own contiguous buffer with row stride = hidden. A packed

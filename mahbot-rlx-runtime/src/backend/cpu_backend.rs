@@ -895,6 +895,27 @@ impl ExecutableGraph for CpuExecutable {
             .collect()
     }
 
+    fn run_read_output_bytes(
+        &mut self,
+        inputs: &[(&str, &[f32])],
+        read_indices: &[usize],
+    ) -> Vec<Option<(Vec<u8>, DType)>> {
+        self.execute(inputs);
+        read_indices
+            .iter()
+            .map(|&i| {
+                let id = *self.graph.outputs.get(i)?;
+                if !self.arena.has_buffer(id) {
+                    return None;
+                }
+                let off = self.arena.byte_offset(id);
+                let size = self.arena.byte_size(id);
+                let buf = self.arena.raw_buf();
+                Some((buf[off..off + size].to_vec(), self.storage_dtype(id)))
+            })
+            .collect()
+    }
+
     fn run_raw(&mut self, inputs: &[(&str, &[f32])]) -> Vec<(*const f32, usize)> {
         self.restore_arena_baseline();
         for &(name, data) in inputs {

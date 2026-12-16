@@ -34,6 +34,7 @@ pub const SUPPORTED_OPS: &[OpKind] = &[
     OpKind::Concat,
     OpKind::KvAppend,
     OpKind::KvPack,
+    OpKind::KvUnpack,
     OpKind::Expand,
     OpKind::Gather,
     OpKind::Reverse,

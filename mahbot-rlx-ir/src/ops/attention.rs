@@ -69,6 +69,11 @@ impl Graph {
         self.push(Op::KvPack { pack }, vec![row], shape, None)
     }
 
+    /// Unpack packed plane rows back to f32 — the inverse of [`Self::kv_pack`].
+    pub fn kv_unpack(&mut self, rows: NodeId, pack: crate::op::KvPack, shape: Shape) -> NodeId {
+        self.push(Op::KvUnpack { pack }, vec![rows], shape, None)
+    }
+
     /// Scaled dot-product attention with a custom (caller-supplied) mask.
     /// Equivalent to `attention_kind(.., MaskKind::Custom, ..)`.
     pub fn attention(

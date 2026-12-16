@@ -83,7 +83,7 @@ impl Record {
                 Some(Arrival::Forced(_)) => {
                     "MAHBOT_DEVICE=cpu cargo run --release -p mahbot-inference"
                 }
-                Some(Arrival::Absent | Arrival::Refused) | None => {
+                Some(Arrival::Absent | Arrival::Refused | Arrival::Fit) | None => {
                     "cargo run --release -p mahbot-inference"
                 }
             },

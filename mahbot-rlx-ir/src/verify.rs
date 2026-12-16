@@ -434,13 +434,124 @@ pub fn verify_op(graph: &Graph, node: &Node) -> Vec<VerifyError> {
                     ));
                 }
                 let out = graph.shape(node.id);
-                if out.dtype() != crate::DType::U8
-                    || static_num_elements(graph, node.id) != Some(pack.row_bytes())
-                {
+                let input = graph.shape(row);
+                if out.dtype() != crate::DType::U8 {
                     err(format!(
                         "KvPack writes {out}; a packed row is {} bytes of u8 codes and f16 scales",
                         pack.row_bytes()
                     ));
+                } else if input.rank() != out.rank() {
+                    err(format!(
+                        "KvPack input rank {} does not match output rank {} — the pack keeps every \
+                         leading dimension and changes only the row width",
+                        input.rank(),
+                        out.rank()
+                    ));
+                } else {
+                    let rank = out.rank();
+                    for axis in 0..rank.saturating_sub(1) {
+                        let (a, b) = (input.dim(axis), out.dim(axis));
+                        if a.is_static() && b.is_static() && a.unwrap_static() != b.unwrap_static()
+                        {
+                            err(format!(
+                                "KvPack leading dim {axis} is {} in the input and {} in the output",
+                                a.unwrap_static(),
+                                b.unwrap_static()
+                            ));
+                            break;
+                        }
+                    }
+                    let row_width = pack.head_dim * pack.kv_heads;
+                    let rows = static_num_elements(graph, row)
+                        .filter(|n| n.is_multiple_of(row_width))
+                        .map(|n| n / row_width);
+                    let out_last = static_last_dim(graph, node.id);
+                    if let Some(last) = out_last
+                        && last != pack.row_bytes()
+                    {
+                        err(format!(
+                            "KvPack writes a {last}-byte row; a packed row is {} bytes",
+                            pack.row_bytes()
+                        ));
+                    }
+                    if let Some(rows) = rows
+                        && static_num_elements(graph, node.id) != Some(rows * pack.row_bytes())
+                    {
+                        err(format!(
+                            "KvPack packs {rows} rows of {row_width} elements into {} bytes, but \
+                             the output holds {:?} elements",
+                            rows * pack.row_bytes(),
+                            static_num_elements(graph, node.id)
+                        ));
+                    }
+                }
+            }
+        }
+        Op::KvUnpack { pack } if node.inputs.len() == 1 => {
+            if let Some(message) = pack.geometry_error() {
+                err(format!("KvUnpack {message}"));
+            } else {
+                let src = node.inputs[0];
+                let in_shape = graph.shape(src);
+                let out = graph.shape(node.id);
+                if in_shape.dtype() != crate::DType::U8 {
+                    err(format!(
+                        "KvUnpack reads {}; a packed plane is u8 codes and f16 scales",
+                        in_shape
+                    ));
+                } else if out.dtype() != crate::DType::F32 {
+                    err(format!("KvUnpack writes {out}; the unpacked rows are f32"));
+                } else if in_shape.rank() != out.rank() {
+                    err(format!(
+                        "KvUnpack input rank {} does not match output rank {} — it keeps every \
+                         leading dimension and changes only the row width",
+                        in_shape.rank(),
+                        out.rank()
+                    ));
+                } else {
+                    let rank = out.rank();
+                    for axis in 0..rank.saturating_sub(1) {
+                        let (a, b) = (in_shape.dim(axis), out.dim(axis));
+                        if a.is_static() && b.is_static() && a.unwrap_static() != b.unwrap_static()
+                        {
+                            err(format!(
+                                "KvUnpack leading dim {axis} is {} in the input and {} in the output",
+                                a.unwrap_static(),
+                                b.unwrap_static()
+                            ));
+                            break;
+                        }
+                    }
+                    if let Some(last) = static_last_dim(graph, src)
+                        && last != pack.row_bytes()
+                    {
+                        err(format!(
+                            "KvUnpack reads a {last}-byte packed row; the pack states {} bytes",
+                            pack.row_bytes()
+                        ));
+                    }
+                    let row_elems = pack.head_dim * pack.kv_heads;
+                    if let Some(last) = static_last_dim(graph, node.id)
+                        && last != row_elems
+                    {
+                        err(format!(
+                            "KvUnpack writes a {last}-element row; the pack states {row_elems} \
+                             elements"
+                        ));
+                    }
+                    let rows = static_num_elements(graph, src)
+                        .filter(|n| n.is_multiple_of(pack.row_bytes()))
+                        .map(|n| n / pack.row_bytes());
+                    if let Some(rows) = rows
+                        && static_num_elements(graph, node.id) != Some(rows * row_elems)
+                    {
+                        err(format!(
+                            "KvUnpack unpacks {rows} rows into {} values, but the output holds {:?} \
+                             elements",
+                            rows * row_elems,
+                            static_num_elements(graph, node.id)
+                        ));
+                    }
                 }
             }
         }

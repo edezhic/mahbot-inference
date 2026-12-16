@@ -36,13 +36,21 @@ pub mod transcribe;
 pub mod vad;
 pub mod wake;
 
-// Every process-global cache this crate holds is cleared here and nowhere else.
-pub fn release_process_memory() {
+/// Release the graphics-side caches when an automatic fallback leaves the graphics device: the
+/// shared weight pool and other components' compiled graphics graphs. Generation's own graphs are
+/// discarded by its atomic build.
+pub(crate) fn release_graphics_memory() {
     listen::clear_graph_caches();
+    mahbot_rlx_wgpu::buffer::clear_shared_weights();
+}
+// Every process-global cache this crate holds is cleared here, and the graphics-only caches also
+// when automatic fallback leaves the graphics device.
+pub fn release_process_memory() {
+    release_graphics_memory();
     emit::clear_weight_caches();
     host::clear_rope_memo();
-    mahbot_rlx_wgpu::buffer::clear_shared_weights();
     mahbot_rlx_cpu::shared_params::clear();
+    mahbot_rlx_cpu::thunk::clear_score_scratch();
 }
 
 const _: () = assert!(

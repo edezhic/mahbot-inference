@@ -12,12 +12,12 @@ use crate::kernels::{
     FusedResidualLnParams, FusedResidualLnTeeParams, FusedResidualRmsNormParams, FusedSwiGLUParams,
     GatedDeltaNetParams, GatedResidualParams, GatherAxisParams, GatherPackedParams, GatherParams,
     GroupNormParams, GroupedMatmulParams, GruParams, Im2Col2dParams, IndexingNdParams,
-    KvPackParams, KvRead, LayerNorm2dParams, LayerNormParams, LstmParams, Mamba2Params,
-    MatmulQkvParams, MatmulStridedParams, NarrowConcatParams, NarrowSplitParams, NormRopeParams,
-    Pool1dParams, Pool2dParams, Pool3dParams, QuantI8Params, ReduceParams, ResizeNearest2xParams,
-    ReverseParams, RnnParams, RopeParams, RoundToFormatParams, SampleParams, ScaledLowpParams,
-    ScatterAddParams, SelectiveScanParams, SnakeBetaParams, SoftmaxParams, TopKParams,
-    TransposeParams, UnaryParams, WelchPeaksGpuParams, WhereParams,
+    KvPackParams, KvRead, KvUnpackParams, LayerNorm2dParams, LayerNormParams, LstmParams,
+    Mamba2Params, MatmulQkvParams, MatmulStridedParams, NarrowConcatParams, NarrowSplitParams,
+    NormRopeParams, Pool1dParams, Pool2dParams, Pool3dParams, QuantI8Params, ReduceParams,
+    ResizeNearest2xParams, ReverseParams, RnnParams, RopeParams, RoundToFormatParams, SampleParams,
+    ScaledLowpParams, ScatterAddParams, SelectiveScanParams, SnakeBetaParams, SoftmaxParams,
+    TopKParams, TransposeParams, UnaryParams, WelchPeaksGpuParams, WhereParams,
 };
 
 use super::RowMove;
@@ -382,6 +382,11 @@ pub(crate) enum Step {
     /// lowered against: its head width and block are the module's own literals.
     KvPack {
         params: KvPackParams,
+        pack: mahbot_rlx_ir::op::KvPack,
+    },
+    /// Packed resident rows back to f32 values, the inverse of `KvPack`.
+    KvUnpack {
+        params: KvUnpackParams,
         pack: mahbot_rlx_ir::op::KvPack,
     },
     Rope {
@@ -994,6 +999,7 @@ impl Step {
             Step::CastF32ToF16 { .. } => true,
             // The pack's only extent is a row's block count, a width rather than a bucket axis.
             Step::KvPack { .. } => false,
+            Step::KvUnpack { .. } => false,
             // Attention: WGSL kernel uses `seq_q_stride`/`seq_k_stride` (full extent, set at compile time) for
             // per-(batch, head) offset math, and `params.seq_q`/`params.seq_k` for loop bounds only.
             Step::Attention { .. } => true,
@@ -1091,6 +1097,7 @@ pub(crate) fn step_name(step: &Step) -> &'static str {
         Step::Attention { band: true, .. } => "attention_band",
         Step::Attention { .. } => "attention",
         Step::KvPack { .. } => "kv_pack",
+        Step::KvUnpack { .. } => "kv_unpack",
         Step::Rope { .. } => "rope",
         Step::NormRope { .. } => "norm_rope",
         Step::Expand { .. } => "expand",

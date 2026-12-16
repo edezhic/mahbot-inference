@@ -16,7 +16,7 @@
 //
 // `plan_attention` routes `MaskKind::Window(_)` here instead and refuses, naming
 // the shapes, any geometry this entry cannot hold. A dense step is taken here
-// only where its many-row arrangement no longer fits its 512 MiB scratch cap
+// only where its many-row arrangement no longer fits its scratch cap
 // *and* the cooperative dense square form (`backend::attention_route`'s
 // `dense_coop`) does not take it: the stand's four global layers at 8 192 rows
 // are that form's now, and this kernel is what they keep where the adapter

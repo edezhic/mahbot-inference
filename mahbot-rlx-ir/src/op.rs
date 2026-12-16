@@ -269,6 +269,7 @@ pub enum OpKind {
     AdaLayerNorm,
     GatedResidual,
     DynamicUpdateSlice,
+    KvUnpack,
 }
 
 /// An operand inside a fused `ChainStep`: either a graph input or an `ElementwiseRegion` input.
@@ -587,6 +588,12 @@ pub enum Op {
     /// scale taken from that block's own largest magnitude. The row is `[1, 1, n]` f32; the packed
     /// row is `[1, 1, pack.row_bytes()]` u8, which the append writes and attention reads where it lies.
     KvPack {
+        pack: KvPack,
+    },
+    /// Unpack `n` rows from a resident plane's [`KvPack`] form back to f32 values: `[..., rows *
+    /// row_bytes]` u8 rows become `[..., rows * kv_heads * head_dim]` f32 rows, each code read as
+    /// its signed 8-bit value times the block's f16 scale.
+    KvUnpack {
         pack: KvPack,
     },
     Expand {
@@ -1061,6 +1068,7 @@ impl Op {
             Op::Concat { .. } => OpKind::Concat,
             Op::KvAppend { .. } => OpKind::KvAppend,
             Op::KvPack { .. } => OpKind::KvPack,
+            Op::KvUnpack { .. } => OpKind::KvUnpack,
             Op::Expand { .. } => OpKind::Expand,
             Op::Gather { .. } => OpKind::Gather,
             Op::Reverse { .. } => OpKind::Reverse,
@@ -1279,6 +1287,7 @@ impl Op {
             Op::Conjugate => 1,       // z (C64)
             Op::KvAppend { .. } => 2, // cache, row
             Op::KvPack { .. } => 1,   // the row
+            Op::KvUnpack { .. } => 1, // the packed rows
             Op::DotGeneral { .. } => 2,
             Op::FusedAttentionBlock {
                 has_bias, has_rope, ..
@@ -1419,6 +1428,7 @@ impl core::fmt::Display for Op {
             Op::Concat { axis } => write!(f, "concat(axis={axis})"),
             Op::KvAppend { axis, pos } => write!(f, "kv_append(axis={axis}, pos={pos})"),
             Op::KvPack { pack } => write!(f, "kv_pack(block={})", pack.block),
+            Op::KvUnpack { pack } => write!(f, "kv_unpack(block={})", pack.block),
             Op::Expand { .. } => write!(f, "expand"),
             Op::Gather { axis } => write!(f, "gather(axis={axis})"),
             Op::Reduce { op, axes, .. } => write!(f, "reduce_{op:?}({axes:?})"),

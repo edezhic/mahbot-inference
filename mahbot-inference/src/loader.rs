@@ -267,6 +267,9 @@ pub enum Lfm3Layer {
 /// is `kinds.len()`: the arrays are the declaration, not a number beside them.
 #[derive(Clone, Debug)]
 pub struct Lfm3Config {
+    /// `lfm3.context_length`: the longest sequence the file declares it is served over. The
+    /// generation path bounds every call by this declaration.
+    pub context_length: usize,
     pub d: usize,
     pub ffn: usize,
     pub heads: usize,
@@ -1378,7 +1381,17 @@ fn merge_lfm3(file: &GgufFile) -> Result<Lfm3Config> {
             },
         })
         .collect();
+    let context_length = need_u32(file, "lfm3.context_length").map_err(|error| {
+        anyhow!("the generation path bounds its calls by `lfm3.context_length`, which the file does not declare: {error}")
+    })?;
+    if context_length == 0 {
+        bail!(
+            "the generation file declares `lfm3.context_length` as 0 tokens: there is no context \
+             to serve a call over"
+        );
+    }
     Ok(Lfm3Config {
+        context_length,
         d: need_u32(file, "lfm3.embedding_length")?,
         ffn: need_u32(file, "lfm3.feed_forward_length")?,
         heads: need_u32(file, "lfm3.attention.head_count")?,

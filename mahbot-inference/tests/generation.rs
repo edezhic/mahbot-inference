@@ -12,6 +12,8 @@ use mahbot_inference::generate::{Generator, Mode};
 use mahbot_inference::stand::{GENERATION_PROMPT, GENERATION_STEPS};
 use mahbot_inference::{device, reference};
 
+mod support;
+
 /// The device and the route counters it feeds are process-global, so the two calls here must not run
 /// at once whatever `--test-threads` says: a call would count another's projections.
 static DEVICE: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -65,11 +67,24 @@ fn the_generation_call_answers_the_pinned_tokens() {
         rows <= 131 && rows + 4 >= 131,
         "the longer arrangement asks for 131 tokens and comes to {rows}"
     );
+    let context = generator.context();
+    assert!(
+        context > 4096,
+        "the bound follows the file's declared context ({context}), not the old constant"
+    );
+    let longer = generator
+        .text_for_prompt_rows(GENERATION_PROMPT, 4097)
+        .expect("a prompt past the old 4096 constant is served by the declared context");
+    let longer_rows = generator.prompt_rows(&longer);
+    assert!(
+        longer_rows <= 4097 && longer_rows + 4 >= 4097,
+        "the longer arrangement comes to {longer_rows} rows"
+    );
     assert!(
         generator
-            .text_for_prompt_rows(GENERATION_PROMPT, mahbot_inference::generate::CONTEXT)
+            .text_for_prompt_rows(GENERATION_PROMPT, context)
             .is_err(),
-        "a prompt past the context bound is refused"
+        "a prompt at the declared context is refused, naming the declaration"
     );
     assert!(
         generator
@@ -78,7 +93,9 @@ fn the_generation_call_answers_the_pinned_tokens() {
         "an absurd target is refused rather than overflowing the bound"
     );
     let cache = device::cache().expect("a cache representation");
-    let shipped = device::settled() != "cpu" && cache == device::Cache::Packed;
+    let shipped = device::settled() != "cpu"
+        && cache == device::Cache::Packed
+        && std::env::var_os("MAHBOT_PROMPT_PART").is_none();
     quality(&answer, cache);
     let moved = reference::first_divergence(&answer.tokens, reference::STAND_GENERATION_TOKENS);
     // The pin is the shipped packed cache's answer; the processor's arithmetic, the half-width cache
@@ -123,6 +140,13 @@ fn the_generation_call_answers_the_pinned_tokens() {
             "no packed multiply fell off the device: {routes:?}"
         );
     }
+    let repeat = generator
+        .generate_steps(GENERATION_PROMPT, GENERATION_STEPS)
+        .expect("a repeated generation");
+    assert_eq!(
+        repeat.tokens, answer.tokens,
+        "the short call answers the same tokens every time"
+    );
     let first = generator
         .generate(GENERATION_PROMPT, 8, Mode::Sample { seed: 7 })
         .expect("a sampled generation");
@@ -173,18 +197,31 @@ fn the_long_call_answers_the_pinned_tokens() {
     let _device = one_call_at_a_time();
     let prompt = reference::LONG_CALL_PARAGRAPH.repeat(reference::LONG_CALL_REPEATS);
     let mut generator = Generator::open().expect("the generation family's file opens");
-    // The bound is what this call exists to exercise, so the answer below must be the bounded
-    // walk's: on the graphics path each of the five windowed layers takes the band kernel's
-    // causal-window form, and a call that fell back would answer the same tokens without it.
+    // The bound is what this call exists to exercise: the prompt is split into batched chunks, the
+    // windowed layers take their dense multi-row form inside a chunk, and the decode steps take the
+    // single-row form against the resident planes.
     mahbot_rlx_wgpu::kernels::reset_attention_route_counts();
     let answer = generator
         .generate_steps(&prompt, reference::LONG_CALL_STEPS)
         .expect("a long generation");
     if device::settled() != "cpu" {
         let routes = mahbot_rlx_wgpu::kernels::attention_route_counts();
+        let part = answer.footprint.part_rows;
+        let remainder = answer.footprint.prompt_rows % part;
+        let multi_row_chunks =
+            (answer.footprint.prompt_rows / part) as u64 + u64::from(remainder > 1);
         assert_eq!(
-            routes.band, 5,
-            "the long call's five windowed layers take the bounded band form: {routes:?}"
+            routes.decomposed,
+            11 * multi_row_chunks,
+            "every prompt chunk of more than one row takes the dense multi-row form in its eleven \
+             attention layers: {routes:?}"
+        );
+        let decode_chunks = u64::from(remainder == 1);
+        assert_eq!(
+            routes.decode,
+            (reference::LONG_CALL_STEPS as u64 + decode_chunks) * 11,
+            "its eight decode steps and any one-row remainder chunk take the decode form: \
+             {routes:?}"
         );
     }
     assert_eq!(
@@ -212,7 +249,9 @@ fn the_long_call_answers_the_pinned_tokens() {
         answer.phases
     );
     let cache = device::cache().expect("a cache representation");
-    let shipped = device::settled() != "cpu" && cache == device::Cache::Packed;
+    let shipped = device::settled() != "cpu"
+        && cache == device::Cache::Packed
+        && std::env::var_os("MAHBOT_PROMPT_PART").is_none();
     let moved = reference::first_divergence(&answer.tokens, reference::LONG_CALL_TOKENS);
     // The pin is the shipped packed cache's answer; every other arm is reported where it differs.
     if !shipped {
@@ -247,4 +286,17 @@ fn the_long_call_answers_the_pinned_tokens() {
         again.tokens, answer.tokens,
         "the long call answers the same tokens every time"
     );
+    // The fixed split and a single whole-prompt chunk agree: the remainder chunk carries every
+    // earlier row and state into its own graph rather than reading zeroed resident planes.
+    if std::env::var_os("MAHBOT_PROMPT_PART").is_none() {
+        let whole = support::with_switch("MAHBOT_PROMPT_PART", "1024", || {
+            generator
+                .generate_steps(&prompt, reference::LONG_CALL_STEPS)
+                .expect("a single-chunk long generation")
+        });
+        assert_eq!(
+            whole.tokens, answer.tokens,
+            "the fixed 256-row split and a single-chunk prompt split agree"
+        );
+    }
 }

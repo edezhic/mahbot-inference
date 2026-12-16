@@ -14,10 +14,10 @@ const BLOCK: u32 = %BLOCK%u;
 const PER_HEAD: u32 = HEAD_DIM / BLOCK;
 
 struct Params {
-    src_off: u32, // first element of the f32 row, in the source slot's own units
-    dst_off: u32, // first byte of the packed row, in the destination slot's
-    total: u32,   // blocks in the row: kv_heads * PER_HEAD
-    _p0: u32,
+    src_off: u32, // first element of the f32 rows, in the source slot's own units
+    dst_off: u32, // first byte of the packed rows, in the destination slot's
+    total: u32,   // blocks in one row: kv_heads * PER_HEAD
+    rows: u32,    // rows to pack
 };
 
 @group(0) @binding(0) var<storage, read_write> arena: array<f32>;
@@ -49,27 +49,32 @@ fn code_at(base: u32, at: u32, inv: f32) -> u32 {
 fn kv_pack(@builtin(global_invocation_id) gid: vec3<u32>,
            @builtin(num_workgroups) ngs: vec3<u32>) {
     let t = gid.x + gid.y * ngs.x * 64u;
-    if (t >= params.total) { return; }
-    let head = t / PER_HEAD;
-    let block = t % PER_HEAD;
-    let head_base = params.dst_off + head * (HEAD_DIM + PER_HEAD * 2u);
-    let scale = scale_at(params.src_off, head, block);
+    if (t >= params.total * params.rows) { return; }
+    let row = t / params.total;
+    let block_total = t % params.total;
+    let head = block_total / PER_HEAD;
+    let block = block_total % PER_HEAD;
+    let heads = params.total / PER_HEAD;
+    let src_base = params.src_off + row * heads * HEAD_DIM;
+    let dst_base = params.dst_off + row * heads * (HEAD_DIM + PER_HEAD * 2u);
+    let head_base = dst_base + head * (HEAD_DIM + PER_HEAD * 2u);
+    let scale = scale_at(src_base, head, block);
     let inv = select(0.0, 1.0 / scale, scale != 0.0);
     // The block's BLOCK codes as whole words, four bytes each: every word written here has this one
     // invocation as its owner, so the pass needs no read-modify-write and cannot race.
     let codes_at = head_base + block * BLOCK;
     for (var w = 0u; w < BLOCK / 4u; w = w + 1u) {
         let at = head * HEAD_DIM + block * BLOCK + w * 4u;
-        let word = code_at(params.src_off, at, inv)
-            | (code_at(params.src_off, at + 1u, inv) << 8u)
-            | (code_at(params.src_off, at + 2u, inv) << 16u)
-            | (code_at(params.src_off, at + 3u, inv) << 24u);
+        let word = code_at(src_base, at, inv)
+            | (code_at(src_base, at + 1u, inv) << 8u)
+            | (code_at(src_base, at + 2u, inv) << 16u)
+            | (code_at(src_base, at + 3u, inv) << 24u);
         arena[(codes_at >> 2u) + w] = bitcast<f32>(word);
     }
     // Two consecutive blocks of a head share the word their two-byte scales live in, so the even
     // block writes that word for both; the guard's even block count leaves it a neighbour.
     if (block % 2u == 0u) {
-        let next = scale_at(params.src_off, head, block + 1u);
+        let next = scale_at(src_base, head, block + 1u);
         let sb = head_base + HEAD_DIM + block * 2u;
         arena[sb >> 2u] = bitcast<f32>(pack2x16float(vec2<f32>(scale, next)));
     }

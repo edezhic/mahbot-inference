@@ -592,14 +592,14 @@ impl CompiledGraph {
         self.inner.try_collect()
     }
 
-    /// Run and read back only selected outputs (logits-only decode).
-    pub fn run_read_outputs(
-        &mut self,
+    /// Run `run` with the staging boundary inputs merged ahead of the caller's inputs, when the
+    /// staging graph has not yet been bound.
+    fn with_staged<T>(
+        staging: Option<&Staging>,
         inputs: &[(&str, &[f32])],
-        read_indices: Option<&[usize]>,
-    ) -> Vec<Vec<f32>> {
-        self.ensure_prepared();
-        match self.staging.as_ref() {
+        run: impl FnOnce(&[(&str, &[f32])]) -> T,
+    ) -> T {
+        match staging {
             Some(st) if !st.bound => {
                 let mut merged: Vec<(&str, &[f32])> =
                     Vec::with_capacity(inputs.len() + st.boundary.len());
@@ -607,10 +607,34 @@ impl CompiledGraph {
                 for (name, vals) in st.boundary.iter().zip(st.values.iter()) {
                     merged.push((name.as_str(), vals.as_slice()));
                 }
-                self.inner.run_read_outputs(&merged, read_indices)
+                run(&merged)
             }
-            _ => self.inner.run_read_outputs(inputs, read_indices),
+            _ => run(inputs),
         }
+    }
+
+    /// Run and read back only selected outputs (logits-only decode).
+    pub fn run_read_outputs(
+        &mut self,
+        inputs: &[(&str, &[f32])],
+        read_indices: Option<&[usize]>,
+    ) -> Vec<Vec<f32>> {
+        self.ensure_prepared();
+        Self::with_staged(self.staging.as_deref(), inputs, |inputs| {
+            self.inner.run_read_outputs(inputs, read_indices)
+        })
+    }
+
+    /// Run and read the requested outputs as raw bytes with their dtype.
+    pub fn run_read_output_bytes(
+        &mut self,
+        inputs: &[(&str, &[f32])],
+        read_indices: &[usize],
+    ) -> Vec<Option<(Vec<u8>, mahbot_rlx_ir::DType)>> {
+        self.ensure_prepared();
+        Self::with_staged(self.staging.as_deref(), inputs, |inputs| {
+            self.inner.run_read_output_bytes(inputs, read_indices)
+        })
     }
 
     /// Read one row from a row-major output tensor after a forward pass.

@@ -3,21 +3,21 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! What the generation family's resident cache costs a context row, measured from a step graph at
-//! the capacity the engine admits rather than from the stand's short row (which reaches ~150 plane
-//! rows and cannot show it).
+//! capacities the generation path serves rather than from the stand's short row (which reaches ~150
+//! plane rows and cannot show it).
 //!
-//! Three capacities, one below the window's ring, one past it and one at the bound the engine
-//! admits, separate the two plane classes: the six whole-context layers' cost grows with the
-//! capacity, the five windowed layers' ring stops at the window. `arena_bytes` is the backend's
-//! resident figure — the arena, which on the processor is a resident handle's only copy.
+//! Three capacities, one below the window's ring, one past it and one at the 32k take's context,
+//! separate the two plane classes: the six whole-context layers' cost grows with the capacity, the
+//! five windowed layers' ring stops at the window. `arena_bytes` is the backend's resident figure
+//! — the arena, which on the processor is a resident handle's only copy.
 
 use std::sync::Arc;
 
 use mahbot_inference::graphs::{self, Compiled, Lfm3Plan, Lfm3Sides, ring_slots};
 use mahbot_inference::loader::{self, Model};
 
-/// Below the window's ring, past it, and at the context bound the engine admits.
-const CAPACITIES: [usize; 3] = [128, 512, 4096];
+/// Below the window's ring, past it, and at the 32k take's context.
+const CAPACITIES: [usize; 3] = [128, 512, 32_768];
 
 #[test]
 #[ignore = "measurement: the generation cache's cost per row, from a step graph at the bound"]
@@ -82,9 +82,9 @@ fn the_generation_cache_costs_its_rows() {
     // A mask's slot rounds up to the arena's alignment, which can move a slope by a byte over the
     // span; a plane re-widened to 32 bits would double it. The whole-context slope is a plain
     // difference of two arenas and comes out exact. The ring's is a difference of differences over
-    // an arena that also holds the weights, so the processor's per-slot rounding rides on it — 3
-    // bytes of a 5,440-byte row — while the graphics plan rounds to the byte. A plane at the wrong
-    // width is off by a whole element over the row, far outside either bound.
+    // an arena that also holds the weights, so the processor's per-slot rounding rides on it — a
+    // few bytes of one row — while the graphics plan rounds to the byte. A plane at the wrong width
+    // is off by a whole element over the row, far outside either bound.
     assert_eq!(
         (full - mask).round(),
         2.0 * row * full_layers as f64,

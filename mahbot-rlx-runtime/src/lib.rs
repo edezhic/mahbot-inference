@@ -67,6 +67,7 @@ pub use aot_cache::{AotCache, AotCacheError};
 pub use backend::{Backend, ExecutableGraph, compile_hir, compile_module};
 pub use binding_limit::{
     binding_arena_bytes, binding_largest_tensor_bytes, device_binding_limit, device_stripe_reserve,
+    planned_graph_bytes,
 };
 pub use capabilities::ExecutableCapabilities;
 pub use compiled::CompiledGraph;

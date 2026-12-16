@@ -98,6 +98,17 @@ impl ExecutableGraph for WgpuExecutableWrapper {
     ) -> Vec<Vec<f32>> {
         self.inner.run_read_outputs(inputs, read_indices)
     }
+    fn run_read_output_bytes(
+        &mut self,
+        inputs: &[(&str, &[f32])],
+        read_indices: &[usize],
+    ) -> Vec<Option<(Vec<u8>, mahbot_rlx_ir::DType)>> {
+        let _ = self.inner.run_read_outputs(inputs, Some(&[]));
+        read_indices
+            .iter()
+            .map(|&idx| self.inner.read_output_bytes(idx))
+            .collect()
+    }
     fn set_sample_seeds(&mut self, seeds: &[u64]) -> bool {
         self.inner.set_sample_seeds(seeds)
     }

@@ -74,7 +74,10 @@ pub(crate) const ATTENTION_DECOMPOSE_MAX_HEAD_DIM: u32 = 512;
 /// [`crate::backend::compute_scratch_bytes`] books an admitted plan's own
 /// [`AttentionPlan::scratch_bytes`] as the tail, so every admitted plan is sized by itself and this
 /// cap is what decides admission — the floor under the tail is gone.
-pub(crate) const ATTENTION_DECOMPOSE_MAX_SCRATCH_BYTES: u64 = 512 << 20;
+/// The many-row dense arrangement's scratch ceiling: 2 GiB, enough for a chunked prompt pass over
+/// a long context (a 256-row chunk at a 33k-key context is about 1.1 GiB of regions) while staying
+/// inside the graphics device's single-buffer limit. Beyond it the fused kernel is the only route.
+pub(crate) const ATTENTION_DECOMPOSE_MAX_SCRATCH_BYTES: u64 = 2 << 30;
 
 /// Query rows the cooperative dense square form walks per pass. Its score matrix is materialised in
 /// full for `chunk` rows over every key, and a chunk of 2 048 at 8 192 keys and four `(batch,
@@ -885,7 +888,11 @@ pub(crate) fn plan_attention(
         .saturating_add(v_spare)
         .saturating_mul(4)
         <= ATTENTION_DECOMPOSE_MAX_SCRATCH_BYTES;
-    let coop_chunk = dense_coop_admits(mask_kind_id, seq_q, seq_k, hd, hd_v, batch, h, nkv);
+    let coop_chunk = if kv_pack.is_some() {
+        None
+    } else {
+        dense_coop_admits(mask_kind_id, seq_q, seq_k, hd, hd_v, batch, h, nkv)
+    };
     let coop_regions = coop_chunk.map(|chunk| {
         scratch_regions(ScratchShape {
             batch,
@@ -923,21 +930,25 @@ pub(crate) fn plan_attention(
         && seq_q == seq_k
         && seq_q >= ATTENTION_DECOMPOSE_MIN_Q
         && seq_k > window.saturating_add(1);
-    let band = match mask_kind_id {
-        // Kind 5 is admitted here or refused: no other arrangement computes it.
-        BAND_MASK_KIND => {
-            if let Some(refusal) = band_admission.as_ref().err() {
-                return Err(refusal.clone());
+    let band = if kv_pack.is_some() {
+        false
+    } else {
+        match mask_kind_id {
+            // Kind 5 is admitted here or refused: no other arrangement computes it.
+            BAND_MASK_KIND => {
+                if let Some(refusal) = band_admission.as_ref().err() {
+                    return Err(refusal.clone());
+                }
+                true
             }
-            true
+            // `MaskKind::None`: a refusal is a fallback rather than an error — the step keeps the arrangement
+            // below.
+            0 => band_wanted && band_admission.is_ok(),
+            // `MaskKind::SlidingWindow`: the same fallback — the step keeps the arrangement below, which
+            // reads every key the mask then zeroes rather than failing.
+            3 => band_windowed && band_admission.is_ok(),
+            _ => false,
         }
-        // `MaskKind::None`: a refusal is a fallback rather than an error — the step keeps the arrangement
-        // below.
-        0 => band_wanted && band_admission.is_ok(),
-        // `MaskKind::SlidingWindow`: the same fallback — the step keeps the arrangement below, which
-        // reads every key the mask then zeroes rather than failing.
-        3 => band_windowed && band_admission.is_ok(),
-        _ => false,
     };
     // A step the band kernel would have taken — a dense square whose many-row square is past its cap or
     // whose cooperative form booked chunk-sized regions, or a causal-window step the window bounds —
@@ -963,6 +974,7 @@ pub(crate) fn plan_attention(
     // so taking it as the cooperative form's fallback would write past the booked reserve.
     let decompose = !band
         && !dense_coop
+        && kv_pack.is_none()
         && decompose_attention(&AttentionGeometry {
             seq_q,
             seq_k,
@@ -1345,7 +1357,7 @@ mod tests {
             ..at
         };
         assert!(!decompose_attention(&over));
-        let huge = geom(4096, 4096);
+        let huge = geom(16384, 16384);
         assert!(huge.seq_q >= ATTENTION_DECOMPOSE_MIN_Q);
         assert!(huge.head_dim <= ATTENTION_DECOMPOSE_MAX_HEAD_DIM);
         assert!(huge.scratch_floats * 4 > ATTENTION_DECOMPOSE_MAX_SCRATCH_BYTES);
@@ -2250,7 +2262,7 @@ mod tests {
 
     #[test]
     fn a_dense_square_step_the_band_kernel_refuses_keeps_its_route() {
-        let plan = plan_dense(8192, 4, 4, 96).unwrap_or_else(|r| panic!("{r}"));
+        let plan = plan_dense(16384, 4, 4, 96).unwrap_or_else(|r| panic!("{r}"));
         assert!(!plan.band, "96-wide heads have no band form");
         assert!(!plan.dense_coop, "nor have they a whole tile width");
         assert!(
@@ -2506,5 +2518,35 @@ mod tests {
             plan(pack(32, 64, 2), 136).is_ok(),
             "a well-formed packed step plans"
         );
+    }
+
+    #[test]
+    fn a_packed_bias_step_routes_fused_with_the_masks_query_stride() {
+        let pack = mahbot_rlx_ir::op::KvPack {
+            block: 32,
+            head_dim: 64,
+            kv_heads: 2,
+        };
+        let mut g = Graph::new("packed_bias");
+        let q = g.input("q", Shape::new(&[1, 4, 128], DType::F32));
+        let k = g.input("k", Shape::new(&[1, 4, 136], DType::U8));
+        let v = g.input("v", Shape::new(&[1, 4, 136], DType::U8));
+        let m = g.input("m", Shape::new(&[1, 1, 4, 4], DType::F32));
+        let attn = g.add_node(
+            Op::Attention {
+                num_heads: 2,
+                head_dim: 64,
+                v_head_dim: None,
+                mask_kind: MaskKind::Bias,
+                score_scale: None,
+                attn_logit_softcap: None,
+                kv_pack: Some(pack),
+            },
+            vec![q, k, v, m],
+            Shape::new(&[1, 4, 128], DType::F32),
+        );
+        let plan = plan_attention(&g, g.node(attn)).expect("a packed bias plan");
+        assert!(!plan.decompose && !plan.band && !plan.dense_coop);
+        assert_eq!((plan.m_b, plan.m_h, plan.m_q, plan.m_k), (0, 0, 4, 1));
     }
 }

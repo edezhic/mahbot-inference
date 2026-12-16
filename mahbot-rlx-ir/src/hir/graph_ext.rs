@@ -131,6 +131,16 @@ impl<'a> HirMut<'a> {
         self.0.mir(crate::Op::KvPack { pack }, vec![row], shape)
     }
 
+    /// Unpack packed plane rows back to f32 — the inverse of [`Self::kv_pack`].
+    pub fn kv_unpack(
+        &mut self,
+        rows: HirNodeId,
+        pack: crate::op::KvPack,
+        shape: Shape,
+    ) -> HirNodeId {
+        self.0.mir(crate::Op::KvUnpack { pack }, vec![rows], shape)
+    }
+
     /// Additive attention bias `[batch, num_heads, query_len, key_len]`.
     pub fn attention_bias(
         &mut self,

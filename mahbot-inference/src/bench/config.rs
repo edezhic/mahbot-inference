@@ -203,6 +203,7 @@ impl BenchConfig {
         crate::host_width::resolved_of(env("MAHBOT_HOST_F16")).map_err(Refused::new)?;
         crate::device::kv_width_of(env("MAHBOT_KV_WIDTH")).map_err(Refused::new)?;
         crate::generate::prompt_tokens_of(env("MAHBOT_PROMPT_TOKENS")).map_err(Refused::new)?;
+        crate::generate::prompt_part_of(env("MAHBOT_PROMPT_PART")).map_err(Refused::new)?;
         let arms = crate::run::arm_reasons(|name| env(name).is_some());
 
         Ok(Self {

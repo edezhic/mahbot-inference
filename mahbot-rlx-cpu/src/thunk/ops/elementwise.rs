@@ -1842,17 +1842,55 @@ pub(crate) fn exec_kv_append(t: &Thunk, base: *mut u8) {
     }
 }
 
-/// [`Thunk::KvPack`]: one row packed into a resident plane's head-major byte row — each head's
-/// `head_dim` codes, then its `head_dim/block` little-endian `f16` scales.
+/// [`Thunk::KvPack`]: `rows` consecutive rows packed into a resident plane's head-major byte rows —
+/// each head's `head_dim` codes, then its `head_dim/block` little-endian `f16` scales.
 pub(crate) fn exec_kv_pack(t: &Thunk, base: *mut u8) {
-    let Thunk::KvPack { src, dst, pack } = t else {
+    let Thunk::KvPack {
+        src,
+        dst,
+        pack,
+        rows,
+    } = t
+    else {
         unreachable!()
     };
+    let row_elems = pack.head_dim * pack.kv_heads;
+    let row_bytes = pack.row_bytes();
+    for r in 0..*rows as usize {
+        unsafe {
+            let row = std::slice::from_raw_parts(
+                base.add(*src + r * row_elems * 4) as *const f32,
+                row_elems,
+            );
+            let out = std::slice::from_raw_parts_mut(base.add(*dst + r * row_bytes), row_bytes);
+            crate::kv_pack::pack_row(*pack, row, out);
+        }
+    }
+}
+
+/// [`Thunk::KvUnpack`]: `rows` packed rows back to f32 values, each element the code times its
+/// block's scale.
+pub(crate) fn exec_kv_unpack(t: &Thunk, base: *mut u8) {
+    let Thunk::KvUnpack {
+        src,
+        dst,
+        pack,
+        rows,
+    } = t
+    else {
+        unreachable!()
+    };
+    let row_elems = pack.head_dim * pack.kv_heads;
+    let row_bytes = pack.row_bytes();
     unsafe {
-        let row =
-            std::slice::from_raw_parts(base.add(*src) as *const f32, pack.head_dim * pack.kv_heads);
-        let out = std::slice::from_raw_parts_mut(base.add(*dst), pack.row_bytes());
-        crate::kv_pack::pack_row(*pack, row, out);
+        for r in 0..*rows as usize {
+            let packed = std::slice::from_raw_parts(base.add(*src + r * row_bytes), row_bytes);
+            let out = std::slice::from_raw_parts_mut(
+                base.add(*dst + r * row_elems * 4) as *mut f32,
+                row_elems,
+            );
+            crate::kv_pack::unpack_row(*pack, packed, out);
+        }
     }
 }
 

@@ -829,6 +829,92 @@ fn a_mask_with_a_hole_in_the_middle_reads_both_sides_and_nothing_of_the_hole() {
     }
 }
 
+/// A bias mask broadcast over heads (`[1, 1, Q, K]`) drives every head with the same additive row
+/// the equivalent dense `[1, H, Q, K]` mask carries, so both shapes answer the same bits.
+#[test]
+fn a_broadcast_bias_mask_matches_the_equivalent_dense_bias_mask() {
+    let (nh, dh) = (3usize, 8usize);
+    let hs = nh * dh;
+    let f = DType::F32;
+    for s in [5usize, 40usize] {
+        let run = |broadcast: bool| -> Vec<f32> {
+            let mut g = Graph::new("broadcast_bias");
+            let q = g.input("q", Shape::new(&[1, s, hs], f));
+            let k = g.input("k", Shape::new(&[1, s, hs], f));
+            let v = g.input("v", Shape::new(&[1, s, hs], f));
+            let mask_shape = if broadcast {
+                vec![1, 1, s, s]
+            } else {
+                vec![1, nh, s, s]
+            };
+            let m = g.input("mask", Shape::new(&mask_shape, f));
+            let a = g.attention_bias(q, k, v, m, nh, dh, Shape::new(&[1, s, hs], f));
+            g.set_outputs(vec![a]);
+            let qd: Vec<f32> = (0..s * hs).map(|i| (i as f32 * 0.37).sin()).collect();
+            let kd: Vec<f32> = (0..s * hs).map(|i| (i as f32 * 0.11).cos()).collect();
+            let vd: Vec<f32> = (0..s * hs).map(|i| (i as f32 * 0.07).sin()).collect();
+            let row: Vec<f32> = (0..s * s).map(|i| ((i % 13) as f32 - 6.0) * 0.01).collect();
+            let md: Vec<f32> = if broadcast {
+                row.clone()
+            } else {
+                (0..nh).flat_map(|_| row.iter().copied()).collect()
+            };
+            run_graph(&g, &[(q, &qd), (k, &kd), (v, &vd), (m, &md)], a, s * hs)
+        };
+        let dense = run(false);
+        let broadcast = run(true);
+        for (i, (d, b)) in dense.iter().zip(&broadcast).enumerate() {
+            assert!(
+                (d - b).abs() < 1e-6,
+                "seq {s}, output {i}: dense {d} vs broadcast {b}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_bias_mask_hides_its_dropped_keys() {
+    for (nh, dh, q_s, k_s) in [(2usize, 8usize, 2usize, 6usize), (16, 128, 18, 165)] {
+        let hs = nh * dh;
+        let f = DType::F32;
+        let run = |hidden: f32| -> Vec<f32> {
+            let mut g = Graph::new("hidden_bias");
+            let q = g.input("q", Shape::new(&[1, q_s, hs], f));
+            let k = g.input("k", Shape::new(&[1, k_s, hs], f));
+            let v = g.input("v", Shape::new(&[1, k_s, hs], f));
+            let m = g.input("mask", Shape::new(&[1, 1, q_s, k_s], f));
+            let a = g.attention_bias(q, k, v, m, nh, dh, Shape::new(&[1, q_s, hs], f));
+            g.set_outputs(vec![a]);
+            let qd: Vec<f32> = (0..q_s * hs).map(|i| (i as f32 * 0.3).sin()).collect();
+            let mut kd = vec![0f32; k_s * hs];
+            let mut vd = vec![0f32; k_s * hs];
+            for i in 0..(k_s - 2) * hs {
+                kd[i] = hidden;
+                vd[i] = hidden;
+            }
+            for i in (k_s - 2) * hs..k_s * hs {
+                kd[i] = (i as f32 * 0.11).cos();
+                vd[i] = (i as f32 * 0.07).sin();
+            }
+            let mut md = vec![-1.0e30f32; q_s * k_s];
+            for qi in 0..q_s {
+                for ki in (k_s - 2)..k_s {
+                    md[qi * k_s + ki] = 0.0;
+                }
+            }
+            run_graph(&g, &[(q, &qd), (k, &kd), (v, &vd), (m, &md)], a, q_s * hs)
+        };
+        let zero = run(0.0);
+        let rand = run(7.5);
+        for (i, (z, r)) in zero.iter().zip(&rand).enumerate() {
+            assert!(
+                (z - r).abs() < 1e-5,
+                "shape q{q_s} k{k_s}: output {i}: zero {z} vs hidden {r}"
+            );
+        }
+    }
+}
+
 fn run_graph(g: &Graph, inputs: &[(NodeId, &[f32])], out_id: NodeId, out_len: usize) -> Vec<f32> {
     let plan = mahbot_rlx_compile::memory::plan_memory(g);
     let mut arena = crate::arena::Arena::from_plan(plan);

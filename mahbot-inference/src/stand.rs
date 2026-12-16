@@ -240,14 +240,10 @@ fn generation(row: &Row, text: &str, steps: usize, deadline: &Deadline) -> Resul
     };
     let rows = lever.then(|| generator.prompt_rows(&text));
     if let Some(rows) = rows
-        && rows + steps > crate::generate::CONTEXT
+        && rows + steps > generator.context()
     {
-        let room = crate::generate::CONTEXT.saturating_sub(rows);
-        let reason = format!(
-            "a {rows}-token prompt leaves {room} token(s) of the {}-token context for the row's \
-             {steps} decode steps",
-            crate::generate::CONTEXT
-        );
+        let context = generator.context();
+        let reason = crate::generate::context_budget_text(rows, steps, context);
         let target = requested.expect("the prompt-length lever named a target");
         return Ok(refused_generation(row, t.ms(), reason, target, steps));
     }
@@ -322,8 +318,11 @@ fn generation(row: &Row, text: &str, steps: usize, deadline: &Deadline) -> Resul
     let footprint = warm.footprint;
     let mut detail = run::detail([
         ("prompt_rows", json!(footprint.prompt_rows)),
+        ("chunks", json!(footprint.chunks)),
+        ("part_rows", json!(footprint.part_rows)),
         ("capacity", json!(footprint.capacity)),
         ("tokens", json!(warm.tokens.len())),
+        ("reduced_to_fit", json!(warm.reduced_to_fit)),
         (
             "digest",
             json!(format!("{:016x}", reference::token_digest(&warm.tokens))),
@@ -341,6 +340,18 @@ fn generation(row: &Row, text: &str, steps: usize, deadline: &Deadline) -> Resul
         (
             "engine_graph_step",
             json!(report::human(footprint.step_graph)),
+        ),
+        (
+            "engine_graph_head",
+            json!(report::human(footprint.head_graph)),
+        ),
+        (
+            "engine_graph_work",
+            json!(report::human(footprint.graph_work)),
+        ),
+        (
+            "engine_attention_scratch",
+            json!(report::human(footprint.attention_scratch)),
         ),
         (
             "engine_prompt_host",
