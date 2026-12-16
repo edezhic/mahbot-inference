@@ -145,6 +145,16 @@ impl ExecutableGraph for WgpuExecutableWrapper {
     fn feed_kv_row(&mut self, src_row: usize, dst_row: usize, row_elems: usize) -> bool {
         self.inner.feed_kv_row(src_row, dst_row, row_elems)
     }
+    fn feed_kv_row_split(
+        &mut self,
+        src_row: usize,
+        position: usize,
+        whole_dst: usize,
+        row_elems: usize,
+    ) -> bool {
+        self.inner
+            .feed_kv_row_split(src_row, position, whole_dst, row_elems)
+    }
     fn feed_kv_batch_major_ragged(
         &mut self,
         src_row: usize,

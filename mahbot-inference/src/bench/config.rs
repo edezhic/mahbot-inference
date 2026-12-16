@@ -211,6 +211,7 @@ impl BenchConfig {
             .map_err(|error| Refused::new(anyhow!(error)))?;
         crate::device::vector_level_of(env("MAHBOT_VECTOR_LEVEL")).map_err(Refused::new)?;
         crate::device::kv_width_of(env("MAHBOT_KV_WIDTH")).map_err(Refused::new)?;
+        crate::generate::kv_bound_of(env("MAHBOT_KV_BOUND")).map_err(Refused::new)?;
         crate::generate::prompt_tokens_of(env("MAHBOT_PROMPT_TOKENS")).map_err(Refused::new)?;
         crate::generate::prompt_part_of(env("MAHBOT_PROMPT_PART")).map_err(Refused::new)?;
         let mut arms = crate::run::arm_reasons(|name| env(name).is_some());

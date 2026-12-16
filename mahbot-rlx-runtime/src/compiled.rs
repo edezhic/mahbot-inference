@@ -776,6 +776,19 @@ impl CompiledGraph {
         self.inner.feed_kv_row(src_row, dst_row, row_elems)
     }
 
+    /// Fold each registered feed's new-token row into its resident handle: feeds registered
+    /// with a ring receive at `position % ring`, whole-context feeds (no ring) at `whole_dst`.
+    pub fn feed_kv_row_split(
+        &mut self,
+        src_row: usize,
+        position: usize,
+        whole_dst: usize,
+        row_elems: usize,
+    ) -> bool {
+        self.inner
+            .feed_kv_row_split(src_row, position, whole_dst, row_elems)
+    }
+
     /// Batch-major resident KV feed (`past[b, dst_row]` ← `new[b, 0]`).
     pub fn feed_kv_batch_major(
         &mut self,

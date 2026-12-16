@@ -67,5 +67,6 @@ pub(crate) fn refuse_capacity(reason: String) -> ! {
     std::panic::panic_any(mahbot_rlx_compile::CapacityRefusal::new(reason))
 }
 
+pub use backend::dense_attention_key_limit;
 pub use buffer::{arena_binding_limit, planned_arena_bytes, planned_largest_tensor_bytes};
 pub use device::{half_storage_supported, shader_f16_supported, wgpu_device};

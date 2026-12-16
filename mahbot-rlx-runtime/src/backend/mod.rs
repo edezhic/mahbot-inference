@@ -460,6 +460,23 @@ pub trait ExecutableGraph: Send {
         false
     }
 
+    /// Fold each registered feed's new-token row into its resident handle: feeds registered
+    /// with a ring receive at `position % ring`, whole-context feeds (no ring) at `whole_dst`.
+    /// A backend that only implements [`Self::feed_kv_row`] serves the unsplit case, where the
+    /// whole-context slot is the position itself.
+    fn feed_kv_row_split(
+        &mut self,
+        src_row: usize,
+        position: usize,
+        whole_dst: usize,
+        row_elems: usize,
+    ) -> bool {
+        if whole_dst == position {
+            return self.feed_kv_row(src_row, position, row_elems);
+        }
+        false
+    }
+
     fn feed_kv_batch_major(
         &mut self,
         dst_row: usize,

@@ -1104,63 +1104,17 @@ impl ExecutableGraph for CpuExecutable {
     }
 
     fn feed_kv_row(&mut self, src_row: usize, dst_row: usize, row_elems: usize) -> bool {
-        let feeds = std::mem::take(&mut self.kv_row_feeds);
-        for (handle, out_idx, ring) in &feeds {
-            let Some(&out_id) = self.graph.outputs.get(*out_idx) else {
-                continue;
-            };
-            let dst_row = ring.map_or(dst_row, |r| dst_row % r.get());
-            let Some(id) = self.arena_slot(handle) else {
-                continue;
-            };
-            // A packed plane's row is the bytes the plane already holds: the move is the copy, not a
-            // round trip through f32 that would have to re-quantise it.
-            if self.storage_dtype(out_id) == mahbot_rlx_ir::DType::U8 {
-                let (Some(src_extent), Some(dst_extent)) = (
-                    self.graph.node(out_id).shape.size_bytes(),
-                    self.graph.node(id).shape.size_bytes(),
-                ) else {
-                    self.kv_row_feeds = feeds;
-                    return false;
-                };
-                if self.storage_dtype(id) != mahbot_rlx_ir::DType::U8 || row_elems == 0 {
-                    self.kv_row_feeds = feeds;
-                    return false;
-                }
-                let (Some(src_start), Some(dst_start)) = (
-                    src_row.checked_mul(row_elems),
-                    dst_row.checked_mul(row_elems),
-                ) else {
-                    self.kv_row_feeds = feeds;
-                    return false;
-                };
-                if src_start
-                    .checked_add(row_elems)
-                    .is_none_or(|end| end > src_extent)
-                    || dst_start
-                        .checked_add(row_elems)
-                        .is_none_or(|end| end > dst_extent)
-                {
-                    self.kv_row_feeds = feeds;
-                    return false;
-                }
-                let at = |this: &Self, id: NodeId, start: usize| this.arena.byte_offset(id) + start;
-                let (src, dst) = (at(self, out_id, src_start), at(self, id, dst_start));
-                if src != dst {
-                    let buf = self.arena.raw_buf_mut().as_mut_ptr();
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(buf.add(src), buf.add(dst), row_elems);
-                    }
-                }
-                continue;
-            }
-            let Some(row) = self.read_node_elems(out_id, src_row * row_elems, row_elems) else {
-                continue;
-            };
-            self.write_input_elems(id, dst_row * row_elems, &row);
-        }
-        self.kv_row_feeds = feeds;
-        true
+        self.feed_kv_row_inner(src_row, dst_row, None, row_elems)
+    }
+
+    fn feed_kv_row_split(
+        &mut self,
+        src_row: usize,
+        position: usize,
+        whole_dst: usize,
+        row_elems: usize,
+    ) -> bool {
+        self.feed_kv_row_inner(src_row, position, Some(whole_dst), row_elems)
     }
 
     /// Fold each registered feed's row `src_row` of its `[batch, src_seq_cap, row_elems]` output
@@ -1476,6 +1430,75 @@ impl ExecutableGraph for CpuExecutable {
 }
 
 impl CpuExecutable {
+    fn feed_kv_row_inner(
+        &mut self,
+        src_row: usize,
+        position: usize,
+        whole_dst: Option<usize>,
+        row_elems: usize,
+    ) -> bool {
+        let feeds = std::mem::take(&mut self.kv_row_feeds);
+        for (handle, out_idx, ring) in &feeds {
+            let Some(&out_id) = self.graph.outputs.get(*out_idx) else {
+                continue;
+            };
+            let dst_row = match ring {
+                Some(r) => position % r.get(),
+                None => whole_dst.unwrap_or(position),
+            };
+            let Some(id) = self.arena_slot(handle) else {
+                continue;
+            };
+            // A packed plane's row is the bytes the plane already holds: the move is the copy, not a
+            // round trip through f32 that would have to re-quantise it.
+            if self.storage_dtype(out_id) == mahbot_rlx_ir::DType::U8 {
+                let (Some(src_extent), Some(dst_extent)) = (
+                    self.graph.node(out_id).shape.size_bytes(),
+                    self.graph.node(id).shape.size_bytes(),
+                ) else {
+                    self.kv_row_feeds = feeds;
+                    return false;
+                };
+                if self.storage_dtype(id) != mahbot_rlx_ir::DType::U8 || row_elems == 0 {
+                    self.kv_row_feeds = feeds;
+                    return false;
+                }
+                let (Some(src_start), Some(dst_start)) = (
+                    src_row.checked_mul(row_elems),
+                    dst_row.checked_mul(row_elems),
+                ) else {
+                    self.kv_row_feeds = feeds;
+                    return false;
+                };
+                if src_start
+                    .checked_add(row_elems)
+                    .is_none_or(|end| end > src_extent)
+                    || dst_start
+                        .checked_add(row_elems)
+                        .is_none_or(|end| end > dst_extent)
+                {
+                    self.kv_row_feeds = feeds;
+                    return false;
+                }
+                let at = |this: &Self, id: NodeId, start: usize| this.arena.byte_offset(id) + start;
+                let (src, dst) = (at(self, out_id, src_start), at(self, id, dst_start));
+                if src != dst {
+                    let buf = self.arena.raw_buf_mut().as_mut_ptr();
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(buf.add(src), buf.add(dst), row_elems);
+                    }
+                }
+                continue;
+            }
+            let Some(row) = self.read_node_elems(out_id, src_row * row_elems, row_elems) else {
+                continue;
+            };
+            self.write_input_elems(id, dst_row * row_elems, &row);
+        }
+        self.kv_row_feeds = feeds;
+        true
+    }
+
     fn persistent_ids(&self) -> std::collections::HashSet<NodeId> {
         let mut s: std::collections::HashSet<NodeId> = self.param_ids.values().copied().collect();
         for node in self.graph.nodes() {
@@ -1923,6 +1946,55 @@ mod tests {
             exe.read_gpu_handle_row("kv", 3, width).unwrap(),
             src,
             "position 3 is its own slot"
+        );
+    }
+
+    #[test]
+    fn a_split_row_feed_lands_a_ringless_plane_at_the_whole_destination() {
+        let (rows, ring, width) = (6usize, 4usize, 4usize);
+        let src: Vec<f32> = (1..=width).map(|i| i as f32).collect();
+        let mut g = Graph::new("kv-feed-split");
+        let src_node = g.input("src", Shape::new(&[1, width], DType::F32));
+        let ring_node = g.input("kv-ring", Shape::new(&[rows, width], DType::F32));
+        let whole_node = g.input("kv-whole", Shape::new(&[rows, width], DType::F32));
+        g.set_outputs(vec![src_node, ring_node, whole_node]);
+        let mut exe = Session::new(Device::Cpu).compile(g);
+        assert!(
+            exe.register_kv_row_feed("kv-ring", 0, NonZeroUsize::new(ring)),
+            "a ringed plane"
+        );
+        assert!(
+            exe.register_kv_row_feed("kv-whole", 0, None),
+            "a whole-context plane"
+        );
+        assert!(
+            exe.bind_gpu_handle("kv-ring", &vec![0.0; rows * width]),
+            "a resident ringed handle"
+        );
+        assert!(
+            exe.bind_gpu_handle("kv-whole", &vec![0.0; rows * width]),
+            "a resident whole-context handle"
+        );
+        exe.run(&[("src", &src)]);
+
+        assert!(
+            exe.feed_kv_row_split(0, 5, 3, width),
+            "position 5 rings to slot 1 and the whole plane lands at 3"
+        );
+        assert_eq!(
+            exe.read_gpu_handle_row("kv-ring", 5 % ring, width).unwrap(),
+            src,
+            "the ringed plane landed at position % ring"
+        );
+        assert_eq!(
+            exe.read_gpu_handle_row("kv-whole", 3, width).unwrap(),
+            src,
+            "the ringless plane landed at whole_dst"
+        );
+        assert_eq!(
+            exe.read_gpu_handle_row("kv-whole", 5, width).unwrap(),
+            vec![0.0; width],
+            "the whole-context plane did not land at the position"
         );
     }
 

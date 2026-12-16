@@ -132,6 +132,53 @@ pub(crate) fn decompose_attention(g: &AttentionGeometry) -> bool {
         && g.scratch_floats.saturating_mul(4) <= ATTENTION_DECOMPOSE_MAX_SCRATCH_BYTES
 }
 
+/// The largest key extent at which the many-row dense arrangement admits a query of `seq_q` rows
+/// for LFM3's row-major `[1, S, H*D]` query/output and `[1, S, KV*D]` key/value shapes (where the
+/// per-head tiles are not dense for `seq_q >= 2`), or zero when the arrangement is never admitted.
+/// The route is admitted for `seq_k <= this`; beyond it the scratch cap sends the step to the
+/// fused walk. The admission depends on the query/key geometry alone, never on the GPU.
+pub fn dense_attention_key_limit(
+    seq_q: u32,
+    head_dim: u32,
+    v_head_dim: u32,
+    batch: u32,
+    heads: u32,
+) -> u32 {
+    let geometry = |seq_k: u32| AttentionGeometry {
+        seq_q,
+        seq_k,
+        head_dim,
+        v_head_dim,
+        tiles: batch as u64 * heads as u64,
+        scratch_floats: scratch_regions(ScratchShape {
+            batch,
+            heads,
+            seq_q,
+            seq_k,
+            head_dim,
+            v_head_dim,
+            rows: seq_q,
+            q_dense: false,
+            v_dense: false,
+            out_dense: false,
+        })
+        .total(),
+    };
+    if !decompose_attention(&geometry(1)) {
+        return 0;
+    }
+    let (mut lo, mut hi) = (1u32, u32::MAX);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if decompose_attention(&geometry(mid)) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
 /// Whether the cooperative dense square form serves this step, and the row chunk it walks its score
 /// matrix in. These are [`crate::backend::coop_f16_f32acc_admits`]'s three terms, per multiply. *
 /// both widths inside [`ATTENTION_DECOMPOSE_MAX_HEAD_DIM`], the fused kernel's own ceiling, so the
@@ -1324,6 +1371,19 @@ mod tests {
             ..geom(32, 1024)
         };
         assert!(!decompose_attention(&no_tiles));
+    }
+
+    #[test]
+    fn the_dense_key_limit_is_the_scratch_cap_edge() {
+        let limit = dense_attention_key_limit(256, 64, 64, 1, 8);
+        assert!(limit > 1);
+        assert!(decompose_attention(&geom(256, limit)));
+        assert!(!decompose_attention(&geom(256, limit + 1)));
+        assert_eq!(
+            dense_attention_key_limit(1, 64, 64, 1, 8),
+            0,
+            "a query below the many-row floor never takes the dense route"
+        );
     }
 
     #[test]

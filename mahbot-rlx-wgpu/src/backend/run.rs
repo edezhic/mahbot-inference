@@ -201,7 +201,19 @@ impl WgpuExecutable {
     /// no-op (same node AND same row) is skipped, and it stays a success: a consumer that folds a row
     /// where it already sits must not be pushed onto its host fallback.
     pub fn feed_kv_row(&mut self, src_row: usize, dst_row: usize, row_elems: usize) -> bool {
-        self.kv_feed(src_row, 0, &[dst_row], 0, row_elems)
+        self.kv_feed(src_row, 0, &[dst_row], 0, row_elems, None)
+    }
+
+    /// Fold each registered feed's new-token row into its resident handle: feeds registered with a
+    /// ring receive at `position % ring`, whole-context feeds (no ring) at `whole_dst`.
+    pub fn feed_kv_row_split(
+        &mut self,
+        src_row: usize,
+        position: usize,
+        whole_dst: usize,
+        row_elems: usize,
+    ) -> bool {
+        self.kv_feed(src_row, 0, &[position], 0, row_elems, Some(whole_dst))
     }
 
     /// Fold one row of every registered feed's `[batch, src_seq_cap, row_elems]` output into its
@@ -219,7 +231,7 @@ impl WgpuExecutable {
             self.kv_row_feeds.values().all(|feed| feed.ring.is_none()),
             "a ringed plane cannot be fed by lane"
         );
-        self.kv_feed(src_row, src_seq_cap, dst_rows, dst_seq_cap, row_elems)
+        self.kv_feed(src_row, src_seq_cap, dst_rows, dst_seq_cap, row_elems, None)
     }
 
     /// Register a resident handle as the destination of a step's state block, which must be the
@@ -304,6 +316,7 @@ impl WgpuExecutable {
         dst_rows: &[usize],
         dst_seq_cap: usize,
         row_elems: usize,
+        whole_dst: Option<usize>,
     ) -> bool {
         let Some(dev) = crate::device::wgpu_device() else {
             return false;
@@ -339,7 +352,10 @@ impl WgpuExecutable {
             // holds beside the slots — the same rule the reads use, so a row the feed copies is a row they
             // answer.
             for (b, &dst_first) in dst_rows.iter().enumerate() {
-                let dst = feed.ring.map_or(dst_first, |ring| dst_first % ring.get());
+                let dst = match feed.ring {
+                    Some(ring) => dst_first % ring.get(),
+                    None => whole_dst.unwrap_or(dst_first),
+                };
                 let (src_at, dst_at) = (b * src_seq_cap + src_row, b * dst_seq_cap + dst);
                 let (Some((src_off, src_bytes)), Some((dst_off, _))) = (
                     self.arena_row_range(out_id, src_at, row_elems),

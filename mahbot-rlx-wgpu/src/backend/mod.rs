@@ -762,7 +762,8 @@ pub(crate) use step::*;
 /// key-range split predicate: public because the crate's integration tests are
 /// external and read them to place their shapes on either side.
 pub use attention_route::{
-    ATTENTION_DECOMPOSE_MIN_Q, DENSE_COOP_CHUNK_ROWS, DENSE_COOP_MIN_Q, attention_decode_key_splits,
+    ATTENTION_DECOMPOSE_MIN_Q, DENSE_COOP_CHUNK_ROWS, DENSE_COOP_MIN_Q,
+    attention_decode_key_splits, dense_attention_key_limit,
 };
 
 /// The run report's marks handle, public only because the `gguf_gpu` entry

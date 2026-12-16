@@ -80,6 +80,7 @@ fn run(args: Args) -> Result<()> {
     let mut generator = Generator::open()?;
     let answer = generator.generate(&args.text, args.max, args.mode)?;
     println!("{}", answer.text);
+    eprintln!("mahbot-generate: {}", answer.footprint.cache_line());
     if answer.at_bound {
         let produced = answer.tokens.len();
         match produced < args.max {

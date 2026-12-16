@@ -12,9 +12,11 @@
 //! graph call that reads the resident key/value planes and convolution state, appends its own keys
 //! and values, and leaves the next part's state behind; the last part's final row goes through the
 //! head graph for the first logits. Each decode step then runs one row against the same resident
-//! planes, on the state the runtime feeds back into itself. A call whose planned figures pass the
-//! configured memory ceiling or the graphics device's single-buffer limit is refused before any
-//! graph is compiled, naming the limit and what to change.
+//! planes, on the state the runtime feeds back into itself. A call whose full-cache figures pass
+//! the configured memory ceiling or the graphics device's single-buffer limit is served with the
+//! whole-context cache bounded to the rows that fit — the sink-plus-recent rule keeps the first
+//! sinks and the most recent ring, dropping the rest — and a call that cannot fit even the
+//! minimum rows is refused before any graph is compiled, naming the limit and what to change.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -39,6 +41,24 @@ pub const PART_ROWS: usize = 256;
 /// prompt is split, so the take writes no record.
 const PROMPT_PART: &str = "MAHBOT_PROMPT_PART";
 
+/// `MAHBOT_KV_BOUND` selects the whole-context cache's bound: `auto` (the budget's largest
+/// fitting count, also the default when unset), `off` (full context only), or a positive row
+/// count capping what the cache keeps. Naming it at all selects an A/B arm — it binds the
+/// lever explicitly, even as `auto` — so the take writes no record.
+const KV_BOUND: &str = "MAHBOT_KV_BOUND";
+
+/// What the bound lever asked of the admission rule.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum BoundRequest {
+    /// Keep as many whole-context rows as the call's budget allows, the full context when it fits.
+    #[default]
+    Budget,
+    /// Keep the full context only; a call that does not fit is refused as before.
+    Off,
+    /// Cap the rows kept at this count (clamped to the call's capacity and budget).
+    Force(usize),
+}
+
 /// One call's warm-phase split: the pass over the prompt — its parts' inputs prepared, the pass
 /// run and the resident planes seeded — then the decoded steps with their own per-step host work.
 /// Times are milliseconds; the per-token figure comes from the decoded steps alone.
@@ -59,6 +79,32 @@ impl Phases {
     }
 }
 
+/// The rule a whole-context cache applied over its call.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RetentionRule {
+    /// The cache held every key of the call's context.
+    #[default]
+    Full,
+    /// The cache kept the first sinks and the most recent ring, dropping older keys.
+    SinkRecent,
+}
+
+impl RetentionRule {
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::SinkRecent => "sink+recent",
+        }
+    }
+}
+
+impl std::fmt::Display for RetentionRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
 /// The generation path's own memory figures for one call, in bytes. They are engine figures and do
 /// not add up to the stand row's footprint: the resident planes live inside the graphs' arenas,
 /// and on the processor a graph's arena also holds its weight slots, which `graph_work` removes so
@@ -76,6 +122,14 @@ pub struct Footprint {
     pub part_rows: usize,
     /// The context capacity the call reaches: prompt rows plus decoded steps.
     pub capacity: usize,
+    /// Rows the whole-context cache is sized to keep: `capacity` for a full cache, the bound the
+    /// call fits when its context is longer than its budget allows, or the cap forced by
+    /// `MAHBOT_KV_BOUND` when that names one below `capacity`.
+    pub bound_rows: usize,
+    /// Whole-context key rows the call held at its end.
+    pub kept_rows: usize,
+    /// Keys the call dropped from the whole-context cache by its end.
+    pub dropped_rows: usize,
     /// Model weight bytes bound to the graphs, once (the graphs share one scope). Synthetic
     /// parameters are not weights and are excluded.
     pub weights: u64,
@@ -104,6 +158,56 @@ pub struct Footprint {
     /// hidden rows read back from the chunk, the bounded zero-seed blocks, and the scratch one
     /// plane pair's write takes.
     pub prompt_host: u64,
+}
+
+impl Footprint {
+    /// The rule the whole-context cache's geometry applies.
+    #[must_use]
+    pub fn rule(&self) -> RetentionRule {
+        if self.bound_rows < self.capacity {
+            RetentionRule::SinkRecent
+        } else {
+            RetentionRule::Full
+        }
+    }
+
+    /// Whether the call dropped whole-context keys because its cache was bounded.
+    #[must_use]
+    pub fn bounded(&self) -> bool {
+        self.dropped_rows > 0
+    }
+
+    /// One line naming the rule and the rows the whole-context cache kept and dropped.
+    #[must_use]
+    pub fn cache_line(&self) -> String {
+        let context = self.kept_rows + self.dropped_rows;
+        let rule = self.rule();
+        if !self.bounded() {
+            if rule == RetentionRule::Full {
+                return format!(
+                    "cache full: rule {} — {} rows kept, 0 keys dropped ({} context rows)",
+                    rule, self.kept_rows, context
+                );
+            }
+            return format!(
+                "cache within bound: rule {} (bound {} rows) — {} rows kept, 0 keys dropped ({} \
+                 context rows)",
+                rule, self.bound_rows, self.kept_rows, context
+            );
+        }
+        let retention = graphs::Retention::of(self.bound_rows);
+        format!(
+            "cache bounded: rule {} ({} sinks + {} recent) — {} rows kept, {} keys dropped by the \
+             call's end (bound {} rows, {} context rows)",
+            rule,
+            retention.sinks,
+            retention.recent,
+            self.kept_rows,
+            self.dropped_rows,
+            self.bound_rows,
+            context,
+        )
+    }
 }
 
 /// Conservative allowance for process, allocator and driver overhead outside the engine's planned
@@ -181,6 +285,40 @@ pub(crate) fn prompt_part_of(value: Option<OsString>) -> Result<usize> {
         bail!("{PROMPT_PART} is 0: a prompt part needs at least one row");
     }
     Ok(part)
+}
+
+/// The bound lever's request, defaulting to the call's own budget when unset.
+pub(crate) fn kv_bound_resolved() -> Result<BoundRequest> {
+    kv_bound_of(std::env::var_os(KV_BOUND))
+}
+
+pub(crate) fn kv_bound_of(value: Option<OsString>) -> Result<BoundRequest> {
+    let Some(value) = value else {
+        return Ok(BoundRequest::Budget);
+    };
+    let raw = value.to_string_lossy();
+    let text = raw.trim();
+    match text.to_ascii_lowercase().as_str() {
+        "off" => Ok(BoundRequest::Off),
+        "auto" => Ok(BoundRequest::Budget),
+        _ => {
+            let rows = text.parse::<usize>().map_err(|_| {
+                anyhow!(
+                    "{KV_BOUND} `{text}` is not a bound: name `off`, `auto`, or a positive whole \
+                     number of rows"
+                )
+            })?;
+            if rows < graphs::MIN_BOUND_ROWS {
+                let noun = if rows == 1 { "row" } else { "rows" };
+                bail!(
+                    "{KV_BOUND} `{text}` names {rows} {noun}: the whole-context cache needs at least \
+                     {} rows",
+                    graphs::MIN_BOUND_ROWS
+                );
+            }
+            Ok(BoundRequest::Force(rows))
+        }
+    }
 }
 
 /// The deterministic split of `rows` prompt rows into parts of at most `part` rows. A zero part
@@ -414,8 +552,38 @@ fn weight_policy(device: mahbot_rlx_runtime::Device) -> (bool, bool) {
 
 /// What one candidate device says about a call before its graphs are built.
 enum Candidate {
-    Fits(Cache, Cache),
+    Fits(Selection),
     Refused(String),
+}
+
+/// One admission's settled choices: the device, its cache forms and the whole-context rows kept.
+#[derive(Clone, Copy, Debug)]
+struct Selection {
+    device: mahbot_rlx_runtime::Device,
+    prompt_cache: Cache,
+    step_cache: Cache,
+    bound: usize,
+}
+
+/// The call shape admission and forecasting depend on, apart from the whole-context row bound.
+#[derive(Clone, Copy)]
+struct CallShape<'a> {
+    rows: usize,
+    capacity: usize,
+    part: usize,
+    chunks: &'a [usize],
+    plan: &'a Lfm3Plan,
+}
+
+/// The shape a forecast depends on, apart from the whole-context row bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ForecastKey {
+    rows: usize,
+    capacity: usize,
+    part: usize,
+    prompt_cache: Cache,
+    step_cache: Cache,
+    device: mahbot_rlx_runtime::Device,
 }
 
 pub struct Generator {
@@ -427,23 +595,13 @@ pub struct Generator {
     turn: usize,
     think: usize,
     end: usize,
-    prompt: BTreeMap<(usize, usize), Compiled>,
-    step: Option<(usize, Compiled)>,
+    prompt: BTreeMap<(usize, usize, usize), Compiled>,
+    step: Option<(usize, usize, Compiled)>,
     head: Option<Compiled>,
     /// The device and cache representation the cached graphs were built for; a change clears them
     /// rather than mixing graphs from two devices or cache forms.
     graph_key: Option<(mahbot_rlx_runtime::Device, Cache, Cache)>,
-    last_forecast: Option<(
-        (
-            usize,
-            usize,
-            usize,
-            Cache,
-            Cache,
-            mahbot_rlx_runtime::Device,
-        ),
-        Figures,
-    )>,
+    last_forecast: Option<(ForecastKey, usize, Figures)>,
 }
 
 impl Generator {
@@ -597,34 +755,55 @@ impl Generator {
         let chunks = split_prompt(rows, part)?;
         let plan = Lfm3Plan::of(&self.cfg)?;
         let chunk_plan = Lfm3Plan::of_chunk(&self.cfg)?;
-        let (mut device, planned_prompt_cache, planned_step_cache) =
-            self.select_device(rows, capacity, &chunks, part, &plan)?;
-        let mut prompt_cache = planned_prompt_cache;
-        let mut step_cache = planned_step_cache;
+        let request = kv_bound_resolved()?;
+        let shape = CallShape {
+            rows,
+            capacity,
+            part,
+            chunks: &chunks,
+            plan: &plan,
+        };
+        let mut selection = self.select_device(&shape, request)?;
         device::with_fallback_allowed(|| {
-            self.build(&chunks, capacity, device, prompt_cache, step_cache)
+            self.build(
+                &chunks,
+                capacity,
+                selection.bound,
+                selection.device,
+                selection.prompt_cache,
+                selection.step_cache,
+            )
         })?;
         // The graphs compiled inside `build`, so the device and its cache representation are
         // settled now. A non-capacity graphics compile failure may have switched the device under
         // automatic choice; discard every graph, admit the call again on the settled device, and
         // rebuild the whole set there.
-        let mut settled = device::chosen_device().unwrap_or(device);
-        if settled != device {
+        let mut settled = device::chosen_device().unwrap_or(selection.device);
+        if settled != selection.device {
             // Only an automatic choice can switch devices mid-build, so the settled processor's
             // cache and figures are re-derived and admitted before its graph set is compiled.
             self.clear_graphs();
             let asked = device::asked().map_err(|message| anyhow!(message))?;
-            device = settled;
-            let (planned_prompt, planned_step) =
-                match self.candidate(device, asked, rows, capacity, part, &chunks, &plan)? {
-                    Candidate::Fits(prompt, step) => (prompt, step),
-                    Candidate::Refused(reason) => return Err(refused(reason)),
-                };
-            prompt_cache = planned_prompt;
-            step_cache = planned_step;
-            self.build(&chunks, capacity, device, prompt_cache, step_cache)?;
-            settled = device::chosen_device().unwrap_or(device);
+            selection = match self.resolve_on(&shape, settled, asked, request)? {
+                Candidate::Fits(selection) => selection,
+                Candidate::Refused(reason) => return Err(refused(reason)),
+            };
+            self.build(
+                &chunks,
+                capacity,
+                selection.bound,
+                selection.device,
+                selection.prompt_cache,
+                selection.step_cache,
+            )?;
+            settled = device::chosen_device().unwrap_or(selection.device);
         }
+        let Selection {
+            device,
+            prompt_cache,
+            step_cache,
+            bound,
+        } = selection;
         let cache = device::cache()?;
         if settled != device || cache != step_cache {
             self.clear_graphs();
@@ -636,7 +815,7 @@ impl Generator {
         for size in chunks.iter().copied().collect::<BTreeSet<_>>() {
             let graph = self
                 .prompt
-                .remove(&(size, capacity))
+                .remove(&(size, capacity, bound))
                 .ok_or_else(|| anyhow!("the prompt chunk graph for {size} rows is missing"))?;
             chunk_graphs.insert(size, graph);
         }
@@ -644,7 +823,7 @@ impl Generator {
             .step
             .take()
             .ok_or_else(|| anyhow!("the step graph is missing after the build"))?
-            .1;
+            .2;
         let mut head = self
             .head
             .take()
@@ -657,30 +836,15 @@ impl Generator {
                 .map(|graph| GraphFigure::compiled(graph, weights_in_arena))
                 .collect();
             self.call_figures(
-                &chunks,
-                capacity,
+                &shape,
+                bound,
                 prompt_cache,
                 cache,
                 settled,
-                &plan,
                 &prompt_figures,
                 GraphFigure::compiled(&step, weights_in_arena),
                 GraphFigure::compiled(&head, weights_in_arena),
             )
-        };
-        let footprint = Footprint {
-            prompt_rows: rows,
-            chunks: chunks.len(),
-            part_rows: part,
-            capacity,
-            weights: figures.weights,
-            state: figures.state,
-            prompt_graph: figures.prompt_graph,
-            step_graph: figures.step_graph,
-            head_graph: figures.head_graph,
-            graph_work: figures.graph_work,
-            attention_scratch: figures.attention_scratch,
-            prompt_host: figures.prompt_host,
         };
         // A call that fails puts its graphs back: the next call must not pay for them again.
         let answer = (|| -> Result<Answer> {
@@ -689,9 +853,10 @@ impl Generator {
                 graph.runner.zero_lfm3_states(&chunk_plan)?;
                 graph
                     .runner
-                    .zero_lfm3_planes(&chunk_plan, capacity, prompt_plane)?;
+                    .zero_lfm3_planes(&chunk_plan, capacity, bound, prompt_plane)?;
             }
-            step.runner.zero_lfm3_planes(&plan, capacity, step_plane)?;
+            step.runner
+                .zero_lfm3_planes(&plan, capacity, bound, step_plane)?;
             let sides_len = chunk_plan.side_outputs.len();
             let read_indices: Vec<usize> = (1..=sides_len + 1).collect();
             let mut prompt_logits: Option<Vec<f32>> = None;
@@ -709,11 +874,17 @@ impl Generator {
                     ("sin_swa".to_string(), sin_swa),
                     (
                         "mask_global".to_string(),
-                        graphs::lfm3_chunk_mask(pos, chunk_rows, capacity, None),
+                        graphs::lfm3_chunk_mask(pos, chunk_rows, capacity, bound, None),
                     ),
                     (
                         "mask_window".to_string(),
-                        graphs::lfm3_chunk_mask(pos, chunk_rows, capacity, Some(self.cfg.window)),
+                        graphs::lfm3_chunk_mask(
+                            pos,
+                            chunk_rows,
+                            capacity,
+                            bound,
+                            Some(self.cfg.window),
+                        ),
                     ),
                 ];
                 let outs = chunk_graphs
@@ -752,59 +923,43 @@ impl Generator {
                                          not the packed bytes its planes hold"
                                     );
                                 }
-                                for graph in chunk_graphs.values_mut() {
-                                    write_plane_bytes_chunk(
-                                        &mut graph.runner,
-                                        plane,
-                                        pos,
-                                        chunk_rows,
-                                        capacity,
-                                        window,
-                                        prompt_plane.row_elems,
-                                        &kb,
-                                        &vb,
-                                    )?;
-                                }
-                                write_plane_bytes_chunk(
-                                    &mut step.runner,
+                                let chunk = PlaneChunk {
                                     plane,
-                                    pos,
-                                    chunk_rows,
+                                    start: pos,
+                                    rows: chunk_rows,
                                     capacity,
+                                    bound,
                                     window,
-                                    prompt_plane.row_elems,
-                                    &kb,
-                                    &vb,
-                                )?;
+                                    row_len: prompt_plane.row_elems,
+                                    k: &kb,
+                                    v: &vb,
+                                };
+                                for graph in chunk_graphs.values_mut() {
+                                    write_plane_bytes_chunk(&mut graph.runner, &chunk)?;
+                                }
+                                write_plane_bytes_chunk(&mut step.runner, &chunk)?;
                             } else {
                                 let kf = decode_f32(&kb, kd)?;
                                 let vf = decode_f32(&vb, vd)?;
+                                let chunk = PlaneChunk {
+                                    plane,
+                                    start: pos,
+                                    rows: chunk_rows,
+                                    capacity,
+                                    bound,
+                                    window,
+                                    row_len: plan.hkv,
+                                    k: &kf,
+                                    v: &vf,
+                                };
                                 for graph in chunk_graphs.values_mut() {
                                     write_plane_rows_chunk(
                                         &mut graph.runner,
                                         prompt_plane,
-                                        plane,
-                                        pos,
-                                        chunk_rows,
-                                        capacity,
-                                        window,
-                                        plan.hkv,
-                                        &kf,
-                                        &vf,
+                                        &chunk,
                                     )?;
                                 }
-                                write_plane_rows_chunk(
-                                    &mut step.runner,
-                                    step_plane,
-                                    plane,
-                                    pos,
-                                    chunk_rows,
-                                    capacity,
-                                    window,
-                                    plan.hkv,
-                                    &kf,
-                                    &vf,
-                                )?;
+                                write_plane_rows_chunk(&mut step.runner, step_plane, &chunk)?;
                             }
                         }
                         Lfm3Sides::ShortConv { state, block } => {
@@ -870,16 +1025,23 @@ impl Generator {
                     ("sin_swa".to_string(), sin_swa),
                     (
                         "mask_global".to_string(),
-                        graphs::lfm3_step_mask(written, capacity, None),
+                        graphs::lfm3_step_mask(written, capacity, bound, None),
                     ),
                     (
                         "mask_window".to_string(),
-                        graphs::lfm3_step_mask(written, capacity, Some(self.cfg.window)),
+                        graphs::lfm3_step_mask(written, capacity, bound, Some(self.cfg.window)),
                     ),
                 ];
+                let whole_dst = graphs::Retention::of(bound).slot(written);
                 let out = step
                     .runner
-                    .run_resident_planes(&inputs, written, step_plane.row_elems, &[1])
+                    .run_resident_planes_retained(
+                        &inputs,
+                        written,
+                        whole_dst,
+                        step_plane.row_elems,
+                        &[1],
+                    )
                     .ok_or_else(|| anyhow!("the resident planes refused step {written}"))?;
                 if plan.blocks > 0 && !step.runner.feed_state() {
                     bail!("the state blocks refused the move at step {written}");
@@ -898,6 +1060,24 @@ impl Generator {
                 steps: generated.len(),
             };
             let text = self.decoder.decode(&generated);
+            let kept_rows = written.min(bound);
+            let footprint = Footprint {
+                prompt_rows: rows,
+                chunks: chunks.len(),
+                part_rows: part,
+                capacity,
+                bound_rows: bound,
+                kept_rows,
+                dropped_rows: written - kept_rows,
+                weights: figures.weights,
+                state: figures.state,
+                prompt_graph: figures.prompt_graph,
+                step_graph: figures.step_graph,
+                head_graph: figures.head_graph,
+                graph_work: figures.graph_work,
+                attention_scratch: figures.attention_scratch,
+                prompt_host: figures.prompt_host,
+            };
             Ok(Answer {
                 tokens: generated,
                 text,
@@ -909,9 +1089,9 @@ impl Generator {
             })
         })();
         for (rows, graph) in chunk_graphs {
-            self.prompt.insert((rows, capacity), graph);
+            self.prompt.insert((rows, capacity, bound), graph);
         }
-        self.step = Some((capacity, step));
+        self.step = Some((capacity, bound, step));
         self.head = Some(head);
         answer
     }
@@ -947,35 +1127,40 @@ impl Generator {
         &self,
         chunks: &[usize],
         capacity: usize,
+        bound: usize,
         prompt_cache: Cache,
         step_cache: Cache,
     ) -> Result<(
-        BTreeMap<(usize, usize), Compiled>,
+        BTreeMap<(usize, usize, usize), Compiled>,
         Option<Compiled>,
         Option<Compiled>,
     )> {
         let wanted: BTreeSet<usize> = chunks.iter().copied().collect();
         let mut prompt = BTreeMap::new();
         for rows in wanted {
-            if !self.prompt.contains_key(&(rows, capacity)) {
-                let compiled =
-                    crate::report::compiled(&format!("lfm3-prompt-{rows}-{capacity}"), || {
+            if !self.prompt.contains_key(&(rows, capacity, bound)) {
+                let compiled = crate::report::compiled(
+                    &graphs::lfm3_prompt_name(rows, capacity, bound),
+                    || {
                         graphs::lfm3_prompt_chunk(
                             Arc::clone(&self.model),
                             rows,
                             capacity,
+                            bound,
                             prompt_cache,
                         )
-                    })?;
-                prompt.insert((rows, capacity), compiled);
+                    },
+                )?;
+                prompt.insert((rows, capacity, bound), compiled);
             }
         }
-        let step = if matches!(&self.step, Some((held, _)) if *held == capacity) {
+        let step = if matches!(&self.step, Some((held_capacity, held_bound, _)) if *held_capacity == capacity && *held_bound == bound)
+        {
             None
         } else {
             Some(crate::report::compiled(
-                &format!("lfm3-step-{capacity}"),
-                || graphs::lfm3_step_with(Arc::clone(&self.model), capacity, step_cache),
+                &graphs::lfm3_step_name(capacity, bound),
+                || graphs::lfm3_step_with(Arc::clone(&self.model), capacity, bound, step_cache),
             )?)
         };
         let head = if self.head.is_some() {
@@ -995,6 +1180,7 @@ impl Generator {
         &mut self,
         chunks: &[usize],
         capacity: usize,
+        bound: usize,
         device: mahbot_rlx_runtime::Device,
         prompt_cache: Cache,
         step_cache: Cache,
@@ -1006,20 +1192,23 @@ impl Generator {
         let wanted: BTreeSet<usize> = chunks.iter().copied().collect();
         // Drop graphs the new call cannot reuse before compiling, so a reused generator never
         // holds both the old capacity set and the new one.
-        self.prompt
-            .retain(|&(rows, held), _| held == capacity && wanted.contains(&rows));
+        self.prompt.retain(|&(rows, held_capacity, held_bound), _| {
+            held_capacity == capacity && held_bound == bound && wanted.contains(&rows)
+        });
         if self
             .step
             .as_ref()
-            .is_some_and(|(held, _)| *held != capacity)
+            .is_some_and(|(held_capacity, held_bound, _)| {
+                *held_capacity != capacity || *held_bound != bound
+            })
         {
             self.step = None;
         }
-        match self.compile_missing(chunks, capacity, prompt_cache, step_cache) {
+        match self.compile_missing(chunks, capacity, bound, prompt_cache, step_cache) {
             Ok((prompt, step, head)) => {
                 self.prompt.extend(prompt);
                 if let Some(step) = step {
-                    self.step = Some((capacity, step));
+                    self.step = Some((capacity, bound, step));
                 }
                 if let Some(head) = head {
                     self.head = Some(head);
@@ -1037,27 +1226,33 @@ impl Generator {
         }
     }
 
-    /// The planned figures for this call on `device`, reused when the same call shape is asked
-    /// again. The graphs built here are only planned, never compiled or run.
+    /// The planned figures for this call on `device` at `bound` whole-context rows, reused when
+    /// the same call shape is asked again. The graphs built here are only planned, never compiled
+    /// or run.
     fn forecast_for(
         &mut self,
-        rows: usize,
-        capacity: usize,
-        part: usize,
-        chunks: &[usize],
+        shape: &CallShape<'_>,
         prompt_cache: Cache,
         step_cache: Cache,
         device: mahbot_rlx_runtime::Device,
-        plan: &Lfm3Plan,
+        bound: usize,
     ) -> Result<Figures> {
-        let key = (rows, capacity, part, prompt_cache, step_cache, device);
-        if let Some((held, forecast)) = &self.last_forecast
-            && *held == key
+        let key = ForecastKey {
+            rows: shape.rows,
+            capacity: shape.capacity,
+            part: shape.part,
+            prompt_cache,
+            step_cache,
+            device,
+        };
+        if let Some((held, held_bound, forecast)) = self.last_forecast
+            && held == key
+            && held_bound == bound
         {
-            return Ok(*forecast);
+            return Ok(forecast);
         }
         let computed = device::catch_quiet(|| {
-            self.compute_forecast(capacity, chunks, prompt_cache, step_cache, device, plan)
+            self.compute_forecast(shape, bound, prompt_cache, step_cache, device)
         });
         // The throwaway planned graphs leave their build record in this thread's emit thread-locals;
         // clear it so only a real compile owns the record.
@@ -1071,12 +1266,13 @@ impl Generator {
                     .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
                     .unwrap_or_else(|| "no message".to_string());
                 return Err(anyhow!(
-                    "the call's planned figures could not be computed at a {rows}-row prompt: \
-                     {message} — this is a planning fault, not a capacity refusal"
+                    "the call's planned figures could not be computed at a {}-row prompt: \
+                     {message} — this is a planning fault, not a capacity refusal",
+                    shape.rows
                 ));
             }
         };
-        self.last_forecast = Some((key, forecast));
+        self.last_forecast = Some((key, bound, forecast));
         Ok(forecast)
     }
 
@@ -1086,18 +1282,17 @@ impl Generator {
     #[allow(clippy::too_many_arguments)]
     fn call_figures(
         &self,
-        chunks: &[usize],
-        capacity: usize,
+        shape: &CallShape<'_>,
+        bound: usize,
         prompt_cache: Cache,
         step_cache: Cache,
         device: mahbot_rlx_runtime::Device,
-        plan: &Lfm3Plan,
         prompt_graphs: &[GraphFigure],
         step_graph: GraphFigure,
         head_graph: GraphFigure,
     ) -> Figures {
-        let prompt_plane = PlaneForm::of(prompt_cache, plan.hkv, self.cfg.head_dim);
-        let step_plane = PlaneForm::of(step_cache, plan.hkv, self.cfg.head_dim);
+        let prompt_plane = PlaneForm::of(prompt_cache, shape.plan.hkv, self.cfg.head_dim);
+        let step_plane = PlaneForm::of(step_cache, shape.plan.hkv, self.cfg.head_dim);
         let prompt_graph: u64 = prompt_graphs.iter().map(|g| g.arena).sum();
         let activation: u64 = prompt_graphs
             .iter()
@@ -1117,15 +1312,21 @@ impl Generator {
             .unwrap_or(0);
         let (shared, _) = weight_policy(device);
         let weights = if shared { max_weights } else { weight_slots };
-        let state = plan
-            .state_bytes(capacity, prompt_plane)
+        let state = shape
+            .plan
+            .state_bytes(shape.capacity, bound, prompt_plane)
             .saturating_mul(prompt_graphs.len() as u64)
-            .saturating_add(plan.state_bytes(capacity, step_plane));
-        let max_chunk = chunks.iter().copied().max().unwrap_or(0);
+            .saturating_add(shape.plan.state_bytes(shape.capacity, bound, step_plane));
+        let max_chunk = shape.chunks.iter().copied().max().unwrap_or(0);
         let attention_scratch = match device {
-            mahbot_rlx_runtime::Device::Cpu => plan
-                .cpu_attention_scratch(&self.cfg, max_chunk, capacity, true)
-                .max(plan.cpu_attention_scratch(&self.cfg, 1, capacity, false)),
+            mahbot_rlx_runtime::Device::Cpu => shape
+                .plan
+                .cpu_attention_scratch(&self.cfg, max_chunk, shape.capacity, bound, true)
+                .max(
+                    shape
+                        .plan
+                        .cpu_attention_scratch(&self.cfg, 1, shape.capacity, bound, false),
+                ),
             mahbot_rlx_runtime::Device::Gpu => 0,
         };
         let max_graph_arena = prompt_graphs
@@ -1142,32 +1343,42 @@ impl Generator {
             head_graph: head_graph.arena,
             graph_work: activation.saturating_sub(state),
             attention_scratch,
-            prompt_host: plan.host_prompt_bytes(&self.cfg, max_chunk, capacity, prompt_plane),
+            prompt_host: shape.plan.host_prompt_bytes(
+                &self.cfg,
+                max_chunk,
+                shape.capacity,
+                bound,
+                prompt_plane,
+            ),
             max_graph_arena,
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn compute_forecast(
         &self,
-        capacity: usize,
-        chunks: &[usize],
+        shape: &CallShape<'_>,
+        bound: usize,
         prompt_cache: Cache,
         step_cache: Cache,
         device: mahbot_rlx_runtime::Device,
-        plan: &Lfm3Plan,
     ) -> Result<Figures> {
-        let unique: BTreeSet<usize> = chunks.iter().copied().collect();
+        let unique: BTreeSet<usize> = shape.chunks.iter().copied().collect();
         let mut prompt_graphs = Vec::with_capacity(unique.len());
         for size in &unique {
-            let built =
-                graphs::lfm3_prompt_chunk(Arc::clone(&self.model), *size, capacity, prompt_cache)?;
+            let built = graphs::lfm3_prompt_chunk(
+                Arc::clone(&self.model),
+                *size,
+                shape.capacity,
+                bound,
+                prompt_cache,
+            )?;
             let graph = built.into_graph()?;
             let weights = graphs::built_weights_bytes(&graph);
             let arena = mahbot_rlx_runtime::planned_graph_bytes(graph, device);
             prompt_graphs.push(GraphFigure::planned(arena, weights));
         }
-        let built = graphs::lfm3_step_with(Arc::clone(&self.model), capacity, step_cache)?;
+        let built =
+            graphs::lfm3_step_with(Arc::clone(&self.model), shape.capacity, bound, step_cache)?;
         let graph = built.into_graph()?;
         let weights = graphs::built_weights_bytes(&graph);
         let arena = mahbot_rlx_runtime::planned_graph_bytes(graph, device);
@@ -1178,32 +1389,45 @@ impl Generator {
         let arena = mahbot_rlx_runtime::planned_graph_bytes(graph, device);
         let head_graph = GraphFigure::planned(arena, weights);
         Ok(self.call_figures(
-            chunks,
-            capacity,
+            shape,
+            bound,
             prompt_cache,
             step_cache,
             device,
-            plan,
             &prompt_graphs,
             step_graph,
             head_graph,
         ))
     }
 
+    /// Whether a call's planned figures fit the configured memory ceiling and the graphics
+    /// device's single-buffer limit.
+    fn fits(&self, device: mahbot_rlx_runtime::Device, forecast: &Figures) -> Result<bool> {
+        if device == mahbot_rlx_runtime::Device::Gpu
+            && let Some(limit) = mahbot_rlx_runtime::device_binding_limit(device)
+            && forecast.max_graph_arena > limit
+        {
+            return Ok(false);
+        }
+        let ceiling = u128::from(crate::guard::max_rss_mib()?) * 1024 * 1024;
+        Ok(forecast.total(RUNTIME_RESERVE_BYTES) <= ceiling)
+    }
+
     /// The call is refused when its own planned figures pass the configured memory ceiling or the
     /// graphics device's single-buffer limit; the refusal names the limit hit and what to change.
-    #[allow(clippy::too_many_arguments)]
     fn limit_refusal(
         &mut self,
+        shape: &CallShape<'_>,
         device: mahbot_rlx_runtime::Device,
         asked: device::Asked,
         forecast: &Figures,
-        rows: usize,
-        capacity: usize,
-        part: usize,
-        chunks: &[usize],
-        plan: &Lfm3Plan,
+        bound: usize,
     ) -> Result<Option<String>> {
+        let bound = bound.min(shape.capacity);
+        let bounded = (bound < shape.capacity).then_some(bound);
+        let bounded_note = bounded
+            .map(|b| format!(" even with the whole-context cache bounded to {b} rows"))
+            .unwrap_or_default();
         let mut reasons: Vec<String> = Vec::new();
         if device == mahbot_rlx_runtime::Device::Gpu
             && let Some(limit) = mahbot_rlx_runtime::device_binding_limit(device)
@@ -1211,12 +1435,14 @@ impl Generator {
             let need = forecast.max_graph_arena;
             if need > limit {
                 reasons.push(format!(
-                    "the call's largest graph needs {} of device buffer at a {rows}-row prompt, past \
-                     the graphics device's {} single-buffer limit — shorten the prompt, ask for \
-                     fewer generation steps, lower {PROMPT_PART} (currently {part}), or run on the \
-                     processor with MAHBOT_DEVICE=cpu",
+                    "the call's largest graph needs {} of device buffer at a {}-row \
+                     prompt{bounded_note}, past the graphics device's {} single-buffer limit — \
+                     shorten the prompt, ask for fewer generation steps, lower {PROMPT_PART} \
+                     (currently {}), or run on the processor with MAHBOT_DEVICE=cpu",
                     report::human(need),
+                    shape.rows,
                     report::human(limit),
+                    shape.part,
                 ));
             }
         }
@@ -1225,19 +1451,21 @@ impl Generator {
         let reserve = RUNTIME_RESERVE_BYTES;
         let total = forecast.total(reserve);
         if total > ceiling {
-            let budget = capacity.saturating_sub(rows);
+            let budget = shape.capacity.saturating_sub(shape.rows);
             let budget_only = if budget > 0 {
                 let step_cache = device::cache_for(device, asked)?;
                 let prompt_cache = prompt_form(step_cache);
+                let base_shape = CallShape {
+                    rows: shape.rows,
+                    capacity: shape.rows,
+                    ..*shape
+                };
                 let base = self.forecast_for(
-                    rows,
-                    rows,
-                    part,
-                    chunks,
+                    &base_shape,
                     prompt_cache,
                     step_cache,
                     device,
-                    plan,
+                    bound.min(shape.rows),
                 )?;
                 base.total(reserve) <= ceiling
             } else {
@@ -1246,161 +1474,373 @@ impl Generator {
             let detail = forecast.detail(reserve);
             reasons.push(ceiling_refusal(
                 total,
-                rows,
+                shape.rows,
                 &detail,
                 ceiling_mib,
                 budget,
                 budget_only,
+                bounded,
             ));
         }
         Ok((!reasons.is_empty()).then(|| reasons.join("; ")))
     }
 
-    fn evaluate_device(
+    fn evaluate_at(
         &mut self,
+        shape: &CallShape<'_>,
         device: mahbot_rlx_runtime::Device,
         asked: device::Asked,
-        rows: usize,
-        capacity: usize,
-        part: usize,
-        chunks: &[usize],
-        plan: &Lfm3Plan,
+        bound: usize,
     ) -> Result<(Cache, Cache, Figures)> {
         let step_cache = device::cache_for(device, asked)?;
         let prompt_cache = prompt_form(step_cache);
-        let forecast = self.forecast_for(
-            rows,
-            capacity,
-            part,
-            chunks,
-            prompt_cache,
-            step_cache,
-            device,
-            plan,
-        )?;
+        let forecast = self.forecast_for(shape, prompt_cache, step_cache, device, bound)?;
         Ok((prompt_cache, step_cache, forecast))
     }
 
-    fn select_device(
+    /// The call on `device` when its full context fits there.
+    fn fit_full(
         &mut self,
-        rows: usize,
-        capacity: usize,
-        chunks: &[usize],
-        part: usize,
-        plan: &Lfm3Plan,
-    ) -> Result<(mahbot_rlx_runtime::Device, Cache, Cache)> {
-        let asked = device::asked().map_err(|message| anyhow!(message))?;
-        match (asked, device::chosen_device()) {
-            (device::Asked::Cpu, _) => match self.candidate(
-                mahbot_rlx_runtime::Device::Cpu,
-                asked,
-                rows,
-                capacity,
-                part,
-                chunks,
-                plan,
-            )? {
-                Candidate::Fits(pc, sc) => Ok((mahbot_rlx_runtime::Device::Cpu, pc, sc)),
-                Candidate::Refused(reason) => Err(refused(reason)),
-            },
-            (device::Asked::Gpu, _) => match self.candidate(
-                mahbot_rlx_runtime::Device::Gpu,
-                asked,
-                rows,
-                capacity,
-                part,
-                chunks,
-                plan,
-            )? {
-                Candidate::Fits(pc, sc) => Ok((mahbot_rlx_runtime::Device::Gpu, pc, sc)),
-                Candidate::Refused(reason) => Err(refused(reason)),
-            },
-            (device::Asked::Auto, Some(device)) => {
-                match self.candidate(device, asked, rows, capacity, part, chunks, plan)? {
-                    Candidate::Fits(pc, sc) => Ok((device, pc, sc)),
-                    Candidate::Refused(reason) => Err(refused(reason)),
+        shape: &CallShape<'_>,
+        device: mahbot_rlx_runtime::Device,
+        asked: device::Asked,
+    ) -> Result<Option<Selection>> {
+        let (prompt_cache, step_cache, figures) =
+            self.evaluate_at(shape, device, asked, shape.capacity)?;
+        if !self.fits(device, &figures)? {
+            return Ok(None);
+        }
+        Ok(Some(Selection {
+            device,
+            prompt_cache,
+            step_cache,
+            bound: shape.capacity,
+        }))
+    }
+
+    /// The bounds to search for a fitting bounded cache, as ascending inclusive ranges inside
+    /// which every prompt chunk's attention route is fixed. Within one range planned bytes are
+    /// assumed to grow with the bound as the planner packs the same live ranges over larger
+    /// planes; the dense arrangement's scratch cap can drop them at a range edge, so each such
+    /// transition splits the range. A packing shift that broke the assumption could only choose a
+    /// smaller fitting bound, never an over-budget one, because every returned bound was
+    /// forecasted and checked by `fits`.
+    fn bound_ranges(
+        &self,
+        shape: &CallShape<'_>,
+        device: mahbot_rlx_runtime::Device,
+        floor: usize,
+        hi: usize,
+    ) -> Vec<(usize, usize)> {
+        let mut cuts = Vec::new();
+        if device == mahbot_rlx_runtime::Device::Gpu {
+            for size in shape.chunks.iter().copied().collect::<BTreeSet<_>>() {
+                let limit = mahbot_rlx_wgpu::dense_attention_key_limit(
+                    u32::try_from(size).unwrap_or(u32::MAX),
+                    u32::try_from(self.cfg.head_dim).unwrap_or(u32::MAX),
+                    u32::try_from(self.cfg.head_dim).unwrap_or(u32::MAX),
+                    1,
+                    u32::try_from(self.cfg.heads).unwrap_or(u32::MAX),
+                ) as usize;
+                // A whole-context prompt chunk attends `bound + 1` resident rows plus its own rows.
+                if let Some(last_dense) = limit.checked_sub(size + 1)
+                    && last_dense >= floor
+                    && last_dense < hi
+                {
+                    cuts.push(last_dense);
                 }
             }
-            (device::Asked::Auto, None) => {
-                if mahbot_rlx_wgpu::is_available() {
-                    match self.candidate(
-                        mahbot_rlx_runtime::Device::Gpu,
-                        asked,
-                        rows,
-                        capacity,
-                        part,
-                        chunks,
-                        plan,
-                    )? {
-                        Candidate::Fits(pc, sc) => {
-                            device::settle_gpu_auto();
-                            Ok((mahbot_rlx_runtime::Device::Gpu, pc, sc))
-                        }
-                        Candidate::Refused(gpu_refusal) => {
-                            match self.candidate(
-                                mahbot_rlx_runtime::Device::Cpu,
-                                asked,
-                                rows,
-                                capacity,
-                                part,
-                                chunks,
-                                plan,
-                            )? {
-                                Candidate::Fits(pc, sc) => {
-                                    let reason = format!(
-                                        "the call fits the processor; the graphics device cannot \
-                                         hold it — {gpu_refusal}"
-                                    );
-                                    device::settle_cpu_for_fit(&reason);
-                                    Ok((mahbot_rlx_runtime::Device::Cpu, pc, sc))
-                                }
-                                Candidate::Refused(cpu_refusal) => Err(refused(format!(
-                                    "no device can serve this call: the graphics device refused \
-                                     it — {gpu_refusal}; the processor refused it — {cpu_refusal}"
-                                ))),
-                            }
-                        }
-                    }
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        let mut ranges = Vec::with_capacity(cuts.len() + 1);
+        let mut start = floor;
+        for cut in cuts {
+            ranges.push((start, cut));
+            start = cut + 1;
+        }
+        ranges.push((start, hi));
+        ranges
+    }
+
+    /// The most whole-context rows that fit on `device` at `cap`, never fewer than the graph's
+    /// floor: `None` when even the floor does not fit. Planned bytes need not be monotone across
+    /// route and scratch transitions, so the search splits the range at every route transition and
+    /// bisects within each fixed-route range, where bytes are monotone.
+    fn fit_bounded(
+        &mut self,
+        shape: &CallShape<'_>,
+        device: mahbot_rlx_runtime::Device,
+        asked: device::Asked,
+        cap: usize,
+    ) -> Result<Option<Selection>> {
+        let step_cache = device::cache_for(device, asked)?;
+        let prompt_cache = prompt_form(step_cache);
+        let hi = cap.min(shape.capacity);
+        let floor = graphs::MIN_BOUND_ROWS.min(shape.capacity);
+        if hi < floor {
+            return Ok(None);
+        }
+        let selection = |bound| Selection {
+            device,
+            prompt_cache,
+            step_cache,
+            bound,
+        };
+        for (lo, high) in self
+            .bound_ranges(shape, device, floor, hi)
+            .into_iter()
+            .rev()
+        {
+            let high_figures = self.forecast_for(shape, prompt_cache, step_cache, device, high)?;
+            if self.fits(device, &high_figures)? {
+                return Ok(Some(selection(high)));
+            }
+            if lo == high {
+                continue;
+            }
+            let low_figures = self.forecast_for(shape, prompt_cache, step_cache, device, lo)?;
+            if !self.fits(device, &low_figures)? {
+                continue;
+            }
+            let (mut fits, mut unfit) = (lo, high);
+            while fits + 1 < unfit {
+                let mid = fits + (unfit - fits) / 2;
+                let figures = self.forecast_for(shape, prompt_cache, step_cache, device, mid)?;
+                if self.fits(device, &figures)? {
+                    fits = mid;
                 } else {
-                    match self.candidate(
-                        mahbot_rlx_runtime::Device::Cpu,
-                        asked,
-                        rows,
-                        capacity,
-                        part,
-                        chunks,
-                        plan,
-                    )? {
-                        Candidate::Fits(pc, sc) => {
-                            device::settle_cpu_absent();
-                            Ok((mahbot_rlx_runtime::Device::Cpu, pc, sc))
-                        }
-                        Candidate::Refused(reason) => Err(refused(reason)),
-                    }
+                    unfit = mid;
                 }
+            }
+            return Ok(Some(selection(fits)));
+        }
+        Ok(None)
+    }
+
+    /// The refusal wording for `device` at `bound`.
+    fn refusal_at(
+        &mut self,
+        shape: &CallShape<'_>,
+        device: mahbot_rlx_runtime::Device,
+        asked: device::Asked,
+        bound: usize,
+    ) -> Result<String> {
+        let bound = bound.min(shape.capacity);
+        let (_, _, figures) = self.evaluate_at(shape, device, asked, bound)?;
+        if let Some(reason) = self.limit_refusal(shape, device, asked, &figures, bound)? {
+            return Ok(reason);
+        }
+        Ok(format!(
+            "the call does not fit its configured limits even keeping {bound} whole-context rows"
+        ))
+    }
+
+    /// The call on `device` when its full context fits there, or that device's refusal.
+    fn full_candidate(
+        &mut self,
+        shape: &CallShape<'_>,
+        device: mahbot_rlx_runtime::Device,
+        asked: device::Asked,
+    ) -> Result<Candidate> {
+        match self.fit_full(shape, device, asked)? {
+            Some(selection) => Ok(Candidate::Fits(selection)),
+            None => Ok(Candidate::Refused(self.refusal_at(
+                shape,
+                device,
+                asked,
+                shape.capacity,
+            )?)),
+        }
+    }
+
+    /// The call on `device` with its whole-context cache bounded to at most `cap` rows, or that
+    /// device's refusal at the graph's floor.
+    fn bounded_candidate(
+        &mut self,
+        shape: &CallShape<'_>,
+        device: mahbot_rlx_runtime::Device,
+        asked: device::Asked,
+        cap: usize,
+    ) -> Result<Candidate> {
+        match self.fit_bounded(shape, device, asked, cap)? {
+            Some(selection) => Ok(Candidate::Fits(selection)),
+            None => {
+                let floor = graphs::MIN_BOUND_ROWS.min(cap).max(1);
+                Ok(Candidate::Refused(
+                    self.refusal_at(shape, device, asked, floor)?,
+                ))
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn candidate(
+    /// Settle the automatic choice on the device that admitted the call and announce it.
+    fn settle_choice(
         &mut self,
         device: mahbot_rlx_runtime::Device,
+        gpu_available: bool,
+        cpu_reason: &str,
+    ) {
+        match device {
+            mahbot_rlx_runtime::Device::Gpu => device::settle_gpu_auto(),
+            mahbot_rlx_runtime::Device::Cpu if gpu_available => self.settle_cpu_fit(cpu_reason),
+            mahbot_rlx_runtime::Device::Cpu => device::settle_cpu_absent(),
+        }
+    }
+
+    fn select_device(&mut self, shape: &CallShape<'_>, request: BoundRequest) -> Result<Selection> {
+        let asked = device::asked().map_err(|message| anyhow!(message))?;
+        let forced = match (asked, device::chosen_device()) {
+            (device::Asked::Cpu, _) => Some(mahbot_rlx_runtime::Device::Cpu),
+            (device::Asked::Gpu, _) => Some(mahbot_rlx_runtime::Device::Gpu),
+            (device::Asked::Auto, Some(mahbot_rlx_runtime::Device::Cpu)) => {
+                Some(mahbot_rlx_runtime::Device::Cpu)
+            }
+            (device::Asked::Auto, Some(mahbot_rlx_runtime::Device::Gpu)) if device::pinned() => {
+                Some(mahbot_rlx_runtime::Device::Gpu)
+            }
+            _ => None,
+        };
+        if let Some(device) = forced {
+            return match self.resolve_on(shape, device, asked, request)? {
+                Candidate::Fits(selection) => Ok(selection),
+                Candidate::Refused(reason) => Err(refused(reason)),
+            };
+        }
+        let gpu_available = mahbot_rlx_wgpu::is_available();
+        let devices = device_order(gpu_available);
+        if let Some(cap) = match request {
+            BoundRequest::Force(cap) if cap < shape.capacity => Some(cap),
+            _ => None,
+        } {
+            let mut refusals = Vec::new();
+            if let Some(selection) = self.try_devices(
+                shape,
+                asked,
+                devices,
+                gpu_available,
+                FitAttempt::Bounded { cap, forced: true },
+                &mut refusals,
+            )? {
+                return Ok(selection);
+            }
+            return Err(refused(no_device_refusal(&refusals, true)));
+        }
+        // A device is chosen on the full-cache figures: GPU if the context fits there, CPU if it
+        // fits there. Bounding is the fallback only when neither holds the full cache.
+        let mut full_refusals = Vec::new();
+        if let Some(selection) = self.try_devices(
+            shape,
+            asked,
+            devices,
+            gpu_available,
+            FitAttempt::Full,
+            &mut full_refusals,
+        )? {
+            return Ok(selection);
+        }
+        if matches!(request, BoundRequest::Off) {
+            return Err(refused(no_device_refusal(&full_refusals, false)));
+        }
+        let cap = shape.capacity.saturating_sub(1);
+        let mut bounded_refusals = Vec::new();
+        if let Some(selection) = self.try_devices(
+            shape,
+            asked,
+            devices,
+            gpu_available,
+            FitAttempt::Bounded { cap, forced: false },
+            &mut bounded_refusals,
+        )? {
+            return Ok(selection);
+        }
+        Err(refused(no_device_refusal(&bounded_refusals, true)))
+    }
+
+    /// Try one admission attempt on each device in order, settling the first that fits.
+    fn try_devices(
+        &mut self,
+        shape: &CallShape<'_>,
         asked: device::Asked,
-        rows: usize,
-        capacity: usize,
-        part: usize,
-        chunks: &[usize],
-        plan: &Lfm3Plan,
+        devices: &[mahbot_rlx_runtime::Device],
+        gpu_available: bool,
+        attempt: FitAttempt,
+        refusals: &mut Vec<(mahbot_rlx_runtime::Device, String)>,
+    ) -> Result<Option<Selection>> {
+        for &device in devices {
+            let candidate = match attempt {
+                FitAttempt::Full => self.full_candidate(shape, device, asked)?,
+                FitAttempt::Bounded { cap, .. } => {
+                    self.bounded_candidate(shape, device, asked, cap)?
+                }
+            };
+            match candidate {
+                Candidate::Fits(selection) => {
+                    let reason = if device == mahbot_rlx_runtime::Device::Cpu && gpu_available {
+                        match attempt {
+                            FitAttempt::Full => {
+                                let gpu = refusal_on(refusals, mahbot_rlx_runtime::Device::Gpu)
+                                    .unwrap_or("the graphics device cannot hold it");
+                                format!(
+                                    "the call fits the processor; the graphics device cannot hold \
+                                     it — {gpu}"
+                                )
+                            }
+                            FitAttempt::Bounded { forced: true, .. } => {
+                                "the call fits the processor at the forced cache bound".to_string()
+                            }
+                            FitAttempt::Bounded { .. } => {
+                                let gpu = refusal_on(refusals, mahbot_rlx_runtime::Device::Gpu)
+                                    .unwrap_or("the graphics device cannot hold it");
+                                format!(
+                                    "the call fits the processor bounded; the graphics device \
+                                     cannot hold it — {gpu}"
+                                )
+                            }
+                        }
+                    } else {
+                        String::new()
+                    };
+                    self.settle_choice(device, gpu_available, &reason);
+                    return Ok(Some(selection));
+                }
+                Candidate::Refused(reason) => refusals.push((device, reason)),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Resolve a call on one device under the bound lever: full only when `off`, a bounded count
+    /// when forced below the context, otherwise the full context when it fits and the largest
+    /// fitting bound when it does not; a refusal is worded for this device.
+    fn resolve_on(
+        &mut self,
+        shape: &CallShape<'_>,
+        device: mahbot_rlx_runtime::Device,
+        asked: device::Asked,
+        request: BoundRequest,
     ) -> Result<Candidate> {
-        let (pc, sc, figures) =
-            self.evaluate_device(device, asked, rows, capacity, part, chunks, plan)?;
-        Ok(
-            match self.limit_refusal(device, asked, &figures, rows, capacity, part, chunks, plan)? {
-                Some(reason) => Candidate::Refused(reason),
-                None => Candidate::Fits(pc, sc),
+        match request {
+            BoundRequest::Off => self.full_candidate(shape, device, asked),
+            BoundRequest::Force(cap) if cap < shape.capacity => {
+                self.bounded_candidate(shape, device, asked, cap)
+            }
+            _ => match self.full_candidate(shape, device, asked)? {
+                Candidate::Fits(selection) => Ok(Candidate::Fits(selection)),
+                Candidate::Refused(_) => {
+                    self.bounded_candidate(shape, device, asked, shape.capacity.saturating_sub(1))
+                }
             },
-        )
+        }
+    }
+
+    /// Settle the processor for a call the graphics device cannot hold whole, clearing this
+    /// generator's graphics graphs before the old graphics pools are released.
+    fn settle_cpu_fit(&mut self, reason: &str) {
+        if device::chosen_device() == Some(mahbot_rlx_runtime::Device::Gpu) {
+            self.clear_graphs();
+        }
+        device::settle_cpu_for_fit(reason);
     }
 
     /// The processor's own note: without an 8-bit integer route every packed weight is unpacked to
@@ -1421,6 +1861,55 @@ impl Generator {
             }
         });
     }
+}
+
+/// One admission attempt: the full context, or a bounded cache.
+#[derive(Clone, Copy)]
+enum FitAttempt {
+    Full,
+    Bounded { cap: usize, forced: bool },
+}
+
+/// The devices automatic choice may try, in preference order.
+fn device_order(gpu_available: bool) -> &'static [mahbot_rlx_runtime::Device] {
+    const GPU: [mahbot_rlx_runtime::Device; 2] = [
+        mahbot_rlx_runtime::Device::Gpu,
+        mahbot_rlx_runtime::Device::Cpu,
+    ];
+    const CPU: [mahbot_rlx_runtime::Device; 1] = [mahbot_rlx_runtime::Device::Cpu];
+    if gpu_available { &GPU } else { &CPU }
+}
+
+fn refusal_on(
+    refusals: &[(mahbot_rlx_runtime::Device, String)],
+    device: mahbot_rlx_runtime::Device,
+) -> Option<&str> {
+    refusals
+        .iter()
+        .find_map(|(held, reason)| (*held == device).then_some(reason.as_str()))
+}
+
+/// The refusal wording for a call no available device admitted: both devices are named when both
+/// were tried, and one device's own reason stands when only it was.
+fn no_device_refusal(refusals: &[(mahbot_rlx_runtime::Device, String)], bounded: bool) -> String {
+    if let [(_, only)] = refusals {
+        return only.clone();
+    }
+    let lead = if bounded {
+        "no device can serve this call, even bounded"
+    } else {
+        "no device can serve this call"
+    };
+    let named: Vec<String> = refusals
+        .iter()
+        .map(|(device, reason)| match device {
+            mahbot_rlx_runtime::Device::Gpu => {
+                format!("the graphics device refused it — {reason}")
+            }
+            mahbot_rlx_runtime::Device::Cpu => format!("the processor refused it — {reason}"),
+        })
+        .collect();
+    format!("{lead}: {}", named.join("; "))
 }
 
 /// One wording for a call whose compiled device or cache differs from the one it was planned on.
@@ -1449,6 +1938,7 @@ fn ceiling_refusal(
     ceiling_mib: u64,
     budget: usize,
     budget_only: bool,
+    bounded: Option<usize>,
 ) -> String {
     let lever = if budget_only {
         format!(
@@ -1459,9 +1949,12 @@ fn ceiling_refusal(
         "shorten the prompt, ask for fewer generation steps, or raise MAHBOT_MAX_RSS_MIB"
             .to_string()
     };
+    let bounded = bounded
+        .map(|b| format!(", even with the whole-context cache bounded to {b} rows"))
+        .unwrap_or_default();
     format!(
-        "the call needs {} at a {rows}-row prompt ({detail}), over the {ceiling_mib} MiB memory \
-         ceiling (MAHBOT_MAX_RSS_MIB={ceiling_mib}) — {lever}",
+        "the call needs {} at a {rows}-row prompt ({detail}){bounded}, over the {ceiling_mib} MiB \
+         memory ceiling (MAHBOT_MAX_RSS_MIB={ceiling_mib}) — {lever}",
         report::human(need.min(u128::from(u64::MAX)) as u64),
     )
 }
@@ -1482,93 +1975,185 @@ fn decode_f32(bytes: &[u8], dtype: DType) -> Result<Vec<f32>> {
     }
 }
 
-/// The slot range one chunk occupies in a plane at `start`, for a ring when `window` is set: only
-/// the last `slots` rows of a chunk can remain in a ring.
-fn ring_parts(
+/// The contiguous `(chunk row offset, slot, rows)` runs a prompt chunk of `rows` rows at `start`
+/// leaves in a resident plane: a windowed plane keeps the last rows its ring holds; a
+/// whole-context plane keeps the rows the sink-plus-recent rule still holds after the chunk, with
+/// the last position mapping to a slot winning.
+fn chunk_runs(
     start: usize,
     rows: usize,
     capacity: usize,
+    bound: usize,
     window: Option<usize>,
-) -> (usize, usize, usize, usize) {
+) -> Vec<(usize, usize, usize)> {
+    if rows == 0 {
+        return Vec::new();
+    }
     match window {
-        None => (0, rows, start, capacity),
         Some(w) => {
             let slots = graphs::ring_slots(capacity, Some(w));
             let keep = rows.min(slots);
             let first = rows - keep;
-            (first, keep, (start + first) % slots, slots)
+            let mut slot = (start + first) % slots;
+            let mut runs = Vec::new();
+            let mut done = 0;
+            while done < keep {
+                let take = (keep - done).min(slots - slot);
+                runs.push((first + done, slot, take));
+                done += take;
+                slot = 0;
+            }
+            runs
+        }
+        None => {
+            let retention = graphs::Retention::of(bound.min(capacity));
+            let end = start.saturating_add(rows);
+            let mut runs = Vec::new();
+            if start < retention.sinks {
+                let sink_end = end.min(retention.sinks);
+                if sink_end > start {
+                    runs.push((0, start, sink_end - start));
+                }
+            }
+            let recent_start = start.max(retention.sinks);
+            if retention.recent > 0 && end > recent_start {
+                let available = end - recent_start;
+                let keep = available.min(retention.recent);
+                let first = end - keep;
+                let mut slot = retention.slot(first);
+                let mut done = 0;
+                while done < keep {
+                    let take = (keep - done).min(retention.bound - slot);
+                    runs.push((first - start + done, slot, take));
+                    done += take;
+                    slot = retention.sinks;
+                }
+            }
+            runs
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn write_plane_bytes_chunk(
-    runner: &mut graphs::Runner,
+/// One prompt chunk's side rows and the disposition rule's runs over them.
+struct PlaneChunk<'a, T> {
     plane: usize,
     start: usize,
     rows: usize,
     capacity: usize,
+    bound: usize,
     window: Option<usize>,
-    row_bytes: usize,
-    k: &[u8],
-    v: &[u8],
+    row_len: usize,
+    k: &'a [T],
+    v: &'a [T],
+}
+
+fn write_plane_chunk<T>(
+    chunk: &PlaneChunk<'_, T>,
+    mut write: impl FnMut(usize, &[T], &[T]) -> Result<()>,
 ) -> Result<()> {
-    let (first, keep, mut slot, slots) = ring_parts(start, rows, capacity, window);
-    let mut done = 0usize;
-    while done < keep {
-        let take = (keep - done).min(slots - slot);
-        let from = (first + done) * row_bytes;
-        let to = from + take * row_bytes;
-        if to > k.len() || to > v.len() {
-            bail!("a prompt chunk's packed {plane} rows are shorter than its {rows} rows");
+    for (offset, slot, take) in chunk_runs(
+        chunk.start,
+        chunk.rows,
+        chunk.capacity,
+        chunk.bound,
+        chunk.window,
+    ) {
+        let from = offset * chunk.row_len;
+        let to = from + take * chunk.row_len;
+        if to > chunk.k.len() || to > chunk.v.len() {
+            bail!(
+                "a prompt chunk's {} rows are shorter than its {} rows",
+                chunk.plane,
+                chunk.rows
+            );
         }
-        runner.write_lfm3_plane_bytes(plane, slot, row_bytes, &k[from..to], &v[from..to])?;
-        done += take;
-        slot = 0;
+        write(slot, &chunk.k[from..to], &chunk.v[from..to])?;
     }
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+fn write_plane_bytes_chunk(runner: &mut graphs::Runner, chunk: &PlaneChunk<'_, u8>) -> Result<()> {
+    let (plane, row_bytes) = (chunk.plane, chunk.row_len);
+    write_plane_chunk(chunk, |slot, k, v| {
+        runner.write_lfm3_plane_bytes(plane, slot, row_bytes, k, v)
+    })
+}
+
 fn write_plane_rows_chunk(
     runner: &mut graphs::Runner,
     form: PlaneForm,
-    plane: usize,
-    start: usize,
-    rows: usize,
-    capacity: usize,
-    window: Option<usize>,
-    row_elems: usize,
-    k: &[f32],
-    v: &[f32],
+    chunk: &PlaneChunk<'_, f32>,
 ) -> Result<()> {
-    let (first, keep, mut slot, slots) = ring_parts(start, rows, capacity, window);
-    let mut done = 0usize;
-    while done < keep {
-        let take = (keep - done).min(slots - slot);
-        let from = (first + done) * row_elems;
-        let to = from + take * row_elems;
-        if to > k.len() || to > v.len() {
-            bail!("a prompt chunk's {plane} rows are shorter than its {rows} rows");
-        }
-        runner.write_lfm3_plane_pair(form, plane, slot, &k[from..to], &v[from..to])?;
-        done += take;
-        slot = 0;
-    }
-    Ok(())
+    let plane = chunk.plane;
+    write_plane_chunk(chunk, |slot, k, v| {
+        runner.write_lfm3_plane_pair(form, plane, slot, k, v)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        PART_ROWS, length_refused, prompt_part_of, prompt_tokens_of, ring_parts, split_prompt,
+        BoundRequest, Footprint, PART_ROWS, RetentionRule, chunk_runs, kv_bound_of, length_refused,
+        prompt_part_of, prompt_tokens_of, split_prompt,
     };
 
     #[test]
-    fn a_ring_chunk_writes_the_last_rows_its_slots_hold() {
-        assert_eq!(ring_parts(0, 2, 8, None), (0, 2, 0, 8));
-        assert_eq!(ring_parts(3, 2, 8, Some(2)), (0, 2, 0, 3));
-        assert_eq!(ring_parts(5, 4, 8, Some(2)), (1, 3, 0, 3));
+    fn a_prompt_chunk_writes_the_rows_its_rule_still_holds() {
+        assert_eq!(chunk_runs(0, 2, 8, 8, None), vec![(0, 0, 2)]);
+        assert_eq!(chunk_runs(2, 5, 8, 8, None), vec![(0, 2, 2), (2, 4, 3)]);
+        assert_eq!(chunk_runs(3, 2, 8, 8, Some(2)), vec![(0, 0, 2)]);
+        assert_eq!(chunk_runs(5, 4, 8, 8, Some(2)), vec![(1, 0, 3)]);
+        assert_eq!(
+            chunk_runs(8, 4, 32, 10, None),
+            vec![(0, 8, 2), (2, 5, 2)],
+            "past the bound, only the latest positions per recent ring slot survive"
+        );
+        assert_eq!(
+            chunk_runs(0, 12, 32, 10, None),
+            vec![(0, 0, 5), (7, 7, 3), (10, 5, 2)],
+            "a chunk longer than the cache keeps its sinks and the last recent rows"
+        );
+    }
+
+    #[test]
+    fn an_unreached_bound_is_not_announced_as_a_full_cache_with_a_bounded_rule() {
+        let footprint = Footprint {
+            capacity: 100,
+            bound_rows: 50,
+            kept_rows: 10,
+            dropped_rows: 0,
+            ..Footprint::default()
+        };
+        assert_eq!(footprint.rule(), RetentionRule::SinkRecent);
+        assert!(!footprint.bounded());
+        let line = footprint.cache_line();
+        assert!(line.contains("bound 50 rows"), "{line}");
+        assert!(!line.contains("cache full"), "{line}");
+    }
+
+    #[test]
+    fn the_bound_lever_parses_off_auto_and_a_row_count() {
+        assert_eq!(
+            kv_bound_of(None).expect("the default"),
+            BoundRequest::Budget
+        );
+        assert_eq!(
+            kv_bound_of(Some("off".into())).expect("off"),
+            BoundRequest::Off
+        );
+        assert_eq!(
+            kv_bound_of(Some("auto".into())).expect("auto"),
+            BoundRequest::Budget
+        );
+        assert_eq!(
+            kv_bound_of(Some("4096".into())).expect("a row count"),
+            BoundRequest::Force(4096)
+        );
+        assert!(kv_bound_of(Some("0".into())).is_err());
+        assert!(kv_bound_of(Some("1".into())).is_err());
+        assert!(kv_bound_of(Some("full".into())).is_err());
+        assert!(kv_bound_of(Some("budget".into())).is_err());
+        assert!(kv_bound_of(Some("many".into())).is_err());
     }
 
     #[test]

@@ -345,10 +345,37 @@ pub(crate) fn chosen_device() -> Option<Device> {
     chosen()
 }
 
+pub(crate) fn pinned() -> bool {
+    PINNED.load(Ordering::Relaxed)
+}
+
 /// Settle the automatic choice on the processor because the call fits there and not the graphics
-/// device's limits, announced with that reason.
+/// device's limits, announced with that reason. Once the automatic choice settled on the graphics
+/// device, a later call that only fits the processor falls back to it, as a compile failure does.
+/// Callers admit the call on the processor only when the device is not pinned; a pin leaves the
+/// settled choice as it stands.
 pub(crate) fn settle_cpu_for_fit(reason: &str) {
-    settle(Device::Cpu, Some(reason), Some(Arrival::Fit));
+    let _switching = SWITCHING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if PINNED.load(Ordering::Relaxed) || SWITCHED.get().copied() == Some(Device::Cpu) {
+        return;
+    }
+    match CHOSEN.get().copied() {
+        Some(Device::Cpu) => {}
+        None => settle(Device::Cpu, Some(reason), Some(Arrival::Fit)),
+        Some(Device::Gpu) => switch_cpu_locked(reason, Arrival::Fit),
+    }
+}
+
+/// Switch an already-settled graphics choice to the processor under the `SWITCHING` lock: record
+/// the switch and its arrival, turn the dequant cache off, release graphics memory and announce it.
+fn switch_cpu_locked(reason: &str, arrival: Arrival) {
+    let _ = SWITCHED.set(Device::Cpu);
+    let _ = ARRIVAL.set(arrival);
+    disable_dequant_cache();
+    crate::release_graphics_memory();
+    eprintln!("{}device cpu — {reason}", prefix());
 }
 
 /// Settle the automatic choice on the processor because no usable graphics device was found.
@@ -470,11 +497,7 @@ fn fallback_cpu(reason: &str, arrival: Arrival) -> bool {
     if CHOSEN.get().copied() != Some(Device::Gpu) {
         return false;
     }
-    let _ = SWITCHED.set(Device::Cpu);
-    let _ = ARRIVAL.set(arrival);
-    disable_dequant_cache();
-    crate::release_graphics_memory();
-    eprintln!("{}device cpu — {reason}", prefix());
+    switch_cpu_locked(reason, arrival);
     true
 }
 

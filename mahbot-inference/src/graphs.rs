@@ -1160,19 +1160,40 @@ fn body_planes_graph(
     flow.build(&mut weights).map_err(Into::into)
 }
 
+/// The graph and compile-report name of a prompt-chunk build: the full-cache form omits the
+/// bound, a bounded cache names it.
+pub(crate) fn lfm3_prompt_name(rows: usize, capacity: usize, bound: usize) -> String {
+    if bound == capacity {
+        format!("lfm3_chunk_{rows}_{capacity}")
+    } else {
+        format!("lfm3_chunk_{rows}_{capacity}_k{bound}")
+    }
+}
+
+/// The graph and compile-report name of a step build.
+pub(crate) fn lfm3_step_name(capacity: usize, bound: usize) -> String {
+    if bound == capacity {
+        format!("lfm3_step_{capacity}")
+    } else {
+        format!("lfm3_step_{capacity}_k{bound}")
+    }
+}
+
 /// One part of the generation family's prompt pass: `rows` rows at some position, every layer's
 /// keys and values for those rows, and the convolution layers' state blocks after them, published
 /// beside the resident key/value planes and convolution states the caller feeds in. The position
 /// enters through the rotation tables and the masks, so one compiled graph serves every part of
-/// the same length.
+/// the same length. Whole-context planes keep at most `bound` rows of the call's `capacity`-row
+/// context.
 pub fn lfm3_prompt_chunk(
     model: Arc<Model>,
     rows: usize,
     capacity: usize,
+    bound: usize,
     cache: Cache,
 ) -> Result<BuiltModel> {
     let mut weights = LoaderWeights::new(model.clone());
-    let flow = ModelFlow::new(format!("lfm3_chunk_{rows}_{capacity}"))
+    let flow = ModelFlow::new(lfm3_prompt_name(rows, capacity, bound))
         .with_profile(profile())
         .input("x", Shape::new(&[rows, model.lfm3().d], DType::F32))
         .layer_stage(Lfm3Stage {
@@ -1181,6 +1202,7 @@ pub fn lfm3_prompt_chunk(
             rows,
             pass: Lfm3Pass::Chunk,
             capacity,
+            bound,
             cache,
         })
         .output("hidden");
@@ -1199,14 +1221,20 @@ pub fn lfm3_head(model: Arc<Model>) -> Result<BuiltModel> {
 }
 
 /// One decode step: a single row against the resident key/value planes and state blocks, publishing
-/// the row and block each plane and block takes next.
+/// the row and block each plane and block takes next, holding the full `capacity`-row context.
 pub fn lfm3_step(model: Arc<Model>, capacity: usize) -> Result<BuiltModel> {
-    lfm3_step_with(model, capacity, crate::device::cache()?)
+    lfm3_step_with(model, capacity, capacity, crate::device::cache()?)
 }
 
-pub fn lfm3_step_with(model: Arc<Model>, capacity: usize, cache: Cache) -> Result<BuiltModel> {
+/// One decode step keeping at most `bound` whole-context rows of the call's `capacity`-row context.
+pub fn lfm3_step_with(
+    model: Arc<Model>,
+    capacity: usize,
+    bound: usize,
+    cache: Cache,
+) -> Result<BuiltModel> {
     let mut weights = LoaderWeights::new(model.clone());
-    let flow = ModelFlow::new(format!("lfm3_step_{capacity}"))
+    let flow = ModelFlow::new(lfm3_step_name(capacity, bound))
         .with_profile(profile())
         .input("x", Shape::new(&[1, model.lfm3().d], DType::F32))
         .layer_stage(Lfm3Stage {
@@ -1215,6 +1243,7 @@ pub fn lfm3_step_with(model: Arc<Model>, capacity: usize, cache: Cache) -> Resul
             rows: 1,
             pass: Lfm3Pass::Step,
             capacity,
+            bound,
             cache,
         })
         .output("hidden");
@@ -1243,19 +1272,72 @@ pub fn plane_rows(capacity: usize, rows: usize) -> usize {
     capacity + usize::from(rows == 1)
 }
 
+/// The slots a resident plane keeps: a whole-context plane keeps at most `bound` rows of the
+/// call's context, while a windowed plane keeps the ring of `min(capacity, window + 1)` slots a
+/// query can still show and the slot the step overwrites.
+pub(crate) fn resident_slots(capacity: usize, bound: usize, window: Option<usize>) -> usize {
+    match window {
+        None => bound.min(capacity),
+        Some(w) => capacity.min(w + 1),
+    }
+}
+
+/// The rows a resident plane holds: its slots and the append's scratch row after them, which every
+/// step mask marks visible.
+pub(crate) fn resident_rows(capacity: usize, bound: usize, window: Option<usize>) -> usize {
+    resident_slots(capacity, bound, window) + 1
+}
+
 /// The slots a resident plane keeps for a mask that reaches `window` keys back (`None`: the whole
 /// context): the `window` keys one query can still show plus the slot the step overwrites, which
 /// holds the key that has just left the window, and never more than the call has. The step's own key
 /// waits in the scratch row after them. A position's row is its slot, so a plane this short wraps and
 /// a step's key overwrites the one that just left.
 pub fn ring_slots(capacity: usize, window: Option<usize>) -> usize {
-    capacity.min(window.map_or(usize::MAX, |w| w + 1))
+    resident_slots(capacity, capacity, window)
 }
 
-/// The rows a resident plane holds: its ring's slots and the append's scratch row after them, which
-/// every step mask marks visible.
-pub fn ringed_plane_rows(capacity: usize, window: Option<usize>) -> usize {
-    ring_slots(capacity, window) + 1
+/// The least rows a bounded whole-context cache can hold and still run: one sink and one recent
+/// row. A call that cannot fit even this many rows is refused.
+pub const MIN_BOUND_ROWS: usize = 2;
+
+/// Rows of the whole-context cache kept at the head of the sequence — the attention sinks — before
+/// the recent ring takes the rest.
+pub(crate) const SINK_ROWS: usize = 64;
+
+/// How a bounded whole-context cache lays its `bound` slots out: the first `sinks` positions stay,
+/// the rest ring over the remaining `recent` slots. Every slot is compactly occupied once the
+/// sequence reaches `bound`, so a bounded plane is scanned at its own short length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Retention {
+    pub(crate) bound: usize,
+    pub(crate) sinks: usize,
+    pub(crate) recent: usize,
+}
+
+impl Retention {
+    pub(crate) fn of(bound: usize) -> Self {
+        let sinks = if bound >= 2 {
+            SINK_ROWS.min(bound / 2).max(1)
+        } else {
+            0
+        };
+        Self {
+            bound,
+            sinks,
+            recent: bound - sinks,
+        }
+    }
+
+    /// The slot `position` occupies: the first `sinks` positions are pinned, the rest ring over the
+    /// recent slots. While `position < bound` this is the position itself.
+    pub(crate) fn slot(&self, position: usize) -> usize {
+        if position < self.sinks || self.recent == 0 {
+            position
+        } else {
+            self.sinks + (position - self.sinks) % self.recent
+        }
+    }
 }
 
 pub fn resident_mask(written: usize, capacity: usize) -> Vec<f32> {
@@ -1304,19 +1386,23 @@ pub enum Lfm3Pass {
 /// `5·Σ_b rows_b·(rows_b + min(b0, window)) / (5·Σ_b … + 6·q²)` over one prompt pass — and at a
 /// decode step `5·(slots + 1)/(5·(slots + 1) + 6·k_s)` — with `window = 256` and `B = 32`. A prompt
 /// chunk's windowed layers read only their ring and the chunk's own keys, while the whole-context
-/// layers read the capacity's keys.
+/// layers read the bound's keys.
 ///
 /// A plane holds only the rows its mask can still show, plus the append's scratch row: a
-/// whole-context layer's `capacity + 1`, a windowed layer's `min(capacity, window + 1) + 1` — one
+/// whole-context layer's `bound + 1`, a windowed layer's `min(capacity, window + 1) + 1` — one
 /// ring of slots, so the key a step appends overwrites the key that just left the window and no
-/// copy or shift ever moves a row. A plane is told its representation ([`PlaneForm`]): at eight bits
+/// copy or shift ever moves a row. When the call's context does not fit, `bound` is smaller than
+/// `capacity`: the sink-plus-recent rule pins the first `sinks` keys and rings the recent keys over
+/// the remaining slots, compactly, so the plane is still scanned only at its own short length. A
+/// plane is told its representation ([`PlaneForm`]): at eight bits
 /// an element a context row costs `6 · 2 · 4 · (128 + 8) = 6,528` bytes, all of it in the six
 /// whole-context layers plus the five windowed layers' rings of `min(capacity, window + 1) + 1`
 /// rows; half width costs 12,288 and the exact 32-bit cache 24,576, and a device that cannot unpack
 /// a half falls back to the last of those. Skipping a key the mask hides is exact — its weight is
 /// zero — but a wrapped plane hands the visible addends to the sum in the plane's order rather than
 /// the position's, so the rounding can move and a pinned answer with it; a call whose capacity is at
-/// most `window + 1` never wraps.
+/// most `window + 1` never wraps. A bounded whole-context cache (`bound < capacity`) is the one
+/// place keys are dropped by design: that is the measured trade, not a rounding difference.
 pub struct Lfm3Stage {
     pub model: Arc<Model>,
     /// The one derivation of where each layer publishes and which plane or block it owns.
@@ -1327,6 +1413,9 @@ pub struct Lfm3Stage {
     /// The positions the call can reach — its prompt and its generation together. A plane holds
     /// every row of them its mask can still show, and the append's scratch row on top of those.
     pub capacity: usize,
+    /// The rows the whole-context layers keep: `capacity` for a full cache, or the bound the call
+    /// fits when the context is larger than the call can hold. Windowed layers keep their ring.
+    pub bound: usize,
     /// How the resident planes hold their elements: the step graph's planes use this; a prompt
     /// chunk graph is built with the same form (or wide for a half cache, whose chunk shows its
     /// keys in f32 and writes the half planes from the host).
@@ -1412,10 +1501,17 @@ fn packed_rows(rows: &[f32], pack: KvPack) -> Result<Vec<u8>> {
 /// keys are the slots this marks — the plane's order, not the position's. The slot the step will be
 /// copied onto still holds the key that just left the window, so it is masked out rather than read;
 /// so is every slot the prompt did not fill. Without a window the ring is the whole plane and the
-/// mask is [`resident_mask`].
-pub fn lfm3_step_mask(pos: usize, capacity: usize, window: Option<usize>) -> Vec<f32> {
+/// mask is [`resident_mask`] over the rows it is bounded to: the sink-plus-recent rule fills slots
+/// `0..min(pos, bound)` compactly.
+pub fn lfm3_step_mask(
+    pos: usize,
+    capacity: usize,
+    bound: usize,
+    window: Option<usize>,
+) -> Vec<f32> {
     let Some(window) = window else {
-        return resident_mask(pos, capacity);
+        let slots = bound.min(capacity);
+        return resident_mask(pos.min(slots), slots);
     };
     let slots = ring_slots(capacity, Some(window));
     let mut mask = vec![0f32; slots + 1];
@@ -1432,15 +1528,19 @@ pub const CHUNK_MASK_DROP: f32 = -1.0e30;
 
 /// The bias mask a prompt chunk at `pos` reads over one attention class: `rows` query rows against
 /// the resident plane's rows (the append's scratch row masked out) followed by the chunk's own
-/// `rows` key rows. The shape is `[1, 1, rows, ringed_plane_rows(capacity, window) + rows]`.
+/// `rows` key rows. The shape is `[1, 1, rows, resident_rows(capacity, bound, window) + rows]`.
+/// A query at row `qi` also reads the earlier rows of its own chunk (itself included), so for a
+/// whole-context layer it can read up to `bound + qi + 1` keys even when `bound >= rows`; the
+/// planes themselves stay bounded and the chunk's keys land in those slots when written back.
 pub fn lfm3_chunk_mask(
     pos: usize,
     rows: usize,
     capacity: usize,
+    bound: usize,
     window: Option<usize>,
 ) -> Vec<f32> {
-    let plane_rows = ringed_plane_rows(capacity, window);
-    let slots = ring_slots(capacity, window);
+    let plane_rows = resident_rows(capacity, bound, window);
+    let slots = resident_slots(capacity, bound, window);
     let keys = plane_rows + rows;
     let mut mask = vec![CHUNK_MASK_DROP; rows * keys];
     for qi in 0..rows {
@@ -1448,7 +1548,7 @@ pub fn lfm3_chunk_mask(
         let row = &mut mask[qi * keys..(qi + 1) * keys];
         match window {
             None => {
-                let held = pos.min(capacity);
+                let held = pos.min(bound.min(capacity));
                 row[..held].fill(0.0);
                 let live = qi + 1;
                 row[plane_rows..plane_rows + live].fill(0.0);
@@ -1510,30 +1610,32 @@ pub(crate) fn built_weights_bytes(graph: &mahbot_rlx_ir::Graph) -> u64 {
 impl Lfm3Plan {
     /// The resident cache's bytes at a context capacity: each attention layer's key and value
     /// plane in the plane form's own representation — a windowed layer's ring stops at the
-    /// window — and each short convolution's state block.
-    pub fn state_bytes(&self, capacity: usize, form: PlaneForm) -> u64 {
+    /// window, a whole-context layer holds at most `bound` rows — and each short convolution's
+    /// state block.
+    pub fn state_bytes(&self, capacity: usize, bound: usize, form: PlaneForm) -> u64 {
         let row = (form.row_elems * form.dtype.size_bytes()) as u64;
         self.layers
             .iter()
             .map(|sides| match *sides {
                 Lfm3Sides::Attention { window, .. } => {
-                    2 * ringed_plane_rows(capacity, window) as u64 * row
+                    2 * resident_rows(capacity, bound, window) as u64 * row
                 }
                 Lfm3Sides::ShortConv { .. } => self.state_elems as u64 * 4,
             })
             .sum()
     }
 
-    /// Host-side bytes one prompt chunk needs at `capacity`: its embedding rows, the four rotation
-    /// tables, one bias mask per attention class, the side outputs and hidden rows read back from
-    /// the chunk, the convolution state rows, the bounded zero-seed blocks used to clear resident
-    /// planes and states, and the scratch one plane pair's write takes. Bounded by the chunk and
-    /// [`ZERO_SEED_ROWS`], not by the prompt or capacity.
+    /// Host-side bytes one prompt chunk needs at `capacity` and `bound`: its embedding rows, the
+    /// four rotation tables, one bias mask per attention class, the side outputs and hidden rows
+    /// read back from the chunk, the convolution state rows, the bounded zero-seed blocks used to
+    /// clear resident planes and states, and the scratch one plane pair's write takes. Bounded by
+    /// the chunk and [`ZERO_SEED_ROWS`], not by the prompt or capacity.
     pub fn host_prompt_bytes(
         &self,
         cfg: &Lfm3Config,
         rows: usize,
         capacity: usize,
+        bound: usize,
         form: PlaneForm,
     ) -> u64 {
         let d = cfg.d;
@@ -1545,7 +1647,7 @@ impl Lfm3Plan {
             .iter()
             .any(|l| matches!(l, Lfm3Sides::Attention { window: None, .. }))
         {
-            (rows * (ringed_plane_rows(capacity, None) + rows) * 4) as u64
+            (rows * (resident_rows(capacity, bound, None) + rows) * 4) as u64
         } else {
             0
         };
@@ -1558,36 +1660,37 @@ impl Lfm3Plan {
                 }
             )
         }) {
-            (rows * (ringed_plane_rows(capacity, Some(cfg.window)) + rows) * 4) as u64
+            (rows * (resident_rows(capacity, bound, Some(cfg.window)) + rows) * 4) as u64
         } else {
             0
         };
         let row_bytes = form.row_elems * form.dtype.size_bytes();
         let readback = ((rows * d * 4) + 2 * self.planes * rows * row_bytes) as u64;
         let state = (self.blocks * self.state_elems * 4) as u64;
-        let zero_seed = (ZERO_SEED_ROWS.min(ringed_plane_rows(capacity, None)) * row_bytes
+        let zero_seed = (ZERO_SEED_ROWS.min(resident_rows(capacity, bound, None)) * row_bytes
             + self.state_elems * 4) as u64;
         let scratch = (2 * rows * row_bytes) as u64;
         embed + tables + full_mask + window_mask + readback + state + zero_seed + scratch
     }
 
     /// The processor's per-execution attention score scratch for a graph over `rows` query rows at
-    /// `capacity`: the largest block any layer books (one `[heads, rows, keys]` f32 block for a
-    /// prompt chunk's additive mask, one `[heads, 1, keys]` row for a decode step). The backend
-    /// allocates this beside the arena and reuses it across layers; a graphics graph books its
-    /// attention scratch inside the arena instead.
+    /// `capacity` and `bound`: the largest block any layer books (one `[heads, rows, keys]` f32
+    /// block for a prompt chunk's additive mask, one `[heads, 1, keys]` row for a decode step). The
+    /// backend allocates this beside the arena and reuses it across layers; a graphics graph books
+    /// its attention scratch inside the arena instead.
     pub fn cpu_attention_scratch(
         &self,
         cfg: &Lfm3Config,
         rows: usize,
         capacity: usize,
+        bound: usize,
         chunk: bool,
     ) -> u64 {
         self.layers
             .iter()
             .filter_map(|sides| match *sides {
                 Lfm3Sides::Attention { window, .. } => {
-                    let plane = ringed_plane_rows(capacity, window);
+                    let plane = resident_rows(capacity, bound, window);
                     let keys = if chunk { plane + rows } else { plane };
                     Some((cfg.heads * rows * keys * 4) as u64)
                 }
@@ -1730,8 +1833,12 @@ impl LayerStage for Lfm3Stage {
         // masked out).
         let masks = match self.pass {
             Lfm3Pass::Step => {
-                let shape =
-                    |window| Shape::new(&[1, ringed_plane_rows(self.capacity, window)], DType::F32);
+                let shape = |window| {
+                    Shape::new(
+                        &[1, resident_rows(self.capacity, self.bound, window)],
+                        DType::F32,
+                    )
+                };
                 Some((
                     emit::h(ctx).input("mask_global", shape(None)),
                     emit::h(ctx).input("mask_window", shape(Some(cfg.window))),
@@ -1740,7 +1847,12 @@ impl LayerStage for Lfm3Stage {
             Lfm3Pass::Chunk => {
                 let shape = |window| {
                     Shape::new(
-                        &[1, 1, rows, ringed_plane_rows(self.capacity, window) + rows],
+                        &[
+                            1,
+                            1,
+                            rows,
+                            resident_rows(self.capacity, self.bound, window) + rows,
+                        ],
                         DType::F32,
                     )
                 };
@@ -1802,9 +1914,13 @@ impl LayerStage for Lfm3Stage {
                     let k = rotated(ctx, k, kv_heads);
                     let v = emit::reshape(ctx, v.hir_id(), &[1, rows as i64, hkv as i64]);
                     let (k_all, v_all, published) = if step {
-                        let ring = ring_slots(self.capacity, window);
+                        let ring = resident_slots(self.capacity, self.bound, window);
                         let held = Shape::new(
-                            &[1, ringed_plane_rows(self.capacity, window), form.row_elems],
+                            &[
+                                1,
+                                resident_rows(self.capacity, self.bound, window),
+                                form.row_elems,
+                            ],
                             form.dtype,
                         );
                         let held = |ctx: &mut FlowCtx<'_>, class: &str| {
@@ -1845,7 +1961,7 @@ impl LayerStage for Lfm3Stage {
                         // it. A packed plane is unpacked for the attention (each element the code
                         // times its block's scale), so the dense multi-row route can read it; the
                         // packed chunk rows stay published for the resident planes' next write.
-                        let plane_rows = ringed_plane_rows(self.capacity, window);
+                        let plane_rows = resident_rows(self.capacity, self.bound, window);
                         let held = Shape::new(&[1, plane_rows, form.row_elems], form.dtype);
                         let held = |ctx: &mut FlowCtx<'_>, class: &str| {
                             emit::h(ctx).input(format!("{class}{plane}"), held.clone())
@@ -3648,16 +3764,17 @@ impl Runner {
         &mut self,
         plan: &Lfm3Plan,
         capacity: usize,
+        bound: usize,
         form: PlaneForm,
     ) -> Result<()> {
-        let rows_max = ringed_plane_rows(capacity, None);
+        let rows_max = resident_rows(capacity, bound, None);
         let block = rows_max.min(ZERO_SEED_ROWS);
         let row_elems = form.row_elems;
         if let Some(pack) = form.pack {
             let bytes = vec![0u8; block * pack.row_bytes()];
             for sides in &plan.layers {
                 if let Lfm3Sides::Attention { plane, window, .. } = *sides {
-                    let rows = ringed_plane_rows(capacity, window);
+                    let rows = resident_rows(capacity, bound, window);
                     let mut done = 0usize;
                     while done < rows {
                         let take = (rows - done).min(block);
@@ -3681,7 +3798,7 @@ impl Runner {
             let values = vec![0f32; block * row_elems];
             for sides in &plan.layers {
                 if let Lfm3Sides::Attention { plane, window, .. } = *sides {
-                    let rows = ringed_plane_rows(capacity, window);
+                    let rows = resident_rows(capacity, bound, window);
                     let mut done = 0usize;
                     while done < rows {
                         let take = (rows - done).min(block);
@@ -3989,23 +4106,27 @@ impl Runner {
         row_elems: usize,
         read: &[usize],
     ) -> Option<Vec<Vec<f32>>> {
-        self.run_resident_planes_rows(inputs, row, 1, row_elems, read)
+        self.run_resident_planes_retained(inputs, row, row, row_elems, read)
     }
 
-    pub fn run_resident_planes_rows(
+    /// One row against the resident planes: a windowed plane keeps the row at `position`'s ring
+    /// slot, while a whole-context plane keeps it at `whole_dst` — the slot the retention rule
+    /// names for `position`, which is `position` itself while the cache is not yet full.
+    pub fn run_resident_planes_retained(
         &mut self,
         inputs: &[(String, Vec<f32>)],
-        row: usize,
-        rows: usize,
+        position: usize,
+        whole_dst: usize,
         row_elems: usize,
         read: &[usize],
     ) -> Option<Vec<Vec<f32>>> {
         let out = self.run_read(inputs, read);
-        bump(rows as u64, rows as u64);
-        for j in 0..rows {
-            if !self.session.feed_kv_row(j, row + j, row_elems) {
-                return None;
-            }
+        bump(1, 1);
+        if !self
+            .session
+            .feed_kv_row_split(0, position, whole_dst, row_elems)
+        {
+            return None;
         }
         Some(out)
     }
@@ -4601,8 +4722,9 @@ pub fn stream_bytes(graph: &mahbot_rlx_ir::Graph) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        CHUNK_MASK_DROP, FRONT_WINDOW, Head, Lfm3Config, Lfm3Layer, Lfm3Plan, front_lengths,
-        lfm3_chunk_mask, lfm3_step_mask, ring_slots, ringed_plane_rows, windows,
+        CHUNK_MASK_DROP, FRONT_WINDOW, Head, Lfm3Config, Lfm3Layer, Lfm3Plan, MIN_BOUND_ROWS,
+        Retention, front_lengths, lfm3_chunk_mask, lfm3_step_mask, resident_rows, resident_slots,
+        ring_slots, windows,
     };
 
     fn lfm3_config(kinds: Vec<Lfm3Layer>) -> Lfm3Config {
@@ -4630,27 +4752,37 @@ mod tests {
 
     #[test]
     fn a_decode_mask_reads_the_keys_the_window_shows_and_the_scratch_row_only() {
-        let causal = lfm3_step_mask(3, 8, None);
+        let causal = lfm3_step_mask(3, 8, 8, None);
         assert_eq!(
             causal,
             vec![1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
             "every key before the position, the append's scratch row, and nothing else"
         );
+        assert_eq!(
+            lfm3_step_mask(6, 8, 4, None),
+            vec![1.0, 1.0, 1.0, 1.0, 1.0],
+            "a full bounded plane marks every kept slot and the scratch row"
+        );
+        assert_eq!(
+            lfm3_step_mask(2, 8, 4, None),
+            vec![1.0, 1.0, 0.0, 0.0, 1.0],
+            "before the bound fills, only the keys written so far are visible"
+        );
         // A window of two over a context of eight is a ring of three slots: positions 5 and 6 the
         // step reads, slot 1 the key at position 4 that just left the window, and slot 3 the append.
         assert_eq!(
-            lfm3_step_mask(7, 8, Some(2)),
+            lfm3_step_mask(7, 8, 8, Some(2)),
             vec![1.0, 0.0, 1.0, 1.0],
             "a wrapped plane marks the slots its window still shows, not the rows its positions were"
         );
         assert_eq!(
-            lfm3_step_mask(1, 8, Some(256)),
+            lfm3_step_mask(1, 8, 8, Some(256)),
             vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
             "a window wider than the context never wraps, so the slots are the positions"
         );
         assert_eq!(
-            lfm3_step_mask(300, 4096, Some(2)),
-            lfm3_step_mask(3, 4096, Some(2)),
+            lfm3_step_mask(300, 4096, 4096, Some(2)),
+            lfm3_step_mask(3, 4096, 4096, Some(2)),
             "the same window one ring later reads the same slots"
         );
     }
@@ -4674,11 +4806,62 @@ mod tests {
         );
         assert_eq!(
             (
-                ringed_plane_rows(4096, Some(256)),
-                ringed_plane_rows(140, Some(256))
+                resident_rows(4096, 4096, Some(256)),
+                resident_rows(140, 140, Some(256))
             ),
             (258, 141),
             "the append's scratch row follows the ring"
+        );
+        assert_eq!(
+            (
+                resident_slots(4096, 300, None),
+                resident_rows(4096, 300, None)
+            ),
+            (300, 301),
+            "a bounded whole-context plane holds its bound and the scratch row"
+        );
+        assert_eq!(
+            resident_rows(4096, 2, Some(256)),
+            258,
+            "a bound below the window does not shrink the windowed ring"
+        );
+    }
+
+    #[test]
+    fn the_sink_recent_rule_keeps_the_head_and_a_compact_recent_ring() {
+        let r = Retention::of(10);
+        assert_eq!(
+            r,
+            Retention {
+                bound: 10,
+                sinks: 5,
+                recent: 5
+            },
+            "half the bound up to the sink cap is pinned at the head"
+        );
+        assert_eq!(
+            (0..10).map(|p| r.slot(p)).collect::<Vec<_>>(),
+            (0..10).collect::<Vec<_>>(),
+            "before the bound fills a position occupies its own slot"
+        );
+        assert_eq!(
+            (10..20).map(|p| r.slot(p)).collect::<Vec<_>>(),
+            vec![5, 6, 7, 8, 9, 5, 6, 7, 8, 9],
+            "past the bound the recent ring rewrites only its own slots, the sinks pinned"
+        );
+        assert_eq!(
+            (Retention::of(4096)).sinks,
+            64,
+            "a long call pins at most the sink cap"
+        );
+        assert_eq!(
+            Retention::of(MIN_BOUND_ROWS),
+            Retention {
+                bound: 2,
+                sinks: 1,
+                recent: 1
+            },
+            "the floor still has one sink and one recent slot"
         );
     }
 
@@ -4686,24 +4869,32 @@ mod tests {
     fn a_prompt_chunk_reads_the_plane_and_its_own_rows_only() {
         // A whole-context layer at capacity 8: 8 slots plus the append's scratch row (index 8),
         // then the chunk's two rows at 9 and 10. Query 0 sees only chunk row 0; query 1 sees both.
-        let mask = lfm3_chunk_mask(0, 2, 8, None);
-        assert_eq!(mask.len(), 2 * (ringed_plane_rows(8, None) + 2));
-        let keys = ringed_plane_rows(8, None) + 2;
+        let mask = lfm3_chunk_mask(0, 2, 8, 8, None);
+        assert_eq!(mask.len(), 2 * (resident_rows(8, 8, None) + 2));
+        let keys = resident_rows(8, 8, None) + 2;
         let mut want = vec![CHUNK_MASK_DROP; keys];
         want[9] = 0.0;
         assert_eq!(&mask[..keys], want.as_slice());
         assert_eq!(&mask[keys * 2 - 2..keys * 2], &[0.0, 0.0]);
         // Past the start, the plane's earlier slots are visible and its scratch slot stays hidden.
-        let mask = lfm3_chunk_mask(3, 1, 8, None);
-        let keys = ringed_plane_rows(8, None) + 1;
+        let mask = lfm3_chunk_mask(3, 1, 8, 8, None);
+        let keys = resident_rows(8, 8, None) + 1;
+        let mut want = vec![CHUNK_MASK_DROP; keys];
+        want[..3].fill(0.0);
+        want[keys - 1] = 0.0;
+        assert_eq!(&mask[..keys], want.as_slice());
+        // A bounded whole-context plane: the held slots are 0..min(pos, bound) compactly and the
+        // chunk's own rows follow them.
+        let mask = lfm3_chunk_mask(3, 1, 8, 4, None);
+        let keys = resident_rows(8, 4, None) + 1;
         let mut want = vec![CHUNK_MASK_DROP; keys];
         want[..3].fill(0.0);
         want[keys - 1] = 0.0;
         assert_eq!(&mask[..keys], want.as_slice());
         // A windowed layer past a wrap: slots 0,1,2; query at 3 sees slots 1 and 2 and its own
         // chunk row; query at 4 sees slots 2 and 0 (the ring wrapped) and both chunk rows.
-        let mask = lfm3_chunk_mask(3, 2, 8, Some(2));
-        let keys = ringed_plane_rows(8, Some(2)) + 2;
+        let mask = lfm3_chunk_mask(3, 2, 8, 8, Some(2));
+        let keys = resident_rows(8, 8, Some(2)) + 2;
         assert_eq!(
             &mask[..keys],
             &[

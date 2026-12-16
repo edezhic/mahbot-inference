@@ -162,6 +162,10 @@ name = "transcript_accuracy"
 required-features = ["hand-run"]
 
 [[test]]
+name = "bounded_cache"
+required-features = ["hand-run"]
+
+[[test]]
 name = "generation"
 required-features = ["hand-run"]
 

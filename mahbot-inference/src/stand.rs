@@ -358,6 +358,24 @@ fn generation(row: &Row, text: &str, steps: usize, deadline: &Deadline) -> Resul
             json!(report::human(footprint.prompt_host)),
         ),
     ]);
+    if footprint.bounded() {
+        detail.insert(
+            "engine_cache_rule".to_string(),
+            json!(footprint.rule().name()),
+        );
+        detail.insert(
+            "engine_cache_bound_rows".to_string(),
+            json!(footprint.bound_rows),
+        );
+        detail.insert(
+            "engine_cache_kept_rows".to_string(),
+            json!(footprint.kept_rows),
+        );
+        detail.insert(
+            "engine_cache_dropped_rows".to_string(),
+            json!(footprint.dropped_rows),
+        );
+    }
     if let Some(at) = moved {
         detail.insert("diverge".to_string(), json!(at));
     }

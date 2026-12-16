@@ -654,6 +654,11 @@ pub(crate) fn bound_reasons(timeout: u64, max_rss: u64, swap_growth: u64) -> Vec
     if max_rss > DEFAULT_MAX_RSS_MIB {
         reasons.push("the resident bound is larger than the default");
     }
+    if max_rss < DEFAULT_MAX_RSS_MIB {
+        reasons.push(
+            "the resident bound is smaller than the default (a lower ceiling bounds the generation cache)",
+        );
+    }
     if swap_growth > MAX_SWAP_GROWTH_MIB {
         reasons.push("the swap-growth bound is larger than the default");
     }
@@ -662,7 +667,7 @@ pub(crate) fn bound_reasons(timeout: u64, max_rss: u64, swap_growth: u64) -> Vec
 
 /// The A/B arms named in the environment and the reason each screens a record: one list for the
 /// stand and the wake-word bench so a new arm cannot screen one take and not the other.
-const ARMS: [(&str, &str); 8] = [
+const ARMS: [(&str, &str); 9] = [
     (
         "MAHBOT_TAIL_GROUP",
         "MAHBOT_TAIL_GROUP selects the encoder-tail A/B arm",
@@ -682,6 +687,10 @@ const ARMS: [(&str, &str); 8] = [
     (
         "MAHBOT_KV_WIDTH",
         "MAHBOT_KV_WIDTH selects the generation-cache width arm",
+    ),
+    (
+        "MAHBOT_KV_BOUND",
+        "MAHBOT_KV_BOUND selects the generation-cache bound arm",
     ),
     (
         "MAHBOT_PROMPT_TOKENS",
@@ -710,6 +719,16 @@ fn reasons_from(
 
 pub(crate) fn arm_reasons(named: impl Fn(&str) -> bool) -> Vec<&'static str> {
     reasons_from(&ARMS, named)
+}
+
+/// Every environment arm whose presence screens a record: the stand's arms and the engines' own.
+/// Exposed only to the hand-run measurement tests.
+#[cfg(feature = "hand-run")]
+pub fn screening_arm_names() -> Vec<&'static str> {
+    ARMS.iter()
+        .chain(ENGINE_ARMS.iter())
+        .map(|(name, _)| *name)
+        .collect()
 }
 
 /// The engines' own switches are A/B arms too: a take under one is no more a record witness than
@@ -752,6 +771,7 @@ pub(crate) fn screening(label: &str, bounds: Bounds) -> Vec<&'static str> {
     let _ = resolved_or_exit(label, crate::lanes::resolved());
     let _ = resolved_or_exit(label, crate::transcribe::resolved());
     let _ = resolved_or_exit(label, crate::device::kv_width_resolved());
+    let _ = resolved_or_exit(label, crate::generate::kv_bound_resolved());
     let _ = resolved_or_exit(label, crate::device::vector_level_resolved());
     let _ = resolved_or_exit(
         label,

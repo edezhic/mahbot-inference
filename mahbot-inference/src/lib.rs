@@ -28,6 +28,10 @@ pub mod reference;
 pub mod report;
 mod run;
 mod source;
+
+#[cfg(feature = "hand-run")]
+#[doc(hidden)]
+pub use run::screening_arm_names;
 pub mod speaker;
 pub mod stand;
 pub mod synth;
