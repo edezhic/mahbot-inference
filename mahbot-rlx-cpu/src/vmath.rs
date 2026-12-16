@@ -7,6 +7,9 @@
 //!
 //! The `_poly` arms are the portable kernels; the vector entries fall back to libm past `TRIG_FAST_MAX`.
 
+#[cfg(rlx_cpu_x86)]
+use crate::simd::{x86_ops_avx, x86_ops_sse};
+
 /// Select accurate CPU vector math instead of the default SIMD exp/tanh path.
 #[inline]
 pub fn vmath_accurate() -> bool {
@@ -29,7 +32,7 @@ pub(crate) fn acc_tanhf(x: f32) -> f32 {
 pub fn vvexpf(y: &mut [f32], x: &[f32]) {
     assert_eq!(y.len(), x.len());
     #[cfg(target_vendor = "apple")]
-    if !crate::config::portable() {
+    if crate::blas::vendor_blas_allowed() {
         let n = y.len() as i32;
         unsafe {
             accelerate::vvexpf(y.as_mut_ptr(), x.as_ptr(), &n);
@@ -43,7 +46,7 @@ pub fn vvexpf(y: &mut [f32], x: &[f32]) {
 #[inline]
 pub fn vvexpf_inplace(y: &mut [f32]) {
     #[cfg(target_vendor = "apple")]
-    if !crate::config::portable() {
+    if crate::blas::vendor_blas_allowed() {
         let n = y.len() as i32;
         unsafe {
             accelerate::vvexpf(y.as_mut_ptr(), y.as_ptr(), &n);
@@ -156,6 +159,119 @@ pub(crate) fn tanh_poly(x: f32) -> f32 {
     (e - 1.0) / (e + 1.0)
 }
 
+#[cfg(rlx_cpu_x86)]
+macro_rules! exp_poly_elem_body {
+    ($ops:ident, $x:ident) => {{
+        let xv = $x;
+        let lo = $ops!(set1 -87.3f32);
+        let hi = $ops!(set1 88.7f32);
+        let log2e = $ops!(set1 std::f32::consts::LOG2_E);
+        let magic = $ops!(set1 12582912.0f32);
+        let ln2_hi = $ops!(set1 0.693145751953125f32);
+        let ln2_lo = $ops!(set1 1.428606765330187e-6f32);
+        let c5 = $ops!(set1 0.001388888888888889f32);
+        let c4 = $ops!(set1 0.008333333333333333f32);
+        let c3 = $ops!(set1 0.041666666666666664f32);
+        let c2 = $ops!(set1 0.16666666666666666f32);
+        let c1 = $ops!(set1 0.5f32);
+        let one = $ops!(set1 1.0f32);
+        let xv = $ops!(max lo, xv);
+        let xv = $ops!(min hi, xv);
+        let v = $ops!(mul xv, log2e);
+        let t = $ops!(add v, magic);
+        let nf = $ops!(sub t, magic);
+        let nx_hi = $ops!(mul nf, ln2_hi);
+        let nx_lo = $ops!(mul nf, ln2_lo);
+        let r = $ops!(sub $ops!(sub xv, nx_hi), nx_lo);
+        let mut p = $ops!(mul c5, r);
+        p = $ops!(add p, c4);
+        p = $ops!(mul p, r);
+        p = $ops!(add p, c3);
+        p = $ops!(mul p, r);
+        p = $ops!(add p, c2);
+        p = $ops!(mul p, r);
+        p = $ops!(add p, c1);
+        p = $ops!(mul p, r);
+        p = $ops!(add p, one);
+        p = $ops!(mul p, r);
+        p = $ops!(add p, one);
+        $ops!(exp_scale p, nf)
+    }};
+}
+
+#[cfg(rlx_cpu_x86)]
+#[target_feature(enable = "avx")]
+#[allow(unsafe_op_in_unsafe_fn, clippy::excessive_precision)]
+pub(crate) unsafe fn exp_poly_avx8(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
+    exp_poly_elem_body!(x86_ops_avx, x)
+}
+
+#[cfg(rlx_cpu_x86)]
+#[target_feature(enable = "sse4.1")]
+#[allow(unsafe_op_in_unsafe_fn, clippy::excessive_precision)]
+pub(crate) unsafe fn exp_poly_sse4(x: std::arch::x86_64::__m128) -> std::arch::x86_64::__m128 {
+    exp_poly_elem_body!(x86_ops_sse, x)
+}
+
+/// Vector `log` on the softplus domain `x >= 1`: same cephes polynomial and range split as
+/// [`log_poly`], with NaN propagation, but no zero/negative/denormal handling.
+#[cfg(rlx_cpu_x86)]
+macro_rules! log_poly_ge1_elem_body {
+    ($ops:ident, $x:ident) => {{
+        let xv = $x;
+        let zero = $ops!(set1 0.0f32);
+        let one = $ops!(set1 1.0f32);
+        let half = $ops!(set1 0.5f32);
+        let sqrt2 = $ops!(set1 std::f32::consts::SQRT_2);
+        let ln2_hi = $ops!(set1 0.693359375f32);
+        let ln2_lo = $ops!(set1 -2.12194440e-4f32);
+        let k0 = $ops!(set1 7.0376836292e-2f32);
+        let k1 = $ops!(set1 -1.1514610310e-1f32);
+        let k2 = $ops!(set1 1.1676998740e-1f32);
+        let k3 = $ops!(set1 -1.2420140846e-1f32);
+        let k4 = $ops!(set1 1.4249322787e-1f32);
+        let k5 = $ops!(set1 -1.6668057665e-1f32);
+        let k6 = $ops!(set1 2.0000714765e-1f32);
+        let k7 = $ops!(set1 -2.4999993993e-1f32);
+        let k8 = $ops!(set1 3.3333331174e-1f32);
+        let ef = $ops!(log_exp_field xv);
+        let mut m = $ops!(log_mantissa xv);
+        let hi = $ops!(cmp_gt m, sqrt2);
+        m = $ops!(blend m, $ops!(mul m, half), hi);
+        let ef = $ops!(add ef, $ops!(blend zero, one, hi));
+        let y = $ops!(sub m, one);
+        let z = $ops!(mul y, y);
+        let mut p = k0;
+        p = $ops!(add $ops!(mul p, y), k1);
+        p = $ops!(add $ops!(mul p, y), k2);
+        p = $ops!(add $ops!(mul p, y), k3);
+        p = $ops!(add $ops!(mul p, y), k4);
+        p = $ops!(add $ops!(mul p, y), k5);
+        p = $ops!(add $ops!(mul p, y), k6);
+        p = $ops!(add $ops!(mul p, y), k7);
+        p = $ops!(add $ops!(mul p, y), k8);
+        let r = $ops!(add $ops!(sub $ops!(mul $ops!(mul p, y), z), $ops!(mul half, z)), y);
+        let r = $ops!(add r, $ops!(mul ef, ln2_lo));
+        let r = $ops!(add r, $ops!(mul ef, ln2_hi));
+        let bad = $ops!(cmp_unord xv, xv);
+        $ops!(blend r, xv, bad)
+    }};
+}
+
+#[cfg(rlx_cpu_x86)]
+#[target_feature(enable = "avx")]
+#[allow(unsafe_op_in_unsafe_fn, clippy::excessive_precision)]
+pub(crate) unsafe fn log_poly_ge1_avx8(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
+    log_poly_ge1_elem_body!(x86_ops_avx, x)
+}
+
+#[cfg(rlx_cpu_x86)]
+#[target_feature(enable = "sse4.1")]
+#[allow(unsafe_op_in_unsafe_fn, clippy::excessive_precision)]
+pub(crate) unsafe fn log_poly_ge1_sse4(x: std::arch::x86_64::__m128) -> std::arch::x86_64::__m128 {
+    log_poly_ge1_elem_body!(x86_ops_sse, x)
+}
+
 /// Portable fast `exp` over a slice. Auto-vectorizes; see [`exp_poly`].
 #[cfg_attr(not(rlx_cpu_x86), allow(dead_code))]
 fn vvexpf_poly(y: &mut [f32], x: &[f32]) {
@@ -172,26 +288,17 @@ pub fn vvexpf_fast(y: &mut [f32], x: &[f32]) {
         vvexpf_neon(y, x);
         return;
     }
-    {
-        #[cfg(rlx_cpu_x86)]
-        if !crate::config::portable() {
-            if std::arch::is_x86_feature_detected!("avx2")
-                && std::arch::is_x86_feature_detected!("fma")
-            {
-                unsafe { vvexpf_avx2(y, x) };
-                return;
-            }
-        }
-        // Was `vvexpf`, i.e. a libm `expf` CALL PER ELEMENT — which is both slow and unvectorizable, so a
-        // pre-AVX2 x86 (every Atom through Tremont) got no SIMD at all on the hottest activation primitive.
-        #[cfg(rlx_cpu_x86)]
-        if !crate::config::portable() {
-            vvexpf_poly(y, x);
-            return;
-        }
-        // wasm / riscv / portable: the AVX2 kernel's arithmetic, so they round like Linux x86-64.
-        crate::avx2_mirror::vvexpf(y, x, acc_expf);
+    #[cfg(rlx_cpu_x86)]
+    if !crate::config::portable() {
+        return crate::simd::x86_best!(
+            avx2: unsafe { vvexpf_avx2(y, x) },
+            avx: unsafe { vvexpf_poly_avx(y, x) },
+            sse41: unsafe { vvexpf_poly_sse41(y, x) },
+            scalar: vvexpf_poly(y, x),
+        );
     }
+    // wasm / riscv / portable: the AVX2 kernel's arithmetic, so they round like Linux x86-64.
+    crate::avx2_mirror::vvexpf(y, x, acc_expf);
 }
 
 /// Runs the out-of-place kernel `f` in place.
@@ -468,7 +575,7 @@ pub fn vvlogf_hot_inplace(y: &mut [f32]) {
 pub fn vvtanhf(y: &mut [f32], x: &[f32]) {
     assert_eq!(y.len(), x.len());
     #[cfg(target_vendor = "apple")]
-    if !crate::config::portable() {
+    if crate::blas::vendor_blas_allowed() {
         let n = y.len() as i32;
         unsafe {
             accelerate::vvtanhf(y.as_mut_ptr(), x.as_ptr(), &n);
@@ -482,7 +589,7 @@ pub fn vvtanhf(y: &mut [f32], x: &[f32]) {
 #[inline]
 pub fn vvtanhf_inplace(y: &mut [f32]) {
     #[cfg(target_vendor = "apple")]
-    if !crate::config::portable() {
+    if crate::blas::vendor_blas_allowed() {
         let n = y.len() as i32;
         unsafe {
             accelerate::vvtanhf(y.as_mut_ptr(), y.as_ptr(), &n);
@@ -500,28 +607,17 @@ pub fn vvtanhf_fast(y: &mut [f32], x: &[f32]) {
         vvtanhf_neon(y, x);
         return;
     }
-    {
-        #[cfg(rlx_cpu_x86)]
-        if !crate::config::portable() {
-            if std::arch::is_x86_feature_detected!("avx2")
-                && std::arch::is_x86_feature_detected!("fma")
-            {
-                unsafe { vvtanhf_avx2(y, x) };
-                return;
-            }
-        }
-        // Same `(e^2x − 1) / (e^2x + 1)` form as `vvtanhf_avx2`, over the auto-vectorizing `exp_poly` instead
-        // of a libm `tanhf` per element.
-        #[cfg(rlx_cpu_x86)]
-        if !crate::config::portable() {
-            for (yi, &xi) in y.iter_mut().zip(x.iter()) {
-                *yi = tanh_poly(xi);
-            }
-            return;
-        }
-        // wasm / riscv / portable: the AVX2 kernel's arithmetic.
-        crate::avx2_mirror::vvtanhf(y, x, acc_tanhf);
+    #[cfg(rlx_cpu_x86)]
+    if !crate::config::portable() {
+        return crate::simd::x86_best!(
+            avx2: unsafe { vvtanhf_avx2(y, x) },
+            avx: unsafe { vvtanhf_poly_avx(y, x) },
+            sse41: unsafe { vvtanhf_poly_sse41(y, x) },
+            scalar: vvtanhf_poly_scalar(y, x),
+        );
     }
+    // wasm / riscv / portable: the AVX2 kernel's arithmetic.
+    crate::avx2_mirror::vvtanhf(y, x, acc_tanhf);
 }
 
 /// In-place fast SIMD `tanh`.
@@ -558,18 +654,16 @@ pub fn vvrecf(y: &mut [f32], x: &[f32]) {
         vvrecf_neon(y, x);
         return;
     }
-    {
-        #[cfg(rlx_cpu_x86)]
-        if !crate::config::portable() {
-            if std::arch::is_x86_feature_detected!("avx2") {
-                unsafe { vvrecf_avx2(y, x) };
-                return;
-            }
-        }
-        for (yi, &xi) in y.iter_mut().zip(x.iter()) {
-            *yi = 1.0 / xi;
-        }
+    #[cfg(rlx_cpu_x86)]
+    if !crate::config::portable() {
+        return crate::simd::x86_best!(
+            avx2_only: unsafe { vvrecf_avx2(y, x) },
+            avx: unsafe { vvrecf_poly_avx(y, x) },
+            sse41: unsafe { vvrecf_poly_sse41(y, x) },
+            scalar: vvrecf_poly_scalar(y, x),
+        );
     }
+    vvrecf_poly_scalar(y, x);
 }
 
 /// In-place `y[i] = 1 / y[i]`.
@@ -582,7 +676,7 @@ pub fn vvrecf_inplace(y: &mut [f32]) {
 pub fn vvlogf(y: &mut [f32], x: &[f32]) {
     assert_eq!(y.len(), x.len());
     #[cfg(target_vendor = "apple")]
-    if !crate::config::portable() {
+    if crate::blas::vendor_blas_allowed() {
         let n = y.len() as i32;
         unsafe {
             accelerate::vvlogf(y.as_mut_ptr(), x.as_ptr(), &n);
@@ -596,7 +690,7 @@ pub fn vvlogf(y: &mut [f32], x: &[f32]) {
 #[inline]
 pub fn vvlogf_inplace(y: &mut [f32]) {
     #[cfg(target_vendor = "apple")]
-    if !crate::config::portable() {
+    if crate::blas::vendor_blas_allowed() {
         let n = y.len() as i32;
         unsafe {
             accelerate::vvlogf(y.as_mut_ptr(), y.as_ptr(), &n);
@@ -610,7 +704,7 @@ pub fn vvlogf_inplace(y: &mut [f32]) {
 pub fn vvsqrtf(y: &mut [f32], x: &[f32]) {
     assert_eq!(y.len(), x.len());
     #[cfg(target_vendor = "apple")]
-    if vmath_accurate() && !crate::config::portable() {
+    if vmath_accurate() && crate::blas::vendor_blas_allowed() {
         let n = y.len() as i32;
         unsafe {
             accelerate::vvsqrtf(y.as_mut_ptr(), x.as_ptr(), &n);
@@ -624,7 +718,7 @@ pub fn vvsqrtf(y: &mut [f32], x: &[f32]) {
 #[inline]
 pub fn vvsqrtf_inplace(y: &mut [f32]) {
     #[cfg(target_vendor = "apple")]
-    if vmath_accurate() && !crate::config::portable() {
+    if vmath_accurate() && crate::blas::vendor_blas_allowed() {
         let n = y.len() as i32;
         unsafe {
             accelerate::vvsqrtf(y.as_mut_ptr(), y.as_ptr(), &n);
@@ -638,7 +732,7 @@ pub fn vvsqrtf_inplace(y: &mut [f32]) {
 pub fn vvrsqrtf(y: &mut [f32], x: &[f32]) {
     assert_eq!(y.len(), x.len());
     #[cfg(target_vendor = "apple")]
-    if vmath_accurate() && !crate::config::portable() {
+    if vmath_accurate() && crate::blas::vendor_blas_allowed() {
         let n = y.len() as i32;
         unsafe {
             accelerate::vvrsqrtf(y.as_mut_ptr(), x.as_ptr(), &n);
@@ -652,7 +746,7 @@ pub fn vvrsqrtf(y: &mut [f32], x: &[f32]) {
 #[inline]
 pub fn vvrsqrtf_inplace(y: &mut [f32]) {
     #[cfg(target_vendor = "apple")]
-    if vmath_accurate() && !crate::config::portable() {
+    if vmath_accurate() && crate::blas::vendor_blas_allowed() {
         let n = y.len() as i32;
         unsafe {
             accelerate::vvrsqrtf(y.as_mut_ptr(), y.as_ptr(), &n);
@@ -688,21 +782,32 @@ mod accelerate {
     }
 }
 
+fn vvsqrtf_scalar(y: &mut [f32], x: &[f32]) {
+    for (yi, &xi) in y.iter_mut().zip(x.iter()) {
+        *yi = xi.sqrt();
+    }
+}
+
 fn vvsqrtf_simd(y: &mut [f32], x: &[f32]) {
     #[cfg(rlx_cpu_neon)]
     if !crate::config::portable() {
         vvsqrtf_neon(y, x);
         return;
     }
-    {
-        #[cfg(rlx_cpu_x86)]
-        if !crate::config::portable() && std::arch::is_x86_feature_detected!("avx") {
-            unsafe { vvsqrtf_avx(y, x) };
-            return;
-        }
-        for (yi, &xi) in y.iter_mut().zip(x.iter()) {
-            *yi = xi.sqrt();
-        }
+    #[cfg(rlx_cpu_x86)]
+    if !crate::config::portable() {
+        return crate::simd::x86_best!(
+            avx: unsafe { vvsqrtf_avx(y, x) },
+            sse41: unsafe { vvsqrtf_sse41(y, x) },
+            scalar: vvsqrtf_scalar(y, x),
+        );
+    }
+    vvsqrtf_scalar(y, x);
+}
+
+fn vvrsqrtf_scalar(y: &mut [f32], x: &[f32]) {
+    for (yi, &xi) in y.iter_mut().zip(x.iter()) {
+        *yi = 1.0 / xi.sqrt();
     }
 }
 
@@ -712,16 +817,15 @@ fn vvrsqrtf_simd(y: &mut [f32], x: &[f32]) {
         vvrsqrtf_neon(y, x);
         return;
     }
-    {
-        #[cfg(rlx_cpu_x86)]
-        if !crate::config::portable() && std::arch::is_x86_feature_detected!("avx") {
-            unsafe { vvrsqrtf_avx(y, x) };
-            return;
-        }
-        for (yi, &xi) in y.iter_mut().zip(x.iter()) {
-            *yi = 1.0 / xi.sqrt();
-        }
+    #[cfg(rlx_cpu_x86)]
+    if !crate::config::portable() {
+        return crate::simd::x86_best!(
+            avx: unsafe { vvrsqrtf_avx(y, x) },
+            sse41: unsafe { vvrsqrtf_sse41(y, x) },
+            scalar: vvrsqrtf_scalar(y, x),
+        );
     }
+    vvrsqrtf_scalar(y, x);
 }
 
 #[cfg(rlx_cpu_neon)]
@@ -879,42 +983,151 @@ unsafe fn vvrecf_avx2(y: &mut [f32], x: &[f32]) {
 }
 
 #[cfg(rlx_cpu_x86)]
-#[target_feature(enable = "avx")]
-#[allow(unsafe_op_in_unsafe_fn)]
-unsafe fn vvsqrtf_avx(y: &mut [f32], x: &[f32]) {
-    use std::arch::x86_64::*;
-    let n = x.len();
-    let chunks = n / 8;
-    for c in 0..chunks {
-        let off = c * 8;
-        let v = _mm256_loadu_ps(x.as_ptr().add(off));
-        _mm256_storeu_ps(y.as_mut_ptr().add(off), _mm256_sqrt_ps(v));
+macro_rules! vvexpf_vec_body {
+    ($ops:ident, $y :ident, $x :ident) => {
+        let n = $x.len();
+        let lanes = $ops!(lanes);
+        let chunks = n / lanes;
+        let xp = $x.as_ptr();
+        let yp = $y.as_mut_ptr();
+        let mut c = 0usize;
+        while c < chunks {
+            let off = c * lanes;
+            let v = $ops!(load xp.add(off));
+            $ops!(store yp.add(off), $ops!(exp_poly v));
+            c += 1;
+        }
+        for i in chunks * lanes..n {
+            *yp.add(i) = exp_poly(*xp.add(i));
+        }
+    };
+}
+
+#[cfg(rlx_cpu_x86)]
+crate::simd::x86_vec_levels!(
+    avx = vvexpf_poly_avx,
+    sse41 = vvexpf_poly_sse41,
+    body = vvexpf_vec_body,
+    (y: &mut [f32], x: &[f32])
+);
+
+#[cfg(rlx_cpu_x86)]
+macro_rules! vvtanhf_vec_body {
+    ($ops:ident, $y :ident, $x :ident) => {
+        let n = $x.len();
+        let lanes = $ops!(lanes);
+        let chunks = n / lanes;
+        let xp = $x.as_ptr();
+        let yp = $y.as_mut_ptr();
+        let two = $ops!(set1 2.0f32);
+        let one = $ops!(set1 1.0f32);
+        let mut c = 0usize;
+        while c < chunks {
+            let off = c * lanes;
+            let v = $ops!(load xp.add(off));
+            let e = $ops!(exp_poly $ops!(mul v, two));
+            let num = $ops!(sub e, one);
+            let den = $ops!(add e, one);
+            $ops!(store yp.add(off), $ops!(div num, den));
+            c += 1;
+        }
+        for i in chunks * lanes..n {
+            *yp.add(i) = tanh_poly(*xp.add(i));
+        }
+    };
+}
+
+#[cfg(rlx_cpu_x86)]
+crate::simd::x86_vec_levels!(
+    avx = vvtanhf_poly_avx,
+    sse41 = vvtanhf_poly_sse41,
+    body = vvtanhf_vec_body,
+    (y: &mut [f32], x: &[f32])
+);
+
+#[cfg(rlx_cpu_x86)]
+fn vvtanhf_poly_scalar(y: &mut [f32], x: &[f32]) {
+    for (yi, &xi) in y.iter_mut().zip(x.iter()) {
+        *yi = tanh_poly(xi);
     }
-    for i in chunks * 8..n {
-        y[i] = x[i].sqrt();
+}
+
+fn vvrecf_poly_scalar(y: &mut [f32], x: &[f32]) {
+    for (yi, &xi) in y.iter_mut().zip(x.iter()) {
+        *yi = 1.0 / xi;
     }
 }
 
 #[cfg(rlx_cpu_x86)]
-#[target_feature(enable = "avx")]
-#[allow(unsafe_op_in_unsafe_fn)]
-unsafe fn vvrsqrtf_avx(y: &mut [f32], x: &[f32]) {
-    use std::arch::x86_64::*;
-    let n = x.len();
-    let chunks = n / 8;
-    let one = _mm256_set1_ps(1.0);
-    for c in 0..chunks {
-        let off = c * 8;
-        let v = _mm256_loadu_ps(x.as_ptr().add(off));
-        _mm256_storeu_ps(
-            y.as_mut_ptr().add(off),
-            _mm256_div_ps(one, _mm256_sqrt_ps(v)),
-        );
+crate::simd::x86_levels!(
+    avx = vvrecf_poly_avx,
+    sse41 = vvrecf_poly_sse41,
+    (y: &mut [f32], x: &[f32]),
+    {
+        for (yi, &xi) in y.iter_mut().zip(x.iter()) {
+            *yi = 1.0 / xi;
+        }
     }
-    for i in chunks * 8..n {
-        y[i] = 1.0 / x[i].sqrt();
-    }
+);
+
+#[cfg(rlx_cpu_x86)]
+macro_rules! vvsqrtf_vec_body {
+    ($ops:ident, $y :ident, $x :ident) => {
+        let n = $x.len();
+        let lanes = $ops!(lanes);
+        let chunks = n / lanes;
+        let xp = $x.as_ptr();
+        let yp = $y.as_mut_ptr();
+        let mut c = 0usize;
+        while c < chunks {
+            let off = c * lanes;
+            let v = $ops!(load xp.add(off));
+            $ops!(store yp.add(off), $ops!(sqrt v));
+            c += 1;
+        }
+        for i in chunks * lanes..n {
+            *yp.add(i) = (*xp.add(i)).sqrt();
+        }
+    };
 }
+
+#[cfg(rlx_cpu_x86)]
+crate::simd::x86_vec_levels!(
+    avx = vvsqrtf_avx,
+    sse41 = vvsqrtf_sse41,
+    body = vvsqrtf_vec_body,
+    (y: &mut [f32], x: &[f32])
+);
+
+#[cfg(rlx_cpu_x86)]
+macro_rules! vvrsqrtf_vec_body {
+    ($ops:ident, $y :ident, $x :ident) => {
+        let n = $x.len();
+        let lanes = $ops!(lanes);
+        let chunks = n / lanes;
+        let xp = $x.as_ptr();
+        let yp = $y.as_mut_ptr();
+        let one = $ops!(set1 1.0f32);
+        let mut c = 0usize;
+        while c < chunks {
+            let off = c * lanes;
+            let v = $ops!(load xp.add(off));
+            $ops!(store yp.add(off), $ops!(div one, $ops!(sqrt v)));
+            c += 1;
+        }
+        for i in chunks * lanes..n {
+            *yp.add(i) = 1.0 / (*xp.add(i)).sqrt();
+        }
+    };
+}
+
+#[cfg(rlx_cpu_x86)]
+crate::simd::x86_vec_levels!(
+    avx = vvrsqrtf_avx,
+    sse41 = vvrsqrtf_sse41,
+    body = vvrsqrtf_vec_body,
+    (y: &mut [f32], x: &[f32])
+);
 
 #[cfg(test)]
 mod tests {
@@ -962,6 +1175,57 @@ mod tests {
     }
 
     #[test]
+    #[cfg(rlx_cpu_x86)]
+    fn avx1_and_sse41_vmath_poly_arms_match_the_scalar_poly() {
+        let n = 131usize;
+        let x: Vec<f32> = (0..n)
+            .map(|i| ((i * 19) % 67) as f32 * 0.31 - 10.0)
+            .collect();
+        let pos: Vec<f32> = (0..n).map(|i| 0.05 + i as f32 * 0.37).collect();
+        let want = |vals: &[f32], f: fn(f32) -> f32| vals.iter().map(|&v| f(v)).collect::<Vec<_>>();
+        let want_exp = want(&x, exp_poly);
+        let want_tanh = want(&x, tanh_poly);
+        let want_rec = want(&x, |v| 1.0 / v);
+        let want_sqrt = want(&pos, f32::sqrt);
+        let want_rsqrt = want(&pos, |v| 1.0 / v.sqrt());
+        let (avx, sse) = (crate::simd::avx(), crate::simd::sse41());
+        if !avx && !sse {
+            eprintln!("skip: no AVX or SSE4.1 on this CPU");
+            return;
+        }
+        for level in [0u8, 1u8] {
+            if (level == 0 && !avx) || (level == 1 && !sse) {
+                continue;
+            }
+            let (mut ge, mut gt, mut gr) = (vec![0f32; n], vec![0f32; n], vec![0f32; n]);
+            let (mut gs, mut gq) = (vec![0f32; n], vec![0f32; n]);
+            // SAFETY: `level` is only reached when its feature bit is set.
+            unsafe {
+                if level == 0 {
+                    vvexpf_poly_avx(&mut ge, &x);
+                    vvtanhf_poly_avx(&mut gt, &x);
+                    vvrecf_poly_avx(&mut gr, &x);
+                    vvsqrtf_avx(&mut gs, &pos);
+                    vvrsqrtf_avx(&mut gq, &pos);
+                } else {
+                    vvexpf_poly_sse41(&mut ge, &x);
+                    vvtanhf_poly_sse41(&mut gt, &x);
+                    vvrecf_poly_sse41(&mut gr, &x);
+                    vvsqrtf_sse41(&mut gs, &pos);
+                    vvrsqrtf_sse41(&mut gq, &pos);
+                }
+            }
+            let same =
+                |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+            assert!(same(&ge, &want_exp), "exp level {level}");
+            assert!(same(&gt, &want_tanh), "tanh level {level}");
+            assert!(same(&gr, &want_rec), "rec level {level}");
+            assert!(same(&gs, &want_sqrt), "sqrt level {level}");
+            assert!(same(&gq, &want_rsqrt), "rsqrt level {level}");
+        }
+    }
+
+    #[test]
     fn exp_poly_matches_libm_and_the_simd_arm() {
         let (worst_rel, at) = sweep_rel(-87.0, 88.0, 0.013, exp_poly, |x| x.exp());
         assert!(worst_rel < 5e-7, "exp_poly rel err {worst_rel:e} at x={at}");
@@ -977,12 +1241,11 @@ mod tests {
         assert!(sin_poly(f32::NAN).is_nan(), "sin_poly swallowed a NaN");
 
         #[cfg(rlx_cpu_x86)]
-        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
-        {
+        if crate::simd::avx2_fma() {
             let x: Vec<f32> = (0..64).map(|i| i as f32 * 2.3 - 70.0).collect();
             let mut simd = vec![0f32; x.len()];
             let mut poly = vec![0f32; x.len()];
-            // SAFETY: both feature bits checked above.
+            // SAFETY: `avx2_fma()` confirmed AVX2 and FMA above.
             unsafe { vvexpf_avx2(&mut simd, &x) };
             vvexpf_poly(&mut poly, &x);
             let worst = simd

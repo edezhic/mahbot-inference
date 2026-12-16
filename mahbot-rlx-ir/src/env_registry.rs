@@ -152,27 +152,54 @@ fn maybe_warn_deprecated(used: &str, entry: &EnvVarEntry) {
     eprintln!("rlx: `{used}` is deprecated; use `{replace}`");
 }
 
-pub(crate) fn resolve(name: &str, raw: impl Fn(&str) -> Option<String>) -> Option<String> {
-    let Some(e) = lookup(name) else {
-        return raw(name);
+/// A process-environment lookup failed for `key`, naming the variable that actually held the bad
+/// value.
+pub(crate) struct ResolveError {
+    pub(crate) key: String,
+    pub(crate) error: std::env::VarError,
+}
+
+/// Resolve a variable through the registry, keeping a process-environment error (a non-UTF-8
+/// value) instead of reading it as unset.
+pub(crate) fn resolve_result(
+    name: &str,
+    raw: impl Fn(&str) -> Result<Option<String>, std::env::VarError>,
+) -> Result<Option<String>, ResolveError> {
+    let read = |key: &str| {
+        raw(key).map_err(|error| ResolveError {
+            key: key.to_string(),
+            error,
+        })
     };
-    if let Some(v) = raw(e.name) {
+    let fallback = |key: &str| layered_result(key, &read).map(|v| v.map(|(v, _)| v));
+    let Some(e) = lookup(name) else {
+        return read(name);
+    };
+    if let Some(v) = read(e.name)? {
         if name != e.name {
             maybe_warn_deprecated(name, e);
         }
-        return Some(v);
+        return Ok(Some(v));
     }
     for a in e.aliases {
-        if let Some(v) = raw(a) {
+        if let Some(v) = read(a)? {
             maybe_warn_deprecated(a, e);
-            return Some(v);
+            return Ok(Some(v));
         }
     }
     if let EnvStability::Deprecated { replace_with } = e.stability {
         maybe_warn_deprecated(name, e);
-        return raw(replace_with).or_else(|| layered(replace_with, &raw).map(|(v, _)| v));
+        return Ok(match read(replace_with)? {
+            Some(v) => Some(v),
+            None => fallback(replace_with)?,
+        });
     }
-    layered(e.name, &raw).map(|(v, _)| v)
+    fallback(e.name)
+}
+
+#[cfg(test)]
+pub(crate) fn resolve(name: &str, raw: impl Fn(&str) -> Option<String>) -> Option<String> {
+    resolve_result(name, |key| Ok(raw(key))).ok().flatten()
 }
 
 pub const FAMILIES: &[(&str, &str, &str)] = &[
@@ -230,7 +257,10 @@ impl std::fmt::Display for Layer {
     }
 }
 
-pub fn layered(name: &str, raw: &impl Fn(&str) -> Option<String>) -> Option<(String, Layer)> {
+fn layered_result<E>(
+    name: &str,
+    raw: &impl Fn(&str) -> Result<Option<String>, E>,
+) -> Result<Option<(String, Layer)>, E> {
     for &(list, prefix, suffix) in FAMILIES {
         let Some(token) = name
             .strip_prefix(prefix)
@@ -239,17 +269,19 @@ pub fn layered(name: &str, raw: &impl Fn(&str) -> Option<String>) -> Option<(Str
         else {
             continue;
         };
-        if raw(list).is_some_and(|l| l.split(',').any(|t| t.trim().eq_ignore_ascii_case(token))) {
-            return Some(("1".into(), Layer::Family(list)));
+        if raw(list)?.is_some_and(|l| l.split(',').any(|t| t.trim().eq_ignore_ascii_case(token))) {
+            return Ok(Some(("1".into(), Layer::Family(list))));
         }
     }
-    let config = raw("RLX_CONFIG").map(|p| (load_config(&p), p));
+    let config = raw("RLX_CONFIG")?.map(|p| (load_config(&p), p));
     if let Some((cfg, path)) = &config
         && let Some(v) = cfg.top.iter().find(|(k, _)| k == name).map(|(_, v)| v)
     {
-        return Some((v.clone(), Layer::Config(path.clone())));
+        return Ok(Some((v.clone(), Layer::Config(path.clone()))));
     }
-    let profiles = raw("RLX_PROFILE")?;
+    let Some(profiles) = raw("RLX_PROFILE")? else {
+        return Ok(None);
+    };
     for p in profiles
         .split(',')
         .map(str::trim)
@@ -269,10 +301,16 @@ pub fn layered(name: &str, raw: &impl Fn(&str) -> Option<String>) -> Option<(Str
                 .map(|(_, v)| v.to_string())
         };
         if let Some(v) = from_file.or_else(builtin) {
-            return Some((v, Layer::Profile(p.to_string())));
+            return Ok(Some((v, Layer::Profile(p.to_string()))));
         }
     }
-    None
+    Ok(None)
+}
+
+pub fn layered(name: &str, raw: &impl Fn(&str) -> Option<String>) -> Option<(String, Layer)> {
+    layered_result(name, &|k| Ok::<Option<String>, ()>(raw(k)))
+        .ok()
+        .flatten()
 }
 
 /// Every registered variable the layers set, with its value and source.

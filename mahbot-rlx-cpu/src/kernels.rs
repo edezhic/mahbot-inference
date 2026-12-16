@@ -5,6 +5,8 @@
 //! SIMD kernels for fused operations. These are the production fused CPU kernels.
 
 use crate::pool;
+#[cfg(rlx_cpu_x86)]
+use crate::simd::{x86_ops_avx, x86_ops_sse};
 
 // ── NEON vectorized exp ─────────────────────────────────────────────────
 
@@ -179,6 +181,70 @@ pub(crate) unsafe fn bias_gelu_avx2(data: &mut [f32], bias: &[f32], m: usize, n:
     }
 }
 
+#[cfg(rlx_cpu_x86)]
+macro_rules! bias_gelu_vec_body {
+    ($ops:ident, $data :ident, $bias :ident, $m :ident, $n :ident) => {
+        let lanes = $ops!(lanes);
+        let chunks = $n / lanes;
+        let data_ptr = $data.as_mut_ptr();
+        let bias_ptr = $bias.as_ptr();
+        let half = $ops!(set1 0.5f32);
+        let one = $ops!(set1 1.0f32);
+        let inv_sqrt2 = $ops!(set1 std::f32::consts::FRAC_1_SQRT_2);
+        let p = $ops!(set1 0.3275911f32);
+        let a1 = $ops!(set1 0.2548296f32);
+        let a2 = $ops!(set1 -0.28449672f32);
+        let a3 = $ops!(set1 1.4214138f32);
+        let a4 = $ops!(set1 -1.4531521f32);
+        let a5 = $ops!(set1 1.0614054f32);
+        let neg_one = $ops!(set1 -1.0f32);
+        let zero = $ops!(set1 0.0f32);
+        let mut row = 0usize;
+        while row < $m {
+            let base = row * $n;
+            let mut c = 0usize;
+            while c < chunks {
+                let off = base + c * lanes;
+                let ptr = data_ptr.add(off);
+                let x = $ops!(add $ops!(load ptr), $ops!(load bias_ptr.add(c * lanes)));
+                let erf_arg = $ops!(mul x, inv_sqrt2);
+                let xa = $ops!(abs erf_arg);
+                let ge0 = $ops!(cmp_ge erf_arg, zero);
+                let sign = $ops!(blend neg_one, one, ge0);
+                let denom = $ops!(add one, $ops!(mul p, xa));
+                let t = $ops!(div one, denom);
+                let mut y = $ops!(mul t, a5);
+                y = $ops!(add y, a4);
+                y = $ops!(mul t, y);
+                y = $ops!(add y, a3);
+                y = $ops!(mul t, y);
+                y = $ops!(add y, a2);
+                y = $ops!(mul t, y);
+                y = $ops!(add y, a1);
+                y = $ops!(mul t, y);
+                let exp_val = $ops!(exp_poly $ops!(mul $ops!(neg xa), xa));
+                let erf = $ops!(mul sign, $ops!(sub one, $ops!(mul y, exp_val)));
+                let out = $ops!(mul $ops!(mul x, half), $ops!(add one, erf));
+                $ops!(store ptr, out);
+                c += 1;
+            }
+            for i in chunks * lanes..$n {
+                let idx = base + i;
+                *data_ptr.add(idx) = scalar_gelu(*data_ptr.add(idx) + *bias_ptr.add(i));
+            }
+            row += 1;
+        }
+    };
+}
+
+#[cfg(rlx_cpu_x86)]
+crate::simd::x86_vec_levels!(
+    avx = bias_gelu_avx,
+    sse41 = bias_gelu_sse41,
+    body = bias_gelu_vec_body,
+    (data: &mut [f32], bias: &[f32], m: usize, n: usize)
+);
+
 /// Portable bias + erf-GELU: x86-64's runtime fallback, so one binary covers AVX2 hosts and pre-AVX
 /// ones (every Atom through Tremont) without recompiling.
 #[cfg(rlx_cpu_x86)]
@@ -200,12 +266,12 @@ pub fn bias_gelu(data: &mut [f32], bias: &[f32], m: usize, n: usize) {
     if crate::config::portable() {
         return portable_bias_gelu(data, bias, m, n);
     }
-    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
-        // SAFETY: both feature bits just checked.
-        unsafe { bias_gelu_avx2(data, bias, m, n) };
-        return;
-    }
-    bias_gelu_scalar(data, bias, m, n);
+    crate::simd::x86_best!(
+        avx2: unsafe { bias_gelu_avx2(data, bias, m, n) },
+        avx: unsafe { bias_gelu_avx(data, bias, m, n) },
+        sse41: unsafe { bias_gelu_sse41(data, bias, m, n) },
+        scalar: bias_gelu_scalar(data, bias, m, n),
+    );
 }
 
 /// The AVX2 kernel's arithmetic ([`crate::avx2_mirror`]), so a wasm run rounds like Linux x86-64.
@@ -220,6 +286,24 @@ pub fn portable_bias_gelu(data: &mut [f32], bias: &[f32], m: usize, n: usize) {
 /// halves concatenated (`gate_first` says which comes first).
 pub fn swiglu_rows(inp: &[f32], out: &mut [f32], outer: usize, n: usize, gate_first: bool) {
     debug_assert!(inp.len() >= outer * 2 * n && out.len() >= outer * n);
+    #[cfg(rlx_cpu_x86)]
+    if !crate::config::portable() {
+        crate::simd::x86_best!(
+            avx: unsafe { swiglu_rows_avx(inp, out, outer, n, gate_first) },
+            sse41: unsafe { swiglu_rows_sse41(inp, out, outer, n, gate_first) },
+            scalar: swiglu_rows_scalar(inp, out, outer, n, gate_first),
+        );
+        return;
+    }
+    swiglu_rows_scalar(inp, out, outer, n, gate_first);
+}
+
+#[inline(always)]
+fn swiglu_one(g: f32, up: f32) -> f32 {
+    up * (g / (1.0 + crate::vmath::exp_poly(-g)))
+}
+
+fn swiglu_rows_scalar(inp: &[f32], out: &mut [f32], outer: usize, n: usize, gate_first: bool) {
     for o in 0..outer {
         let in_row = &inp[o * 2 * n..(o + 1) * 2 * n];
         let out_row = &mut out[o * n..(o + 1) * n];
@@ -229,11 +313,61 @@ pub fn swiglu_rows(inp: &[f32], out: &mut [f32], outer: usize, n: usize, gate_fi
             (&in_row[n..], &in_row[..n])
         };
         for i in 0..n {
-            let g = gate[i];
-            out_row[i] = up[i] * (g / (1.0 + crate::vmath::exp_poly(-g)));
+            out_row[i] = swiglu_one(gate[i], up[i]);
         }
     }
 }
+
+#[cfg(rlx_cpu_x86)]
+macro_rules! swiglu_vec_body {
+    ($ops:ident, $inp :ident, $out :ident, $outer :ident, $n :ident, $gate_first :ident) => {
+        let lanes = $ops!(lanes);
+        let chunks = $n / lanes;
+        let inp_ptr = $inp.as_ptr();
+        let out_ptr = $out.as_mut_ptr();
+        let one = $ops!(set1 1.0f32);
+        let mut o = 0usize;
+        while o < $outer {
+            let base = o * 2 * $n;
+            let out_base = o * $n;
+            let (gate_base, up_base) = if $gate_first {
+                (base, base + $n)
+            } else {
+                (base + $n, base)
+            };
+            let mut c = 0usize;
+            while c < chunks {
+                let off = c * lanes;
+                let g = $ops!(load inp_ptr.add(gate_base + off));
+                let up = $ops!(load inp_ptr.add(up_base + off));
+                let denom = $ops!(add one, $ops!(exp_poly $ops!(neg g)));
+                let silu = $ops!(div g, denom);
+                $ops!(store out_ptr.add(out_base + off), $ops!(mul up, silu));
+                c += 1;
+            }
+            for i in chunks * lanes..$n {
+                let g = *inp_ptr.add(gate_base + i);
+                let up = *inp_ptr.add(up_base + i);
+                *out_ptr.add(out_base + i) = swiglu_one(g, up);
+            }
+            o += 1;
+        }
+    };
+}
+
+#[cfg(rlx_cpu_x86)]
+crate::simd::x86_vec_levels!(
+    avx = swiglu_rows_avx,
+    sse41 = swiglu_rows_sse41,
+    body = swiglu_vec_body,
+    (
+        inp: &[f32],
+        out: &mut [f32],
+        outer: usize,
+        n: usize,
+        gate_first: bool
+    )
+);
 
 /// Parallel bias + GELU across thread pool.
 pub fn par_bias_gelu(data: &mut [f32], bias: &[f32], m: usize, n: usize) {
@@ -277,7 +411,7 @@ pub fn silu_inplace(data: &mut [f32]) {
     }
 }
 
-/// SiLU via AVX2+FMA. Caller must have checked `is_x86_feature_detected`.
+/// SiLU via AVX2+FMA. Caller selected it via `crate::simd::avx2_fma()`.
 #[cfg(rlx_cpu_x86)]
 #[target_feature(enable = "avx2", enable = "fma")]
 #[allow(unsafe_op_in_unsafe_fn)]
@@ -302,20 +436,59 @@ pub(crate) unsafe fn silu_inplace_avx2(data: &mut [f32]) {
 }
 
 #[cfg(rlx_cpu_x86)]
+#[inline(always)]
+fn silu_one(x: f32) -> f32 {
+    x / (1.0 + crate::vmath::exp_poly(-x))
+}
+
+#[cfg(rlx_cpu_x86)]
+fn silu_inplace_scalar(data: &mut [f32]) {
+    for v in data.iter_mut() {
+        *v = silu_one(*v);
+    }
+}
+
+#[cfg(rlx_cpu_x86)]
+macro_rules! silu_vec_body {
+    ($ops:ident, $data :ident) => {
+        let lanes = $ops!(lanes);
+        let chunks = $data.len() / lanes;
+        let ptr = $data.as_mut_ptr();
+        let one = $ops!(set1 1.0f32);
+        let mut c = 0usize;
+        while c < chunks {
+            let off = c * lanes;
+            let p = ptr.add(off);
+            let x = $ops!(load p);
+            let denom = $ops!(add one, $ops!(exp_poly $ops!(neg x)));
+            $ops!(store p, $ops!(div x, denom));
+            c += 1;
+        }
+        for i in chunks * lanes..$data.len() {
+            *ptr.add(i) = silu_one(*ptr.add(i));
+        }
+    };
+}
+
+#[cfg(rlx_cpu_x86)]
+crate::simd::x86_vec_levels!(
+    avx = silu_inplace_avx,
+    sse41 = silu_inplace_sse41,
+    body = silu_vec_body,
+    (data: &mut [f32])
+);
+
+#[cfg(rlx_cpu_x86)]
 pub fn silu_inplace(data: &mut [f32]) {
     if crate::config::portable() {
         return portable_silu_inplace(data);
     }
-    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
-        unsafe { silu_inplace_avx2(data) };
-        return;
-    }
-    // Same sigmoid form as `silu_inplace_avx2`, over `exp_poly` so the loop vectorizes to baseline SSE2
-    // instead of calling libm per element.
-    for v in data.iter_mut() {
-        let x = *v;
-        *v = x / (1.0 + crate::vmath::exp_poly(-x));
-    }
+    crate::simd::x86_best!(
+        avx2: unsafe { silu_inplace_avx2(data) },
+        avx: unsafe { silu_inplace_avx(data) },
+        sse41: unsafe { silu_inplace_sse41(data) },
+        scalar: silu_inplace_scalar(data),
+    );
 }
 
 /// The AVX2 kernel's arithmetic ([`crate::avx2_mirror`]).
@@ -394,7 +567,7 @@ pub fn layer_norm_row(
 /// Two-pass LayerNorm over one row via AVX2+FMA.
 ///
 /// # Safety
-/// Caller has checked `is_x86_feature_detected!("avx2")` and `"fma"`.
+/// Caller selected this arm via `crate::simd::avx2_fma()`.
 #[cfg(rlx_cpu_x86)]
 #[target_feature(enable = "avx2", enable = "fma")]
 pub(crate) unsafe fn layer_norm_row_avx2(
@@ -465,6 +638,76 @@ pub(crate) unsafe fn layer_norm_row_avx2(
     }
 }
 
+#[cfg(rlx_cpu_x86)]
+macro_rules! layer_norm_row_vec_body {
+    ($ops:ident, $input :ident, $gamma :ident, $beta :ident, $output :ident, $h :ident, $eps :ident) => {
+        let lanes = $ops!(lanes);
+        let chunks = $h / lanes;
+        let inv_hf = 1.0f32 / $h as f32;
+        let ip = $input.as_ptr();
+        let gp = $gamma.as_ptr();
+        let bp = $beta.as_ptr();
+        let op = $output.as_mut_ptr();
+        let mut vsum = $ops!(zero);
+        let mut c = 0usize;
+        while c < chunks {
+            let off = c * lanes;
+            vsum = $ops!(add vsum, $ops!(load ip.add(off)));
+            c += 1;
+        }
+        let mut sum = $ops!(hsum vsum);
+        for i in chunks * lanes..$h {
+            sum += *ip.add(i);
+        }
+        let mean = sum * inv_hf;
+        let vmean = $ops!(set1 mean);
+        let mut vdev = $ops!(zero);
+        c = 0;
+        while c < chunks {
+            let off = c * lanes;
+            let d = $ops!(sub $ops!(load ip.add(off)), vmean);
+            vdev = $ops!(add vdev, $ops!(mul d, d));
+            c += 1;
+        }
+        let mut dev = $ops!(hsum vdev);
+        for i in chunks * lanes..$h {
+            let d = *ip.add(i) - mean;
+            dev += d * d;
+        }
+        let var = (dev * inv_hf).max(0.0);
+        let inv = 1.0f32 / (var + $eps).sqrt();
+        let vinv = $ops!(set1 inv);
+        c = 0;
+        while c < chunks {
+            let off = c * lanes;
+            let x = $ops!(load ip.add(off));
+            let norm = $ops!(mul $ops!(sub x, vmean), vinv);
+            let g = $ops!(load gp.add(off));
+            let b = $ops!(load bp.add(off));
+            $ops!(store op.add(off), $ops!(add $ops!(mul norm, g), b));
+            c += 1;
+        }
+        for i in chunks * lanes..$h {
+            *op.add(i) = (*ip.add(i) - mean) * inv * *gp.add(i) + *bp.add(i);
+        }
+    };
+}
+
+#[cfg(rlx_cpu_x86)]
+crate::simd::x86_vec_levels!(
+    avx = layer_norm_row_avx,
+    sse41 = layer_norm_row_sse41,
+    body = layer_norm_row_vec_body,
+    (
+        input: &[f32],
+        gamma: &[f32],
+        beta: &[f32],
+        output: &mut [f32],
+        h: usize,
+        eps: f32
+    )
+);
+
 /// Portable two-pass LayerNorm over one row: x86-64's runtime fallback.
 #[cfg(rlx_cpu_x86)]
 fn layer_norm_row_scalar(
@@ -509,12 +752,12 @@ pub fn layer_norm_row(
     if crate::config::portable() {
         return portable_layer_norm_row(input, gamma, beta, output, h, eps);
     }
-    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
-        // SAFETY: both feature bits just checked.
-        unsafe { layer_norm_row_avx2(input, gamma, beta, output, h, eps) };
-        return;
-    }
-    layer_norm_row_scalar(input, gamma, beta, output, h, eps);
+    crate::simd::x86_best!(
+        avx2: unsafe { layer_norm_row_avx2(input, gamma, beta, output, h, eps) },
+        avx: unsafe { layer_norm_row_avx(input, gamma, beta, output, h, eps) },
+        sse41: unsafe { layer_norm_row_sse41(input, gamma, beta, output, h, eps) },
+        scalar: layer_norm_row_scalar(input, gamma, beta, output, h, eps),
+    );
 }
 
 /// The AVX2 kernel's arithmetic ([`crate::avx2_mirror`]).
@@ -545,10 +788,22 @@ pub fn layer_norm_rows(
     debug_assert!(input.len() >= rows * h && output.len() >= rows * h);
     #[cfg(rlx_cpu_x86)]
     {
-        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
-        {
+        if crate::config::portable() {
             for r in 0..rows {
-                // SAFETY: both feature bits checked once, above the loop.
+                portable_layer_norm_row(
+                    &input[r * h..(r + 1) * h],
+                    gamma,
+                    beta,
+                    &mut output[r * h..(r + 1) * h],
+                    h,
+                    eps,
+                );
+            }
+            return;
+        }
+        crate::simd::x86_best!(
+            avx2: for r in 0..rows {
+                // SAFETY: the dispatch selected AVX2+FMA under the process cap.
                 unsafe {
                     layer_norm_row_avx2(
                         &input[r * h..(r + 1) * h],
@@ -559,19 +814,44 @@ pub fn layer_norm_rows(
                         eps,
                     )
                 };
-            }
-            return;
-        }
-        for r in 0..rows {
-            layer_norm_row_scalar(
-                &input[r * h..(r + 1) * h],
-                gamma,
-                beta,
-                &mut output[r * h..(r + 1) * h],
-                h,
-                eps,
-            );
-        }
+            },
+            avx: for r in 0..rows {
+                // SAFETY: the dispatch selected AVX under the process cap.
+                unsafe {
+                    layer_norm_row_avx(
+                        &input[r * h..(r + 1) * h],
+                        gamma,
+                        beta,
+                        &mut output[r * h..(r + 1) * h],
+                        h,
+                        eps,
+                    )
+                };
+            },
+            sse41: for r in 0..rows {
+                // SAFETY: the dispatch selected SSE4.1 under the process cap.
+                unsafe {
+                    layer_norm_row_sse41(
+                        &input[r * h..(r + 1) * h],
+                        gamma,
+                        beta,
+                        &mut output[r * h..(r + 1) * h],
+                        h,
+                        eps,
+                    )
+                };
+            },
+            scalar: for r in 0..rows {
+                layer_norm_row_scalar(
+                    &input[r * h..(r + 1) * h],
+                    gamma,
+                    beta,
+                    &mut output[r * h..(r + 1) * h],
+                    h,
+                    eps,
+                );
+            },
+        );
     }
     // Other targets dispatch at compile time, so there is nothing to hoist.
     #[cfg(not(rlx_cpu_x86))]
@@ -585,6 +865,144 @@ pub fn layer_norm_rows(
             eps,
         );
     }
+}
+
+#[cfg(rlx_cpu_x86)]
+macro_rules! rms_norm_rows_vec_body {
+    (
+        $ops:ident,
+        $input :ident,
+        $gamma :ident,
+        $beta :ident,
+        $output :ident,
+        $rows :ident,
+        $h :ident,
+        $eps :ident
+    ) => {
+        let lanes = $ops!(lanes);
+        let chunks = $h / lanes;
+        let inv_h = 1.0f32 / $h as f32;
+        let ip = $input.as_ptr();
+        let gp = $gamma.as_ptr();
+        let bp = $beta.as_ptr();
+        let op = $output.as_mut_ptr();
+        let mut row = 0usize;
+        while row < $rows {
+            let base = row * $h;
+            let in_row = ip.add(base);
+            let out_row = op.add(base);
+            let mut vsum = $ops!(zero);
+            let mut c = 0usize;
+            while c < chunks {
+                let off = c * lanes;
+                vsum = $ops!(add vsum, $ops!(load in_row.add(off)));
+                c += 1;
+            }
+            let mut sum = $ops!(hsum vsum);
+            for i in chunks * lanes..$h {
+                sum += *in_row.add(i);
+            }
+            let mean = sum * inv_h;
+            let vmean = $ops!(set1 mean);
+            let mut vq = $ops!(zero);
+            c = 0;
+            while c < chunks {
+                let off = c * lanes;
+                let d = $ops!(sub $ops!(load in_row.add(off)), vmean);
+                vq = $ops!(add vq, $ops!(mul d, d));
+                c += 1;
+            }
+            let mut sumsq = $ops!(hsum vq);
+            for i in chunks * lanes..$h {
+                let d = *in_row.add(i) - mean;
+                sumsq += d * d;
+            }
+            let inv_rms = (sumsq * inv_h + mean * mean + $eps).sqrt().recip();
+            let vinv = $ops!(set1 inv_rms);
+            c = 0;
+            while c < chunks {
+                let off = c * lanes;
+                let x = $ops!(load in_row.add(off));
+                let g = $ops!(load gp.add(off));
+                let b = $ops!(load bp.add(off));
+                $ops!(store out_row.add(off), $ops!(add $ops!(mul $ops!(mul x, vinv), g), b));
+                c += 1;
+            }
+            for i in chunks * lanes..$h {
+                *out_row.add(i) = *in_row.add(i) * inv_rms * *gp.add(i) + *bp.add(i);
+            }
+            row += 1;
+        }
+    };
+}
+
+#[cfg(rlx_cpu_x86)]
+crate::simd::x86_vec_levels!(
+    avx = rms_norm_rows_avx,
+    sse41 = rms_norm_rows_sse41,
+    body = rms_norm_rows_vec_body,
+    (
+        input: &[f32],
+        gamma: &[f32],
+        beta: &[f32],
+        output: &mut [f32],
+        rows: usize,
+        h: usize,
+        eps: f32
+    )
+);
+
+fn rms_norm_rows_scalar(
+    input: &[f32],
+    gamma: &[f32],
+    beta: &[f32],
+    output: &mut [f32],
+    rows: usize,
+    h: usize,
+    eps: f32,
+) {
+    let inv_h = 1.0 / h as f32;
+    for row in 0..rows {
+        let in_row = &input[row * h..(row + 1) * h];
+        let out_row = &mut output[row * h..(row + 1) * h];
+        // RMS = sqrt(mean(x^2) + eps); scale = 1/RMS.
+        let mut sum = 0f32;
+        for &v in in_row {
+            sum += v;
+        }
+        let mean = sum * inv_h;
+        let mut sumsq = 0f32;
+        for &v in in_row {
+            let d = v - mean;
+            sumsq += d * d;
+        }
+        let inv_rms = (sumsq * inv_h + mean * mean + eps).sqrt().recip();
+        for i in 0..h {
+            out_row[i] = in_row[i] * inv_rms * gamma[i] + beta[i];
+        }
+    }
+}
+
+pub(crate) fn rms_norm_rows(
+    input: &[f32],
+    gamma: &[f32],
+    beta: &[f32],
+    output: &mut [f32],
+    rows: usize,
+    h: usize,
+    eps: f32,
+) {
+    debug_assert!(input.len() >= rows * h && output.len() >= rows * h);
+    #[cfg(rlx_cpu_x86)]
+    if !crate::config::portable() {
+        crate::simd::x86_best!(
+            avx: unsafe { rms_norm_rows_avx(input, gamma, beta, output, rows, h, eps) },
+            sse41: unsafe { rms_norm_rows_sse41(input, gamma, beta, output, rows, h, eps) },
+            scalar: rms_norm_rows_scalar(input, gamma, beta, output, rows, h, eps),
+        );
+        return;
+    }
+    rms_norm_rows_scalar(input, gamma, beta, output, rows, h, eps);
 }
 
 /// Inference BatchNorm with frozen running statistics (PyTorch `BatchNorm*d` eval).
@@ -632,8 +1050,90 @@ pub fn residual_bias_layer_norm(
     }
 }
 
-/// Fused residual + bias + RMSNorm on [n, h] buffers.
-pub fn residual_bias_rms_norm(
+#[cfg(rlx_cpu_x86)]
+macro_rules! residual_bias_rms_norm_vec_body {
+    (
+        $ops:ident,
+        $a :ident,
+        $b :ident,
+        $bias :ident,
+        $gamma :ident,
+        $beta :ident,
+        $output :ident,
+        $n :ident,
+        $h :ident,
+        $eps :ident
+    ) => {
+        let lanes = $ops!(lanes);
+        let chunks = $h / lanes;
+        let inv_h = 1.0f32 / $h as f32;
+        let ap = $a.as_ptr();
+        let bp = $b.as_ptr();
+        let biasp = $bias.as_ptr();
+        let gp = $gamma.as_ptr();
+        let betap = $beta.as_ptr();
+        let op = $output.as_mut_ptr();
+        let mut row = 0usize;
+        while row < $n {
+            let base = row * $h;
+            let mut vq = $ops!(zero);
+            let mut c = 0usize;
+            while c < chunks {
+                let off = c * lanes;
+                let v = $ops!(add
+                    $ops!(add $ops!(load ap.add(base + off)), $ops!(load bp.add(base + off))),
+                    $ops!(load biasp.add(off)));
+                // Stage the residual sum in the output row itself: no per-call scratch buffer.
+                $ops!(store op.add(base + off), v);
+                vq = $ops!(add vq, $ops!(mul v, v));
+                c += 1;
+            }
+            let mut sumsq = $ops!(hsum vq);
+            for i in chunks * lanes..$h {
+                let v = *ap.add(base + i) + *bp.add(base + i) + *biasp.add(i);
+                *op.add(base + i) = v;
+                sumsq += v * v;
+            }
+            let inv_rms = (sumsq * inv_h + $eps).sqrt().recip();
+            let vinv = $ops!(set1 inv_rms);
+            c = 0;
+            while c < chunks {
+                let off = c * lanes;
+                let t = $ops!(load op.add(base + off));
+                let g = $ops!(load gp.add(off));
+                let bv = $ops!(load betap.add(off));
+                let out = $ops!(add $ops!(mul $ops!(mul t, vinv), g), bv);
+                $ops!(store op.add(base + off), out);
+                c += 1;
+            }
+            for i in chunks * lanes..$h {
+                let t = *op.add(base + i);
+                *op.add(base + i) = t * inv_rms * *gp.add(i) + *betap.add(i);
+            }
+            row += 1;
+        }
+    };
+}
+
+#[cfg(rlx_cpu_x86)]
+crate::simd::x86_vec_levels!(
+    avx = residual_bias_rms_norm_avx,
+    sse41 = residual_bias_rms_norm_sse41,
+    body = residual_bias_rms_norm_vec_body,
+    (
+        a: &[f32],
+        b: &[f32],
+        bias: &[f32],
+        gamma: &[f32],
+        beta: &[f32],
+        output: &mut [f32],
+        n: usize,
+        h: usize,
+        eps: f32
+    )
+);
+
+fn residual_bias_rms_norm_scalar(
     a: &[f32],
     b: &[f32],
     bias: &[f32],
@@ -658,6 +1158,32 @@ pub fn residual_bias_rms_norm(
             output[base + i] = v * inv_rms * gamma[i] + beta[i];
         }
     }
+}
+
+/// Fused residual + bias + RMSNorm on [n, h] buffers.
+pub fn residual_bias_rms_norm(
+    a: &[f32],
+    b: &[f32],
+    bias: &[f32],
+    gamma: &[f32],
+    beta: &[f32],
+    output: &mut [f32],
+    n: usize,
+    h: usize,
+    eps: f32,
+) {
+    #[cfg(rlx_cpu_x86)]
+    if !crate::config::portable() {
+        crate::simd::x86_best!(
+            avx: unsafe { residual_bias_rms_norm_avx(a, b, bias, gamma, beta, output, n, h, eps) },
+            sse41: unsafe {
+                residual_bias_rms_norm_sse41(a, b, bias, gamma, beta, output, n, h, eps)
+            },
+            scalar: residual_bias_rms_norm_scalar(a, b, bias, gamma, beta, output, n, h, eps),
+        );
+        return;
+    }
+    residual_bias_rms_norm_scalar(a, b, bias, gamma, beta, output, n, h, eps);
 }
 
 /// Parallel residual + bias + LayerNorm.
@@ -907,19 +1433,91 @@ pub(crate) unsafe fn softmax_row_avx2_chunks(row: &mut [f32], live: &[usize]) {
 }
 
 #[cfg(rlx_cpu_x86)]
+macro_rules! softmax_rows_vec_body {
+    ($ops:ident, $data :ident, $rows :ident, $cols :ident) => {
+        let lanes = $ops!(lanes);
+        let chunks = $cols / lanes;
+        let dp = $data.as_mut_ptr();
+        let mut r = 0usize;
+        while r < $rows {
+            let row = dp.add(r * $cols);
+            let mut vmax = $ops!(set1 f32::NEG_INFINITY);
+            let mut c = 0usize;
+            while c < chunks {
+                let off = c * lanes;
+                vmax = $ops!(max vmax, $ops!(load row.add(off)));
+                c += 1;
+            }
+            let mut max_v = $ops!(hmax vmax);
+            for i in chunks * lanes..$cols {
+                let v = *row.add(i);
+                if v > max_v {
+                    max_v = v;
+                }
+            }
+            if !max_v.is_finite() {
+                let slice = std::slice::from_raw_parts_mut(row, $cols);
+                crate::naive::softmax(slice, 1, $cols);
+                r += 1;
+                continue;
+            }
+            let vmx = $ops!(set1 max_v);
+            let mut vsum = $ops!(zero);
+            c = 0;
+            while c < chunks {
+                let off = c * lanes;
+                let e = $ops!(exp_poly $ops!(sub $ops!(load row.add(off)), vmx));
+                $ops!(store row.add(off), e);
+                vsum = $ops!(add vsum, e);
+                c += 1;
+            }
+            let mut sum = $ops!(hsum vsum);
+            for i in chunks * lanes..$cols {
+                let e = crate::vmath::exp_poly(*row.add(i) - max_v);
+                *row.add(i) = e;
+                sum += e;
+            }
+            let inv = if sum > 0.0 { 1.0f32 / sum } else { 0.0f32 };
+            let vinv = $ops!(set1 inv);
+            c = 0;
+            while c < chunks {
+                let off = c * lanes;
+                $ops!(store row.add(off), $ops!(mul $ops!(load row.add(off)), vinv));
+                c += 1;
+            }
+            for i in chunks * lanes..$cols {
+                *row.add(i) *= inv;
+            }
+            r += 1;
+        }
+    };
+}
+
+#[cfg(rlx_cpu_x86)]
+crate::simd::x86_vec_levels!(
+    avx = softmax_rows_avx_poly,
+    sse41 = softmax_rows_sse41_poly,
+    body = softmax_rows_vec_body,
+    (data: &mut [f32], rows: usize, cols: usize)
+);
+
+#[cfg(rlx_cpu_x86)]
 pub fn neon_softmax(data: &mut [f32], rows: usize, cols: usize) {
     if crate::config::portable() {
         return portable_neon_softmax(data, rows, cols);
     }
-    let avx2 =
-        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma");
-    if avx2 {
-        par_softmax_rows(data, rows, cols, &|d, r, c| unsafe {
+    crate::simd::x86_best!(
+        avx2: par_softmax_rows(data, rows, cols, &|d, r, c| unsafe {
             softmax_rows_avx2(d, r, c);
-        });
-    } else {
-        par_softmax_rows(data, rows, cols, &softmax_rows_poly);
-    }
+        }),
+        avx: par_softmax_rows(data, rows, cols, &|d, r, c| unsafe {
+            softmax_rows_avx_poly(d, r, c);
+        }),
+        sse41: par_softmax_rows(data, rows, cols, &|d, r, c| unsafe {
+            softmax_rows_sse41_poly(d, r, c);
+        }),
+        scalar: par_softmax_rows(data, rows, cols, &softmax_rows_poly),
+    );
 }
 
 pub fn softmax_rows_poly(data: &mut [f32], rows: usize, cols: usize) {
@@ -1043,7 +1641,7 @@ pub fn gelu_inplace(data: &mut [f32]) {
     }
 }
 
-/// Erf-GELU via AVX2+FMA. Caller must have checked feature bits.
+/// Erf-GELU via AVX2+FMA. Caller selects it through `crate::simd::avx2_fma()`.
 #[cfg(rlx_cpu_x86)]
 #[target_feature(enable = "avx2", enable = "fma")]
 // a1..a5 are the Abramowitz & Stegun 7.1.26 erf coefficients — published full-precision values whose
@@ -1093,17 +1691,80 @@ pub(crate) unsafe fn gelu_inplace_avx2(data: &mut [f32]) {
 }
 
 #[cfg(rlx_cpu_x86)]
+macro_rules! gelu_inplace_vec_body {
+    ($ops:ident, $data :ident) => {
+        let lanes = $ops!(lanes);
+        let chunks = $data.len() / lanes;
+        let ptr = $data.as_mut_ptr();
+        let half = $ops!(set1 0.5f32);
+        let one = $ops!(set1 1.0f32);
+        let inv_sqrt2 = $ops!(set1 std::f32::consts::FRAC_1_SQRT_2);
+        let p = $ops!(set1 0.3275911f32);
+        let a1 = $ops!(set1 0.2548296f32);
+        let a2 = $ops!(set1 -0.28449672f32);
+        let a3 = $ops!(set1 1.4214138f32);
+        let a4 = $ops!(set1 -1.4531521f32);
+        let a5 = $ops!(set1 1.0614054f32);
+        let neg_one = $ops!(set1 -1.0f32);
+        let zero = $ops!(set1 0.0f32);
+        let mut c = 0usize;
+        while c < chunks {
+            let off = c * lanes;
+            let vp = ptr.add(off);
+            let x = $ops!(load vp);
+            let erf_arg = $ops!(mul x, inv_sqrt2);
+            let xa = $ops!(abs erf_arg);
+            let ge0 = $ops!(cmp_ge erf_arg, zero);
+            let sign = $ops!(blend neg_one, one, ge0);
+            let denom = $ops!(add one, $ops!(mul p, xa));
+            let t = $ops!(div one, denom);
+            let mut y = $ops!(mul t, a5);
+            y = $ops!(add y, a4);
+            y = $ops!(mul t, y);
+            y = $ops!(add y, a3);
+            y = $ops!(mul t, y);
+            y = $ops!(add y, a2);
+            y = $ops!(mul t, y);
+            y = $ops!(add y, a1);
+            y = $ops!(mul t, y);
+            let exp_val = $ops!(exp_poly $ops!(mul $ops!(neg xa), xa));
+            let erf = $ops!(mul sign, $ops!(sub one, $ops!(mul y, exp_val)));
+            let out = $ops!(mul $ops!(mul x, half), $ops!(add one, erf));
+            $ops!(store vp, out);
+            c += 1;
+        }
+        for i in chunks * lanes..$data.len() {
+            *ptr.add(i) = scalar_gelu(*ptr.add(i));
+        }
+    };
+}
+
+#[cfg(rlx_cpu_x86)]
+crate::simd::x86_vec_levels!(
+    avx = gelu_inplace_avx,
+    sse41 = gelu_inplace_sse41,
+    body = gelu_inplace_vec_body,
+    (data: &mut [f32])
+);
+
+#[cfg(rlx_cpu_x86)]
+fn gelu_inplace_scalar(data: &mut [f32]) {
+    for v in data.iter_mut() {
+        *v = scalar_gelu(*v);
+    }
+}
+
+#[cfg(rlx_cpu_x86)]
 pub fn gelu_inplace(data: &mut [f32]) {
     if crate::config::portable() {
         return portable_gelu_inplace(data);
     }
-    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
-        unsafe { gelu_inplace_avx2(data) };
-        return;
-    }
-    for v in data.iter_mut() {
-        *v = scalar_gelu(*v);
-    }
+    crate::simd::x86_best!(
+        avx2: unsafe { gelu_inplace_avx2(data) },
+        avx: unsafe { gelu_inplace_avx(data) },
+        sse41: unsafe { gelu_inplace_sse41(data) },
+        scalar: gelu_inplace_scalar(data),
+    );
 }
 
 /// The AVX2 kernel's arithmetic ([`crate::avx2_mirror`]).
@@ -1267,6 +1928,252 @@ pub fn par_silu_inplace(data: &mut [f32]) {
     // (see `off + cnt >= rows` above), so a second pass over `data[rows * chunk..]` would apply the
     // activation TWICE to the last `len % 512` elements.
 }
+
+// ── x86 elementwise activation kernels (AVX1 / SSE4.1, no FMA) ──────────
+
+#[cfg(rlx_cpu_x86)]
+#[inline(always)]
+fn sigmoid_one(x: f32) -> f32 {
+    1.0 / (1.0 + crate::vmath::exp_poly(-x))
+}
+
+#[cfg(rlx_cpu_x86)]
+fn sigmoid_inplace_scalar(data: &mut [f32]) {
+    for v in data.iter_mut() {
+        *v = sigmoid_one(*v);
+    }
+}
+
+#[cfg(rlx_cpu_x86)]
+macro_rules! sigmoid_vec_body {
+    ($ops:ident, $data :ident) => {
+        let lanes = $ops!(lanes);
+        let chunks = $data.len() / lanes;
+        let ptr = $data.as_mut_ptr();
+        let one = $ops!(set1 1.0f32);
+        let mut c = 0usize;
+        while c < chunks {
+            let off = c * lanes;
+            let p = ptr.add(off);
+            let x = $ops!(load p);
+            let denom = $ops!(add one, $ops!(exp_poly $ops!(neg x)));
+            $ops!(store p, $ops!(div one, denom));
+            c += 1;
+        }
+        for i in chunks * lanes..$data.len() {
+            *ptr.add(i) = sigmoid_one(*ptr.add(i));
+        }
+    };
+}
+
+#[cfg(rlx_cpu_x86)]
+crate::simd::x86_vec_levels!(
+    avx = sigmoid_inplace_avx,
+    sse41 = sigmoid_inplace_sse41,
+    body = sigmoid_vec_body,
+    (data: &mut [f32])
+);
+
+/// Logistic sigmoid in place over `exp_poly`.
+#[cfg(rlx_cpu_x86)]
+pub(crate) fn sigmoid_inplace(data: &mut [f32]) {
+    if !crate::config::portable() {
+        crate::simd::x86_best!(
+            avx: unsafe { sigmoid_inplace_avx(data) },
+            sse41: unsafe { sigmoid_inplace_sse41(data) },
+            scalar: sigmoid_inplace_scalar(data),
+        );
+        return;
+    }
+    sigmoid_inplace_scalar(data);
+}
+
+#[cfg(rlx_cpu_x86)]
+fn softplus_inplace_scalar(data: &mut [f32]) {
+    for v in data.iter_mut() {
+        *v = crate::vmath::softplus_poly(*v);
+    }
+}
+
+#[cfg(rlx_cpu_x86)]
+macro_rules! softplus_vec_body {
+    ($ops:ident, $data :ident) => {
+        let lanes = $ops!(lanes);
+        let chunks = $data.len() / lanes;
+        let ptr = $data.as_mut_ptr();
+        let zero = $ops!(set1 0.0f32);
+        let one = $ops!(set1 1.0f32);
+        let mut c = 0usize;
+        while c < chunks {
+            let off = c * lanes;
+            let p = ptr.add(off);
+            let x = $ops!(load p);
+            let pos = $ops!(max x, zero);
+            let u = $ops!(exp_poly $ops!(neg $ops!(abs x)));
+            let s = $ops!(add one, u);
+            let err = $ops!(sub $ops!(sub s, one), u);
+            let ln1p = $ops!(sub $ops!(log_poly_ge1 s), $ops!(div err, s));
+            $ops!(store p, $ops!(add pos, ln1p));
+            c += 1;
+        }
+        for i in chunks * lanes..$data.len() {
+            *ptr.add(i) = crate::vmath::softplus_poly(*ptr.add(i));
+        }
+    };
+}
+
+#[cfg(rlx_cpu_x86)]
+crate::simd::x86_vec_levels!(
+    avx = softplus_inplace_avx,
+    sse41 = softplus_inplace_sse41,
+    body = softplus_vec_body,
+    (data: &mut [f32])
+);
+
+/// Softplus in place over [`crate::vmath::softplus_poly`].
+#[cfg(rlx_cpu_x86)]
+pub(crate) fn softplus_inplace(data: &mut [f32]) {
+    if !crate::config::portable() {
+        crate::simd::x86_best!(
+            avx: unsafe { softplus_inplace_avx(data) },
+            sse41: unsafe { softplus_inplace_sse41(data) },
+            scalar: softplus_inplace_scalar(data),
+        );
+        return;
+    }
+    softplus_inplace_scalar(data);
+}
+
+#[cfg(rlx_cpu_x86)]
+crate::simd::x86_levels!(
+    avx = relu_inplace_avx,
+    sse41 = relu_inplace_sse41,
+    scalar = relu_inplace_scalar,
+    (data: &mut [f32]),
+    {
+        for v in data.iter_mut() {
+            *v = v.max(0.0);
+        }
+    }
+);
+
+#[cfg(rlx_cpu_x86)]
+pub(crate) fn relu_inplace(data: &mut [f32]) {
+    if !crate::config::portable() {
+        crate::simd::x86_best!(
+            avx: unsafe { relu_inplace_avx(data) },
+            sse41: unsafe { relu_inplace_sse41(data) },
+            scalar: relu_inplace_scalar(data),
+        );
+        return;
+    }
+    relu_inplace_scalar(data);
+}
+
+#[cfg(rlx_cpu_x86)]
+crate::simd::x86_levels!(
+    avx = neg_inplace_avx,
+    sse41 = neg_inplace_sse41,
+    scalar = neg_inplace_scalar,
+    (data: &mut [f32]),
+    {
+        for v in data.iter_mut() {
+            *v = -*v;
+        }
+    }
+);
+
+#[cfg(rlx_cpu_x86)]
+pub(crate) fn neg_inplace(data: &mut [f32]) {
+    if !crate::config::portable() {
+        crate::simd::x86_best!(
+            avx: unsafe { neg_inplace_avx(data) },
+            sse41: unsafe { neg_inplace_sse41(data) },
+            scalar: neg_inplace_scalar(data),
+        );
+        return;
+    }
+    neg_inplace_scalar(data);
+}
+
+#[cfg(rlx_cpu_x86)]
+crate::simd::x86_levels!(
+    avx = abs_inplace_avx,
+    sse41 = abs_inplace_sse41,
+    scalar = abs_inplace_scalar,
+    (data: &mut [f32]),
+    {
+        for v in data.iter_mut() {
+            *v = v.abs();
+        }
+    }
+);
+
+#[cfg(rlx_cpu_x86)]
+pub(crate) fn abs_inplace(data: &mut [f32]) {
+    if !crate::config::portable() {
+        crate::simd::x86_best!(
+            avx: unsafe { abs_inplace_avx(data) },
+            sse41: unsafe { abs_inplace_sse41(data) },
+            scalar: abs_inplace_scalar(data),
+        );
+        return;
+    }
+    abs_inplace_scalar(data);
+}
+
+/// Parallel dispatch for the x86 activation kernels: split into the same 512-element work units
+/// `par_silu_inplace` uses so the vector body runs on every pool thread.
+#[cfg(rlx_cpu_x86)]
+pub(crate) fn par_activation_in_place(data: &mut [f32], kernel: fn(&mut [f32])) {
+    let len = data.len();
+    if len < ACTIVATION_PAR_MIN {
+        kernel(data);
+        return;
+    }
+    let cfg = crate::config::RuntimeConfig::global();
+    const CHUNK: usize = 512;
+    let rows = len / CHUNK;
+    if rows < 2 {
+        kernel(data);
+        return;
+    }
+    let data_ptr = data.as_mut_ptr() as usize;
+    pool::par_for(rows, cfg.min_rows_per_thread, &|off, cnt| unsafe {
+        let start = off * CHUNK;
+        let end = if off + cnt >= rows {
+            len
+        } else {
+            (off + cnt) * CHUNK
+        };
+        let s = std::slice::from_raw_parts_mut((data_ptr as *mut f32).add(start), end - start);
+        kernel(s);
+    });
+}
+
+/// `out[i] += sc * v[i]` with plain multiply-add (no FMA), bit-identical to the scalar loop.
+#[cfg(rlx_cpu_x86)]
+pub(crate) fn axpy_scaled(v: &[f32], out: &mut [f32], sc: f32) {
+    debug_assert_eq!(v.len(), out.len());
+    crate::simd::x86_best!(
+        avx: unsafe { axpy_scaled_avx(v, out, sc) },
+        sse41: unsafe { axpy_scaled_sse41(v, out, sc) },
+        scalar: axpy_scaled_scalar(v, out, sc),
+    );
+}
+
+#[cfg(rlx_cpu_x86)]
+crate::simd::x86_levels!(
+    avx = axpy_scaled_avx,
+    sse41 = axpy_scaled_sse41,
+    scalar = axpy_scaled_scalar,
+    (v: &[f32], out: &mut [f32], sc: f32),
+    {
+        for (o, &x) in out.iter_mut().zip(v) {
+            *o += sc * x;
+        }
+    }
+);
 
 // ── Small-m NEON matmul ─────────────────────────────────────────────────
 
@@ -1653,9 +2560,8 @@ mod tests {
     #[test]
     #[cfg(rlx_cpu_x86)]
     fn x86_dispatch_arms_agree() {
-        if !(std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma"))
-        {
+        if !crate::simd::avx2_fma() {
+            eprintln!("skip: no AVX2+FMA under the current vector level");
             return;
         }
         let (m, n) = (3usize, 64usize);
@@ -1663,7 +2569,7 @@ mod tests {
         let bias: Vec<f32> = (0..n).map(|j| j as f32 * 0.11 - 3.5).collect();
         let mut simd = data.clone();
         let mut scalar = data.clone();
-        // SAFETY: both feature bits checked above.
+        // SAFETY: `avx2_fma()` confirmed AVX2 and FMA above.
         unsafe { bias_gelu_avx2(&mut simd, &bias, m, n) };
         bias_gelu_scalar(&mut scalar, &bias, m, n);
         let worst = simd
@@ -1681,7 +2587,7 @@ mod tests {
         let beta: Vec<f32> = (0..h).map(|i| i as f32 * -0.02).collect();
         let mut simd = vec![0f32; h];
         let mut scalar = vec![0f32; h];
-        // SAFETY: both feature bits checked above.
+        // SAFETY: `avx2_fma()` confirmed AVX2 and FMA above.
         unsafe { layer_norm_row_avx2(&input, &gamma, &beta, &mut simd, h, 1e-5) };
         layer_norm_row_scalar(&input, &gamma, &beta, &mut scalar, h, 1e-5);
         let worst = simd
@@ -1690,6 +2596,306 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0f32, f32::max);
         assert!(worst < 4e-6, "layer_norm_row arms diverge by {worst}");
+    }
+
+    #[cfg(rlx_cpu_x86)]
+    fn worst_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0f32, f32::max)
+    }
+
+    #[cfg(rlx_cpu_x86)]
+    fn run_x86_levels(mut f: impl FnMut(u8)) {
+        let (avx, sse) = (crate::simd::avx(), crate::simd::sse41());
+        if !avx && !sse {
+            eprintln!("skip: no AVX or SSE4.1 on this CPU");
+            return;
+        }
+        if avx {
+            f(0);
+        }
+        if sse {
+            f(1);
+        }
+    }
+
+    #[test]
+    #[cfg(rlx_cpu_x86)]
+    fn x86_avx1_and_sse41_kernels_match_the_scalar_arms() {
+        let (m, n) = (3usize, 67usize);
+        let data: Vec<f32> = (0..m * n)
+            .map(|i| ((i * 37) % 71) as f32 * 0.13 - 4.5)
+            .collect();
+        let bias: Vec<f32> = (0..n).map(|j| j as f32 * 0.07 - 2.0).collect();
+        let mut want = data.clone();
+        bias_gelu_scalar(&mut want, &bias, m, n);
+        run_x86_levels(|level| {
+            let mut got = data.clone();
+            // SAFETY: the level was checked by `run_x86_levels`.
+            unsafe {
+                if level == 0 {
+                    bias_gelu_avx(&mut got, &bias, m, n);
+                } else {
+                    bias_gelu_sse41(&mut got, &bias, m, n);
+                }
+            }
+            assert!(
+                worst_abs_diff(&got, &want) < 2e-6,
+                "bias_gelu level {level}"
+            );
+        });
+
+        let plain: Vec<f32> = (0..131)
+            .map(|i| ((i * 53) % 89) as f32 * 0.11 - 4.9)
+            .collect();
+        for (name, scalar, avx, sse, tol) in [
+            (
+                "silu",
+                silu_inplace_scalar as fn(&mut [f32]),
+                silu_inplace_avx as unsafe fn(&mut [f32]),
+                silu_inplace_sse41 as unsafe fn(&mut [f32]),
+                2e-6,
+            ),
+            (
+                "gelu",
+                gelu_inplace_scalar,
+                gelu_inplace_avx,
+                gelu_inplace_sse41,
+                2e-6,
+            ),
+            (
+                "sigmoid",
+                sigmoid_inplace_scalar,
+                sigmoid_inplace_avx,
+                sigmoid_inplace_sse41,
+                2e-6,
+            ),
+            (
+                "softplus",
+                softplus_inplace_scalar,
+                softplus_inplace_avx,
+                softplus_inplace_sse41,
+                1e-5,
+            ),
+        ] {
+            let mut want = plain.clone();
+            scalar(&mut want);
+            run_x86_levels(|level| {
+                let mut got = plain.clone();
+                // SAFETY: the level was checked by `run_x86_levels`.
+                unsafe {
+                    match level {
+                        0 => avx(&mut got),
+                        _ => sse(&mut got),
+                    }
+                }
+                assert!(
+                    worst_abs_diff(&got, &want) < tol,
+                    "{name} level {level} off by {}",
+                    worst_abs_diff(&got, &want)
+                );
+            });
+        }
+
+        let gamma: Vec<f32> = (0..131).map(|i| 1.0 + i as f32 * 0.003).collect();
+        let beta: Vec<f32> = (0..131).map(|i| -(i as f32) * 0.001).collect();
+        let mut want = vec![0f32; 131];
+        layer_norm_row_scalar(&plain, &gamma, &beta, &mut want, 131, 1e-5);
+        run_x86_levels(|level| {
+            let mut got = vec![0f32; 131];
+            // SAFETY: the level was checked by `run_x86_levels`.
+            unsafe {
+                if level == 0 {
+                    layer_norm_row_avx(&plain, &gamma, &beta, &mut got, 131, 1e-5);
+                } else {
+                    layer_norm_row_sse41(&plain, &gamma, &beta, &mut got, 131, 1e-5);
+                }
+            }
+            assert!(
+                worst_abs_diff(&got, &want) < 2e-5,
+                "layer_norm level {level}"
+            );
+        });
+
+        let rows = 3usize;
+        let h = 131usize;
+        let rms_in: Vec<f32> = (0..rows * h)
+            .map(|i| ((i * 41) % 97) as f32 * 0.19 - 6.0)
+            .collect();
+        let rms_gamma: Vec<f32> = (0..h).map(|i| 0.8 + i as f32 * 0.004).collect();
+        let rms_beta: Vec<f32> = (0..h).map(|i| (i as f32) * -0.002 + 0.1).collect();
+        let mut want = vec![0f32; rows * h];
+        rms_norm_rows_scalar(&rms_in, &rms_gamma, &rms_beta, &mut want, rows, h, 1e-5);
+        run_x86_levels(|level| {
+            let mut got = vec![0f32; rows * h];
+            // SAFETY: the level was checked by `run_x86_levels`.
+            unsafe {
+                if level == 0 {
+                    rms_norm_rows_avx(&rms_in, &rms_gamma, &rms_beta, &mut got, rows, h, 1e-5);
+                } else {
+                    rms_norm_rows_sse41(&rms_in, &rms_gamma, &rms_beta, &mut got, rows, h, 1e-5);
+                }
+            }
+            assert!(worst_abs_diff(&got, &want) < 2e-5, "rms_norm level {level}");
+        });
+        let mut got = vec![0f32; rows * h];
+        rms_norm_rows(&rms_in, &rms_gamma, &rms_beta, &mut got, rows, h, 1e-5);
+        assert!(worst_abs_diff(&got, &want) < 2e-5, "rms_norm dispatch");
+
+        let (nres, hres) = (3usize, 131usize);
+        let aa: Vec<f32> = (0..nres * hres)
+            .map(|i| ((i * 17) % 53) as f32 * 0.15 - 4.0)
+            .collect();
+        let bb: Vec<f32> = (0..nres * hres)
+            .map(|i| ((i * 23) % 47) as f32 * 0.1 - 2.0)
+            .collect();
+        let bias_r: Vec<f32> = (0..hres).map(|i| i as f32 * 0.01 - 0.5).collect();
+        let mut want = vec![0f32; nres * hres];
+        residual_bias_rms_norm_scalar(
+            &aa, &bb, &bias_r, &rms_gamma, &rms_beta, &mut want, nres, hres, 1e-5,
+        );
+        run_x86_levels(|level| {
+            let mut got = vec![0f32; nres * hres];
+            // SAFETY: the level was checked by `run_x86_levels`.
+            unsafe {
+                if level == 0 {
+                    residual_bias_rms_norm_avx(
+                        &aa, &bb, &bias_r, &rms_gamma, &rms_beta, &mut got, nres, hres, 1e-5,
+                    );
+                } else {
+                    residual_bias_rms_norm_sse41(
+                        &aa, &bb, &bias_r, &rms_gamma, &rms_beta, &mut got, nres, hres, 1e-5,
+                    );
+                }
+            }
+            assert!(
+                worst_abs_diff(&got, &want) < 2e-5,
+                "residual_bias_rms_norm level {level}"
+            );
+        });
+
+        for gate_first in [true, false] {
+            let (outer, sn) = (2usize, 131usize);
+            let inp: Vec<f32> = (0..outer * 2 * sn)
+                .map(|i| ((i * 31) % 73) as f32 * 0.17 - 6.0)
+                .collect();
+            let mut want = vec![0f32; outer * sn];
+            swiglu_rows_scalar(&inp, &mut want, outer, sn, gate_first);
+            run_x86_levels(|level| {
+                let mut got = vec![0f32; outer * sn];
+                // SAFETY: the level was checked by `run_x86_levels`.
+                unsafe {
+                    if level == 0 {
+                        swiglu_rows_avx(&inp, &mut got, outer, sn, gate_first);
+                    } else {
+                        swiglu_rows_sse41(&inp, &mut got, outer, sn, gate_first);
+                    }
+                }
+                assert!(worst_abs_diff(&got, &want) < 1e-6, "swiglu level {level}");
+            });
+        }
+
+        let (srows, cols) = (3usize, 37usize);
+        let sm: Vec<f32> = (0..srows * cols)
+            .map(|i| ((i * 29) % 61) as f32 * 0.2 - 5.0)
+            .collect();
+        let mut want = sm.clone();
+        softmax_rows_poly(&mut want, srows, cols);
+        run_x86_levels(|level| {
+            let mut got = sm.clone();
+            // SAFETY: the level was checked by `run_x86_levels`.
+            unsafe {
+                if level == 0 {
+                    softmax_rows_avx_poly(&mut got, srows, cols);
+                } else {
+                    softmax_rows_sse41_poly(&mut got, srows, cols);
+                }
+            }
+            assert!(worst_abs_diff(&got, &want) < 1e-5, "softmax level {level}");
+        });
+
+        let v: Vec<f32> = (0..137)
+            .map(|i| ((i * 13) % 29) as f32 * 0.25 - 3.0)
+            .collect();
+        let out0: Vec<f32> = (0..137).map(|i| i as f32 * 0.05 - 2.0).collect();
+        let sc = 0.37f32;
+        let mut want = out0.clone();
+        axpy_scaled_scalar(&v, &mut want, sc);
+        run_x86_levels(|level| {
+            let mut got = out0.clone();
+            // SAFETY: the level was checked by `run_x86_levels`.
+            unsafe {
+                if level == 0 {
+                    axpy_scaled_avx(&v, &mut got, sc);
+                } else {
+                    axpy_scaled_sse41(&v, &mut got, sc);
+                }
+            }
+            assert!(
+                got.iter()
+                    .zip(&want)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "axpy level {level}"
+            );
+        });
+    }
+
+    #[test]
+    #[cfg(rlx_cpu_x86)]
+    fn x86_dispatch_functions_apply_their_kernel_once() {
+        if crate::config::portable() {
+            return;
+        }
+        let base: Vec<f32> = (0..131)
+            .map(|i| ((i * 43) % 97) as f32 * 0.07 - 3.2)
+            .collect();
+        for (name, scalar, dispatch) in [
+            (
+                "silu",
+                silu_inplace_scalar as fn(&mut [f32]),
+                silu_inplace as fn(&mut [f32]),
+            ),
+            ("gelu", gelu_inplace_scalar, gelu_inplace),
+            ("sigmoid", sigmoid_inplace_scalar, sigmoid_inplace),
+            ("softplus", softplus_inplace_scalar, softplus_inplace),
+            ("relu", relu_inplace_scalar, relu_inplace),
+            ("neg", neg_inplace_scalar, neg_inplace),
+            ("abs", abs_inplace_scalar, abs_inplace),
+        ] {
+            let mut want = base.clone();
+            scalar(&mut want);
+            let mut got = base.clone();
+            dispatch(&mut got);
+            assert!(worst_abs_diff(&got, &want) < 1e-5, "{name} dispatch");
+        }
+        let inp: Vec<f32> = (0..2 * 2 * 131)
+            .map(|i| ((i * 31) % 73) as f32 * 0.17 - 6.0)
+            .collect();
+        let mut want = vec![0f32; 2 * 131];
+        swiglu_rows_scalar(&inp, &mut want, 2, 131, true);
+        let mut got = vec![0f32; 2 * 131];
+        swiglu_rows(&inp, &mut got, 2, 131, true);
+        assert!(worst_abs_diff(&got, &want) < 1e-6, "swiglu dispatch");
+        let (rows, h) = (2usize, 131usize);
+        let aa: Vec<f32> = (0..rows * h)
+            .map(|i| ((i * 19) % 59) as f32 * 0.13 - 4.0)
+            .collect();
+        let bb: Vec<f32> = (0..rows * h)
+            .map(|i| ((i * 29) % 53) as f32 * 0.11 - 2.0)
+            .collect();
+        let bias: Vec<f32> = (0..h).map(|i| i as f32 * 0.01 - 0.5).collect();
+        let gamma: Vec<f32> = (0..h).map(|i| 0.8 + i as f32 * 0.004).collect();
+        let beta: Vec<f32> = (0..h).map(|i| i as f32 * -0.002 + 0.1).collect();
+        let mut want = vec![0f32; rows * h];
+        residual_bias_rms_norm_scalar(&aa, &bb, &bias, &gamma, &beta, &mut want, rows, h, 1e-5);
+        let mut got = vec![0f32; rows * h];
+        residual_bias_rms_norm(&aa, &bb, &bias, &gamma, &beta, &mut got, rows, h, 1e-5);
+        assert!(
+            worst_abs_diff(&got, &want) < 2e-5,
+            "residual_bias_rms_norm dispatch"
+        );
     }
 
     #[test]

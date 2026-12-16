@@ -59,32 +59,39 @@ impl Drop for MoeResidencyGuard {
     }
 }
 
-/// Contiguous AVX2 Add/Mul/Sub. Large buffers are split across Rayon so we keep SIMD *and* multi-core
+/// Contiguous Add/Mul/Sub. Large buffers are split across Rayon so we keep SIMD *and* multi-core
 /// (serial AVX2 alone lost to 16-wide scalar rayon on F5-TTS DiT residuals).
 #[cfg(rlx_cpu_x86)]
 #[inline]
 fn binary_contig_f32(l: &[f32], r: &[f32], o: &mut [f32], op: BinaryOp) -> bool {
-    if !std::arch::is_x86_feature_detected!("avx2") {
-        return false;
-    }
     if !matches!(op, BinaryOp::Add | BinaryOp::Mul | BinaryOp::Sub) {
         return false;
     }
+    type ContigFn = unsafe fn(*const f32, *const f32, *mut f32, usize, usize, BinaryOp);
+    let run: Option<ContigFn> = crate::simd::x86_best!(
+        avx2_only: Some(binary_contig_avx2),
+        avx: Some(binary_contig_avx),
+        sse41: Some(binary_contig_sse41),
+        scalar: None,
+    );
+    let Some(run) = run else {
+        return false;
+    };
     let len = o.len();
     let l_ptr = l.as_ptr() as usize;
     let r_ptr = r.as_ptr() as usize;
     let o_ptr = o.as_mut_ptr() as usize;
     let run = |i0: usize, i1: usize| unsafe {
-        // SAFETY: AVX2 checked above, `op` is Add/Sub/Mul, and `[i0, i1)` is within `len` — the bound every
-        // caller below is derived from.
-        binary_contig_avx2(
+        // SAFETY: `x86_best!` checked the selected function's feature, `op` is Add/Sub/Mul, and
+        // `[i0, i1)` is within `len` — the bound every caller below is derived from.
+        run(
             l_ptr as *const f32,
             r_ptr as *const f32,
             o_ptr as *mut f32,
             i0,
             i1,
             op,
-        )
+        );
     };
     if crate::pool::should_parallelize(len) {
         crate::pool::par_for(len, crate::pool::chunk_floor(len), &|off, cnt| {
@@ -103,7 +110,7 @@ fn binary_contig_f32(l: &[f32], r: &[f32], o: &mut [f32], op: BinaryOp) -> bool 
 /// this path measured ~7-9 GB/s against ~70-124 GB/s for the scalar loop it replaces.
 ///
 /// # Safety
-/// Caller has checked `is_x86_feature_detected!("avx2")`, `op` is Add/Sub/Mul, and
+/// Caller selected this arm via `crate::simd::avx2()`, `op` is Add/Sub/Mul, and
 /// `[i0, i1)` is in bounds of all three buffers.
 #[cfg(rlx_cpu_x86)]
 #[target_feature(enable = "avx2")]
@@ -144,6 +151,92 @@ unsafe fn binary_contig_avx2(
     }
 }
 
+/// 8-wide Add/Sub/Mul over `[i0, i1)` via AVX1 (no FMA).
+///
+/// # Safety
+/// Caller selected this arm via `crate::simd::avx()`, `op` is Add/Sub/Mul, and
+/// `[i0, i1)` is in bounds of all three buffers.
+#[cfg(rlx_cpu_x86)]
+#[target_feature(enable = "avx")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn binary_contig_avx(
+    l: *const f32,
+    r: *const f32,
+    o: *mut f32,
+    i0: usize,
+    i1: usize,
+    op: BinaryOp,
+) {
+    use std::arch::x86_64::*;
+    let mut i = i0;
+    while i + 8 <= i1 {
+        let a = _mm256_loadu_ps(l.add(i));
+        let b = _mm256_loadu_ps(r.add(i));
+        let res = match op {
+            BinaryOp::Add => _mm256_add_ps(a, b),
+            BinaryOp::Sub => _mm256_sub_ps(a, b),
+            BinaryOp::Mul => _mm256_mul_ps(a, b),
+            _ => unreachable!(),
+        };
+        _mm256_storeu_ps(o.add(i), res);
+        i += 8;
+    }
+    while i < i1 {
+        let a = *l.add(i);
+        let b = *r.add(i);
+        *o.add(i) = match op {
+            BinaryOp::Add => a + b,
+            BinaryOp::Sub => a - b,
+            BinaryOp::Mul => a * b,
+            _ => unreachable!(),
+        };
+        i += 1;
+    }
+}
+
+/// 4-wide Add/Sub/Mul over `[i0, i1)` via SSE4.1.
+///
+/// # Safety
+/// Caller selected this arm via `crate::simd::sse41()`, `op` is Add/Sub/Mul, and
+/// `[i0, i1)` is in bounds of all three buffers.
+#[cfg(rlx_cpu_x86)]
+#[target_feature(enable = "sse4.1")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn binary_contig_sse41(
+    l: *const f32,
+    r: *const f32,
+    o: *mut f32,
+    i0: usize,
+    i1: usize,
+    op: BinaryOp,
+) {
+    use std::arch::x86_64::*;
+    let mut i = i0;
+    while i + 4 <= i1 {
+        let a = _mm_loadu_ps(l.add(i));
+        let b = _mm_loadu_ps(r.add(i));
+        let res = match op {
+            BinaryOp::Add => _mm_add_ps(a, b),
+            BinaryOp::Sub => _mm_sub_ps(a, b),
+            BinaryOp::Mul => _mm_mul_ps(a, b),
+            _ => unreachable!(),
+        };
+        _mm_storeu_ps(o.add(i), res);
+        i += 4;
+    }
+    while i < i1 {
+        let a = *l.add(i);
+        let b = *r.add(i);
+        *o.add(i) = match op {
+            BinaryOp::Add => a + b,
+            BinaryOp::Sub => a - b,
+            BinaryOp::Mul => a * b,
+            _ => unreachable!(),
+        };
+        i += 1;
+    }
+}
+
 #[cfg(not(rlx_cpu_x86))]
 #[inline]
 #[allow(dead_code)]
@@ -164,21 +257,42 @@ fn binary_row_bcast_f32(l: &[f32], r: &[f32], o: &mut [f32], op: BinaryOp, rl: u
     let o_ptr = o.as_mut_ptr() as usize;
 
     #[cfg(rlx_cpu_x86)]
-    let use_avx2 = rl >= 8
-        && rl.is_multiple_of(8)
-        && matches!(op, BinaryOp::Add | BinaryOp::Mul | BinaryOp::Sub)
-        && std::arch::is_x86_feature_detected!("avx2");
+    let level = if matches!(op, BinaryOp::Add | BinaryOp::Mul | BinaryOp::Sub) {
+        if rl >= 8 && rl.is_multiple_of(8) && crate::simd::avx2() {
+            3
+        } else if rl >= 8 && rl.is_multiple_of(8) && crate::simd::avx() {
+            2
+        } else if rl >= 4 && rl.is_multiple_of(4) && crate::simd::sse41() {
+            1
+        } else {
+            0
+        }
+    } else {
+        0
+    };
 
     let run_rows = |row0: usize, row1: usize| unsafe {
         let l = l_ptr as *const f32;
         let r = r_ptr as *const f32;
         let o = o_ptr as *mut f32;
         #[cfg(rlx_cpu_x86)]
-        if use_avx2 {
-            // SAFETY: AVX2 + `rl % 8 == 0` + Add/Sub/Mul all checked in `use_avx2`; rows `[row0, row1)` are within
-            // `rows`.
-            binary_row_bcast_avx2(l, r, o, row0, row1, rl, op);
-            return;
+        {
+            if level == 3 {
+                // SAFETY: AVX2 + `rl % 8 == 0` + Add/Sub/Mul all checked above; rows `[row0, row1)` are
+                // within `rows`.
+                binary_row_bcast_avx2(l, r, o, row0, row1, rl, op);
+                return;
+            }
+            if level == 2 {
+                // SAFETY: AVX + `rl % 8 == 0` + Add/Sub/Mul all checked above.
+                binary_row_bcast_avx(l, r, o, row0, row1, rl, op);
+                return;
+            }
+            if level == 1 {
+                // SAFETY: SSE4.1 + `rl % 4 == 0` + Add/Sub/Mul all checked above.
+                binary_row_bcast_sse41(l, r, o, row0, row1, rl, op);
+                return;
+            }
         }
         for row in row0..row1 {
             let base = row * rl;
@@ -216,9 +330,8 @@ fn binary_row_bcast_f32(l: &[f32], r: &[f32], o: &mut [f32], op: BinaryOp, rl: u
 /// Row-broadcast `o[row*rl + j] = op(l[row*rl + j], r[j])`, 8 lanes at a time.
 ///
 /// # Safety
-/// Caller has checked `is_x86_feature_detected!("avx2")`, that `rl` is a non-zero multiple
-/// of 8, that `op` is Add/Sub/Mul, and that rows `[row0, row1)` are in bounds of all
-/// three buffers.
+/// Caller selected this arm via `crate::simd::avx2()`, `rl` is a non-zero multiple of 8,
+/// `op` is Add/Sub/Mul, and rows `[row0, row1)` are in bounds of all three buffers.
 #[cfg(rlx_cpu_x86)]
 #[target_feature(enable = "avx2")]
 #[allow(unsafe_op_in_unsafe_fn)]
@@ -247,6 +360,80 @@ unsafe fn binary_row_bcast_avx2(
                 _ => unreachable!(),
             };
             _mm256_storeu_ps(o.add(off), res);
+        }
+    }
+}
+
+/// Row-broadcast Add/Sub/Mul via AVX1 (no FMA).
+///
+/// # Safety
+/// Caller selected this arm via `crate::simd::avx()`, `rl` is a non-zero multiple of 8,
+/// `op` is Add/Sub/Mul, and rows `[row0, row1)` are in bounds.
+#[cfg(rlx_cpu_x86)]
+#[target_feature(enable = "avx")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn binary_row_bcast_avx(
+    l: *const f32,
+    r: *const f32,
+    o: *mut f32,
+    row0: usize,
+    row1: usize,
+    rl: usize,
+    op: BinaryOp,
+) {
+    use std::arch::x86_64::*;
+    let chunks = rl / 8;
+    for row in row0..row1 {
+        let base = row * rl;
+        for c in 0..chunks {
+            let off = base + c * 8;
+            let roff = c * 8;
+            let a = _mm256_loadu_ps(l.add(off));
+            let b = _mm256_loadu_ps(r.add(roff));
+            let res = match op {
+                BinaryOp::Add => _mm256_add_ps(a, b),
+                BinaryOp::Sub => _mm256_sub_ps(a, b),
+                BinaryOp::Mul => _mm256_mul_ps(a, b),
+                _ => unreachable!(),
+            };
+            _mm256_storeu_ps(o.add(off), res);
+        }
+    }
+}
+
+/// Row-broadcast Add/Sub/Mul via SSE4.1.
+///
+/// # Safety
+/// Caller selected this arm via `crate::simd::sse41()`, `rl` is a non-zero multiple of 4,
+/// `op` is Add/Sub/Mul, and rows `[row0, row1)` are in bounds.
+#[cfg(rlx_cpu_x86)]
+#[target_feature(enable = "sse4.1")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn binary_row_bcast_sse41(
+    l: *const f32,
+    r: *const f32,
+    o: *mut f32,
+    row0: usize,
+    row1: usize,
+    rl: usize,
+    op: BinaryOp,
+) {
+    use std::arch::x86_64::*;
+    let chunks = rl / 4;
+    for row in row0..row1 {
+        let base = row * rl;
+        for c in 0..chunks {
+            let off = base + c * 4;
+            let roff = c * 4;
+            let a = _mm_loadu_ps(l.add(off));
+            let b = _mm_loadu_ps(r.add(roff));
+            let res = match op {
+                BinaryOp::Add => _mm_add_ps(a, b),
+                BinaryOp::Sub => _mm_sub_ps(a, b),
+                BinaryOp::Mul => _mm_mul_ps(a, b),
+                _ => unreachable!(),
+            };
+            _mm_storeu_ps(o.add(off), res);
         }
     }
 }
@@ -2376,9 +2563,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                         let mut live_chunks: Vec<usize> = live.iter().map(|&ki| ki / 8).collect();
                         live_chunks.dedup();
                         live_chunks.retain(|&c| c < k_s / 8);
-                        let sparse_softmax = !live.is_empty()
-                            && std::is_x86_feature_detected!("avx2")
-                            && std::is_x86_feature_detected!("fma");
+                        let sparse_softmax = !live.is_empty() && crate::simd::avx2_fma();
                         let o_addr = out_data.as_mut_ptr() as usize;
                         crate::pool::par_for(nh, 1, &|off, cnt| {
                             let mut scores = vec![0f32; k_s];
@@ -2392,7 +2577,8 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                     scores[ki] = dot * scale;
                                 }
                                 if sparse_softmax {
-                                    // SAFETY: AVX2 + FMA detected above.
+                                    // SAFETY: `sparse_softmax` is true only when `avx2_fma()` confirmed
+                                    // AVX2 and FMA under the process cap.
                                     crate::kernels::softmax_row_avx2_chunks(
                                         &mut scores,
                                         &live_chunks,
@@ -2410,9 +2596,11 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                                     let sc = scores[ki];
                                     if sc > score_thr {
                                         let v_off = ki * vrs + kv_hi * dh_v;
-                                        for d in 0..dh_v {
-                                            o[d] += sc * v_d[v_off + d];
-                                        }
+                                        crate::kernels::axpy_scaled(
+                                            &v_d[v_off..v_off + dh_v],
+                                            o,
+                                            sc,
+                                        );
                                     }
                                 }
                             }
@@ -4802,26 +4990,37 @@ pub(super) fn dots_by_key_lanes(
     dots: &mut [f32],
 ) {
     let n = q.len();
-    let avx = {
-        static AVX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *AVX.get_or_init(|| std::is_x86_feature_detected!("avx"))
-    };
-    let lanes = if avx && n.is_multiple_of(8) {
-        keys.len()
-    } else {
-        0
-    };
-    for (j, group) in keys[..lanes].chunks(8).enumerate() {
-        // A short last group repeats its last key in the spare lanes.
-        let rows: [&[f32]; 8] = std::array::from_fn(|l| {
-            let ki = group[l.min(group.len() - 1)];
-            &k[ki * stride + off..ki * stride + off + n]
-        });
-        // SAFETY: AVX was detected; every row holds `n` floats.
-        let out = unsafe { dot8_avx(q, rows) };
-        dots[8 * j..8 * j + group.len()].copy_from_slice(&out[..group.len()]);
+    if crate::simd::avx() && n.is_multiple_of(8) {
+        for (j, group) in keys.chunks(8).enumerate() {
+            // A short last group repeats its last key in the spare lanes.
+            let rows: [&[f32]; 8] = std::array::from_fn(|l| {
+                let ki = group[l.min(group.len() - 1)];
+                &k[ki * stride + off..ki * stride + off + n]
+            });
+            // SAFETY: selected via `crate::simd::avx()`; every row holds `n` floats.
+            let out = unsafe { dot8_avx(q, rows) };
+            dots[8 * j..8 * j + group.len()].copy_from_slice(&out[..group.len()]);
+        }
+        return;
     }
-    for (o, &ki) in dots[lanes..].iter_mut().zip(&keys[lanes..]) {
+    // SSE4.1 handles keys four lanes at a time when `n` is a multiple of 4; its lane order keeps the
+    // per-key `d` order identical to the scalar loop.
+    if crate::simd::sse41() && n.is_multiple_of(4) {
+        let mut j = 0;
+        while j < keys.len() {
+            let group_len = (keys.len() - j).min(4);
+            let rows: [&[f32]; 4] = std::array::from_fn(|l| {
+                let ki = keys[j + l.min(group_len - 1)];
+                &k[ki * stride + off..ki * stride + off + n]
+            });
+            // SAFETY: selected via `crate::simd::sse41()`; every row holds `n` floats.
+            let out = unsafe { dot4_sse41(q, rows) };
+            dots[j..j + group_len].copy_from_slice(&out[..group_len]);
+            j += group_len;
+        }
+        return;
+    }
+    for (o, &ki) in dots.iter_mut().zip(keys) {
         let row = &k[ki * stride + off..ki * stride + off + n];
         let mut dot = 0f32;
         for d in 0..n {
@@ -4829,6 +5028,39 @@ pub(super) fn dots_by_key_lanes(
         }
         *o = dot;
     }
+}
+
+/// Four [`dots_by_key_lanes`] dots, one per lane, via SSE4.1: the 4×4 transpose keeps each lane
+/// summing its key's products in `d` order, so the result is bit-identical to the scalar loop.
+#[cfg(rlx_cpu_x86)]
+#[target_feature(enable = "sse4.1")]
+unsafe fn dot4_sse41(q: &[f32], rows: [&[f32]; 4]) -> [f32; 4] {
+    use std::arch::x86_64::*;
+    let mut acc = _mm_setzero_ps();
+    for d0 in (0..q.len()).step_by(4) {
+        // SAFETY: `d0 + 4 <= n` for `q` and every row.
+        let mut r = [_mm_setzero_ps(); 4];
+        for (rl, row) in r.iter_mut().zip(rows) {
+            *rl = unsafe { _mm_loadu_ps(row[d0..].as_ptr()) };
+        }
+        let t0 = _mm_unpacklo_ps(r[0], r[1]);
+        let t1 = _mm_unpackhi_ps(r[0], r[1]);
+        let t2 = _mm_unpacklo_ps(r[2], r[3]);
+        let t3 = _mm_unpackhi_ps(r[2], r[3]);
+        let c = [
+            _mm_movelh_ps(t0, t2),
+            _mm_movehl_ps(t2, t0),
+            _mm_movelh_ps(t1, t3),
+            _mm_movehl_ps(t3, t1),
+        ];
+        for (d, cd) in c.into_iter().enumerate() {
+            acc = _mm_add_ps(acc, _mm_mul_ps(_mm_set1_ps(q[d0 + d]), cd));
+        }
+    }
+    let mut out = [0f32; 4];
+    // SAFETY: `out` holds 4 floats.
+    unsafe { _mm_storeu_ps(out.as_mut_ptr(), acc) };
+    out
 }
 
 /// Eight [`dots_by_key_lanes`] dots, one per lane.

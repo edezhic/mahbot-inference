@@ -583,6 +583,9 @@ dependencies = [
 [[package]]
 name = "mahbot-rlx-fastmath"
 version = "0.3.0"
+dependencies = [
+ "mahbot-rlx-ir",
+]
 
 [[package]]
 name = "mahbot-rlx-flow"
@@ -666,6 +669,7 @@ dependencies = [
 name = "mahbot-rlx-pocketfft"
 version = "0.3.0"
 dependencies = [
+ "mahbot-rlx-ir",
  "mahbot-rlx-libm",
  "mahbot-rlx-linux-ref",
 ]

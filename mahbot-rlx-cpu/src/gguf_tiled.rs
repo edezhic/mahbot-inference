@@ -75,11 +75,40 @@ pub(crate) fn refusal(m: usize, k: usize, n: usize, scheme: QuantScheme) -> Opti
 
 /// [`refusal`]'s host conditions, without a shape: the build, the run mode and the switch.
 fn host_refusal() -> Option<&'static str> {
-    if !cfg!(rlx_cpu_blas) {
-        Some("this build has no vendor BLAS")
-    } else if crate::config::portable() {
-        Some("this is a portable run")
-    } else if !mahbot_rlx_ir::env::flag_or("RLX_GGUF_TILED_BLAS", true) {
+    if crate::config::portable() {
+        return Some("this is a portable run");
+    }
+    let vector_x86 = {
+        #[cfg(rlx_cpu_x86)]
+        {
+            crate::simd::sse41()
+        }
+        #[cfg(not(rlx_cpu_x86))]
+        {
+            false
+        }
+    };
+    if !crate::blas::vendor_blas_allowed() && !vector_x86 {
+        return Some({
+            #[cfg(rlx_cpu_x86)]
+            {
+                if crate::blas::linked_blas().is_some() {
+                    "the vendor BLAS is disabled and this x86 host has no SSE4.1 vector route"
+                } else {
+                    "this x86 host has no SSE4.1 vector route (and this build has no vendor BLAS)"
+                }
+            }
+            #[cfg(not(rlx_cpu_x86))]
+            {
+                if crate::blas::linked_blas().is_some() {
+                    "the vendor BLAS is disabled"
+                } else {
+                    "this build has no vendor BLAS"
+                }
+            }
+        });
+    }
+    if !mahbot_rlx_ir::env::flag_or("RLX_GGUF_TILED_BLAS", true) {
         Some("RLX_GGUF_TILED_BLAS=0")
     } else {
         None
@@ -326,6 +355,30 @@ mod tests {
         assert_eq!(
             refusal(m, k, n, QuantScheme::GgufQ8_0),
             Some("one stripe of this shape is over the scratch cap"),
+        );
+    }
+
+    #[test]
+    fn a_valid_shape_follows_the_host_s_gemm() {
+        if crate::config::portable() {
+            eprintln!("skip: portable run");
+            return;
+        }
+        let _on = mahbot_rlx_ir::env::scoped("RLX_GGUF_TILED_BLAS", "1");
+        let host_has_gemm = {
+            #[cfg(rlx_cpu_x86)]
+            {
+                crate::blas::vendor_blas_allowed() || crate::simd::sse41()
+            }
+            #[cfg(not(rlx_cpu_x86))]
+            {
+                crate::blas::vendor_blas_allowed()
+            }
+        };
+        assert_eq!(
+            refusal(2, 1024, 40, QuantScheme::GgufQ4K).is_none(),
+            host_has_gemm,
+            "admission must follow the host's GEMM: an allowed vendor BLAS or x86 SSE4.1"
         );
     }
 }

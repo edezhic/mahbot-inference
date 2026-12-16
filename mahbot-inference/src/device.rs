@@ -11,6 +11,7 @@ use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Result, anyhow, bail};
 use mahbot_rlx_ir::Graph;
+use mahbot_rlx_ir::cpu_features::Level;
 use mahbot_rlx_runtime::{CompiledGraph, Device, Session};
 
 const VAR: &str = "MAHBOT_DEVICE";
@@ -79,6 +80,7 @@ pub(crate) fn asked() -> std::result::Result<Asked, String> {
             Some(raw) => Asked::parse(raw)?,
         },
     };
+    apply_vector_level()?;
     let _ = ASKED.set(asked);
     Ok(asked)
 }
@@ -180,6 +182,29 @@ impl Arrival {
 
 pub(crate) fn arrival() -> Option<Arrival> {
     ARRIVAL.get().copied()
+}
+
+/// `MAHBOT_VECTOR_LEVEL` caps the processor's vector instructions for this take: `baseline` is the
+/// old SSE4/AVX1 baseline (no AVX2 or FMA), `full` uses what the processor reports.
+const VECTOR_LEVEL: &str = "MAHBOT_VECTOR_LEVEL";
+
+pub(crate) fn vector_level_resolved() -> Result<Option<Level>> {
+    vector_level_of(std::env::var_os(VECTOR_LEVEL))
+}
+
+pub(crate) fn vector_level_of(value: Option<OsString>) -> Result<Option<Level>> {
+    mahbot_rlx_ir::cpu_features::level_of_knob(VECTOR_LEVEL, value).map_err(|error| anyhow!(error))
+}
+
+/// Apply `MAHBOT_VECTOR_LEVEL` to the engine's knob before any kernel asks the processor what it may use,
+/// and refuse a malformed engine-level value here rather than letting the process run uncapped.
+fn apply_vector_level() -> std::result::Result<(), String> {
+    let mahbot = vector_level_resolved().map_err(|error| format!("{error:#}"))?;
+    mahbot_rlx_ir::cpu_features::requested_level().map_err(|error| format!("rlx: {error}"))?;
+    if let Some(level) = mahbot {
+        mahbot_rlx_ir::env::set("RLX_CPU_VECTOR_LEVEL", level.as_str());
+    }
+    Ok(())
 }
 
 pub(crate) fn resolve(prefix: &str) -> std::result::Result<Asked, String> {
@@ -689,6 +714,32 @@ mod tests {
         assert_eq!(Asked::parse("cpu"), Ok(Asked::Cpu));
         let refused = Asked::parse("quantum").unwrap_err();
         assert!(refused.contains("MAHBOT_DEVICE=quantum"), "{refused}");
+    }
+
+    #[test]
+    fn a_vector_level_names_baseline_or_full_and_refuses_everything_else() {
+        assert_eq!(vector_level_of(None).unwrap(), None);
+        assert_eq!(
+            vector_level_of(Some(OsString::from(" baseline "))).unwrap(),
+            Some(Level::Baseline)
+        );
+        assert_eq!(
+            vector_level_of(Some(OsString::from("FULL"))).unwrap(),
+            Some(Level::Full)
+        );
+        let refused = vector_level_of(Some(OsString::from("avx2")))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("MAHBOT_VECTOR_LEVEL `avx2` is not `baseline` or `full`"),
+            "{refused}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let raw = OsString::from_vec(vec![b'b', 0xff]);
+            assert!(vector_level_of(Some(raw)).is_err());
+        }
     }
 
     #[test]

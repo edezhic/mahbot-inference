@@ -1739,23 +1739,44 @@ pub(crate) fn exec_activation_in_place(t: &Thunk, base: *mut u8) {
                     }
                 }};
             }
+            // On x86 with a vector arm, run the whole-slice vector kernel (which splits itself across
+            // the pool) instead of a per-element `par_iter_mut` closure that cannot vectorize.
+            macro_rules! vectorized_or_apply {
+                ($kernel:path, $f:expr) => {{
+                    #[cfg(rlx_cpu_x86)]
+                    {
+                        if crate::simd::avx() || crate::simd::sse41() {
+                            crate::kernels::par_activation_in_place(d, $kernel);
+                        } else {
+                            apply!($f);
+                        }
+                    }
+                    #[cfg(not(rlx_cpu_x86))]
+                    apply!($f);
+                }};
+            }
             match act {
                 Activation::Gelu => crate::kernels::par_gelu_inplace(d),
                 Activation::GeluApprox => crate::kernels::par_gelu_approx_inplace(d),
                 Activation::Silu => crate::kernels::par_silu_inplace(d),
-                Activation::Relu => apply!(|x: f32| x.max(0.0)),
+                Activation::Relu => {
+                    vectorized_or_apply!(crate::kernels::relu_inplace, |x: f32| x.max(0.0))
+                }
                 // These five used a libm call per element while their siblings (Tanh/Exp above, Gelu/Silu via
                 // `kernels`) all run polynomial arms unconditionally.
                 Activation::Sigmoid => {
-                    apply!(|x: f32| 1.0 / (1.0 + crate::vmath::exp_poly(-x)))
+                    vectorized_or_apply!(crate::kernels::sigmoid_inplace, |x: f32| 1.0
+                        / (1.0 + crate::vmath::exp_poly(-x)))
                 }
                 Activation::Tanh => crate::vmath::vvtanhf_hot_inplace(d),
                 Activation::Exp => crate::vmath::vvexpf_hot_inplace(d),
                 Activation::Log => crate::vmath::vvlogf_inplace(d),
                 Activation::Sqrt => crate::vmath::vvsqrtf_inplace(d),
                 Activation::Rsqrt => crate::vmath::vvrsqrtf_inplace(d),
-                Activation::Neg => apply!(|x: f32| -x),
-                Activation::Abs => apply!(|x: f32| x.abs()),
+                Activation::Neg => vectorized_or_apply!(crate::kernels::neg_inplace, |x: f32| -x),
+                Activation::Abs => {
+                    vectorized_or_apply!(crate::kernels::abs_inplace, |x: f32| x.abs())
+                }
                 Activation::Round => apply!(|x: f32| x.round_ties_even()),
                 // Range-guarded fast arms: they fall back to libm for arguments too large to reduce in f32, so
                 // defaulting them on cannot trade accuracy for speed behind the caller's back.
@@ -1775,7 +1796,10 @@ pub(crate) fn exec_activation_in_place(t: &Thunk, base: *mut u8) {
                         0.0
                     })
                 }
-                Activation::Softplus => apply!(crate::vmath::softplus_poly),
+                Activation::Softplus => vectorized_or_apply!(
+                    crate::kernels::softplus_inplace,
+                    crate::vmath::softplus_poly
+                ),
                 Activation::Elu => {
                     apply!(|x: f32| if x > 0.0 {
                         x

@@ -22,7 +22,7 @@ pub(crate) fn activation(scheme: QuantScheme) -> Activation {
     match scheme {
         QuantScheme::GgufQ4K if crate::gguf_matmul::q4k_exact_gemv() => Activation::F32,
         QuantScheme::GgufQ4K => Activation::Q8K,
-        QuantScheme::GgufQ6K if crate::gguf_q6k::COMPILED => {
+        QuantScheme::GgufQ6K if crate::gguf_q6k::available() => {
             if crate::gguf_q6k::exact_asked() {
                 Activation::F32
             } else {

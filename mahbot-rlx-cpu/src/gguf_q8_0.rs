@@ -5,12 +5,12 @@
 //! multiplied in f32.
 //!
 //! arm64 dots a block with `SDOT`, or with the widening `SMULL` form where the host has no `dotprod`; x86
-//! dots it with VNNI's biased `VPDPBUSD`, and with the scalar mirror below where the processor advertises
-//! no VNNI. The mirror is a route rather than only an oracle: it answers exactly, so a host with no
-//! vector integer form still multiplies in integers instead of widening every weight to f32. Both
-//! instruction sets ask the same question of the same block layout and get the same exact int32 per
-//! block; they differ only in how the block products are folded to f32 — four `vfmaq_f32` lanes on arm64,
-//! one scalar accumulator here.
+//! dots it with VNNI's biased `VPDPBUSD`, with the exact SSE4.1 form where the processor has SSE4.1 and no
+//! VNNI, and with the scalar mirror below where it has neither. The mirror is a route rather than only an
+//! oracle: it answers exactly, so a host with no vector integer form still multiplies in integers instead
+//! of widening every weight to f32. All the integer forms ask the same question of the same block layout
+//! and get the same exact int32 per block; they differ only in how the block products are folded to f32 —
+//! four `vfmaq_f32` lanes on arm64, one scalar accumulator here.
 //!
 //! The weights stay Q8_0 and the activation is Q8_K — one scale per eight blocks — rather than llama.cpp's
 //! per-block Q8_0 activation: Q8_K is the quantiser every packed arm here shares, and its scale multiplies
@@ -233,6 +233,31 @@ unsafe fn dot32_scalar(w: &[u8], a: &[u8], _: &[u8]) -> i32 {
         .sum()
 }
 
+/// The exact SSE4.1 dot: each 16-byte half is split into two eights, sign-extended to i16 and
+/// multiply-added in pairs, so no pair of bytes can saturate and the result is [`dot32_scalar`]'s.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1,ssse3")]
+#[inline]
+unsafe fn dot32_exact_sse41(w: &[u8], a: &[u8], _: &[u8]) -> i32 {
+    use std::arch::x86_64::*;
+    // SAFETY: whole 32-byte blocks, as the caller checked, and this kernel's target features are on the
+    // signature.
+    unsafe {
+        let mut acc = _mm_setzero_si128();
+        for half in [0usize, 16] {
+            let wb = _mm_loadu_si128(w.as_ptr().add(half).cast::<__m128i>());
+            let ab = _mm_loadu_si128(a.as_ptr().add(half).cast::<__m128i>());
+            let lo = _mm_madd_epi16(_mm_cvtepi8_epi16(wb), _mm_cvtepi8_epi16(ab));
+            let hi = _mm_madd_epi16(
+                _mm_cvtepi8_epi16(_mm_srli_si128::<8>(wb)),
+                _mm_cvtepi8_epi16(_mm_srli_si128::<8>(ab)),
+            );
+            acc = _mm_add_epi32(acc, _mm_add_epi32(lo, hi));
+        }
+        crate::intrinsics::hsum_i32_128(acc)
+    }
+}
+
 /// The biased `VPDPBUSD` dot: weights shifted into the unsigned lane the instruction wants, the bias's
 /// own contribution — 128 times the activation's sum — taken back out. Nothing saturates: the products
 /// accumulate in i32, and a weight byte of -128 is the unsigned 0 this bias makes it rather than a
@@ -283,6 +308,12 @@ dot32_biased!(
 q8_0_row_x86!(fn dot_row_scalar, dot32_scalar);
 #[cfg(target_arch = "x86_64")]
 q8_0_row_x86!(
+    #[target_feature(enable = "sse4.1,ssse3")]
+    fn dot_row_sse41,
+    dot32_exact_sse41
+);
+#[cfg(target_arch = "x86_64")]
+q8_0_row_x86!(
     #[target_feature(enable = "avx2,avxvnni")]
     fn dot_row_vnni,
     dot32_vnni
@@ -294,27 +325,31 @@ q8_0_row_x86!(
     dot32_vnni512
 );
 
-/// The dot a call of this shape runs: the widest VNNI form the processor advertises, or the mirror when it
-/// advertises none — and the mirror either way under the knob arm64 reads to drop `SDOT` for its baseline
-/// form, which is the same instruction-set-independent request here. Pure, so a test can pin every entry.
+/// The dot a call of this shape runs: the widest VNNI form the processor advertises, the exact SSE4.1
+/// form where it has that and no VNNI, or the mirror when it has neither — and the mirror either way
+/// under the knob arm64 reads to drop `SDOT` for its baseline form, which is the same
+/// instruction-set-independent request here. Pure, so a test can pin every entry.
 #[cfg(target_arch = "x86_64")]
-fn pick(form: Form, baseline: bool) -> DotRow {
+fn pick(form: Form, baseline: bool, sse41: bool) -> DotRow {
     if baseline {
         return dot_row_scalar;
     }
     match form {
         Form::Avx512 => dot_row_vnni512,
         Form::Avx => dot_row_vnni,
+        Form::None if sse41 => dot_row_sse41,
         Form::None => dot_row_scalar,
     }
 }
 
-/// A translated build advertises no VNNI, so it takes the mirror — a route, not a widening.
+/// A translated build advertises no VNNI, so it takes the SSE4.1 form where it has one and the mirror
+/// otherwise — a route, not a widening.
 #[cfg(target_arch = "x86_64")]
 fn dot_for_host() -> DotRow {
     pick(
-        crate::intrinsics::vnni::form(),
+        crate::simd::vnni_form(),
         crate::gguf_matmul::no_dotprod_asked(),
+        crate::simd::sse41(),
     )
 }
 
@@ -329,12 +364,13 @@ mod tests {
     }
 
     /// The vector form this processor advertises, or `None` where it advertises none — which is what the
-    /// vector tests skip on, since the form cannot be executed there.
+    /// vector tests skip on, since no vector form can be executed there.
     #[cfg(target_arch = "x86_64")]
     fn vector_form() -> Option<DotRow> {
-        match crate::intrinsics::vnni::form() {
+        match crate::simd::vnni_form() {
             Form::Avx512 => Some(dot_row_vnni512),
             Form::Avx => Some(dot_row_vnni),
+            Form::None if crate::simd::sse41() => Some(dot_row_sse41),
             Form::None => None,
         }
     }
@@ -434,7 +470,7 @@ mod tests {
         let err = max_rel_err(&[mirror], &reference(&w, &y, k, n));
         assert!(err < 1e-5, "the mirror is {err} from the dequantised dot");
         let Some(vector) = vector_form() else {
-            eprintln!("skip the vector form: no VNNI on this CPU");
+            eprintln!("skip the vector form: no VNNI or SSE4.1 on this CPU");
             return;
         };
         // SAFETY: as above, and the form is the one this processor advertises.
@@ -462,13 +498,13 @@ mod tests {
     }
 
     /// The vector form's arithmetic, pinned through the mirror: every lane, scale and bias correction must
-    /// land where the scalar one puts it, bit for bit. Skips where the processor advertises no VNNI — a
-    /// translated build does not.
+    /// land where the scalar one puts it, bit for bit. Skips where the processor advertises neither VNNI
+    /// nor SSE4.1.
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn the_vector_form_answers_the_mirror_bit_for_bit() {
         let Some(vector) = vector_form() else {
-            eprintln!("skip: no VNNI on this CPU");
+            eprintln!("skip: no VNNI or SSE4.1 on this CPU");
             return;
         };
         let (k, n) = (1024usize, 8usize);
@@ -483,21 +519,62 @@ mod tests {
         }
     }
 
-    /// The dispatch is a decision this machine cannot exercise: a translated x86 build advertises no VNNI,
-    /// so the vector form cannot be executed here at all. `pick` is pure, so every entry is pinned instead;
-    /// [`dot_for_host`] is that table applied to the probe and the knob, and is exercised through `gemv`.
+    /// The SSE4.1 exact dot's arithmetic, pinned against the scalar mirror including the most negative
+    /// weight byte and the widest positive one, where any saturated pairwise vocabulary would diverge.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_sse41_exact_dot_answers_the_scalar_mirror_bit_for_bit() {
+        if !crate::simd::sse41() {
+            eprintln!("skip: no SSE4.1 on this CPU");
+            return;
+        }
+        let mut seed = 0x9E37_79B9u32;
+        let mut byte = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed >> 24) as u8
+        };
+        for round in 0..500 {
+            let mut w: Vec<u8> = (0..32).map(|_| byte()).collect();
+            let mut a: Vec<u8> = (0..32).map(|_| byte()).collect();
+            if round % 2 == 0 {
+                w[round % 32] = 0x80;
+                a[(round + 7) % 32] = 0x7F;
+            }
+            // SAFETY: full 32-byte blocks, and SSE4.1 was checked above.
+            let (slow, fast) =
+                unsafe { (dot32_scalar(&w, &a, &[]), dot32_exact_sse41(&w, &a, &[])) };
+            assert_eq!(fast, slow, "round {round}");
+            for &(wv, av) in &[(0x80u8, 0x7Fu8), (0x7F, 0x80), (0x80, 0x80), (0x7F, 0x7F)] {
+                let w = [wv; 32];
+                let a = [av; 32];
+                // SAFETY: as above.
+                let (slow, fast) =
+                    unsafe { (dot32_scalar(&w, &a, &[]), dot32_exact_sse41(&w, &a, &[])) };
+                assert_eq!(fast, slow, "{wv} x {av}");
+            }
+        }
+    }
+
+    /// The dispatch is a decision this machine cannot exercise: a translated x86 build advertises no VNNI.
+    /// `pick` is pure, so every entry is pinned instead; [`dot_for_host`] is that table applied to the
+    /// probe, the knob and the SSE4.1 capability, and is exercised through `gemv`.
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn the_decision_takes_the_widest_form_and_the_baseline_knob_overrides_it() {
-        for (form, vector) in [
-            (Form::Avx512, dot_row_vnni512 as DotRow),
-            (Form::Avx, dot_row_vnni as DotRow),
-            (Form::None, dot_row_scalar as DotRow),
+        for (form, sse41, vector) in [
+            (Form::Avx512, true, dot_row_vnni512 as DotRow),
+            (Form::Avx512, false, dot_row_vnni512 as DotRow),
+            (Form::Avx, true, dot_row_vnni as DotRow),
+            (Form::Avx, false, dot_row_vnni as DotRow),
+            (Form::None, true, dot_row_sse41 as DotRow),
+            (Form::None, false, dot_row_scalar as DotRow),
         ] {
-            assert!(std::ptr::fn_addr_eq(pick(form, false), vector));
+            assert!(std::ptr::fn_addr_eq(pick(form, false, sse41), vector));
             // The knob arm64 reads to drop `SDOT` for its baseline form drops this one to the mirror.
             assert!(std::ptr::fn_addr_eq(
-                pick(form, true),
+                pick(form, true, sse41),
                 dot_row_scalar as DotRow
             ));
         }

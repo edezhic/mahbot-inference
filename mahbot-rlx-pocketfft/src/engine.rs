@@ -8,6 +8,26 @@
 
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
+#[cfg(all(target_arch = "x86_64", not(target_feature = "fma")))]
+#[inline]
+unsafe fn fma_f64_hw(a: f64, b: f64, c: f64) -> f64 {
+    let out: f64;
+    // SAFETY: the caller guarantees this CPU reports FMA. In Intel syntax `vfmadd213sd dest,
+    // src1, src2` computes dest * src1 + src2: with dest = a, src1 = b and src2 = c, `a * b + c`.
+    unsafe {
+        std::arch::asm!(
+            "vmovapd {out}, {a}",
+            "vfmadd213sd {out}, {b}, {c}",
+            out = out(xmm_reg) out,
+            a = in(xmm_reg) a,
+            b = in(xmm_reg) b,
+            c = in(xmm_reg) c,
+            options(pure, nomem, nostack),
+        );
+    }
+    out
+}
+
 pub trait Real:
     Copy
     + PartialEq
@@ -176,14 +196,42 @@ pub enum Contraction {
     /// [`Contraction::Clang`] on Apple targets, [`Contraction::None`] elsewhere.
     #[default]
     Platform,
-    /// Exactly where clang `-ffp-contract=on` fuses: one scalar expression.
+    /// Exactly where clang `-ffp-contract=on` fuses: one scalar expression (on x86-64 only when
+    /// the process may execute FMA).
     Clang,
     /// Never: every product rounded (an x86-64 SSE2 baseline build).
     None,
 }
 
+fn fma_available() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        mahbot_rlx_ir::cpu_features::fma()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        true
+    }
+}
+
+/// `hardware` must be true only when `fma_available()` reported the process may execute FMA.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "fma")))]
+#[inline(always)]
+unsafe fn fused_fma_f64(a: f64, b: f64, c: f64, hardware: bool) -> f64 {
+    if hardware {
+        // SAFETY: the caller guarantees `hardware` is true only when `fma_available()` held.
+        unsafe { fma_f64_hw(a, b, c) }
+    } else {
+        a.mul_add(b, c)
+    }
+}
+
 impl Contraction {
+    /// Whether this contraction fuses; on x86-64 it also requires the process to report FMA.
     pub fn fused(self) -> bool {
+        if !fma_available() {
+            return false;
+        }
         match self {
             Contraction::Platform => mahbot_rlx_libm::platform::apple_reference(),
             Contraction::Clang => true,
@@ -275,10 +323,15 @@ struct SinCos2PiByN {
     shift: u32,
     v1: Vec<Cx<f64>>,
     v2: Vec<Cx<f64>>,
+    /// Whether twiddle products use `T::FUSED`'s fused rounding.
+    fused: bool,
+    /// Whether the fused twiddle products may use the hardware FMA instruction.
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "fma")))]
+    hardware_fma: bool,
 }
 
 impl SinCos2PiByN {
-    fn new(n: usize, tw: Twiddles) -> Self {
+    fn new<T: Real>(n: usize, tw: Twiddles) -> Self {
         let merged = tw.merged();
         let linux = tw == Twiddles::Linux;
         let ang = if linux {
@@ -306,8 +359,24 @@ impl SinCos2PiByN {
             shift,
             v1,
             v2,
+            fused: T::FUSED,
+            #[cfg(all(target_arch = "x86_64", not(target_feature = "fma")))]
+            hardware_fma: fma_available(),
         }
     }
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "fma")))]
+    #[inline(always)]
+    unsafe fn fused_mul(&self, a: f64, b: f64, c: f64) -> f64 {
+        // SAFETY: `new` set `hardware_fma` from `fma_available()`.
+        unsafe { fused_fma_f64(a, b, c, self.hardware_fma) }
+    }
+
+    #[cfg(not(all(target_arch = "x86_64", not(target_feature = "fma"))))]
+    #[inline(always)]
+    unsafe fn fused_mul(&self, a: f64, b: f64, c: f64) -> f64 {
+        a.mul_add(b, c)
+    }
+
     fn get<T: Real>(&self, idx: usize) -> Cx<T> {
         let (idx, neg) = if 2 * idx <= self.n {
             (idx, false)
@@ -315,11 +384,14 @@ impl SinCos2PiByN {
             (self.n - idx, true)
         };
         let (x1, x2) = (self.v1[idx & self.mask], self.v2[idx >> self.shift]);
-        let (r, i) = if T::FUSED {
-            (
-                x1.r.mul_add(x2.r, -(x1.i * x2.i)),
-                x1.r.mul_add(x2.i, x1.i * x2.r),
-            )
+        let (r, i) = if self.fused {
+            // SAFETY: `hardware_fma` was set from `fma_available()` by `new`.
+            unsafe {
+                (
+                    self.fused_mul(x1.r, x2.r, -(x1.i * x2.i)),
+                    self.fused_mul(x1.r, x2.i, x1.i * x2.r),
+                )
+            }
         } else {
             (x1.r * x2.r - x1.i * x2.i, x1.r * x2.i + x1.i * x2.r)
         };
@@ -493,7 +565,7 @@ impl<T: Real> Cfftp<T> {
         if len > 1 {
             f.push(len);
         }
-        let tw = SinCos2PiByN::new(length, tw);
+        let tw = SinCos2PiByN::new::<T>(length, tw);
         let mut l1 = 1;
         for &ip in &f {
             let ido = length / (l1 * ip);
@@ -525,6 +597,10 @@ impl<T: Real> Cfftp<T> {
         self.length == 0
     }
 
+    #[cfg_attr(
+        all(target_arch = "x86_64", not(target_feature = "fma")),
+        inline(always)
+    )]
     pub fn exec(&self, c: &mut [Cx<T>], fct: T, fwd: bool) {
         let n = self.length;
         if n == 1 {
@@ -575,6 +651,10 @@ impl<T: Real> Cfftp<T> {
     }
 }
 
+#[cfg_attr(
+    all(target_arch = "x86_64", not(target_feature = "fma")),
+    inline(always)
+)]
 fn pass2<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<T>], wa: &[Cx<T>]) {
     let cc_ = |a: usize, b: usize, c: usize| cc[a + ido * (b + 2 * c)];
     let chi = |a: usize, b: usize, c: usize| a + ido * (b + l1 * c);
@@ -589,6 +669,10 @@ fn pass2<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<T
     }
 }
 
+#[cfg_attr(
+    all(target_arch = "x86_64", not(target_feature = "fma")),
+    inline(always)
+)]
 fn pass3<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<T>], wa: &[Cx<T>]) {
     let tw1r: T = lit(-0.5);
     let tw1i: T =
@@ -615,6 +699,10 @@ fn pass3<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<T
     }
 }
 
+#[cfg_attr(
+    all(target_arch = "x86_64", not(target_feature = "fma")),
+    inline(always)
+)]
 fn pass4<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<T>], wa: &[Cx<T>]) {
     let cc_ = |a: usize, b: usize, c: usize| cc[a + ido * (b + 4 * c)];
     let chi = |a: usize, b: usize, c: usize| a + ido * (b + l1 * c);
@@ -656,6 +744,10 @@ fn signed_chain<T: Real>(terms: &[(T, T)]) -> T {
     acc
 }
 
+#[cfg_attr(
+    all(target_arch = "x86_64", not(target_feature = "fma")),
+    inline(always)
+)]
 fn pass5<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<T>], wa: &[Cx<T>]) {
     let s = if fwd { -T::ONE } else { T::ONE };
     let tw1r: T = lit(0.3090169943749474241022934171828191);
@@ -696,6 +788,10 @@ fn pass5<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<T
     }
 }
 
+#[cfg_attr(
+    all(target_arch = "x86_64", not(target_feature = "fma")),
+    inline(always)
+)]
 fn pass7<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<T>], wa: &[Cx<T>]) {
     let s = if fwd { -T::ONE } else { T::ONE };
     let tw1r: T = lit(0.6234898018587335305250048840042398);
@@ -759,6 +855,10 @@ fn rotx135<T: Real>(fwd: bool, a: Cx<T>) -> Cx<T> {
     }
 }
 
+#[cfg_attr(
+    all(target_arch = "x86_64", not(target_feature = "fma")),
+    inline(always)
+)]
 fn pass8<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<T>], wa: &[Cx<T>]) {
     let cc_ = |a: usize, b: usize, c: usize| cc[a + ido * (b + 8 * c)];
     let chi = |a: usize, b: usize, c: usize| a + ido * (b + l1 * c);
@@ -815,6 +915,10 @@ fn pass8<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<T
     }
 }
 
+#[cfg_attr(
+    all(target_arch = "x86_64", not(target_feature = "fma")),
+    inline(always)
+)]
 fn pass11<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<T>], wa: &[Cx<T>]) {
     let s = if fwd { -T::ONE } else { T::ONE };
     let r: [T; 5] = [
@@ -917,6 +1021,10 @@ fn pass11<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(
+    all(target_arch = "x86_64", not(target_feature = "fma")),
+    inline(always)
+)]
 fn passg<T: Real>(
     fwd: bool,
     ido: usize,
@@ -1105,7 +1213,7 @@ impl<T: Real> Rfftp<T> {
         if len > 1 {
             f.push(len);
         }
-        let twid = SinCos2PiByN::new(length, tw);
+        let twid = SinCos2PiByN::new::<T>(length, tw);
         let mut l1 = 1;
         let nf = f.len();
         for (k, &ip) in f.iter().enumerate() {
@@ -1150,6 +1258,10 @@ impl<T: Real> Rfftp<T> {
         self.length == 0
     }
 
+    #[cfg_attr(
+        all(target_arch = "x86_64", not(target_feature = "fma")),
+        inline(always)
+    )]
     pub fn exec(&self, c: &mut [T], fct: T, r2hc: bool) {
         let n = self.length;
         if n == 1 {
@@ -1221,6 +1333,10 @@ impl<T: Real> Rfftp<T> {
     }
 }
 
+#[cfg_attr(
+    all(target_arch = "x86_64", not(target_feature = "fma")),
+    inline(always)
+)]
 fn radf2<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
     let w = |x: usize, i: usize| wa[i + x * (ido - 1)];
     let cc_ = |a: usize, b: usize, c: usize| cc[a + ido * (b + l1 * c)];
@@ -1252,6 +1368,10 @@ fn radf2<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
     }
 }
 
+#[cfg_attr(
+    all(target_arch = "x86_64", not(target_feature = "fma")),
+    inline(always)
+)]
 fn radf3<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
     let taur: T = lit(-0.5);
     let taui: T = lit(0.8660254037844386467637231707529362);
@@ -1290,6 +1410,10 @@ fn radf3<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
     }
 }
 
+#[cfg_attr(
+    all(target_arch = "x86_64", not(target_feature = "fma")),
+    inline(always)
+)]
 fn radf4<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
     let hsqt2: T = lit(std::f64::consts::FRAC_1_SQRT_2);
     let w = |x: usize, i: usize| wa[i + x * (ido - 1)];
@@ -1340,6 +1464,10 @@ fn radf4<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
     }
 }
 
+#[cfg_attr(
+    all(target_arch = "x86_64", not(target_feature = "fma")),
+    inline(always)
+)]
 fn radf5<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
     let tr11: T = lit(0.3090169943749474241022934171828191);
     let ti11: T = lit(0.9510565162951535721164393333793821);
@@ -1396,6 +1524,10 @@ fn radf5<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(
+    all(target_arch = "x86_64", not(target_feature = "fma")),
+    inline(always)
+)]
 fn radfg<T: Real>(
     ido: usize,
     ip: usize,
@@ -1569,6 +1701,10 @@ fn radfg<T: Real>(
     }
 }
 
+#[cfg_attr(
+    all(target_arch = "x86_64", not(target_feature = "fma")),
+    inline(always)
+)]
 fn radb2<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
     let w = |x: usize, i: usize| wa[i + x * (ido - 1)];
     let cc_ = |a: usize, b: usize, c: usize| cc[a + ido * (b + 2 * c)];
@@ -1603,6 +1739,10 @@ fn radb2<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
     }
 }
 
+#[cfg_attr(
+    all(target_arch = "x86_64", not(target_feature = "fma")),
+    inline(always)
+)]
 fn radb3<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
     let taur: T = lit(-0.5);
     let taui: T = lit(0.8660254037844386467637231707529362);
@@ -1646,6 +1786,10 @@ fn radb3<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
     }
 }
 
+#[cfg_attr(
+    all(target_arch = "x86_64", not(target_feature = "fma")),
+    inline(always)
+)]
 fn radb4<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
     let sqrt2: T = lit(std::f64::consts::SQRT_2);
     let two: T = lit(2.0);
@@ -1714,6 +1858,10 @@ fn radb4<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
     }
 }
 
+#[cfg_attr(
+    all(target_arch = "x86_64", not(target_feature = "fma")),
+    inline(always)
+)]
 fn radb5<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
     let tr11: T = lit(0.3090169943749474241022934171828191);
     let ti11: T = lit(0.9510565162951535721164393333793821);
@@ -1779,6 +1927,10 @@ fn radb5<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(
+    all(target_arch = "x86_64", not(target_feature = "fma")),
+    inline(always)
+)]
 fn radbg<T: Real>(
     ido: usize,
     ip: usize,
@@ -1961,10 +2113,14 @@ pub struct FftBlue<T> {
 }
 
 impl<T: Real> FftBlue<T> {
+    #[cfg_attr(
+        all(target_arch = "x86_64", not(target_feature = "fma")),
+        inline(always)
+    )]
     pub fn new(n: usize, tw: Twiddles) -> Self {
         let n2 = good_size_cmplx(n * 2 - 1);
         let plan = Cfftp::new(n2, tw);
-        let tmp = SinCos2PiByN::new(2 * n, tw);
+        let tmp = SinCos2PiByN::new::<T>(2 * n, tw);
         let mut bk = vec![Cx::new(T::ONE, T::ZERO); n];
         let mut coeff = 0;
         for (m, b) in bk.iter_mut().enumerate().skip(1) {
@@ -1996,6 +2152,10 @@ impl<T: Real> FftBlue<T> {
         }
     }
 
+    #[cfg_attr(
+        all(target_arch = "x86_64", not(target_feature = "fma")),
+        inline(always)
+    )]
     fn fft(&self, fwd: bool, c: &mut [Cx<T>], fct: T) {
         let (n, n2) = (self.n, self.n2);
         let mut akf = vec![Cx::<T>::default(); n2];
@@ -2021,10 +2181,18 @@ impl<T: Real> FftBlue<T> {
         }
     }
 
+    #[cfg_attr(
+        all(target_arch = "x86_64", not(target_feature = "fma")),
+        inline(always)
+    )]
     pub fn exec(&self, c: &mut [Cx<T>], fct: T, fwd: bool) {
         self.fft(fwd, c, fct)
     }
 
+    #[cfg_attr(
+        all(target_arch = "x86_64", not(target_feature = "fma")),
+        inline(always)
+    )]
     pub fn exec_r(&self, c: &mut [T], fct: T, fwd: bool) {
         let n = self.n;
         let mut tmp = vec![Cx::<T>::default(); n];
@@ -2072,6 +2240,10 @@ pub enum PlanC<T> {
 }
 
 impl<T: Real> PlanC<T> {
+    #[cfg_attr(
+        all(target_arch = "x86_64", not(target_feature = "fma")),
+        inline(always)
+    )]
     pub fn new(length: usize, tw: Twiddles) -> Self {
         assert!(length > 0, "zero-length FFT requested");
         let tmp = if length < 50 {
@@ -2090,6 +2262,10 @@ impl<T: Real> PlanC<T> {
             PlanC::Pack(Cfftp::new(length, tw))
         }
     }
+    #[cfg_attr(
+        all(target_arch = "x86_64", not(target_feature = "fma")),
+        inline(always)
+    )]
     pub fn exec(&self, c: &mut [Cx<T>], fct: T, fwd: bool) {
         match self {
             PlanC::Pack(p) => p.exec(c, fct, fwd),
@@ -2104,6 +2280,10 @@ pub enum PlanR<T> {
 }
 
 impl<T: Real> PlanR<T> {
+    #[cfg_attr(
+        all(target_arch = "x86_64", not(target_feature = "fma")),
+        inline(always)
+    )]
     pub fn new(length: usize, tw: Twiddles) -> Self {
         assert!(length > 0, "zero-length FFT requested");
         let tmp = if length < 50 {
@@ -2122,6 +2302,10 @@ impl<T: Real> PlanR<T> {
             PlanR::Pack(Rfftp::new(length, tw))
         }
     }
+    #[cfg_attr(
+        all(target_arch = "x86_64", not(target_feature = "fma")),
+        inline(always)
+    )]
     pub fn exec(&mut self, c: &mut [T], fct: T, fwd: bool) {
         match self {
             PlanR::Pack(p) => p.exec(c, fct, fwd),
@@ -2143,10 +2327,61 @@ fn unwrap_c<T: Real>(x: Vec<Cx<NoFma<T>>>) -> Vec<Cx<T>> {
     x.into_iter().map(|c| Cx::new(c.r.0, c.i.0)).collect()
 }
 
+#[cfg(all(target_arch = "x86_64", not(target_feature = "fma")))]
+#[target_feature(enable = "fma")]
+unsafe fn r2c_fma<T: Real>(x: &[T], forward: bool, fct: T, tw: Twiddles) -> Vec<Cx<T>> {
+    r2c_in(x, forward, fct, tw)
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "fma")))]
+#[target_feature(enable = "fma")]
+unsafe fn c2r_fma<T: Real>(x: &[Cx<T>], n: usize, forward: bool, fct: T, tw: Twiddles) -> Vec<T> {
+    c2r_in(x, n, forward, fct, tw)
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "fma")))]
+#[target_feature(enable = "fma")]
+unsafe fn c2c_fma<T: Real>(x: &[Cx<T>], forward: bool, fct: T, tw: Twiddles) -> Vec<Cx<T>> {
+    c2c_in(x, forward, fct, tw)
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "fma")))]
+fn fused_r2c<T: Real>(x: &[T], forward: bool, fct: T, tw: Twiddles) -> Vec<Cx<T>> {
+    // SAFETY: callers reach this only when `Contraction::fused()` admitted x86 FMA.
+    unsafe { r2c_fma(x, forward, fct, tw) }
+}
+
+#[cfg(not(all(target_arch = "x86_64", not(target_feature = "fma"))))]
+fn fused_r2c<T: Real>(x: &[T], forward: bool, fct: T, tw: Twiddles) -> Vec<Cx<T>> {
+    r2c_in(x, forward, fct, tw)
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "fma")))]
+fn fused_c2r<T: Real>(x: &[Cx<T>], n: usize, forward: bool, fct: T, tw: Twiddles) -> Vec<T> {
+    // SAFETY: callers reach this only when `Contraction::fused()` admitted x86 FMA.
+    unsafe { c2r_fma(x, n, forward, fct, tw) }
+}
+
+#[cfg(not(all(target_arch = "x86_64", not(target_feature = "fma"))))]
+fn fused_c2r<T: Real>(x: &[Cx<T>], n: usize, forward: bool, fct: T, tw: Twiddles) -> Vec<T> {
+    c2r_in(x, n, forward, fct, tw)
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "fma")))]
+fn fused_c2c<T: Real>(x: &[Cx<T>], forward: bool, fct: T, tw: Twiddles) -> Vec<Cx<T>> {
+    // SAFETY: callers reach this only when `Contraction::fused()` admitted x86 FMA.
+    unsafe { c2c_fma(x, forward, fct, tw) }
+}
+
+#[cfg(not(all(target_arch = "x86_64", not(target_feature = "fma"))))]
+fn fused_c2c<T: Real>(x: &[Cx<T>], forward: bool, fct: T, tw: Twiddles) -> Vec<Cx<T>> {
+    c2c_in(x, forward, fct, tw)
+}
+
 /// `x.len()` reals → `n/2 + 1` complex, scaled by `fct`.
 pub fn r2c<T: Real>(x: &[T], forward: bool, fct: T, opt: Options) -> Vec<Cx<T>> {
     match opt.contraction.fused() {
-        true => r2c_in(x, forward, fct, opt.twiddles),
+        true => fused_r2c(x, forward, fct, opt.twiddles),
         false => unwrap_c(r2c_in(&wrap(x), forward, NoFma(fct), opt.twiddles)),
     }
 }
@@ -2154,7 +2389,7 @@ pub fn r2c<T: Real>(x: &[T], forward: bool, fct: T, opt: Options) -> Vec<Cx<T>> 
 /// `n/2 + 1` complex → `n` reals, scaled by `fct`.
 pub fn c2r<T: Real>(x: &[Cx<T>], n: usize, forward: bool, fct: T, opt: Options) -> Vec<T> {
     match opt.contraction.fused() {
-        true => c2r_in(x, n, forward, fct, opt.twiddles),
+        true => fused_c2r(x, n, forward, fct, opt.twiddles),
         false => c2r_in(&wrap_c(x), n, forward, NoFma(fct), opt.twiddles)
             .into_iter()
             .map(|v| v.0)
@@ -2164,11 +2399,15 @@ pub fn c2r<T: Real>(x: &[Cx<T>], n: usize, forward: bool, fct: T, opt: Options) 
 
 pub fn c2c<T: Real>(x: &[Cx<T>], forward: bool, fct: T, opt: Options) -> Vec<Cx<T>> {
     match opt.contraction.fused() {
-        true => c2c_in(x, forward, fct, opt.twiddles),
+        true => fused_c2c(x, forward, fct, opt.twiddles),
         false => unwrap_c(c2c_in(&wrap_c(x), forward, NoFma(fct), opt.twiddles)),
     }
 }
 
+#[cfg_attr(
+    all(target_arch = "x86_64", not(target_feature = "fma")),
+    inline(always)
+)]
 fn r2c_in<T: Real>(x: &[T], forward: bool, fct: T, tw: Twiddles) -> Vec<Cx<T>> {
     let len = x.len();
     let mut t = x.to_vec();
@@ -2186,6 +2425,10 @@ fn r2c_in<T: Real>(x: &[T], forward: bool, fct: T, tw: Twiddles) -> Vec<Cx<T>> {
     out
 }
 
+#[cfg_attr(
+    all(target_arch = "x86_64", not(target_feature = "fma")),
+    inline(always)
+)]
 fn c2r_in<T: Real>(x: &[Cx<T>], n: usize, forward: bool, fct: T, tw: Twiddles) -> Vec<T> {
     let mut t = vec![T::ZERO; n];
     t[0] = x[0].r;
@@ -2203,10 +2446,37 @@ fn c2r_in<T: Real>(x: &[Cx<T>], n: usize, forward: bool, fct: T, tw: Twiddles) -
     t
 }
 
+#[cfg_attr(
+    all(target_arch = "x86_64", not(target_feature = "fma")),
+    inline(always)
+)]
 fn c2c_in<T: Real>(x: &[Cx<T>], forward: bool, fct: T, tw: Twiddles) -> Vec<Cx<T>> {
     let mut c = x.to_vec();
     PlanC::new(c.len(), tw).exec(&mut c, fct, forward);
     c
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "fma")))]
+#[target_feature(enable = "fma")]
+unsafe fn plan_c_fma<T: Real>(length: usize, tw: Twiddles) -> PlanC<T> {
+    PlanC::new(length, tw)
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "fma")))]
+fn fused_plan_c<T: Real>(length: usize, tw: Twiddles) -> PlanC<T> {
+    // SAFETY: callers reach this only when `Contraction::fused()` admitted x86 FMA.
+    unsafe { plan_c_fma(length, tw) }
+}
+
+#[cfg(not(all(target_arch = "x86_64", not(target_feature = "fma"))))]
+fn fused_plan_c<T: Real>(length: usize, tw: Twiddles) -> PlanC<T> {
+    PlanC::new(length, tw)
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "fma")))]
+#[target_feature(enable = "fma")]
+unsafe fn c2c_plan_fused<T: Real>(p: &PlanC<T>, c: &mut [Cx<T>], forward: bool, fct: T) {
+    p.exec(c, fct, forward);
 }
 
 pub enum C2cPlan<T> {
@@ -2217,14 +2487,26 @@ pub enum C2cPlan<T> {
 impl<T: Real> C2cPlan<T> {
     pub fn new(length: usize, opt: Options) -> Self {
         match opt.contraction.fused() {
-            true => C2cPlan::Fused(PlanC::new(length, opt.twiddles)),
+            true => C2cPlan::Fused(fused_plan_c(length, opt.twiddles)),
             false => C2cPlan::Unfused(PlanC::new(length, opt.twiddles)),
         }
     }
 
     pub fn exec(&self, c: &mut [Cx<T>], forward: bool, fct: T) {
         match self {
-            C2cPlan::Fused(p) => p.exec(c, fct, forward),
+            C2cPlan::Fused(p) => {
+                #[cfg(all(target_arch = "x86_64", not(target_feature = "fma")))]
+                {
+                    if fma_available() {
+                        // SAFETY: `fma_available()` just confirmed the process reports FMA.
+                        unsafe { c2c_plan_fused(p, c, forward, fct) };
+                    } else {
+                        p.exec(c, fct, forward);
+                    }
+                }
+                #[cfg(not(all(target_arch = "x86_64", not(target_feature = "fma"))))]
+                p.exec(c, fct, forward);
+            }
             C2cPlan::Unfused(p) => {
                 let mut w = wrap_c(c);
                 p.exec(&mut w, NoFma(fct), forward);
@@ -2291,34 +2573,106 @@ impl<T: Real> PlanC<T> {
     }
 }
 
+fn map_spec<A: Copy, B: Copy>(s: C2cSpec<A>, f: impl Fn(Cx<A>) -> Cx<B>) -> C2cSpec<B> {
+    let map_c = |v: Vec<Cx<A>>| v.into_iter().map(&f).collect::<Vec<_>>();
+    let map_passes = |p: Vec<PassSpec<A>>| -> Vec<PassSpec<B>> {
+        p.into_iter()
+            .map(|p| PassSpec {
+                ip: p.ip,
+                l1: p.l1,
+                ido: p.ido,
+                tw: map_c(p.tw),
+                tws: map_c(p.tws),
+            })
+            .collect()
+    };
+    match s {
+        C2cSpec::Pack(v) => C2cSpec::Pack(map_passes(v)),
+        C2cSpec::Blue { n2, bk, bkf, plan } => C2cSpec::Blue {
+            n2,
+            bk: map_c(bk),
+            bkf: map_c(bkf),
+            plan: map_passes(plan),
+        },
+    }
+}
+
 impl<T: Real> C2cPlan<T> {
     /// The plan's passes and constants.
     pub fn spec(&self) -> C2cSpec<T> {
-        fn un<T: Real>(v: &[Cx<NoFma<T>>]) -> Vec<Cx<T>> {
-            v.iter().map(|c| Cx::new(c.r.0, c.i.0)).collect()
-        }
-        fn un_p<T: Real>(p: &[PassSpec<NoFma<T>>]) -> Vec<PassSpec<T>> {
-            p.iter()
-                .map(|p| PassSpec {
-                    ip: p.ip,
-                    l1: p.l1,
-                    ido: p.ido,
-                    tw: un(&p.tw),
-                    tws: un(&p.tws),
-                })
-                .collect()
-        }
         match self {
             C2cPlan::Fused(p) => p.spec(),
-            C2cPlan::Unfused(p) => match p.spec() {
-                C2cSpec::Pack(v) => C2cSpec::Pack(un_p(&v)),
-                C2cSpec::Blue { n2, bk, bkf, plan } => C2cSpec::Blue {
-                    n2,
-                    bk: un(&bk),
-                    bkf: un(&bkf),
-                    plan: un_p(&plan),
-                },
-            },
+            C2cPlan::Unfused(p) => map_spec(p.spec(), |c| Cx::new(c.r.0, c.i.0)),
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    fn fused_property(a: f64, b: f64, c: f64) -> f64 {
+        let fused = a.mul_add(b, c);
+        let unfused = a * b + c;
+        let swapped = a.mul_add(c, b);
+        assert_ne!(
+            fused.to_bits(),
+            unfused.to_bits(),
+            "fused must differ from unfused"
+        );
+        assert_ne!(
+            fused.to_bits(),
+            swapped.to_bits(),
+            "fused must differ from the swapped order"
+        );
+        fused
+    }
+
+    #[test]
+    fn the_x86_fma_route_computes_a_fused_product() {
+        let (a, b, c) = (1.0 + f64::EPSILON, 1.0 - f64::EPSILON, -1.0);
+        let fused = fused_property(a, b, c);
+        assert_eq!(Real::fma(a, b, c).to_bits(), fused.to_bits());
+        let (a32, b32, c32) = (1.0 + f32::EPSILON, 1.0 - f32::EPSILON, -1.0);
+        assert_eq!(
+            Real::fma(a32, b32, c32).to_bits(),
+            a32.mul_add(b32, c32).to_bits()
+        );
+        assert_ne!(
+            (a32.mul_add(b32, c32)).to_bits(),
+            (a32 * b32 + c32).to_bits()
+        );
+        assert_ne!(
+            (a32.mul_add(b32, c32)).to_bits(),
+            (a32.mul_add(c32, b32)).to_bits()
+        );
+        #[cfg(not(target_feature = "fma"))]
+        {
+            // SAFETY: the hardware flag is `fma_available()`, checked here.
+            let sw = unsafe { fused_fma_f64(a, b, c, fma_available()) };
+            assert_eq!(sw.to_bits(), fused.to_bits());
+        }
+        if fma_available() {
+            assert!(Contraction::Clang.fused());
+            #[cfg(not(target_feature = "fma"))]
+            {
+                // SAFETY: this host reports FMA.
+                let hw = unsafe { fma_f64_hw(a, b, c) };
+                assert_eq!(hw.to_bits(), fused.to_bits());
+                assert_ne!(hw.to_bits(), (a * b + c).to_bits());
+                assert_ne!(hw.to_bits(), a.mul_add(c, b).to_bits());
+                let input = [Cx::new(1.0_f64, 0.5), Cx::new(-2.0, 3.0)];
+                // SAFETY: this host reports FMA.
+                let out = unsafe { c2c_fma(&input, true, 1.0, Twiddles::Separate) };
+                assert_eq!(out.len(), input.len());
+                let input32 = [Cx::new(1.0_f32, 0.5), Cx::new(-2.0, 3.0)];
+                // SAFETY: this host reports FMA.
+                let out32 = unsafe { c2c_fma(&input32, true, 1.0, Twiddles::Separate) };
+                assert_eq!(out32.len(), input32.len());
+            }
+        } else {
+            // A host without FMA never takes the fused route.
+            assert!(!Contraction::Clang.fused());
         }
     }
 }

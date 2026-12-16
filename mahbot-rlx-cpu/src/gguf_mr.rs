@@ -15,7 +15,10 @@
 //! recognition pair's own packed weights: one row and a batch timed back to back in each round, and the
 //! ratio taken as the median of the rounds because a single take on this box moves by a third. Six rows
 //! cost 2.4-3.1 one-row passes, and the hand-run kernel gate in `mahbot-inference` accepts a six-row
-//! batch below 4.6.
+//! batch below 4.6 on aarch64 and below 5.5 on x86-64 SSE4.1.
+//!
+//! On x86-64 the batch takes the SSE4.1 integer form, with the same block layouts and per-block fold as
+//! the single-row route.
 //!
 //! The activation stays rounded: each row is quantised to Q8_K exactly as the single-row route does,
 //! so a batch's row `r` is that row's one-row answer bit for bit — the integer sums are exact whatever
@@ -51,7 +54,7 @@ const SCRATCH_BYTES: usize = 256 << 10;
 /// Whether a vector arm is compiled in — the one place this route's target condition is written down.
 /// The portable arm shares the unpack but not the integer dot's vector width, so it is the oracle
 /// rather than a route, and no target is admitted on it.
-const VECTOR_ARM: bool = cfg!(target_arch = "aarch64");
+const VECTOR_ARM: bool = cfg!(any(target_arch = "aarch64", target_arch = "x86_64"));
 
 /// Whether the multi-row route takes `(m, k, n)` in `scheme` — [`refusal`]'s conditions, and this is
 /// their `is_none`. A caller that decides whether to form a batch asks this per shape, because a batch
@@ -81,12 +84,16 @@ pub(crate) fn refusal(m: usize, k: usize, n: usize, scheme: QuantScheme) -> Opti
 /// [`refusal`]'s host conditions, without a shape: the target, the build and the switch.
 fn host_refusal() -> Option<&'static str> {
     if !VECTOR_ARM {
-        Some("this target has no measured multi-row arm")
-    } else if !mahbot_rlx_ir::env::flag_or("RLX_GGUF_MR", true) {
-        Some("RLX_GGUF_MR=0")
-    } else {
-        None
+        return Some("this target has no measured multi-row arm");
     }
+    #[cfg(target_arch = "x86_64")]
+    if !crate::simd::sse41() {
+        return Some("this processor has no SSE4.1 vector integer form");
+    }
+    if !mahbot_rlx_ir::env::flag_or("RLX_GGUF_MR", true) {
+        return Some("RLX_GGUF_MR=0");
+    }
+    None
 }
 
 static BATCHES: AtomicU64 = AtomicU64::new(0);
@@ -192,7 +199,25 @@ fn rows_at<const M: usize>(
     }
     // The portable arm shares the unpack but not the vector width, so it is the oracle rather than a
     // route, and no target is admitted on it.
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        if crate::simd::sse41() {
+            // SAFETY: both slices hold whole super-blocks, as `gemm` sized them, and the probe picked
+            // an arm the host has.
+            unsafe {
+                match scheme {
+                    QuantScheme::GgufQ4K => q4k_rows_sse41::<M>(row, y, blocks),
+                    _ => q6k_rows_sse41::<M>(row, y, blocks),
+                }
+            }
+        } else {
+            match scheme {
+                QuantScheme::GgufQ4K => q4k_rows_scalar(row, y, M, blocks),
+                _ => q6k_rows_scalar(row, y, M, blocks),
+            }
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     match scheme {
         QuantScheme::GgufQ4K => q4k_rows_scalar(row, y, M, blocks),
         _ => q6k_rows_scalar(row, y, M, blocks),
@@ -366,6 +391,61 @@ q4k_rows!(
 #[cfg(target_arch = "aarch64")]
 q4k_rows!(fn q4k_rows_wide, crate::intrinsics::int8::dot16_into_wide);
 
+/// [`q4k_rows`] on x86-64 SSE4.1: each super-block's nibbles, scales and minimums are unpacked once
+/// for the batch, and every row folds its integer sums in the single-row route's block order.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1,ssse3")]
+unsafe fn q4k_rows_sse41<const M: usize>(
+    row: &[u8],
+    y: &[&[u8]],
+    blocks: usize,
+) -> [f32; MAX_ROWS] {
+    use std::arch::x86_64::*;
+    // SAFETY: `gemm` sized both sides to whole super-blocks and every load below stays inside them;
+    // the enabling target features are on the signature.
+    unsafe {
+        let mut total = [0f32; MAX_ROWS];
+        for b in 0..blocks {
+            let at = b * Q4K_BLOCK_BYTES;
+            let block = crate::gguf_matmul::q4k_unpack_sse41(&row[at..at + Q4K_BLOCK_BYTES]);
+            let mut yd = [0f32; M];
+            let mut min_sum = [0i32; M];
+            for r in 0..M {
+                let q8 = y[r].as_ptr().add(b * Q8K_BLOCK_BYTES);
+                yd[r] = f32::from_le_bytes([*q8, *q8.add(1), *q8.add(2), *q8.add(3)]);
+                let bsums = q8.add(4 + QK_K) as *const i16;
+                let mut ms = 0i32;
+                for g in 0..8 {
+                    let lo = i32::from(bsums.add(2 * g).read_unaligned());
+                    let hi = i32::from(bsums.add(2 * g + 1).read_unaligned());
+                    ms += block.mins[g] * (lo + hi);
+                }
+                min_sum[r] = ms;
+            }
+            let mut sum = [_mm_setzero_si128(); M];
+            for p in 0..4usize {
+                let [lo0, lo1, hi0, hi1] = block.nibbles[p];
+                let (sc0, sc1) = (block.scales[2 * p], block.scales[2 * p + 1]);
+                for r in 0..M {
+                    let ys = y[r].as_ptr().add(b * Q8K_BLOCK_BYTES + 4 + 64 * p) as *const i8;
+                    sum[r] = crate::gguf_matmul::q4k_group_accum_sse41(sum[r], lo0, ys, sc0);
+                    sum[r] =
+                        crate::gguf_matmul::q4k_group_accum_sse41(sum[r], lo1, ys.add(16), sc0);
+                    sum[r] =
+                        crate::gguf_matmul::q4k_group_accum_sse41(sum[r], hi0, ys.add(32), sc1);
+                    sum[r] =
+                        crate::gguf_matmul::q4k_group_accum_sse41(sum[r], hi1, ys.add(48), sc1);
+                }
+            }
+            for r in 0..M {
+                let sumi = crate::intrinsics::hsum_i32_128(sum[r]);
+                total[r] += block.d * yd[r] * sumi as f32 - block.dmin * yd[r] * min_sum[r] as f32;
+            }
+        }
+        total
+    }
+}
+
 /// [`q4k_rows`] with the same integer arithmetic and no vector width: the block's nibbles are unpacked
 /// once into bytes and every row dots against those.
 #[cfg(any(not(target_arch = "aarch64"), test))]
@@ -524,6 +604,55 @@ q6k_rows!(
 #[cfg(target_arch = "aarch64")]
 q6k_rows!(fn q6k_rows_wide, crate::intrinsics::int8::dot16_wide);
 
+/// [`q6k_rows`] on x86-64 SSE4.1: each super-block's 16 groups are unpacked once for the batch and
+/// each row folds its integer sums in the single-row route's block order.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1,ssse3")]
+unsafe fn q6k_rows_sse41<const M: usize>(
+    row: &[u8],
+    y: &[&[u8]],
+    blocks: usize,
+) -> [f32; MAX_ROWS] {
+    use std::arch::x86_64::*;
+    const BLOCK: usize = QuantScheme::GgufQ6K.gguf_block_bytes() as usize;
+    // SAFETY: `gemm` sized both sides to whole super-blocks and every load below stays inside them;
+    // the enabling target features are on the signature.
+    unsafe {
+        let mut total = [0f32; MAX_ROWS];
+        for b in 0..blocks {
+            let at = b * BLOCK;
+            let dw = crate::gguf_m1::f16_at(row, at + 208);
+            let mut dr = [0f32; M];
+            for r in 0..M {
+                let q8 = y[r].as_ptr().add(b * Q8K_BLOCK_BYTES);
+                dr[r] = dw * f32::from_le_bytes([*q8, *q8.add(1), *q8.add(2), *q8.add(3)]);
+            }
+            let ql = row.as_ptr().add(at);
+            let qh = row.as_ptr().add(at + 128);
+            let sc = row.as_ptr().add(at + 192);
+            let mut sum = [_mm_setzero_si128(); M];
+            for h in 0..2usize {
+                for c in 0..2usize {
+                    let groups = crate::gguf_q6k::groups_sse41(ql, qh, sc, h, c);
+                    for r in 0..M {
+                        let ys = y[r]
+                            .as_ptr()
+                            .add(b * Q8K_BLOCK_BYTES + 4 + h * 128 + c * 16)
+                            as *const i8;
+                        for &(qz, scale, off) in &groups {
+                            sum[r] = crate::gguf_q6k::group_accum_sse41(sum[r], qz, ys, off, scale);
+                        }
+                    }
+                }
+            }
+            for r in 0..M {
+                total[r] += dr[r] * crate::intrinsics::hsum_i32_128(sum[r]) as f32;
+            }
+        }
+        total
+    }
+}
+
 /// [`q6k_rows`] with the same integer arithmetic and no vector width.
 #[cfg(any(not(target_arch = "aarch64"), test))]
 fn q6k_rows_scalar(row: &[u8], y: &[&[u8]], m: usize, blocks: usize) -> [f32; MAX_ROWS] {
@@ -580,10 +709,23 @@ mod tests {
         assert_eq!(row_bytes(QK_K, QuantScheme::GgufQ8_0), 8 * 34);
     }
 
+    /// Whether this host has the vector arm the batch tests hold against the one-row route.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    fn vector_arm_here() -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            crate::simd::sse41()
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            VECTOR_ARM
+        }
+    }
+
     /// The batch's answer held against the one-row route run once per row — which is what the batch
     /// replaces — and against the portable arm, which is the same integer arithmetic at another width.
     /// Only a host with the vector arm admits a batch, so this is that host's check.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     fn rows_of(ggml: mahbot_rlx_gguf::GgmlType, scheme: QuantScheme, m: usize) {
         let _on = mahbot_rlx_ir::env::scoped("RLX_GGUF_MR", "1");
         let (k, n) = (1024usize, 40usize);
@@ -640,16 +782,24 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     fn the_four_bit_batch_is_the_one_row_route_run_per_row() {
+        if !vector_arm_here() {
+            eprintln!("skip: no SSE4.1 vector integer form on this CPU");
+            return;
+        }
         for m in 2..=MAX_ROWS {
             rows_of(mahbot_rlx_gguf::GgmlType::Q4K, QuantScheme::GgufQ4K, m);
         }
     }
 
     #[test]
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     fn the_six_bit_batch_is_the_one_row_route_run_per_row() {
+        if !vector_arm_here() {
+            eprintln!("skip: no SSE4.1 vector integer form on this CPU");
+            return;
+        }
         for m in 2..=MAX_ROWS {
             rows_of(mahbot_rlx_gguf::GgmlType::Q6K, QuantScheme::GgufQ6K, m);
         }
@@ -679,8 +829,12 @@ mod tests {
             refusal(2, QK_K, 1, QuantScheme::GgufQ4K),
             Some("the weight is too small to pay for a batch")
         );
-        // Admission follows the host's arm: a target without one refuses every shape.
-        assert_eq!(admits(2, k, n, QuantScheme::GgufQ4K), VECTOR_ARM);
+        // Admission follows the host's arm: a target without one — or an x86 processor without SSE4.1 —
+        // refuses every shape.
+        assert_eq!(
+            admits(2, k, n, QuantScheme::GgufQ4K),
+            host_refusal().is_none()
+        );
     }
 
     #[test]

@@ -13,5 +13,9 @@ documentation          = "https://docs.rs/mahbot-rlx-fastmath"
 name = "mahbot_rlx_fastmath"
 path = "src/lib.rs"
 
+[dependencies]
+# The process-latched x86-64 vector capability cap for the SIMD slices.
+mahbot-rlx-ir = { workspace = true }
+
 [lints]
 workspace = true

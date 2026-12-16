@@ -11,6 +11,7 @@ pub mod audio;
 pub mod bytes;
 pub mod capability;
 pub mod compose;
+pub mod cpu_features;
 pub mod double_single;
 pub mod dtype;
 pub mod dynamic;

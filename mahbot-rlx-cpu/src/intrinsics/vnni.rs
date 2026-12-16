@@ -11,35 +11,18 @@ use core::arch::x86_64::*;
 use mahbot_rlx_gguf::q2_dequant::QK2_0;
 
 /// Which VNNI form this CPU can run, for a caller that has one kernel per form.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Form {
-    None,
-    Avx,
-    Avx512,
-}
-
-#[inline]
-pub(crate) fn form() -> Form {
-    // `is_x86_feature_detected!` caches after first call, so this is a cheap relaxed load in the row loop.
-    if is_x86_feature_detected!("avx512vnni") && is_x86_feature_detected!("avx512vl") {
-        Form::Avx512
-    } else if is_x86_feature_detected!("avxvnni") && is_x86_feature_detected!("avx2") {
-        Form::Avx
-    } else {
-        Form::None
-    }
-}
+pub(crate) use mahbot_rlx_ir::cpu_features::VnniForm as Form;
 
 /// True when this CPU can run the VNNI dot (else callers use the scalar dot).
 #[inline]
 pub fn has_vnni() -> bool {
-    form() != Form::None
+    crate::simd::vnni_form() != Form::None
 }
 
 /// Dot one packed `Q2_0` weight block (34 B) with one packed int8 activation block.
 #[inline]
 pub fn q2_0_dot_q8_g128(w: &[u8], a: &[u8]) -> f32 {
-    match form() {
+    match crate::simd::vnni_form() {
         // SAFETY: gated by runtime feature detection matching each fn's `target_feature`; slice lengths are
         // the fixed Q2_0 / Q8_0_G128 blocks.
         Form::Avx512 => unsafe { dot_avx512(w, a) },

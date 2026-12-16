@@ -139,35 +139,69 @@ pub fn reload() {
 
 /// `f` of the value of `key` (an `RLX_*` name, or one without the prefix): from the resolved cache, else resolved now and kept.
 fn with_value<R>(key: &str, f: impl FnOnce(Option<&str>) -> R) -> R {
+    with_value_result(key, |value| match value {
+        Ok(value) => f(value),
+        Err(_) => f(None),
+    })
+}
+
+fn process_env(key: &str) -> Result<Option<String>, std::env::VarError> {
+    match std::env::var(key) {
+        Ok(v) => Ok(Some(v)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn with_override(
+    key: &str,
+    raw: impl Fn(&str) -> Result<Option<String>, std::env::VarError>,
+) -> Result<Option<String>, std::env::VarError> {
+    // Bound before the match: the map's read guard must be released before
+    // the `getenv`, or a writer would wait on it.
+    let code = map_read().get(key).map(|e| e.value.clone());
+    match code {
+        Some(v) => Ok(v),
+        None => raw(key),
+    }
+}
+
+fn resolve_with_overrides(
+    key: &str,
+    raw: impl Fn(&str) -> Result<Option<String>, std::env::VarError>,
+) -> Result<Option<String>, crate::env_registry::ResolveError> {
+    warn_unknown_once();
+    crate::env_registry::resolve_result(key, |k| with_override(k, &raw))
+}
+
+/// [`with_value`] over the registry's spelling of the key, keeping a process-environment error
+/// (a non-UTF-8 value) instead of reading it as unset.
+fn with_value_result<R>(
+    key: &str,
+    f: impl FnOnce(Result<Option<&str>, std::env::VarError>) -> R,
+) -> R {
     let key: std::borrow::Cow<'_, str> = if key.starts_with("RLX_") {
         std::borrow::Cow::Borrowed(key)
     } else {
         std::borrow::Cow::Owned(format!("RLX_{key}"))
     };
     if let Some(v) = scoped_value(key.as_ref()) {
-        return f(v.as_deref());
+        return f(Ok(v.as_deref()));
     }
     if let Some(v) = memo_read().get(key.as_ref()) {
-        return f(v.as_deref());
+        return f(Ok(v.as_deref()));
     }
-    warn_unknown_once();
     // The counter this read starts from; `publish` refuses a fill a change outran.
     let started = CHANGE.load(Ordering::SeqCst);
-    // An override, else the process environment, by the registry's
-    // spelling of the key (canonical, aliases, deprecated replacement).
-    let raw = |k: &str| {
-        // Bound before the match: the map's read guard must be released before
-        // the `getenv`, or a writer would wait on it.
-        let code = map_read().get(k).map(|e| e.value.clone());
-        match code {
-            Some(v) => v,
-            None => std::env::var(k).ok(),
+    let value = resolve_with_overrides(key.as_ref(), process_env);
+    match value {
+        Ok(value) => {
+            let out = f(Ok(value.as_deref()));
+            publish(key.into_owned(), value, started);
+            out
         }
-    };
-    let value = crate::env_registry::resolve(key.as_ref(), raw);
-    let out = f(value.as_deref());
-    publish(key.into_owned(), value, started);
-    out
+        Err(error) => f(Err(error.error)),
+    }
 }
 
 pub fn implied() -> Vec<(&'static str, String, crate::env_registry::Layer)> {
@@ -259,7 +293,39 @@ pub fn read_os(key: &str) -> Option<OsString> {
 }
 
 pub fn var_result(key: &str) -> Result<String, std::env::VarError> {
-    var(key).ok_or(std::env::VarError::NotPresent)
+    with_value_result(key, |value| match value? {
+        Some(value) => Ok(value.to_owned()),
+        None => Err(std::env::VarError::NotPresent),
+    })
+}
+
+/// [`resolved_with`], keeping the name of the variable that held a non-UTF-8 value.
+pub(crate) fn resolved_detail_with(
+    key: &str,
+    raw: impl Fn(&str) -> Result<Option<String>, std::env::VarError>,
+) -> Result<Option<String>, crate::env_registry::ResolveError> {
+    let key = normalize_key(key);
+    if let Some(v) = scoped_value(&key) {
+        return Ok(v);
+    }
+    // Not memoized: `raw` is caller-provided rather than the process environment.
+    resolve_with_overrides(&key, raw)
+}
+
+/// [`resolved_detail_with`] over the process environment.
+pub(crate) fn resolved_detail(
+    key: &str,
+) -> Result<Option<String>, crate::env_registry::ResolveError> {
+    resolved_detail_with(key, process_env)
+}
+
+/// Resolve `key` through the env registry using `raw` for process-environment lookups, still
+/// honouring code overrides.
+pub fn resolved_with(
+    key: &str,
+    raw: impl Fn(&str) -> Result<Option<String>, std::env::VarError>,
+) -> Result<Option<String>, std::env::VarError> {
+    resolved_detail_with(key, raw).map_err(|error| error.error)
 }
 
 pub fn var_os(key: &str) -> Option<OsString> {

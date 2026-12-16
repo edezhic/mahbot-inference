@@ -77,6 +77,13 @@ fn check(got: &[f64], want: &[&str]) -> Result<(), String> {
 
 #[test]
 fn matches_scipy_fft_bit_for_bit() {
+    #[cfg(target_vendor = "apple")]
+    if !Options::default().contraction.fused() {
+        // The macOS scipy fixture assumes fused contraction; an x86 host without FMA takes the
+        // unfused route, so the bit-exact fused expectation does not apply there.
+        eprintln!("skipping fused scipy parity: this host reports no FMA");
+        return;
+    }
     let text = VECTORS;
     let (mut n_ok, mut fails) = (0usize, Vec::new());
     let mut last_rfft: Option<Vec<C64>> = None;

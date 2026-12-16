@@ -76,9 +76,20 @@ unsafe extern "C" {
 
 // ── Vendor / portable dispatch ─────────────────────────────────────────
 
+/// Whether a vendor library (BLAS or Accelerate vForce) may serve a call: none is linked in this
+/// build, a portable run keeps its arithmetic, the x86-64 baseline cap cannot be promised by a
+/// vendor library, and `RLX_CPU_VENDOR_BLAS=0` takes the vendor library out of the way altogether.
+#[inline]
+pub fn vendor_blas_allowed() -> bool {
+    cfg!(rlx_cpu_blas)
+        && !crate::config::portable()
+        && mahbot_rlx_ir::env::flag_or("RLX_CPU_VENDOR_BLAS", true)
+        && !mahbot_rlx_ir::cpu_features::capped_baseline()
+}
+
 // Each vendor CBLAS entry point, as a function of the same name that takes the portable fallback
-// (`fb_*`) under `crate::config::portable()`, so the call sites are the same with and without a vendor
-// BLAS linked.
+// (`fb_*`) whenever [`vendor_blas_allowed`] is false, so the call sites are the same with and without
+// a vendor BLAS linked.
 #[cfg(rlx_cpu_blas)]
 #[allow(clippy::too_many_arguments)]
 #[inline]
@@ -96,10 +107,10 @@ unsafe fn cblas_sgemv(
     y: *mut f32,
     incy: i32,
 ) {
-    if crate::config::portable() {
-        unsafe { fb_cblas_sgemv(order, trans, m, n, alpha, a, lda, x, incx, beta, y, incy) }
-    } else {
+    if vendor_blas_allowed() {
         unsafe { vendor_cblas_sgemv(order, trans, m, n, alpha, a, lda, x, incx, beta, y, incy) }
+    } else {
+        unsafe { fb_cblas_sgemv(order, trans, m, n, alpha, a, lda, x, incx, beta, y, incy) }
     }
 }
 
@@ -118,10 +129,10 @@ unsafe fn cblas_sger(
     a: *mut f32,
     lda: i32,
 ) {
-    if crate::config::portable() {
-        unsafe { fb_cblas_sger(order, m, n, alpha, x, incx, y, incy, a, lda) }
-    } else {
+    if vendor_blas_allowed() {
         unsafe { vendor_cblas_sger(order, m, n, alpha, x, incx, y, incy, a, lda) }
+    } else {
+        unsafe { fb_cblas_sger(order, m, n, alpha, x, incx, y, incy, a, lda) }
     }
 }
 
@@ -129,10 +140,10 @@ unsafe fn cblas_sger(
 #[allow(clippy::too_many_arguments)]
 #[inline]
 unsafe fn cblas_sscal(n: i32, alpha: f32, x: *mut f32, incx: i32) {
-    if crate::config::portable() {
-        unsafe { fb_cblas_sscal(n, alpha, x, incx) }
-    } else {
+    if vendor_blas_allowed() {
         unsafe { vendor_cblas_sscal(n, alpha, x, incx) }
+    } else {
+        unsafe { fb_cblas_sscal(n, alpha, x, incx) }
     }
 }
 
@@ -155,15 +166,15 @@ unsafe fn cblas_dgemm(
     c: *mut f64,
     ldc: i32,
 ) {
-    if crate::config::portable() {
+    if vendor_blas_allowed() {
         unsafe {
-            fb_cblas_dgemm(
+            vendor_cblas_dgemm(
                 order, transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc,
             )
         }
     } else {
         unsafe {
-            vendor_cblas_dgemm(
+            fb_cblas_dgemm(
                 order, transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc,
             )
         }
@@ -196,7 +207,7 @@ unsafe fn cblas_sgemm(
     c: *mut f32,
     ldc: i32,
 ) {
-    if crate::config::portable() {
+    if !vendor_blas_allowed() {
         unsafe {
             fb_cblas_sgemm(
                 order, transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc,
@@ -328,6 +339,18 @@ unsafe fn fb_cblas_sgemm(
         return;
     }
 
+    #[cfg(rlx_cpu_x86)]
+    if crate::simd::sse41() {
+        // SAFETY: the pointers cover the strided extents, as for `sgemm_loops`.
+        if unsafe {
+            sgemm_x86(
+                m, n, k, alpha, a, lda, trans_a, b, ldb, trans_b, beta, c, ldc,
+            )
+        } {
+            return;
+        }
+    }
+
     #[allow(unreachable_code)]
     unsafe {
         sgemm_loops(
@@ -357,7 +380,7 @@ pub(crate) unsafe fn sgemm_fused(
     ldc: usize,
 ) {
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("fma") {
+    if crate::simd::fma() {
         // SAFETY: FMA just checked; `mul_add` lowers to `vfmadd` here.
         unsafe {
             sgemm_fused_x86(
@@ -374,7 +397,7 @@ pub(crate) unsafe fn sgemm_fused(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "fma")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn sgemm_fused_x86(
     m: usize,
@@ -599,6 +622,453 @@ pub(crate) unsafe fn sgemm_loops(
             }
         }
     }
+}
+
+// ── x86 vector SGEMM (no vendor BLAS) ──────────────────────────────────
+
+#[cfg(rlx_cpu_x86)]
+mod x86_gemm {
+    use crate::simd::{x86_ops_avx, x86_ops_avx_fma, x86_ops_sse};
+
+    thread_local! {
+        /// The calling thread's packed-B panel scratch, reused across SGEMM calls instead of
+        /// reallocating on every stripe; [`release`] drops an oversized one after the call.
+        static SCRATCH: std::cell::UnsafeCell<Vec<f32>> =
+            const { std::cell::UnsafeCell::new(Vec::new()) };
+    }
+
+    /// Scratch above this many floats (256 KiB) is released after the call instead of staying
+    /// resident on the worker thread.
+    const RETAINED_SCRATCH: usize = 64 * 1024;
+
+    /// Resize the calling thread's scratch to at least `len` floats and return its pointer; it stays
+    /// valid until the next call on the same thread.
+    pub(super) unsafe fn scratch(len: usize) -> *mut f32 {
+        SCRATCH.with(|cell| {
+            // SAFETY: the calling thread is the only one that accesses its own scratch, and a call
+            // does not resize it again while the returned pointer is in use.
+            let buf = unsafe { &mut *cell.get() };
+            if buf.len() < len {
+                buf.resize(len, 0.0);
+            }
+            buf.as_mut_ptr()
+        })
+    }
+
+    /// Drop the calling thread's scratch when the call grew it past [`RETAINED_SCRATCH`].
+    pub(super) fn release() {
+        SCRATCH.with(|cell| {
+            // SAFETY: the calling thread is the only one that accesses its own scratch, and the
+            // pointer handed out by `scratch` is no longer in use.
+            let buf = unsafe { &mut *cell.get() };
+            if buf.capacity() > RETAINED_SCRATCH {
+                *buf = Vec::new();
+            }
+        });
+    }
+
+    /// Pack the four B columns at `j0` of row-major `[k, n]` into `sp` as four rows of `k`.
+    unsafe fn pack_nn(k: usize, b: *const f32, ldb: usize, j0: usize, sp: *mut f32) {
+        unsafe {
+            use std::arch::x86_64::*;
+            let p4 = k - k % 4;
+            let mut p = 0usize;
+            while p < p4 {
+                let r0 = _mm_loadu_ps(b.add(p * ldb + j0));
+                let r1 = _mm_loadu_ps(b.add((p + 1) * ldb + j0));
+                let r2 = _mm_loadu_ps(b.add((p + 2) * ldb + j0));
+                let r3 = _mm_loadu_ps(b.add((p + 3) * ldb + j0));
+                let t0 = _mm_unpacklo_ps(r0, r1);
+                let t1 = _mm_unpackhi_ps(r0, r1);
+                let t2 = _mm_unpacklo_ps(r2, r3);
+                let t3 = _mm_unpackhi_ps(r2, r3);
+                _mm_storeu_ps(sp.add(p), _mm_movelh_ps(t0, t2));
+                _mm_storeu_ps(sp.add(k + p), _mm_movehl_ps(t2, t0));
+                _mm_storeu_ps(sp.add(2 * k + p), _mm_movelh_ps(t1, t3));
+                _mm_storeu_ps(sp.add(3 * k + p), _mm_movehl_ps(t3, t1));
+                p += 4;
+            }
+            for r in 0..4 {
+                for p in p4..k {
+                    *sp.add(r * k + p) = *b.add(p * ldb + j0 + r);
+                }
+            }
+        }
+    }
+
+    /// Scalar dot products for the trailing fewer-than-four B rows of a panel.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn scalar_tail(
+        m: usize,
+        k: usize,
+        alpha: f32,
+        a: *const f32,
+        lda: usize,
+        b: *const f32,
+        ldb: usize,
+        trans_b: bool,
+        beta: f32,
+        c: *mut f32,
+        ldc: usize,
+        j0: usize,
+        cols: usize,
+    ) {
+        unsafe {
+            for i in 0..m {
+                for r in 0..cols {
+                    let mut acc = 0f32;
+                    for p in 0..k {
+                        let bv = if trans_b {
+                            *b.add((j0 + r) * ldb + p)
+                        } else {
+                            *b.add(p * ldb + j0 + r)
+                        };
+                        acc += *a.add(i * lda + p) * bv;
+                    }
+                    let cp = c.add(i * ldc + j0 + r);
+                    // CBLAS: `beta == 0` means C is not read, so stale NaN/Inf must not leak.
+                    *cp = if beta == 0.0 {
+                        alpha * acc
+                    } else {
+                        alpha * acc + beta * *cp
+                    };
+                }
+            }
+        }
+    }
+
+    /// K-vectorised dot microkernel: two A rows by four B rows, each B row contiguous along k.
+    macro_rules! sgemm_x86_kernel {
+        (
+            $name:ident,
+            $feat:literal,
+            $w:expr,
+            $vty:ty,
+            $ops:ident
+        ) => {
+            #[target_feature(enable = $feat)]
+            #[allow(clippy::too_many_arguments)]
+            pub(super) unsafe fn $name(
+                m: usize,
+                n: usize,
+                k: usize,
+                alpha: f32,
+                a: *const f32,
+                lda: usize,
+                b: *const f32,
+                ldb: usize,
+                trans_b: bool,
+                beta: f32,
+                c: *mut f32,
+                ldc: usize,
+                sp: *mut f32,
+            ) {
+                unsafe {
+                    const W: usize = $w;
+                    let kvec = k - k % W;
+                    // NN with a single A row still walks B row-major in column tiles, but accumulates
+                    // each output in the same lane order as the multi-row panels so a batch row and a
+                    // single row agree bit for bit.
+                    if !trans_b && m == 1 {
+                        const TILE: usize = 64;
+                        let full_cols = n - n % 4;
+                        let mut j0 = 0usize;
+                        while j0 < full_cols {
+                            let cols = (full_cols - j0).min(TILE);
+                            let mut acc = [[0f32; TILE]; 8];
+                            let mut p = 0usize;
+                            while p < kvec {
+                                let mut l = 0usize;
+                                while l < W {
+                                    let av = *a.add(p + l);
+                                    let avv: $vty = $ops!(set1 av);
+                                    let brow = b.add((p + l) * ldb + j0);
+                                    let row = &mut acc[l];
+                                    let ap = row.as_mut_ptr();
+                                    let mut j = 0usize;
+                                    while j + W <= cols {
+                                        let accv: $vty = $ops!(load ap.add(j));
+                                        let bv: $vty = $ops!(load brow.add(j));
+                                        $ops!(store ap.add(j), $ops!(madd avv, bv, accv));
+                                        j += W;
+                                    }
+                                    while j < cols {
+                                        row[j] += av * *brow.add(j);
+                                        j += 1;
+                                    }
+                                    l += 1;
+                                }
+                                p += W;
+                            }
+                            let mut j = 0usize;
+                            while j < cols {
+                                let mut s = 0f32;
+                                for lane in &acc[..W] {
+                                    s += lane[j];
+                                }
+                                for p in kvec..k {
+                                    s += *a.add(p) * *b.add(p * ldb + j0 + j);
+                                }
+                                let cp = c.add(j0 + j);
+                                *cp = if beta == 0.0 {
+                                    alpha * s
+                                } else {
+                                    alpha * s + beta * *cp
+                                };
+                                j += 1;
+                            }
+                            j0 += TILE;
+                        }
+                        if full_cols < n {
+                            scalar_tail(
+                                1,
+                                k,
+                                alpha,
+                                a,
+                                lda,
+                                b,
+                                ldb,
+                                trans_b,
+                                beta,
+                                c,
+                                ldc,
+                                full_cols,
+                                n - full_cols,
+                            );
+                        }
+                        return;
+                    }
+                    let mut j0 = 0usize;
+                    while j0 + 4 <= n {
+                        let bp: *const f32;
+                        let bs: usize;
+                        if trans_b {
+                            bp = b.add(j0 * ldb);
+                            bs = ldb;
+                        } else {
+                            pack_nn(k, b, ldb, j0, sp);
+                            bp = sp as *const f32;
+                            bs = k;
+                        }
+                        let b0p = bp;
+                        let b1p = bp.add(bs);
+                        let b2p = bp.add(2 * bs);
+                        let b3p = bp.add(3 * bs);
+                        let mut i = 0usize;
+                        while i + 1 < m {
+                            let a0p = a.add(i * lda);
+                            let a1p = a.add((i + 1) * lda);
+                            let mut acc00: $vty = $ops!(zero);
+                            let mut acc01: $vty = $ops!(zero);
+                            let mut acc02: $vty = $ops!(zero);
+                            let mut acc03: $vty = $ops!(zero);
+                            let mut acc10: $vty = $ops!(zero);
+                            let mut acc11: $vty = $ops!(zero);
+                            let mut acc12: $vty = $ops!(zero);
+                            let mut acc13: $vty = $ops!(zero);
+                            let mut p = 0usize;
+                            while p < kvec {
+                                let a0v: $vty = $ops!(load a0p.add(p));
+                                let a1v: $vty = $ops!(load a1p.add(p));
+                                let b0v: $vty = $ops!(load b0p.add(p));
+                                let b1v: $vty = $ops!(load b1p.add(p));
+                                let b2v: $vty = $ops!(load b2p.add(p));
+                                let b3v: $vty = $ops!(load b3p.add(p));
+                                acc00 = $ops!(madd a0v, b0v, acc00);
+                                acc01 = $ops!(madd a0v, b1v, acc01);
+                                acc02 = $ops!(madd a0v, b2v, acc02);
+                                acc03 = $ops!(madd a0v, b3v, acc03);
+                                acc10 = $ops!(madd a1v, b0v, acc10);
+                                acc11 = $ops!(madd a1v, b1v, acc11);
+                                acc12 = $ops!(madd a1v, b2v, acc12);
+                                acc13 = $ops!(madd a1v, b3v, acc13);
+                                p += W;
+                            }
+                            let mut buf = [0f32; W];
+                            $ops!(store buf.as_mut_ptr(), acc00);
+                            let mut s00: f32 = buf.iter().sum();
+                            $ops!(store buf.as_mut_ptr(), acc01);
+                            let mut s01: f32 = buf.iter().sum();
+                            $ops!(store buf.as_mut_ptr(), acc02);
+                            let mut s02: f32 = buf.iter().sum();
+                            $ops!(store buf.as_mut_ptr(), acc03);
+                            let mut s03: f32 = buf.iter().sum();
+                            $ops!(store buf.as_mut_ptr(), acc10);
+                            let mut s10: f32 = buf.iter().sum();
+                            $ops!(store buf.as_mut_ptr(), acc11);
+                            let mut s11: f32 = buf.iter().sum();
+                            $ops!(store buf.as_mut_ptr(), acc12);
+                            let mut s12: f32 = buf.iter().sum();
+                            $ops!(store buf.as_mut_ptr(), acc13);
+                            let mut s13: f32 = buf.iter().sum();
+                            for p in kvec..k {
+                                let x0 = *a0p.add(p);
+                                let x1 = *a1p.add(p);
+                                let y0 = *b0p.add(p);
+                                let y1 = *b1p.add(p);
+                                let y2 = *b2p.add(p);
+                                let y3 = *b3p.add(p);
+                                s00 += x0 * y0;
+                                s01 += x0 * y1;
+                                s02 += x0 * y2;
+                                s03 += x0 * y3;
+                                s10 += x1 * y0;
+                                s11 += x1 * y1;
+                                s12 += x1 * y2;
+                                s13 += x1 * y3;
+                            }
+                            let c0 = c.add(i * ldc + j0);
+                            let c1 = c.add((i + 1) * ldc + j0);
+                            let row0 = [s00, s01, s02, s03];
+                            let row1 = [s10, s11, s12, s13];
+                            for r in 0..4 {
+                                let cp = c0.add(r);
+                                *cp = if beta == 0.0 {
+                                    alpha * row0[r]
+                                } else {
+                                    alpha * row0[r] + beta * *cp
+                                };
+                            }
+                            for r in 0..4 {
+                                let cp = c1.add(r);
+                                *cp = if beta == 0.0 {
+                                    alpha * row1[r]
+                                } else {
+                                    alpha * row1[r] + beta * *cp
+                                };
+                            }
+                            i += 2;
+                        }
+                        if i < m {
+                            let a0p = a.add(i * lda);
+                            let mut acc0: $vty = $ops!(zero);
+                            let mut acc1: $vty = $ops!(zero);
+                            let mut acc2: $vty = $ops!(zero);
+                            let mut acc3: $vty = $ops!(zero);
+                            let mut p = 0usize;
+                            while p < kvec {
+                                let a0v: $vty = $ops!(load a0p.add(p));
+                                let b0v: $vty = $ops!(load b0p.add(p));
+                                let b1v: $vty = $ops!(load b1p.add(p));
+                                let b2v: $vty = $ops!(load b2p.add(p));
+                                let b3v: $vty = $ops!(load b3p.add(p));
+                                acc0 = $ops!(madd a0v, b0v, acc0);
+                                acc1 = $ops!(madd a0v, b1v, acc1);
+                                acc2 = $ops!(madd a0v, b2v, acc2);
+                                acc3 = $ops!(madd a0v, b3v, acc3);
+                                p += W;
+                            }
+                            let mut buf = [0f32; W];
+                            $ops!(store buf.as_mut_ptr(), acc0);
+                            let mut s0: f32 = buf.iter().sum();
+                            $ops!(store buf.as_mut_ptr(), acc1);
+                            let mut s1: f32 = buf.iter().sum();
+                            $ops!(store buf.as_mut_ptr(), acc2);
+                            let mut s2: f32 = buf.iter().sum();
+                            $ops!(store buf.as_mut_ptr(), acc3);
+                            let mut s3: f32 = buf.iter().sum();
+                            for p in kvec..k {
+                                let x = *a0p.add(p);
+                                s0 += x * *b0p.add(p);
+                                s1 += x * *b1p.add(p);
+                                s2 += x * *b2p.add(p);
+                                s3 += x * *b3p.add(p);
+                            }
+                            let cp = c.add(i * ldc + j0);
+                            let row = [s0, s1, s2, s3];
+                            for r in 0..4 {
+                                let cpr = cp.add(r);
+                                *cpr = if beta == 0.0 {
+                                    alpha * row[r]
+                                } else {
+                                    alpha * row[r] + beta * *cpr
+                                };
+                            }
+                        }
+                        j0 += 4;
+                    }
+                    if j0 < n {
+                        scalar_tail(
+                            m,
+                            k,
+                            alpha,
+                            a,
+                            lda,
+                            b,
+                            ldb,
+                            trans_b,
+                            beta,
+                            c,
+                            ldc,
+                            j0,
+                            n - j0,
+                        );
+                    }
+                }
+            }
+        };
+    }
+
+    sgemm_x86_kernel!(
+        avx_fma,
+        "avx,fma",
+        8,
+        std::arch::x86_64::__m256,
+        x86_ops_avx_fma
+    );
+    sgemm_x86_kernel!(avx, "avx", 8, std::arch::x86_64::__m256, x86_ops_avx);
+    sgemm_x86_kernel!(
+        sse,
+        "sse4.1,ssse3",
+        4,
+        std::arch::x86_64::__m128,
+        x86_ops_sse
+    );
+}
+
+/// Vectorised x86 f32 SGEMM: NN and NT (B `[n, k]`), dispatching AVX+FMA, AVX1 or SSE4.1 by runtime
+/// capability. Returns `false` for a transposed left operand or a host without SSE4.1.
+#[cfg(rlx_cpu_x86)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn sgemm_x86(
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: f32,
+    a: *const f32,
+    lda: usize,
+    trans_a: bool,
+    b: *const f32,
+    ldb: usize,
+    trans_b: bool,
+    beta: f32,
+    c: *mut f32,
+    ldc: usize,
+) -> bool {
+    if trans_a || !crate::simd::sse41() {
+        return false;
+    }
+    if m == 0 || n == 0 {
+        return true;
+    }
+    // SAFETY: the chosen kernel's ISA was just checked at runtime, and the pointers cover the strided
+    // extents the callers pass.
+    unsafe {
+        let sp = if trans_b || m == 1 {
+            std::ptr::null_mut()
+        } else {
+            x86_gemm::scratch(4 * k)
+        };
+        if crate::simd::avx() && crate::simd::fma() {
+            x86_gemm::avx_fma(m, n, k, alpha, a, lda, b, ldb, trans_b, beta, c, ldc, sp);
+        } else if crate::simd::avx() {
+            x86_gemm::avx(m, n, k, alpha, a, lda, b, ldb, trans_b, beta, c, ldc, sp);
+        } else {
+            x86_gemm::sse(m, n, k, alpha, a, lda, b, ldb, trans_b, beta, c, ldc, sp);
+        }
+        x86_gemm::release();
+    }
+    true
 }
 
 #[allow(non_snake_case, clippy::too_many_arguments)]
@@ -2017,5 +2487,332 @@ mod fallback_gemm_tests {
             }
         }
         assert_eq!(cases, 60);
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod x86_sgemm_tests {
+    use super::*;
+
+    fn next_f32(x: &mut u32) -> f32 {
+        *x ^= *x << 13;
+        *x ^= *x >> 17;
+        *x ^= *x << 5;
+        (*x as f32 / u32::MAX as f32) * 2.0 - 1.0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_sgemm_case(
+        seed: &mut u32,
+        m: usize,
+        n: usize,
+        k: usize,
+        trans_b: bool,
+        alpha: f32,
+        beta: f32,
+    ) {
+        let lda = k + 2;
+        let ldb = if trans_b { k + 3 } else { n + 2 };
+        let ldc = n + 2;
+        let a: Vec<f32> = (0..m * lda).map(|_| next_f32(seed)).collect();
+        let b: Vec<f32> = (0..(if trans_b { n } else { k }) * ldb)
+            .map(|_| next_f32(seed))
+            .collect();
+        let c0: Vec<f32> = (0..m * ldc)
+            .map(|_| {
+                if beta == 0.0 {
+                    f32::NAN
+                } else {
+                    next_f32(seed)
+                }
+            })
+            .collect();
+        let (mut want, mut got) = (c0.clone(), c0.clone());
+        let ok = unsafe {
+            sgemm_loops(
+                m,
+                n,
+                k,
+                alpha,
+                a.as_ptr(),
+                lda,
+                false,
+                b.as_ptr(),
+                ldb,
+                trans_b,
+                beta,
+                want.as_mut_ptr(),
+                ldc,
+            );
+            sgemm_x86(
+                m,
+                n,
+                k,
+                alpha,
+                a.as_ptr(),
+                lda,
+                false,
+                b.as_ptr(),
+                ldb,
+                trans_b,
+                beta,
+                got.as_mut_ptr(),
+                ldc,
+            )
+        };
+        assert!(ok, "the x86 SGEMM must take NN and NT");
+        for i in 0..m {
+            for j in 0..n {
+                let idx = i * ldc + j;
+                let err = (got[idx] - want[idx]).abs();
+                assert!(
+                    err <= 1e-4 * want[idx].abs().max(1.0),
+                    "tb={trans_b} m={m} n={n} k={k} a={alpha} b={beta} ({i},{j}): {} vs {}",
+                    got[idx],
+                    want[idx]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_x86_vector_sgemm_matches_the_scalar_loops() {
+        if !crate::simd::sse41() {
+            eprintln!("skip: no SSE4.1 on this CPU");
+            return;
+        }
+        let mut seed = 0x1357_9bdfu32;
+        let ab = [
+            (1.0f32, 0.0f32),
+            (1.0, 1.0),
+            (0.5, -2.0),
+            (0.0, 0.0),
+            (2.0, 0.0),
+        ];
+        for trans_b in [false, true] {
+            for m in 1..=9 {
+                for n in 1..=17 {
+                    let k = 1 + (m * 13 + n * 7) % 37;
+                    for &(alpha, beta) in &ab {
+                        check_sgemm_case(&mut seed, m, n, k, trans_b, alpha, beta);
+                    }
+                }
+            }
+            for k in 1..=37 {
+                for (m, n) in [(9usize, 17usize), (1, 5)] {
+                    for &(alpha, beta) in &ab {
+                        check_sgemm_case(&mut seed, m, n, k, trans_b, alpha, beta);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_single_row_sgemm_matches_the_dot_products_for_one_to_five_columns() {
+        if !crate::simd::sse41() {
+            eprintln!("skip: no SSE4.1 on this CPU");
+            return;
+        }
+        let k = 13usize;
+        let a: Vec<f32> = (0..k).map(|p| (p as f32) * 0.25 - 1.5).collect();
+        for n in 1..=5 {
+            let b_bt: Vec<f32> = (0..n * k)
+                .map(|i| (((i * 7) % 11) as f32) * 0.125 - 0.5)
+                .collect();
+            let mut b_nn = vec![0f32; k * n];
+            for j in 0..n {
+                for p in 0..k {
+                    b_nn[p * n + j] = b_bt[j * k + p];
+                }
+            }
+            let want: Vec<f32> = (0..n)
+                .map(|j| (0..k).map(|p| a[p] * b_bt[j * k + p]).sum())
+                .collect();
+            let mut got_bt = vec![0f32; n];
+            let mut got_nn = vec![0f32; n];
+            let ok_bt = unsafe {
+                sgemm_x86(
+                    1,
+                    n,
+                    k,
+                    1.0,
+                    a.as_ptr(),
+                    k,
+                    false,
+                    b_bt.as_ptr(),
+                    k,
+                    true,
+                    0.0,
+                    got_bt.as_mut_ptr(),
+                    n,
+                )
+            };
+            let ok_nn = unsafe {
+                sgemm_x86(
+                    1,
+                    n,
+                    k,
+                    1.0,
+                    a.as_ptr(),
+                    k,
+                    false,
+                    b_nn.as_ptr(),
+                    n,
+                    false,
+                    0.0,
+                    got_nn.as_mut_ptr(),
+                    n,
+                )
+            };
+            assert!(ok_bt && ok_nn);
+            for j in 0..n {
+                let tol = 1e-4 * want[j].abs().max(1.0);
+                assert!(
+                    (got_bt[j] - want[j]).abs() <= tol,
+                    "BT n={n} j={j}: {} vs {}",
+                    got_bt[j],
+                    want[j]
+                );
+                assert!(
+                    (got_nn[j] - want[j]).abs() <= tol,
+                    "NN n={n} j={j}: {} vs {}",
+                    got_nn[j],
+                    want[j]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_single_row_nn_sgemm_matches_a_batch_row_bit_for_bit() {
+        if !crate::simd::sse41() {
+            eprintln!("skip: no SSE4.1 on this CPU");
+            return;
+        }
+        let mut seed = 0x2468_ace1u32;
+        for (n, k) in [
+            (1usize, 1usize),
+            (3, 7),
+            (4, 16),
+            (5, 17),
+            (17, 37),
+            (66, 65),
+            (70, 67),
+        ] {
+            let lda = k + 2;
+            let ldb = n + 3;
+            let a: Vec<f32> = (0..2 * lda).map(|_| next_f32(&mut seed)).collect();
+            let b: Vec<f32> = (0..k * ldb).map(|_| next_f32(&mut seed)).collect();
+            for &(alpha, beta) in &[(1.0f32, 0.0f32), (0.5, -2.0)] {
+                let mut one = vec![0f32; n];
+                let mut two = vec![0f32; 2 * n];
+                for j in 0..n {
+                    let init = if beta == 0.0 {
+                        f32::NAN
+                    } else {
+                        next_f32(&mut seed)
+                    };
+                    one[j] = init;
+                    two[j] = init;
+                }
+                for value in &mut two[n..] {
+                    *value = next_f32(&mut seed);
+                }
+                let ok_one = unsafe {
+                    sgemm_x86(
+                        1,
+                        n,
+                        k,
+                        alpha,
+                        a.as_ptr(),
+                        lda,
+                        false,
+                        b.as_ptr(),
+                        ldb,
+                        false,
+                        beta,
+                        one.as_mut_ptr(),
+                        n,
+                    )
+                };
+                let ok_two = unsafe {
+                    sgemm_x86(
+                        2,
+                        n,
+                        k,
+                        alpha,
+                        a.as_ptr(),
+                        lda,
+                        false,
+                        b.as_ptr(),
+                        ldb,
+                        false,
+                        beta,
+                        two.as_mut_ptr(),
+                        n,
+                    )
+                };
+                assert!(ok_one && ok_two);
+                for j in 0..n {
+                    assert_eq!(
+                        one[j].to_bits(),
+                        two[j].to_bits(),
+                        "n={n} k={k} alpha={alpha} beta={beta} col={j}: {} vs {}",
+                        one[j],
+                        two[j]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_x86_vector_sgemm_leaves_a_transposed_left_operand_to_the_loops() {
+        if !crate::simd::sse41() {
+            eprintln!("skip: no SSE4.1 on this CPU");
+            return;
+        }
+        let (a, b) = ([1.0f32, 0.0, 0.0, 1.0], [1.0f32, 2.0, 3.0, 4.0]);
+        let mut c = [0f32; 4];
+        let handled = unsafe {
+            sgemm_x86(
+                2,
+                2,
+                2,
+                1.0,
+                a.as_ptr(),
+                2,
+                true,
+                b.as_ptr(),
+                2,
+                false,
+                0.0,
+                c.as_mut_ptr(),
+                2,
+            )
+        };
+        assert!(!handled);
+    }
+
+    #[test]
+    fn concurrent_sgemm_calls_keep_their_own_scratch() {
+        if !crate::simd::sse41() {
+            eprintln!("skip: no SSE4.1 on this CPU");
+            return;
+        }
+        std::thread::scope(|scope| {
+            for t in 0..4usize {
+                scope.spawn(move || {
+                    let mut seed = 0x1357_9bdfu32 ^ (t as u32).wrapping_mul(0x9e37_79b9);
+                    for case in 0..8usize {
+                        let m = 2 + (t + case) % 7;
+                        let n = 5 + (t * 3 + case) % 13;
+                        let k = 1 + (t * 5 + case * 7) % 31;
+                        check_sgemm_case(&mut seed, m, n, k, case % 2 == 0, 1.0, 1.0);
+                    }
+                });
+            }
+        });
     }
 }

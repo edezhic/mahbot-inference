@@ -115,7 +115,6 @@ impl BenchConfig {
         if self.voices != sets::NUM_VERIFICATION_VOICES {
             reasons.push("a subset of the verification voices is measured");
         }
-        reasons.extend(crate::run::engine_arm_reasons());
         reasons.extend(crate::run::bound_reasons(
             self.timeout_secs,
             self.max_rss_mib,
@@ -201,10 +200,23 @@ impl BenchConfig {
         };
         let swap_growth_mib = crate::guard::swap_growth_ceiling(&env).map_err(Refused::new)?;
         crate::host_width::resolved_of(env("MAHBOT_HOST_F16")).map_err(Refused::new)?;
+        let raw_env = |key: &str| match env(key) {
+            Some(value) => value
+                .into_string()
+                .map(Some)
+                .map_err(std::env::VarError::NotUnicode),
+            None => Ok(None),
+        };
+        mahbot_rlx_ir::cpu_features::requested_level_with(raw_env)
+            .map_err(|error| Refused::new(anyhow!(error)))?;
+        crate::device::vector_level_of(env("MAHBOT_VECTOR_LEVEL")).map_err(Refused::new)?;
         crate::device::kv_width_of(env("MAHBOT_KV_WIDTH")).map_err(Refused::new)?;
         crate::generate::prompt_tokens_of(env("MAHBOT_PROMPT_TOKENS")).map_err(Refused::new)?;
         crate::generate::prompt_part_of(env("MAHBOT_PROMPT_PART")).map_err(Refused::new)?;
-        let arms = crate::run::arm_reasons(|name| env(name).is_some());
+        let mut arms = crate::run::arm_reasons(|name| env(name).is_some());
+        arms.extend(crate::run::engine_arm_reasons(|name| {
+            !matches!(mahbot_rlx_ir::env::resolved_with(name, raw_env), Ok(None))
+        }));
 
         Ok(Self {
             mode,
@@ -447,6 +459,102 @@ fn absolute(path: impl AsRef<Path>) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_malformed_or_non_utf8_vector_level_refuses_the_bench_config() {
+        let lock = std::env::temp_dir().join("mahbot-bench-config-test.lock");
+        let mut bad = vec![
+            ("MAHBOT_VECTOR_LEVEL", OsString::from("avx2")),
+            ("RLX_CPU_VECTOR_LEVEL", OsString::from("avx2")),
+        ];
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            bad.push(("MAHBOT_VECTOR_LEVEL", OsString::from_vec(vec![b'b', 0xff])));
+            bad.push(("RLX_CPU_VECTOR_LEVEL", OsString::from_vec(vec![b'b', 0xff])));
+        }
+        for (name, value) in bad {
+            let env = |key: &str| -> Option<OsString> {
+                match key {
+                    "MAHBOT_LOCK" => Some(lock.clone().into_os_string()),
+                    _ if key == name => Some(value.clone()),
+                    _ => None,
+                }
+            };
+            let err = BenchConfig::resolve(std::iter::empty(), env, Mode::Build)
+                .expect_err("a bad vector level must refuse the take");
+            assert!(err.to_string().contains(name), "{err}");
+        }
+    }
+
+    struct TempConfig(std::path::PathBuf);
+
+    impl TempConfig {
+        fn write(name: &str, body: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "mahbot-bench-config-{name}-{}.conf",
+                std::process::id()
+            ));
+            std::fs::write(&path, body).expect("write config");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempConfig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_malformed_or_arm_setting_in_rlx_config_reaches_the_bench_config() {
+        let lock = std::env::temp_dir().join("mahbot-bench-config-test.lock");
+        let bad = TempConfig::write("bad", "RLX_CPU_VECTOR_LEVEL = avx2\n");
+        let env = |key: &str| -> Option<OsString> {
+            match key {
+                "MAHBOT_LOCK" => Some(lock.clone().into_os_string()),
+                "RLX_CONFIG" => Some(bad.0.clone().into_os_string()),
+                _ => None,
+            }
+        };
+        let err = BenchConfig::resolve(std::iter::empty(), env, Mode::Build)
+            .expect_err("a bad level in RLX_CONFIG must refuse the take");
+        assert!(err.to_string().contains("RLX_CPU_VECTOR_LEVEL"), "{err}");
+
+        let arm = TempConfig::write("arm", "RLX_GGUF_MR = 1\n");
+        let env = |key: &str| -> Option<OsString> {
+            match key {
+                "MAHBOT_LOCK" => Some(lock.clone().into_os_string()),
+                "RLX_CONFIG" => Some(arm.0.clone().into_os_string()),
+                _ => None,
+            }
+        };
+        let cfg = BenchConfig::resolve(std::iter::empty(), env, Mode::Build).unwrap();
+        assert!(
+            cfg.screened_reasons()
+                .contains(&"RLX_GGUF_MR selects the processor multi-row A/B arm")
+        );
+    }
+
+    #[test]
+    fn both_vector_level_arms_screen_the_take() {
+        let lock = std::env::temp_dir().join("mahbot-bench-config-test.lock");
+        let env = |name: &str| -> Option<OsString> {
+            match name {
+                "MAHBOT_LOCK" => Some(lock.clone().into_os_string()),
+                "MAHBOT_VECTOR_LEVEL" | "RLX_CPU_VECTOR_LEVEL" => Some(OsString::from("baseline")),
+                _ => None,
+            }
+        };
+        let cfg = BenchConfig::resolve(std::iter::empty(), env, Mode::Build).unwrap();
+        let reasons = cfg.screened_reasons();
+        assert!(
+            reasons.contains(&"MAHBOT_VECTOR_LEVEL selects the processor vector-level A/B arm")
+        );
+        assert!(
+            reasons.contains(&"RLX_CPU_VECTOR_LEVEL selects the processor vector-level A/B arm")
+        );
+    }
 
     #[test]
     fn the_synthesis_key_covers_the_code_and_both_tts_files() {

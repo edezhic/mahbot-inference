@@ -528,26 +528,7 @@ pub(crate) fn exec_rms_norm(t: &Thunk, base: *mut u8) {
             let gamma = sl(*g, base, h);
             let beta = sl(*b, base, h);
             let output = sl_mut(*dst, base, rows * h);
-            let inv_h = 1.0 / h as f32;
-            for row in 0..rows {
-                let in_row = &input[row * h..(row + 1) * h];
-                let out_row = &mut output[row * h..(row + 1) * h];
-                // RMS = sqrt(mean(x^2) + eps); scale = 1/RMS.
-                let mut sum = 0f32;
-                for &v in in_row {
-                    sum += v;
-                }
-                let mean = sum * inv_h;
-                let mut sumsq = 0f32;
-                for &v in in_row {
-                    let d = v - mean;
-                    sumsq += d * d;
-                }
-                let inv_rms = (sumsq * inv_h + mean * mean + *eps).sqrt().recip();
-                for i in 0..h {
-                    out_row[i] = in_row[i] * inv_rms * gamma[i] + beta[i];
-                }
-            }
+            crate::kernels::rms_norm_rows(input, gamma, beta, output, rows, h, *eps);
         }
     }
 }

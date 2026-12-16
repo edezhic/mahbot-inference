@@ -435,6 +435,24 @@
         layer: EnvLayer::Runtime,
     },
     EnvVarEntry {
+        name: "RLX_CPU_VECTOR_LEVEL",
+        group: "cpu",
+        summary: "x86-64 vector level this process may use: `baseline` caps at SSE4/AVX1 with no AVX2 or FMA (Ivy Bridge class) and keeps every BLAS entry and Accelerate vForce transcendental on RLX's own baseline route instead of a vendor library, `full` (or unset) uses what the processor reports; latched for the process and a malformed value refuses the process",
+        kind: EnvKind::Enum(&["baseline", "full"]),
+        stability: EnvStability::Bisect,
+        aliases: &[],
+        layer: EnvLayer::Backend("cpu"),
+    },
+    EnvVarEntry {
+        name: "RLX_CPU_VENDOR_BLAS",
+        group: "cpu",
+        summary: "CPU: allow the linked vendor library to serve CBLAS entries and Accelerate vForce transcendentals; 0 keeps both on RLX's own route (a stock Windows build links none); any set value screens a record take",
+        kind: EnvKind::Bool,
+        stability: EnvStability::Bisect,
+        aliases: &[],
+        layer: EnvLayer::Backend("cpu"),
+    },
+    EnvVarEntry {
         name: "RLX_REPRODUCIBLE",
         group: "runtime",
         summary: "Fixed device and kernel choices instead of host-dependent ones (see mahbot_rlx_ir::reproducible)",
@@ -500,7 +518,7 @@
     EnvVarEntry {
         name: "RLX_GGUF_MR",
         group: "cpu",
-        summary: "aarch64 only: a batch of 2..=8 rows against one packed Q4_K or Q6_K weight is dotted from one read and one unpack of each block, instead of the f32 tile route; 0 restores the tile route for an A/B take",
+        summary: "aarch64 NEON or x86-64 SSE4.1: a batch of 2..=8 rows against one packed Q4_K or Q6_K weight is dotted from one read and one unpack of each block, instead of the f32 tile route; 0 restores the tile route for an A/B take",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
         aliases: &[],
@@ -1888,7 +1906,7 @@
     EnvVarEntry {
         name: "RLX_Q6K_EXACT_GEMV",
         group: "cpu",
-        summary: "aarch64 only: Q6_K decode GEMV dequantizes to f32 per block instead of quantizing the activation to Q8_K (exact, slower)",
+        summary: "Q6_K decode GEMV dequantizes to f32 per block instead of quantizing the activation to Q8_K (exact, slower)",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
         aliases: &[],

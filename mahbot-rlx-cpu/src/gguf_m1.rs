@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The skeleton the single-row integer routes share — `gguf_q6k`'s and `gguf_q8_0`'s on arm64, and
-//! `gguf_q8_0`'s on x86: one Q8_K quantisation of the activation row, then every packed weight row
-//! dotted in place by that route's own `dot`.
+//! `gguf_q6k`'s and `gguf_q8_0`'s on x86_64: one Q8_K quantisation of the activation row, then every
+//! packed weight row dotted in place by that route's own `dot`.
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 use mahbot_rlx_gguf::{Q8K_BLOCK_BYTES, QK_K};

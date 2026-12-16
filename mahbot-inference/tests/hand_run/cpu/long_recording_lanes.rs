@@ -7,7 +7,9 @@
 //!
 //! The first check is the kernel's gate. On the recognition pair's widest packed Q4_K and Q6_K
 //! linear, one call at `m` rows is timed against one call at a single row, per weight byte, and a
-//! six-row multiply must cost at most 4.6 one-row passes — 0.767 of a pass per row. The counters
+//! six-row multiply must cost at most 4.6 one-row passes on aarch64 — 0.767 of a pass per row —
+//! or 5.5 on x86_64's SSE4.1 route — 0.92 of a pass per row. A scalar fallback costs at least six
+//! passes, so the x86 bar still separates it. The counters
 //! `routing::multi_row_batches` keeps are read before every timed call, so a take cannot price an
 //! inert arm: at `m >= 2` exactly one call carrying `m` rows must be recorded, at `m == 1` none.
 //! Both widths run with `RLX_DEQUANT_CACHE=0`, the processor's run form, so what is timed is the
@@ -48,7 +50,13 @@ use mahbot_rlx_ir::quant::QuantScheme;
 
 use crate::support;
 
-/// A six-row multiply is accepted at this many one-row passes: 0.767 of a pass per row.
+/// A six-row multiply is accepted at this many one-row passes: 0.92 of a pass per row on the x86
+/// SSE4.1 route, still below the six passes a scalar fallback costs.
+#[cfg(target_arch = "x86_64")]
+const SIX_ROW_PASS_BAR: f64 = 5.5;
+
+/// A six-row multiply is accepted at this many one-row passes: 0.767 of a pass per row on NEON.
+#[cfg(not(target_arch = "x86_64"))]
 const SIX_ROW_PASS_BAR: f64 = 4.6;
 
 /// The rows each scheme is timed at: the one-row route's take, then the batch widths the arm

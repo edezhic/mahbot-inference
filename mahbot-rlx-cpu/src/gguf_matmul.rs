@@ -243,8 +243,9 @@ fn gguf_matmul_bt_ex(
     }
 
     if allow_parallel && k.is_multiple_of(block_elems) && block_elems <= QK_K {
-        // The crowded multiply: a tile of weight rows dequantised into f32 and handed to the vendor BLAS,
-        // which is the only route here that reaches the matrix units.
+        // The crowded multiply: a tile of weight rows dequantised into f32 and handed to the vendor
+        // BLAS or, without one, the x86 vector multi-row GEMM; those are the routes here that reach
+        // the matrix units.
         if crate::gguf_tiled::admits(m, k, n, scheme) {
             crate::gguf_tiled::matmul_bt(x, w_bytes, out, m, k, n, scheme);
             return;
@@ -475,9 +476,22 @@ pub(crate) fn q8_0_arm_ignores_cache(
 
 #[inline]
 fn prefer_cached_blas(k: usize, n: usize, m: usize, scheme: QuantScheme) -> bool {
-    if gguf_matmul_use_legacy() {
+    prefer_cached_route(crate::blas::vendor_blas_allowed(), k, n, m, scheme)
+}
+
+#[inline]
+fn prefer_cached_route(
+    vendor_allowed: bool,
+    k: usize,
+    n: usize,
+    m: usize,
+    scheme: QuantScheme,
+) -> bool {
+    if !vendor_allowed || gguf_matmul_use_legacy() {
         return false;
     }
+    // The cached route exists to hand a dequantized f32 slab to a vendor BLAS. Without one the fused
+    // route is the vectorized one (including the single-row GGUF GEMV), so the cache is not wanted.
     // Reproducible runs keep one path whatever the memory budget: thrashing is the host's, and the fused
     // kernel sums in another order.
     if mahbot_rlx_ir::reproducible::reproducible() {
@@ -1326,9 +1340,14 @@ fn q4k_dot_row_q8(row_bytes: &[u8], x_q8: &[u8], blocks_per_row: usize) -> f32 {
 #[inline]
 fn q4k_dot_q8_block(q4: &[u8], q8: &[u8]) -> f32 {
     #[cfg(target_arch = "x86_64")]
-    if avx2_available() {
-        // SAFETY: gated on runtime AVX2 detection; slabs are full blocks.
+    if crate::simd::avx2() {
+        // SAFETY: gated on the capped AVX2 accessor; slabs are full blocks.
         return unsafe { q4k_dot_q8_block_avx2(q4, q8) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if crate::simd::sse41() {
+        // SAFETY: gated on the capped SSE4.1 accessor; slabs are full blocks.
+        return unsafe { q4k_dot_q8_block_sse41(q4, q8) };
     }
     mahbot_rlx_gguf::q4_k_dot_q8_k(q4, q8)
 }
@@ -1394,10 +1413,111 @@ unsafe fn q4k_dot_q8_block_avx2(q4: &[u8], q8: &[u8]) -> f32 {
     }
 }
 
+/// A Q4_K super-block unpacked for SSE4.1: its scales, minimums and, for each of the four 32-byte
+/// groups, the low/high nibble vectors of both halves. Shared by the single-row and batched x86
+/// routes so their unpack cannot drift apart.
 #[cfg(target_arch = "x86_64")]
-fn avx2_available() -> bool {
-    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OK.get_or_init(|| std::is_x86_feature_detected!("avx2"))
+pub(crate) struct Q4kBlockSse41 {
+    pub d: f32,
+    pub dmin: f32,
+    pub scales: [i16; 8],
+    pub mins: [i32; 8],
+    pub nibbles: [[std::arch::x86_64::__m128i; 4]; 4],
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1,ssse3")]
+#[inline]
+pub(crate) unsafe fn q4k_unpack_sse41(q4: &[u8]) -> Q4kBlockSse41 {
+    use std::arch::x86_64::*;
+    // SAFETY: `q4` is one full Q4_K block and every load below stays inside it.
+    unsafe {
+        let d = half::f16::from_le_bytes([q4[0], q4[1]]).to_f32();
+        let dmin = half::f16::from_le_bytes([q4[2], q4[3]]).to_f32();
+        let scales_raw = &q4[4..16];
+        let mut scales = [0i16; 8];
+        let mut mins = [0i32; 8];
+        for g in 0..8 {
+            let (s, m) = mahbot_rlx_gguf::scale_min_k4(g, scales_raw);
+            scales[g] = i16::from(s);
+            mins[g] = i32::from(m);
+        }
+        let qs = q4.as_ptr().add(16);
+        let mask = _mm_set1_epi8(0x0F);
+        let mut nibbles = [[_mm_setzero_si128(); 4]; 4];
+        for p in 0..4 {
+            let qbytes0 = _mm_loadu_si128(qs.add(32 * p) as *const __m128i);
+            let qbytes1 = _mm_loadu_si128(qs.add(32 * p + 16) as *const __m128i);
+            nibbles[p] = [
+                _mm_and_si128(qbytes0, mask),
+                _mm_and_si128(qbytes1, mask),
+                _mm_and_si128(_mm_srli_epi16(qbytes0, 4), mask),
+                _mm_and_si128(_mm_srli_epi16(qbytes1, 4), mask),
+            ];
+        }
+        Q4kBlockSse41 {
+            d,
+            dmin,
+            scales,
+            mins,
+            nibbles,
+        }
+    }
+}
+
+/// Accumulate one 16-nibble Q4_K group's exact integer dot (times its 6-bit scale) into `acc`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1,ssse3")]
+#[inline]
+pub(crate) unsafe fn q4k_group_accum_sse41(
+    acc: std::arch::x86_64::__m128i,
+    nibbles: std::arch::x86_64::__m128i,
+    y: *const i8,
+    scale: i16,
+) -> std::arch::x86_64::__m128i {
+    use std::arch::x86_64::*;
+    // SAFETY: `y` points at one 16-byte slice of the activation's 256-byte body.
+    unsafe {
+        let yv = _mm_loadu_si128(y as *const __m128i);
+        let p = _mm_maddubs_epi16(nibbles, yv);
+        _mm_add_epi32(acc, _mm_madd_epi16(p, _mm_set1_epi16(scale)))
+    }
+}
+
+/// The exact integer block dot on SSE4.1: the same sums as [`q4k_dot_q8_block_avx2`] and
+/// [`mahbot_rlx_gguf::q4_k_dot_q8_k`], folded in the same order.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1,ssse3")]
+#[inline]
+unsafe fn q4k_dot_q8_block_sse41(q4: &[u8], q8: &[u8]) -> f32 {
+    use std::arch::x86_64::*;
+    // SAFETY: the caller passes full blocks, so every load below stays inside them.
+    unsafe {
+        let block = q4k_unpack_sse41(q4);
+        let yd = f32::from_le_bytes([q8[0], q8[1], q8[2], q8[3]]);
+        let q8s = q8.as_ptr().add(4) as *const i8;
+        let bsums = q8.as_ptr().add(4 + QK_K) as *const i16;
+
+        let mut sumi_min = 0i32;
+        for g in 0..8 {
+            let lo = i32::from(std::ptr::read_unaligned(bsums.add(2 * g)));
+            let hi = i32::from(std::ptr::read_unaligned(bsums.add(2 * g + 1)));
+            sumi_min += block.mins[g] * (lo + hi);
+        }
+
+        let mut acc = _mm_setzero_si128();
+        for p in 0..4 {
+            let [lo0, lo1, hi0, hi1] = block.nibbles[p];
+            let (sc0, sc1) = (block.scales[2 * p], block.scales[2 * p + 1]);
+            let ys = q8s.add(64 * p);
+            acc = q4k_group_accum_sse41(acc, lo0, ys, sc0);
+            acc = q4k_group_accum_sse41(acc, lo1, ys.add(16), sc0);
+            acc = q4k_group_accum_sse41(acc, hi0, ys.add(32), sc1);
+            acc = q4k_group_accum_sse41(acc, hi1, ys.add(48), sc1);
+        }
+        let sumi = crate::intrinsics::hsum_i32_128(acc);
+        block.d * yd * sumi as f32 - block.dmin * yd * sumi_min as f32
+    }
 }
 
 /// The two arms of the block dot differ only in their 16-element dot, so the super-block arithmetic is
@@ -1630,6 +1750,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_cached_route_yields_without_a_vendor_library() {
+        let _cache = mahbot_rlx_ir::env::scoped("RLX_DEQUANT_CACHE", "1");
+        let _legacy = mahbot_rlx_ir::env::scoped_remove("RLX_GGUF_MATMUL_LEGACY");
+        let _vendor = mahbot_rlx_ir::env::scoped("RLX_CPU_VENDOR_BLAS", "0");
+        assert!(!prefer_cached_blas(2048, 512, 1, QuantScheme::GgufQ4K));
+        assert!(!prefer_cached_blas(2048, 512, 4, QuantScheme::GgufQ4K));
+    }
+
+    #[test]
+    fn the_cached_route_requires_an_allowed_vendor_library_and_follows_the_other_switches() {
+        let _legacy = mahbot_rlx_ir::env::scoped_remove("RLX_GGUF_MATMUL_LEGACY");
+        let _repro = mahbot_rlx_ir::env::scoped("RLX_REPRODUCIBLE", "1");
+        assert!(prefer_cached_route(
+            true,
+            2048,
+            512,
+            1,
+            QuantScheme::GgufQ4K
+        ));
+        assert!(prefer_cached_route(
+            true,
+            2048,
+            512,
+            4,
+            QuantScheme::GgufQ4K
+        ));
+        assert!(!prefer_cached_route(
+            false,
+            2048,
+            512,
+            1,
+            QuantScheme::GgufQ4K
+        ));
+        assert!(!prefer_cached_route(
+            false,
+            2048,
+            512,
+            4,
+            QuantScheme::GgufQ4K
+        ));
+    }
+
+    #[test]
     fn q2_0_gemv_matches_f32_reference() {
         let k = 256; // 2 groups of 128
         let n = 48;
@@ -1766,7 +1929,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn q4k_avx2_block_dot_is_bit_exact() {
-        if !avx2_available() {
+        if !crate::simd::avx2() {
             return;
         }
         let mut seed = 11u64;
@@ -1785,6 +1948,34 @@ mod tests {
             mahbot_rlx_gguf::quantize_q8_k_row(&x, &mut q8);
             // SAFETY: AVX2 checked above; full blocks.
             let fast = unsafe { q4k_dot_q8_block_avx2(&q4, &q8) };
+            let slow = mahbot_rlx_gguf::q4_k_dot_q8_k(&q4, &q8);
+            assert_eq!(fast.to_bits(), slow.to_bits(), "{fast} vs {slow}");
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn q4k_sse41_block_dot_is_bit_exact() {
+        if !crate::simd::sse41() {
+            eprintln!("skip: no SSE4.1 on this CPU");
+            return;
+        }
+        let mut seed = 11u64;
+        let mut byte = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) as u8
+        };
+        for _ in 0..200 {
+            let mut q4: Vec<u8> = (0..mahbot_rlx_gguf::Q4K_BLOCK_BYTES)
+                .map(|_| byte())
+                .collect();
+            q4[..2].copy_from_slice(&half::f16::from_f32(0.0123).to_le_bytes());
+            q4[2..4].copy_from_slice(&half::f16::from_f32(0.0045).to_le_bytes());
+            let x: Vec<f32> = (0..QK_K).map(|_| byte() as f32 / 128.0 - 1.0).collect();
+            let mut q8 = vec![0u8; mahbot_rlx_gguf::Q8K_BLOCK_BYTES];
+            mahbot_rlx_gguf::quantize_q8_k_row(&x, &mut q8);
+            // SAFETY: SSE4.1 checked above; full blocks.
+            let fast = unsafe { q4k_dot_q8_block_sse41(&q4, &q8) };
             let slow = mahbot_rlx_gguf::q4_k_dot_q8_k(&q4, &q8);
             assert_eq!(fast.to_bits(), slow.to_bits(), "{fast} vs {slow}");
         }
@@ -1985,7 +2176,7 @@ mod tests {
 
         let (k, n) = (512usize, 64usize);
         let mut schemes = vec![mahbot_rlx_gguf::GgmlType::Q4K];
-        if crate::gguf_q6k::COMPILED {
+        if crate::gguf_q6k::available() {
             schemes.push(mahbot_rlx_gguf::GgmlType::Q6K);
         }
         if crate::gguf_q8_0::COMPILED {

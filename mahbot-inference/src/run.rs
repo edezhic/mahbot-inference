@@ -662,7 +662,7 @@ pub(crate) fn bound_reasons(timeout: u64, max_rss: u64, swap_growth: u64) -> Vec
 
 /// The A/B arms named in the environment and the reason each screens a record: one list for the
 /// stand and the wake-word bench so a new arm cannot screen one take and not the other.
-const ARMS: [(&str, &str); 7] = [
+const ARMS: [(&str, &str); 8] = [
     (
         "MAHBOT_TAIL_GROUP",
         "MAHBOT_TAIL_GROUP selects the encoder-tail A/B arm",
@@ -691,40 +691,58 @@ const ARMS: [(&str, &str); 7] = [
         "MAHBOT_PROMPT_PART",
         "MAHBOT_PROMPT_PART selects the prompt-split A/B arm",
     ),
+    (
+        "MAHBOT_VECTOR_LEVEL",
+        "MAHBOT_VECTOR_LEVEL selects the processor vector-level A/B arm",
+    ),
 ];
 
-pub(crate) fn arm_reasons(named: impl Fn(&str) -> bool) -> Vec<&'static str> {
-    ARMS.iter()
+fn reasons_from(
+    table: &[(&'static str, &'static str)],
+    named: impl Fn(&str) -> bool,
+) -> Vec<&'static str> {
+    table
+        .iter()
         .filter(|(name, _)| named(name))
         .map(|(_, reason)| *reason)
         .collect()
 }
 
+pub(crate) fn arm_reasons(named: impl Fn(&str) -> bool) -> Vec<&'static str> {
+    reasons_from(&ARMS, named)
+}
+
 /// The engines' own switches are A/B arms too: a take under one is no more a record witness than
 /// one under a `MAHBOT_*` arm.
-pub(crate) fn engine_arm_reasons() -> Vec<&'static str> {
-    [
-        (
-            "RLX_GGUF_MR",
-            "RLX_GGUF_MR selects the processor multi-row A/B arm",
-        ),
-        (
-            "RLX_WGPU_SHARE_WEIGHTS",
-            "RLX_WGPU_SHARE_WEIGHTS selects the graphics weight-sharing A/B arm",
-        ),
-        (
-            "RLX_CPU_SHARED_WEIGHTS",
-            "RLX_CPU_SHARED_WEIGHTS selects the processor weight-sharing A/B arm",
-        ),
-        (
-            "RLX_WGPU_NO_F16_STORAGE",
-            "RLX_WGPU_NO_F16_STORAGE forces the generation cache's wide fallback",
-        ),
-    ]
-    .into_iter()
-    .filter(|(name, _)| mahbot_rlx_ir::env::var(name).is_some())
-    .map(|(_, reason)| reason)
-    .collect()
+const ENGINE_ARMS: [(&str, &str); 6] = [
+    (
+        "RLX_GGUF_MR",
+        "RLX_GGUF_MR selects the processor multi-row A/B arm",
+    ),
+    (
+        "RLX_WGPU_SHARE_WEIGHTS",
+        "RLX_WGPU_SHARE_WEIGHTS selects the graphics weight-sharing A/B arm",
+    ),
+    (
+        "RLX_CPU_SHARED_WEIGHTS",
+        "RLX_CPU_SHARED_WEIGHTS selects the processor weight-sharing A/B arm",
+    ),
+    (
+        "RLX_WGPU_NO_F16_STORAGE",
+        "RLX_WGPU_NO_F16_STORAGE forces the generation cache's wide fallback",
+    ),
+    (
+        "RLX_CPU_VECTOR_LEVEL",
+        "RLX_CPU_VECTOR_LEVEL selects the processor vector-level A/B arm",
+    ),
+    (
+        "RLX_CPU_VENDOR_BLAS",
+        "RLX_CPU_VENDOR_BLAS is set (any value screens; 0 keeps CBLAS calls and Accelerate vForce off the vendor library)",
+    ),
+];
+
+pub(crate) fn engine_arm_reasons(named: impl Fn(&str) -> bool) -> Vec<&'static str> {
+    reasons_from(&ENGINE_ARMS, named)
 }
 
 pub(crate) fn screening(label: &str, bounds: Bounds) -> Vec<&'static str> {
@@ -734,6 +752,11 @@ pub(crate) fn screening(label: &str, bounds: Bounds) -> Vec<&'static str> {
     let _ = resolved_or_exit(label, crate::lanes::resolved());
     let _ = resolved_or_exit(label, crate::transcribe::resolved());
     let _ = resolved_or_exit(label, crate::device::kv_width_resolved());
+    let _ = resolved_or_exit(label, crate::device::vector_level_resolved());
+    let _ = resolved_or_exit(
+        label,
+        mahbot_rlx_ir::cpu_features::requested_level().map_err(anyhow::Error::msg),
+    );
     let _ = resolved_or_exit(label, crate::generate::prompt_tokens_resolved());
     let _ = resolved_or_exit(label, crate::generate::prompt_part_resolved());
     let mut reasons = bound_reasons(
@@ -742,7 +765,12 @@ pub(crate) fn screening(label: &str, bounds: Bounds) -> Vec<&'static str> {
         bounds.swap_growth_mib,
     );
     reasons.extend(arm_reasons(|name| std::env::var_os(name).is_some()));
-    reasons.extend(engine_arm_reasons());
+    reasons.extend(engine_arm_reasons(|name| {
+        !matches!(
+            mahbot_rlx_ir::env::var_result(name),
+            Err(std::env::VarError::NotPresent)
+        )
+    }));
     reasons
 }
 
@@ -831,6 +859,24 @@ mod tests {
         for (name, reason) in ARMS {
             assert_eq!(arm_reasons(|given| given == name), vec![reason]);
         }
+    }
+
+    #[test]
+    fn engine_arms_screen_the_run() {
+        fn named(names: &[&'static str]) -> impl Fn(&str) -> bool {
+            move |name| names.contains(&name)
+        }
+        assert_eq!(
+            engine_arm_reasons(named(&["RLX_CPU_VECTOR_LEVEL"])),
+            vec!["RLX_CPU_VECTOR_LEVEL selects the processor vector-level A/B arm"]
+        );
+        assert_eq!(
+            engine_arm_reasons(named(&["RLX_CPU_VECTOR_LEVEL", "RLX_CPU_VENDOR_BLAS"])),
+            vec![
+                "RLX_CPU_VECTOR_LEVEL selects the processor vector-level A/B arm",
+                "RLX_CPU_VENDOR_BLAS is set (any value screens; 0 keeps CBLAS calls and Accelerate vForce off the vendor library)"
+            ]
+        );
     }
 
     #[test]
