@@ -9,7 +9,7 @@
 //! ends the flags, so a prompt may begin with a dash.
 
 use anyhow::{Result, anyhow, bail};
-use mahbot_inference::generate::{Generator, Mode, check_request};
+use mahbot_inference::generate::{Generator, Mode, PREFIX_MAX_TOKENS, check_request};
 
 fn main() {
     let args = match parse() {
@@ -77,19 +77,33 @@ fn run(args: Args) -> Result<()> {
     // A malformed request is refused before the model is opened; the capacity refusal needs the
     // opened model's declared context and planned weight floor.
     check_request(&args.text, args.max)?;
-    let mut generator = Generator::open()?;
+    let mut generator = Generator::open_single_call()?;
     let answer = generator.generate(&args.text, args.max, args.mode)?;
     println!("{}", answer.text);
     eprintln!("mahbot-generate: {}", answer.footprint.cache_line());
+    let not_restorable = if answer.shared_prefix > answer.reused_prefix {
+        format!(
+            ", and {} shared tokens were not restorable",
+            answer.shared_prefix - answer.reused_prefix
+        )
+    } else {
+        String::new()
+    };
+    eprintln!(
+        "mahbot-generate: reused prefix {} of {} prompt tokens (the divergence position); the \
+         stored prefix holds at most {PREFIX_MAX_TOKENS} tokens{not_restorable}",
+        answer.reused_prefix, answer.footprint.prompt_rows,
+    );
     if answer.at_bound {
         let produced = answer.tokens.len();
-        match produced < args.max {
-            true => eprintln!(
+        if produced < args.max {
+            eprintln!(
                 "mahbot-generate: the answer ran to its {produced}-token bound, the {} asked for \
                  reduced to fit the declared context",
                 args.max
-            ),
-            false => eprintln!("mahbot-generate: the answer ran to its {produced}-token bound"),
+            );
+        } else {
+            eprintln!("mahbot-generate: the answer ran to its {produced}-token bound");
         }
     }
     Ok(())

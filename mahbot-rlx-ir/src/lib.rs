@@ -57,6 +57,7 @@ pub mod hir_extension;
 #[cfg(feature = "serialize")]
 pub mod serialize;
 pub mod shape;
+pub mod span;
 #[cfg(feature = "serialize")]
 mod value;
 pub mod variant;

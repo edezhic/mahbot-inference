@@ -23,6 +23,7 @@ pub mod music;
 mod overlap;
 mod packed;
 pub mod paths;
+mod prefix;
 pub mod readahead;
 pub mod reference;
 pub mod report;

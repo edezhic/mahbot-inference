@@ -123,6 +123,7 @@ fn grouped_gemm_reads_a_parked_weight_from_the_weight_buffer() {
             parked.offset(if n == na { pa } else { pb }),
             parked.offset(y),
             &mut PassMarks::none(),
+            true,
         );
         run_dequant_matmul_gguf_gemv_rows(
             &plain,
@@ -136,6 +137,7 @@ fn grouped_gemm_reads_a_parked_weight_from_the_weight_buffer() {
             plain.offset(if n == na { pa } else { pb }),
             plain.offset(y),
             &mut PassMarks::none(),
+            true,
         );
         let (got, want) = (
             parked.read_f32(&dev.device, &dev.queue, y),
@@ -191,6 +193,7 @@ fn a_misaligned_x_window_is_not_read_as_vec4() {
             w_off,
             y_off,
             &mut PassMarks::none(),
+            true,
         );
         let via_host = arena.read_f32(&dev.device, &dev.queue, y);
         arena.write_bytes_range(&dev.queue, x_off, &x_bytes);
@@ -206,6 +209,7 @@ fn a_misaligned_x_window_is_not_read_as_vec4() {
             w_off,
             y_off,
             &mut PassMarks::none(),
+            true,
         );
         let on_device = arena.read_f32(&dev.device, &dev.queue, y);
         assert_signal(&on_device, "the aligned reference");

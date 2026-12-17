@@ -669,17 +669,8 @@ impl CpuExecutable {
     /// Write a f32 input slice into the arena, casting to the node's dtype.
     fn storage_dtype(&self, id: NodeId) -> DType {
         let declared = self.node_dtypes.get(&id).copied().unwrap_or(DType::F32);
-        if !matches!(declared, DType::F16 | DType::BF16) {
-            return declared;
-        }
         let n_elems = self.graph.node(id).shape.num_elements().unwrap_or(0);
-        if n_elems == 0 {
-            return declared;
-        }
-        match self.arena.byte_size(id) / n_elems {
-            2 => declared,   // packed at its true width
-            _ => DType::F32, // widened by the plan
-        }
+        mahbot_rlx_ir::span::slot_storage_dtype(declared, n_elems, self.arena.byte_size(id))
     }
 
     fn write_input(&mut self, id: NodeId, data: &[f32]) {
@@ -719,18 +710,41 @@ impl CpuExecutable {
         unsafe { read_as_f32(buf.as_ptr().add(off), dtype, n_elems) }
     }
 
-    fn read_node_elems(&self, id: NodeId, start: usize, len: usize) -> Option<Vec<f32>> {
-        let n_elems = self.graph.node(id).shape.num_elements().unwrap_or(0);
-        if start.checked_add(len)? > n_elems {
+    /// The byte span of `elems` elements starting at `start` in an arena slot, after checking the
+    /// slot's extent and raw buffer bounds.
+    fn node_span(&self, id: NodeId, start: usize, elems: usize) -> Option<(usize, usize, DType)> {
+        let dtype = self.storage_dtype(id);
+        let width = dtype.size_bytes().max(1);
+        let slot_bytes = self.arena.byte_size(id);
+        let total = self
+            .graph
+            .node(id)
+            .shape
+            .num_elements()
+            .unwrap_or(slot_bytes / width);
+        let end = start.checked_add(elems)?;
+        if end > total {
             return None;
         }
-        let dtype = self.storage_dtype(id);
+        let byte_start = start.checked_mul(width)?;
+        let byte_len = elems.checked_mul(width)?;
+        if byte_start.checked_add(byte_len)? > slot_bytes {
+            return None;
+        }
+        let off = self.arena.byte_offset(id).checked_add(byte_start)?;
+        if off.checked_add(byte_len)? > self.arena.raw_buf().len() {
+            return None;
+        }
+        Some((off, byte_len, dtype))
+    }
+
+    fn read_node_elems(&self, id: NodeId, start: usize, len: usize) -> Option<Vec<f32>> {
+        let (off, _, dtype) = self.node_span(id, start, len)?;
         assert!(
             dtype != DType::U8,
             "mahbot-rlx-cpu: node {id:?} holds {} bytes of u8, which have no f32 readback",
             self.arena.byte_size(id)
         );
-        let off = self.arena.byte_offset(id) + start * dtype.size_bytes();
         let buf = self.arena.raw_buf();
         Some(unsafe { read_as_f32(buf.as_ptr().add(off), dtype, len) })
     }
@@ -1008,10 +1022,42 @@ impl ExecutableGraph for CpuExecutable {
         if let Some(id) = self.arena_slot(name) {
             return self.read_node_elems(id, row.checked_mul(row_inner)?, row_inner);
         }
+        let &id = self.input_ids.get(name)?;
         let h = self.handles.get(name)?;
         let start = row.checked_mul(row_inner)?;
-        h.get(start..start.checked_add(row_inner)?)
-            .map(<[f32]>::to_vec)
+        let end = start.checked_add(row_inner)?;
+        if end > mahbot_rlx_ir::span::declared_extent_elems(&self.graph, id, h.len()) {
+            return None;
+        }
+        h.get(start..end).map(<[f32]>::to_vec)
+    }
+
+    fn read_gpu_handle_spans(&self, spans: &[(&str, usize, usize)]) -> Vec<Option<Vec<u8>>> {
+        let read = |name: &str, elem_start: usize, elems: usize| -> Option<Vec<u8>> {
+            if let Some(id) = self.arena_slot(name) {
+                let (off, byte_len, _) = self.node_span(id, elem_start, elems)?;
+                return Some(self.arena.raw_buf()[off..off + byte_len].to_vec());
+            }
+            let &id = self.input_ids.get(name)?;
+            let h = self.handles.get(name)?;
+            let node = self.graph.node(id);
+            let declared = node.shape.dtype();
+            let dtype = mahbot_rlx_ir::span::span_storage_dtype(
+                declared,
+                node.shape.num_elements().unwrap_or(0),
+                (self.arena.has_buffer(id) && self.storage_dtype(id) == declared)
+                    .then(|| self.arena.byte_size(id)),
+            )?;
+            let end = elem_start.checked_add(elems)?;
+            if end > mahbot_rlx_ir::span::declared_extent_elems(&self.graph, id, h.len()) {
+                return None;
+            }
+            mahbot_rlx_ir::span::narrow_span_bytes(&h[elem_start..end], dtype)
+        };
+        spans
+            .iter()
+            .map(|&(name, elem_start, elems)| read(name, elem_start, elems))
+            .collect()
     }
 
     fn write_gpu_handle_rows(
@@ -2010,5 +2056,89 @@ mod tests {
             !exe.write_gpu_handle_rows("dead", 0, width, &[1.0; 4]),
             "a write the arena cannot take"
         );
+    }
+
+    #[test]
+    fn handle_spans_answer_storage_bytes_and_accept_an_in_range_empty_span() {
+        let mut g = Graph::new("spans");
+        let kv = g.input("kv", Shape::new(&[2, 4], DType::F32));
+        g.set_outputs(vec![kv]);
+        let mut exe = Session::new(Device::Cpu).compile(g);
+        let values: Vec<f32> = (1..=8).map(|i| i as f32).collect();
+        assert!(exe.bind_handle("kv", &values));
+        let answers = exe.read_gpu_handle_spans(&[
+            ("kv", 0, 8),
+            ("kv", 0, 0),
+            ("kv", 8, 0),
+            ("kv", 9, 0),
+            ("kv", 0, 9),
+            ("missing", 0, 0),
+        ]);
+        let want: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(answers[0].as_deref(), Some(want.as_slice()));
+        assert_eq!(answers[1], Some(Vec::new()));
+        assert_eq!(answers[2], Some(Vec::new()));
+        assert_eq!(answers[3], None);
+        assert_eq!(answers[4], None);
+        assert_eq!(answers[5], None);
+    }
+
+    #[test]
+    fn a_mirror_row_reader_agrees_with_the_declared_extent() {
+        let mut g = Graph::new("mirror_rows");
+        let kv = g.input("kv", Shape::new(&[2, 4], DType::F32));
+        g.set_outputs(vec![kv]);
+        let mut exe = Session::new(Device::Cpu).compile(g);
+        let values: Vec<f32> = (1..=12).map(|i| i as f32).collect();
+        assert!(exe.bind_handle("kv", &values));
+        assert_eq!(
+            exe.read_gpu_handle_row("kv", 1, 4),
+            Some(vec![5.0, 6.0, 7.0, 8.0])
+        );
+        assert!(
+            exe.read_gpu_handle_row("kv", 2, 4).is_none(),
+            "the mirror holds more rows than the node declares, but the declared extent bounds the reader"
+        );
+    }
+
+    #[test]
+    fn a_one_element_half_input_is_widened_to_f32_in_its_slot() {
+        let mut g = Graph::new("half_one");
+        let kv = g.input("kv", Shape::new(&[1], DType::F16));
+        g.set_outputs(vec![kv]);
+        let mut exe = Session::new(Device::Cpu).compile(g);
+        let want = 1.5f32.to_le_bytes().to_vec();
+        assert!(exe.bind_handle("kv", &[1.5]));
+        assert_eq!(
+            exe.read_gpu_handle_spans(&[("kv", 0, 1)])[0],
+            Some(want.clone()),
+            "a non-resident one-element half mirror serialises the widened f32 slot"
+        );
+        assert!(exe.bind_gpu_handle("kv", &[1.5]));
+        assert_eq!(
+            exe.read_gpu_handle_spans(&[("kv", 0, 1)])[0],
+            Some(want),
+            "a resident one-element half input reads the widened f32 slot"
+        );
+    }
+
+    #[test]
+    fn a_non_resident_half_handle_serialises_as_f32_when_the_slot_is_not_half() {
+        for elems in [1usize, 2] {
+            let mut g = Graph::new("half_spans");
+            let kv = g.input("kv", Shape::new(&[elems], DType::F16));
+            g.set_outputs(vec![kv]);
+            let mut exe = Session::new(Device::Cpu).compile(g);
+            let values: Vec<f32> = (1..=elems).map(|i| i as f32).collect();
+            assert!(exe.bind_handle("kv", &values));
+            let answer = exe.read_gpu_handle_spans(&[("kv", 0, elems)])[0]
+                .clone()
+                .expect("the mirror answers an in-range span");
+            assert_eq!(
+                answer.len(),
+                elems * 4,
+                "a half input the processor widens serialises as f32"
+            );
+        }
     }
 }

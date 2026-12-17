@@ -628,6 +628,24 @@ pub fn coop_gemm_admits(
     scheme_id: u32,
     device: &wgpu::Device,
 ) -> bool {
+    coop_gemm_admits_for(
+        m,
+        k,
+        n,
+        scheme_id,
+        device,
+        !mahbot_rlx_ir::env::flag("RLX_WGPU_GEMM_COOP_DISABLE"),
+    )
+}
+
+fn coop_gemm_admits_for(
+    m: usize,
+    k: usize,
+    n: usize,
+    scheme_id: u32,
+    device: &wgpu::Device,
+    allow_coop: bool,
+) -> bool {
     let tile_m = crate::kernels::COOP_GEMM_TILE_M as usize;
     let tile_n = crate::kernels::COOP_GEMM_TILE_N as usize;
     let rows = m.div_ceil(tile_m) * tile_m;
@@ -636,7 +654,7 @@ pub fn coop_gemm_admits(
         && n.is_multiple_of(tile_n)
         && rows - m <= rows / COOP_GEMM_MAX_PAD_DIVISOR
         && workgroups >= COOP_MIN_WORKGROUPS
-        && !mahbot_rlx_ir::env::flag("RLX_WGPU_GEMM_COOP_DISABLE")
+        && allow_coop
         && GemmTile::Coop.kernel(scheme_id, device).is_some()
         && crate::coop_probe::f16_f32acc_path_ok()
         && grouped_dispatch_cols(device, scheme_id, slab_row_count(GemmTile::Coop, m), k) >= n
@@ -805,7 +823,8 @@ fn dispatch_matmul_bt(
 /// one-row K-quant, the row-grouped GEMM for a multi-row K-quant or Q8_0 — and otherwise
 /// `dequant_gguf` into arena scratch, then `C = X @ W^T` via matmul_bt. Every arm above runs on the
 /// request alone; only the scratch fallback needs the address, so a call that would reach it
-/// recomputes on the host instead of writing a dequantized weight over a live slot.
+/// recomputes on the host instead of writing a dequantized weight over a live slot. `allow_coop`
+/// is the executable's compile-time route choice: false refuses the cooperative-matrix arm.
 pub fn run_dequant_matmul_gguf_gpu(
     arena: &Arena,
     device: &wgpu::Device,
@@ -819,6 +838,7 @@ pub fn run_dequant_matmul_gguf_gpu(
     slab: DequantSlab,
     out_byte_off: usize,
     marks: &mut PassMarks<'_>,
+    allow_coop: bool,
 ) {
     let host = || {
         note_route(DequantMatmulRoute::Host);
@@ -852,6 +872,7 @@ pub fn run_dequant_matmul_gguf_gpu(
             w_byte_off,
             out_byte_off,
             marks,
+            allow_coop,
         );
         return;
     }
@@ -879,6 +900,7 @@ pub fn run_dequant_matmul_gguf_gpu(
             w_byte_off,
             out_byte_off,
             marks,
+            allow_coop,
         ) {
             crate::backend::note_device_submit();
             queue.submit(std::iter::once(enc.finish()));
@@ -1076,7 +1098,8 @@ fn encode_out_slab_copy(
 
 /// Encode the fused GGUF DequantMatMul ladder into `pass`, the caller's already open compute pass.
 /// For a multi-row Q8_0 call, whose per-row loop carries its one row alone, those same declines are
-/// the *refusal* below instead, its bisect lever `RLX_WGPU_Q8_0_GEMM_DISABLE` included.
+/// the *refusal* below instead, its bisect lever `RLX_WGPU_Q8_0_GEMM_DISABLE` included. `allow_coop`
+/// is the executable's compile-time route choice: false refuses the cooperative-matrix arm.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_dequant_matmul_gguf_into_pass(
     arena: &Arena,
@@ -1091,6 +1114,7 @@ pub fn encode_dequant_matmul_gguf_into_pass(
     w_byte_off: usize,
     out_byte_off: usize,
     cache: Option<&GemvSetupCache>,
+    allow_coop: bool,
 ) -> bool {
     if m == 0 {
         return true;
@@ -1117,8 +1141,9 @@ pub fn encode_dequant_matmul_gguf_into_pass(
     // The hardware-matrix-unit arm, above the portable one: same route in the ladder's terms, the
     // arithmetic on the cooperative units instead of f32 scalars. Admitted only where the device
     // builds it and `coop_probe` has established its operand convention, so the grouped arm below
-    // stays the fallback everywhere else — and `RLX_WGPU_GEMM_COOP_DISABLE=1` stands it down whole.
-    if coop_gemm_admits(m, k, n, scheme_id, device)
+    // stays the fallback everywhere else. `allow_coop` is the executable's compile-time route
+    // choice (defaulting to `RLX_WGPU_GEMM_COOP_DISABLE` being unset).
+    if coop_gemm_admits_for(m, k, n, scheme_id, device, allow_coop)
         && encode_dequant_matmul_gguf_gemm_tiled(
             arena,
             device,
@@ -1188,6 +1213,8 @@ pub fn encode_dequant_matmul_gguf_into_pass(
     true
 }
 
+/// Encode the fused GGUF DequantMatMul ladder into `enc`, opening one compute pass. `allow_coop`
+/// is the executable's compile-time route choice: false refuses the cooperative-matrix arm.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_dequant_matmul_gguf_into(
     arena: &Arena,
@@ -1202,6 +1229,7 @@ pub fn encode_dequant_matmul_gguf_into(
     w_byte_off: usize,
     out_byte_off: usize,
     marks: &mut PassMarks<'_>,
+    allow_coop: bool,
 ) -> bool {
     let mut pass = marks.begin(enc, "mahbot-rlx-wgpu dequant_matmul_gguf pass");
     encode_dequant_matmul_gguf_into_pass(
@@ -1217,6 +1245,7 @@ pub fn encode_dequant_matmul_gguf_into(
         w_byte_off,
         out_byte_off,
         None,
+        allow_coop,
     )
 }
 
@@ -1228,7 +1257,8 @@ pub fn encode_dequant_matmul_gguf_into(
 /// command buffer and submitted here — except the calls
 /// [`DequantMatmulPath::is_provably_device_only`] admits (one row of a tiled scheme, and the
 /// row-grouped GEMM above it for a tiled or a Q8_0 one), which the run may encode into the caller's
-/// enclosing batch instead of letting this entry point submit them.
+/// enclosing batch instead of letting this entry point submit them. `allow_coop` is the
+/// executable's compile-time route choice: false refuses the cooperative-matrix arm.
 #[allow(clippy::too_many_arguments)]
 pub fn run_dequant_matmul_gguf_gemv_rows(
     arena: &Arena,
@@ -1242,6 +1272,7 @@ pub fn run_dequant_matmul_gguf_gemv_rows(
     w_byte_off: usize,
     out_byte_off: usize,
     marks: &mut PassMarks<'_>,
+    allow_coop: bool,
 ) -> bool {
     if !gemv_one_row_device_ok(scheme_id, x_byte_off, k * 4) {
         note_route(DequantMatmulRoute::Host);
@@ -1275,6 +1306,7 @@ pub fn run_dequant_matmul_gguf_gemv_rows(
         w_byte_off,
         out_byte_off,
         marks,
+        allow_coop,
     ) {
         return false;
     }
@@ -1884,6 +1916,7 @@ pub fn run_dequant_matmul_gguf_gemv(
         w_byte_off,
         out_byte_off,
         marks,
+        !mahbot_rlx_ir::env::flag("RLX_WGPU_GEMM_COOP_DISABLE"),
     );
     debug_assert!(
         handled,

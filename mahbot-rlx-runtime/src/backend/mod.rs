@@ -131,14 +131,9 @@ fn narrow_half(v: &[f32], f: impl Fn(f32) -> u16 + Sync) -> Vec<u8> {
 pub fn narrow_f32_to_bytes(v: &[f32], dt: mahbot_rlx_ir::DType) -> Vec<u8> {
     use mahbot_rlx_ir::DType;
     match dt {
-        DType::F32 => {
-            let mut bytes = Vec::with_capacity(v.len() * 4);
-            for &x in v {
-                bytes.extend_from_slice(&x.to_le_bytes());
-            }
-            bytes
+        DType::F32 | DType::F16 | DType::U8 => {
+            mahbot_rlx_ir::span::narrow_span_bytes(v, dt).expect("a span-contract dtype")
         }
-        DType::F16 => narrow_half(v, |x| half::f16::from_f32(x).to_bits()),
         DType::BF16 => narrow_half(v, |x| half::bf16::from_f32(x).to_bits()),
         DType::F64 => {
             let mut bytes = Vec::with_capacity(v.len() * 8);
@@ -148,7 +143,6 @@ pub fn narrow_f32_to_bytes(v: &[f32], dt: mahbot_rlx_ir::DType) -> Vec<u8> {
             bytes
         }
         DType::I8 => v.iter().map(|&x| x as i8 as u8).collect(),
-        DType::U8 => v.iter().map(|&x| x as u8).collect(),
         DType::I16 => {
             let mut bytes = Vec::with_capacity(v.len() * 2);
             for &x in v {
@@ -440,6 +434,12 @@ pub trait ExecutableGraph: Send {
         rows.iter()
             .map(|&(name, row, row_inner)| self.read_gpu_handle_row(name, row, row_inner))
             .collect()
+    }
+    /// Read several resident handle byte spans in one batch, one answer per request: `elems`
+    /// elements starting at `elem_start`, as raw little-endian bytes in the handle's own storage
+    /// dtype (1 byte for U8, 2 for F16, 4 for F32); `None` when unknown, out of range or unsupported.
+    fn read_gpu_handle_spans(&self, spans: &[(&str, usize, usize)]) -> Vec<Option<Vec<u8>>> {
+        vec![None; spans.len()]
     }
 
     /// Point a resident handle's row feed at the graph output a step publishes, and state how the

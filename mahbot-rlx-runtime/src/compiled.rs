@@ -760,6 +760,9 @@ impl CompiledGraph {
     pub fn read_gpu_handle_rows(&self, rows: &[(&str, usize, usize)]) -> Vec<Option<Vec<f32>>> {
         self.inner.read_gpu_handle_rows(rows)
     }
+    pub fn read_gpu_handle_spans(&self, spans: &[(&str, usize, usize)]) -> Vec<Option<Vec<u8>>> {
+        self.inner.read_gpu_handle_spans(spans)
+    }
 
     pub fn register_kv_row_feed(
         &mut self,

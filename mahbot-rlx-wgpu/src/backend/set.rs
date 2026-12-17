@@ -148,11 +148,19 @@ impl WgpuExecutable {
                 continue;
             }
             if dtype == mahbot_rlx_ir::DType::F32 {
-                let words = other
-                    .arena
-                    .read_f32_ranges(&dev.device, &dev.queue, &[(src_off, len, 4)])
-                    .pop()
-                    .expect("one answer per range asked");
+                let words = {
+                    let mut staging = self.staging();
+                    other
+                        .arena
+                        .read_f32_ranges(
+                            &dev.device,
+                            &dev.queue,
+                            &[(src_off, len, 4)],
+                            &mut staging,
+                        )
+                        .pop()
+                        .expect("one answer per range asked")
+                };
                 self.set_param(name, &words);
             } else {
                 let bytes = other

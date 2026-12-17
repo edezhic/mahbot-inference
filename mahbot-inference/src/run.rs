@@ -667,7 +667,7 @@ pub(crate) fn bound_reasons(timeout: u64, max_rss: u64, swap_growth: u64) -> Vec
 
 /// The A/B arms named in the environment and the reason each screens a record: one list for the
 /// stand and the wake-word bench so a new arm cannot screen one take and not the other.
-const ARMS: [(&str, &str); 9] = [
+const ARMS: [(&str, &str); 10] = [
     (
         "MAHBOT_TAIL_GROUP",
         "MAHBOT_TAIL_GROUP selects the encoder-tail A/B arm",
@@ -699,6 +699,10 @@ const ARMS: [(&str, &str); 9] = [
     (
         "MAHBOT_PROMPT_PART",
         "MAHBOT_PROMPT_PART selects the prompt-split A/B arm",
+    ),
+    (
+        "MAHBOT_PREFIX_REUSE",
+        "MAHBOT_PREFIX_REUSE selects the generation prefix-reuse A/B arm",
     ),
     (
         "MAHBOT_VECTOR_LEVEL",
@@ -779,6 +783,7 @@ pub(crate) fn screening(label: &str, bounds: Bounds) -> Vec<&'static str> {
     );
     let _ = resolved_or_exit(label, crate::generate::prompt_tokens_resolved());
     let _ = resolved_or_exit(label, crate::generate::prompt_part_resolved());
+    let _ = resolved_or_exit(label, crate::prefix::reuse_enabled(false));
     let mut reasons = bound_reasons(
         bounds.timeout_secs,
         bounds.max_rss_mib,

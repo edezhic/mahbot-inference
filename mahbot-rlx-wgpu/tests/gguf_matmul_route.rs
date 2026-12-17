@@ -193,6 +193,7 @@ fn one_row_slab_leg(
         at(arena.scratch_off),
         y_off,
         &mut PassMarks::none(),
+        true,
     );
     let routes = route_counts();
     let bytes = arena.read_bytes_range(&dev.device, &dev.queue, y_off, n * 4);
@@ -240,6 +241,7 @@ fn a_slabless_arena_recomputes_on_the_host() {
             slab,
             y_off,
             &mut PassMarks::none(),
+            true,
         );
         let routes = route_counts();
         let bytes = arena.read_bytes_range(&dev.device, &dev.queue, y_off, n * 4);

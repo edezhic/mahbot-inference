@@ -722,6 +722,7 @@ fn a_packed_multiply_shares_the_enclosing_batch_and_the_host_leg_still_reads_bac
         w_off,
         y_off,
         &mut mahbot_rlx_wgpu::backend::PassMarks::none(),
+        true,
     );
     let d_submits = device_submit_count();
     let d_waits = device_wait_count();

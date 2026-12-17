@@ -57,6 +57,9 @@ pub struct CompileOptions {
     pub no_io_peaks_output: bool,
     pub simplify_transposes: bool,
     pub half_casts: HalfCasts,
+    /// Whether a graphics executable may take the cooperative-matrix GEMM route for a
+    /// multi-row GGUF multiply. Default: on unless `RLX_WGPU_GEMM_COOP_DISABLE` is set.
+    pub wgpu_gemm_coop: bool,
 }
 
 /// See [`CompileOptions::half_casts`].
@@ -113,6 +116,7 @@ impl CompileOptions {
             no_io_peaks_output: false,
             simplify_transposes: false,
             half_casts: HalfCasts::Widen,
+            wgpu_gemm_coop: true,
         }
     }
 
@@ -144,6 +148,9 @@ impl CompileOptions {
         }
         if env_registry::flag("RLX_SIMPLIFY_TRANSPOSES") {
             self.simplify_transposes = true;
+        }
+        if env_registry::flag("RLX_WGPU_GEMM_COOP_DISABLE") {
+            self.wgpu_gemm_coop = false;
         }
         if env_registry::flag("RLX_NO_IO_PEAKS_OUTPUT") {
             self.no_io_peaks_output = true;
@@ -211,6 +218,10 @@ impl CompileOptions {
     }
     pub fn rng(mut self, rng: mahbot_rlx_ir::RngOptions) -> Self {
         self.rng = rng;
+        self
+    }
+    pub fn wgpu_gemm_coop(mut self, on: bool) -> Self {
+        self.wgpu_gemm_coop = on;
         self
     }
     pub fn rng_backend(mut self, backend: mahbot_rlx_ir::RngBackend) -> Self {

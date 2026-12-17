@@ -721,3 +721,29 @@ fn a_whole_cache_append_of_rows_that_are_not_whole_vectors_writes_every_outer_ro
          kernel takes `gid.y` per row and strides both operands by whole rows"
     );
 }
+
+#[test]
+fn mirror_handle_spans_answer_storage_bytes_and_accept_an_in_range_empty_span() {
+    if skip() {
+        return;
+    }
+    let mut exe = WgpuExecutable::compile(two_caches());
+    let values = rows(ROWS_A, 100.0);
+    assert!(exe.bind_gpu_handle("cache_a", &values));
+    let len = ROWS_A * W;
+    let answers = exe.read_gpu_handle_spans(&[
+        ("cache_a", 0, len),
+        ("cache_a", 0, 0),
+        ("cache_a", len, 0),
+        ("cache_a", len + 1, 0),
+        ("cache_a", 0, len + 1),
+        ("missing", 0, 0),
+    ]);
+    let want: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    assert_eq!(answers[0].as_deref(), Some(want.as_slice()));
+    assert_eq!(answers[1], Some(Vec::new()));
+    assert_eq!(answers[2], Some(Vec::new()));
+    assert_eq!(answers[3], None);
+    assert_eq!(answers[4], None);
+    assert_eq!(answers[5], None);
+}

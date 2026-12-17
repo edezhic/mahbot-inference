@@ -2820,7 +2820,17 @@ impl Arena {
     }
 
     pub fn read_f32(&self, device: &wgpu::Device, queue: &wgpu::Queue, id: NodeId) -> Vec<f32> {
-        read_f32_pooled(self, device, queue, id, &mut None)
+        self.read_f32_with_staging(device, queue, id, &mut None)
+    }
+
+    pub fn read_f32_with_staging(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        id: NodeId,
+        staging: &mut Option<ReadbackStaging>,
+    ) -> Vec<f32> {
+        read_f32_pooled(self, device, queue, id, staging)
     }
 
     pub fn read_bytes_range(
@@ -3230,14 +3240,6 @@ pub fn encode_readback_copies(
     }
 }
 
-pub fn map_readback_f32(
-    device: &wgpu::Device,
-    staging: &wgpu::Buffer,
-    layout: &ReadbackLayout,
-) -> Vec<Vec<f32>> {
-    map_readback_f32_after_submit(device, staging, layout)
-}
-
 pub fn wait_readback_map(
     device: &wgpu::Device,
     submission: wgpu::SubmissionIndex,
@@ -3264,15 +3266,12 @@ pub fn schedule_readback_map(
     receiver
 }
 
-fn map_readback_f32_after_submit(
+fn map_staging<T>(
     device: &wgpu::Device,
     staging: &wgpu::Buffer,
-    layout: &ReadbackLayout,
-) -> Vec<Vec<f32>> {
-    if layout.regions.is_empty() {
-        return Vec::new();
-    }
-    let total = layout.total_bytes;
+    total: usize,
+    decode: impl FnOnce(&[u8]) -> T,
+) -> T {
     let slice = staging.slice(..total as u64);
     let (sender, receiver) = std::sync::mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |r| {
@@ -3281,12 +3280,11 @@ fn map_readback_f32_after_submit(
     crate::backend::note_device_wait();
     let _ = device.poll(wgpu::PollType::wait_indefinitely());
     receiver.recv().unwrap().unwrap();
-
     let view = slice.get_mapped_range().expect("buffer slice mapped");
-    let outs = decode_regions(&view[..], layout);
+    let out = decode(&view[..]);
     drop(view);
     staging.unmap();
-    outs
+    out
 }
 
 pub fn decode_mapped_readback_f32(
@@ -3374,40 +3372,34 @@ pub fn read_f32_pooled(
          no f32 readback"
     );
     if arena.elem_bytes(id) == 2 {
-        // A half slot is read as bytes and widened: the copy below moves a 4-byte multiple, which a
-        // half slot's length need not be, and the answer is one f32 per element either way.
-        let bytes = arena.read_bytes_range(device, queue, off, align4(len));
+        // A half slot is read as bytes and widened: the copy moves a 4-byte multiple, which a half
+        // slot's length need not be, and the answer is one f32 per element either way.
+        let bytes = arena
+            .read_bytes_ranges(device, queue, &[(off, len)], staging)
+            .pop()
+            .expect("one range asked");
         return half_bytes_to_f32(&bytes[..len]);
     }
     let n_elems = len / 4;
     if n_elems == 0 {
         return Vec::new();
     }
-    ReadbackStaging::prepare(device, staging, len);
-    let staging = staging.as_ref().expect("staging");
+    let layout = ReadbackLayout {
+        regions: vec![(0, len)],
+        widths: vec![4],
+        total_bytes: len,
+    };
     let (src, local) = arena.resolve_w(off);
-
-    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("mahbot-rlx-wgpu readback enc"),
-    });
-    enc.copy_buffer_to_buffer(src, local as u64, &staging.buffer, 0, len as u64);
-    crate::backend::note_device_submit();
-    queue.submit(std::iter::once(enc.finish()));
-
-    let slice = staging.buffer.slice(..len as u64);
-    let (sender, receiver) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |r| {
-        let _ = sender.send(r);
-    });
-    crate::backend::note_device_wait();
-    let _ = device.poll(wgpu::PollType::wait_indefinitely());
-    receiver.recv().unwrap().unwrap();
-
-    let view = slice.get_mapped_range().expect("buffer slice mapped");
-    let out: Vec<f32> = bytemuck::cast_slice::<u8, f32>(&view).to_vec();
-    drop(view);
-    staging.buffer.unmap();
-    out
+    arena.read_layout(
+        device,
+        queue,
+        &layout,
+        staging,
+        |enc, staging_buf| {
+            enc.copy_buffer_to_buffer(src, local as u64, staging_buf, 0, len as u64);
+        },
+        |bytes, _| bytemuck::cast_slice::<u8, f32>(bytes).to_vec(),
+    )
 }
 
 pub fn read_f32_many_pooled(
@@ -3434,19 +3426,41 @@ pub fn read_f32_many_pooled(
             .collect();
     }
     let layout = ReadbackLayout::for_nodes(arena, ids);
-    ReadbackStaging::prepare(device, staging, layout.total_bytes);
-    let staging_buf = staging.as_ref().expect("staging").buffer().clone();
-
-    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("mahbot-rlx-wgpu readback batch enc"),
-    });
-    encode_readback_copies(&mut enc, arena, &staging_buf, ids, &layout);
-    crate::backend::note_device_submit();
-    queue.submit(std::iter::once(enc.finish()));
-    map_readback_f32(device, &staging_buf, &layout)
+    arena.read_layout(
+        device,
+        queue,
+        &layout,
+        staging,
+        |enc, staging_buf| encode_readback_copies(enc, arena, staging_buf, ids, &layout),
+        decode_regions,
+    )
 }
 
 impl Arena {
+    /// Copy a laid-out batch into `staging`, submit, map and decode it. The staging buffer is
+    /// reused across calls when one is supplied.
+    fn read_layout<T>(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layout: &ReadbackLayout,
+        staging: &mut Option<ReadbackStaging>,
+        encode: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Buffer),
+        decode: impl FnOnce(&[u8], &ReadbackLayout) -> T,
+    ) -> T {
+        ReadbackStaging::prepare(device, staging, layout.total_bytes);
+        let staging_buf = staging.as_ref().expect("staging").buffer().clone();
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("mahbot-rlx-wgpu range readback enc"),
+        });
+        encode(&mut enc, &staging_buf);
+        crate::backend::note_device_submit();
+        queue.submit(std::iter::once(enc.finish()));
+        map_staging(device, &staging_buf, layout.total_bytes, |bytes| {
+            decode(bytes, layout)
+        })
+    }
+
     /// Each range is `(byte offset, byte length, element width)` — four for an f32 word, two for a
     /// half plane, whose bytes widen on the way out.
     pub fn read_f32_ranges(
@@ -3454,6 +3468,7 @@ impl Arena {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         ranges: &[(usize, usize, usize)],
+        staging: &mut Option<ReadbackStaging>,
     ) -> Vec<Vec<f32>> {
         if ranges.is_empty() {
             return Vec::new();
@@ -3472,21 +3487,72 @@ impl Arena {
             layout.regions.push((start, len));
             layout.widths.push(width);
         }
-        let staging = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("mahbot-rlx-wgpu range readback"),
-            size: layout.total_bytes as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("mahbot-rlx-wgpu range readback enc"),
-        });
-        for (&(off, len, _), &(dst, _)) in ranges.iter().zip(layout.regions.iter()) {
-            self.encode_range_copies(&mut enc, &staging, off, dst, len);
+        self.read_layout(
+            device,
+            queue,
+            &layout,
+            staging,
+            |enc, staging| {
+                for (&(off, len, _), &(dst, _)) in ranges.iter().zip(layout.regions.iter()) {
+                    self.encode_range_copies(enc, staging, off, dst, len);
+                }
+            },
+            decode_regions,
+        )
+    }
+
+    /// Read arbitrary byte ranges from the arena in one submission, as raw bytes. A range need
+    /// not be word-aligned: the aligned superset is copied and trimmed, because buffer copies move
+    /// whole words.
+    pub fn read_bytes_ranges(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        ranges: &[(usize, usize)],
+        staging: &mut Option<ReadbackStaging>,
+    ) -> Vec<Vec<u8>> {
+        if ranges.is_empty() {
+            return Vec::new();
         }
-        crate::backend::note_device_submit();
-        queue.submit(std::iter::once(enc.finish()));
-        map_readback_f32(device, &staging, &layout)
+        let mut layout = ReadbackLayout {
+            regions: Vec::with_capacity(ranges.len()),
+            widths: Vec::with_capacity(ranges.len()),
+            total_bytes: 0,
+        };
+        let mut reads = Vec::with_capacity(ranges.len());
+        for &(off, len) in ranges {
+            let aligned_start = off & !3;
+            let lead = off - aligned_start;
+            let copy_len = align4(off + len) - aligned_start;
+            let dst = layout.total_bytes;
+            layout.total_bytes = align4(dst + copy_len);
+            layout.regions.push((dst, copy_len));
+            layout.widths.push(4);
+            reads.push((aligned_start, copy_len, lead, len));
+        }
+        self.read_layout(
+            device,
+            queue,
+            &layout,
+            staging,
+            |enc, staging| {
+                for (&(aligned_start, copy_len, _, _), &(dst, _)) in
+                    reads.iter().zip(layout.regions.iter())
+                {
+                    self.encode_range_copies(enc, staging, aligned_start, dst, copy_len);
+                }
+            },
+            |bytes, layout| {
+                layout
+                    .regions
+                    .iter()
+                    .zip(&reads)
+                    .map(|(&(start, _), &(_, _, lead, len))| {
+                        bytes[start + lead..start + lead + len].to_vec()
+                    })
+                    .collect()
+            },
+        )
     }
 
     fn encode_range_copies(

@@ -481,7 +481,7 @@ impl WgpuExecutable {
             if !self.arena.has(node) {
                 continue;
             }
-            let data = self.arena.read_f32(&dev.device, &dev.queue, node);
+            let data = self.read_f32(&dev.device, &dev.queue, node);
             let max = data.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
             let nz = data.iter().filter(|&&v| v != 0.0).count();
             // For a `[1, N, D]` activation, report the final row on its own. A fault confined to the last
@@ -533,7 +533,7 @@ impl WgpuExecutable {
                 .map(mahbot_rlx_ir::NodeId)
                 .filter(|w| self.arena.has(*w));
             let watched = watch.map(|w| {
-                let d = self.arena.read_f32(&dev.device, &dev.queue, w);
+                let d = self.read_f32(&dev.device, &dev.queue, w);
                 let mx = d.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
                 let n = d.iter().filter(|&&v| v != 0.0).count();
                 format!("   watch[{}] max={mx:.6} nz={n}/{}", w.0, d.len())
@@ -2190,6 +2190,7 @@ impl WgpuExecutable {
                                     *w_byte_off as usize,
                                     *out_byte_off as usize,
                                     Some(&self.gemv_setup),
+                                    self.gemm_coop,
                                 );
                                 if encoded {
                                     step_i += 1;
@@ -3495,6 +3496,7 @@ impl WgpuExecutable {
                     ReadbackLayout,
                     std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
                     Vec<usize>,
+                    wgpu::Buffer,
                 )> = None;
                 if gpu_schedule_done && !skip_readback && !defer_tail {
                     if !self.gpu_handle_feeds.is_empty() {
@@ -3524,29 +3526,28 @@ impl WgpuExecutable {
                         wait_readback_map(&dev.device, sub, &map_rx, layout.total_bytes);
                         map_rx.recv().unwrap().unwrap();
                         report.open(Phase::Readback, step_i, &self.schedule);
-                        self.debug_scans_after_run(dev);
                         // Decode before arming: `tiny` borrows `self` immutably and the borrow must end before
-                        // `arm_static_once` takes it mutably.
+                        // `arm_static_once` takes it mutably; the unmap also frees staging for a debug scan.
                         let decoded =
                             vec![decode_tiny_mapped_f32(tiny.buffer(), layout.total_bytes)];
+                        self.debug_scans_after_run(dev);
                         self.arm_static_once();
                         return self.pack_readback_outputs(&plan, decoded);
                     }
-                    ReadbackStaging::prepare(
-                        &dev.device,
-                        &mut self.readback_staging,
-                        layout.total_bytes,
-                    );
-                    if let Some(staging) = self.readback_staging.as_ref() {
-                        encode_readback_copies(
-                            &mut enc,
-                            &self.arena,
-                            staging.buffer(),
-                            &out_ids,
-                            &layout,
-                        );
-                        let map_rx = schedule_readback_map(&mut enc, staging.buffer(), &layout);
-                        fused_readback = Some((layout, map_rx, plan));
+                    {
+                        let mut staging = self.staging();
+                        ReadbackStaging::prepare(&dev.device, &mut staging, layout.total_bytes);
+                        if let Some(staging) = staging.as_ref() {
+                            encode_readback_copies(
+                                &mut enc,
+                                &self.arena,
+                                staging.buffer(),
+                                &out_ids,
+                                &layout,
+                            );
+                            let map_rx = schedule_readback_map(&mut enc, staging.buffer(), &layout);
+                            fused_readback = Some((layout, map_rx, plan, staging.buffer().clone()));
+                        }
                     }
                 }
                 crate::backend::note_device_submit();
@@ -3589,38 +3590,35 @@ impl WgpuExecutable {
                             let sub = dev.queue.submit(std::iter::once(rb_enc.finish()));
                             wait_readback_map(&dev.device, sub, &map_rx, layout.total_bytes);
                             map_rx.recv().unwrap().unwrap();
-                            self.debug_scans_after_run(dev);
-                            // Decode before arming: `tiny` borrows `self` immutably and the borrow must end before
-                            // `arm_static_once` takes it mutably.
+                            // Decode before arming: `tiny` borrows `self` immutably and the borrow must end
+                            // before `arm_static_once` takes it mutably; the unmap frees staging for scanning.
                             let decoded =
                                 vec![decode_tiny_mapped_f32(tiny.buffer(), layout.total_bytes)];
+                            self.debug_scans_after_run(dev);
                             self.arm_static_once();
                             return self.pack_readback_outputs(&plan, decoded);
                         }
-                        ReadbackStaging::prepare(
-                            &dev.device,
-                            &mut self.readback_staging,
-                            layout.total_bytes,
+                        let staging_buf = {
+                            let mut staging = self.staging();
+                            ReadbackStaging::prepare(&dev.device, &mut staging, layout.total_bytes);
+                            staging.as_ref().expect("staging").buffer().clone()
+                        };
+                        encode_readback_copies(
+                            &mut rb_enc,
+                            &self.arena,
+                            &staging_buf,
+                            &out_ids,
+                            &layout,
                         );
-                        if let Some(staging) = self.readback_staging.as_ref() {
-                            encode_readback_copies(
-                                &mut rb_enc,
-                                &self.arena,
-                                staging.buffer(),
-                                &out_ids,
-                                &layout,
-                            );
-                            let map_rx =
-                                schedule_readback_map(&mut rb_enc, staging.buffer(), &layout);
-                            crate::backend::note_device_submit();
-                            let sub = dev.queue.submit(std::iter::once(rb_enc.finish()));
-                            wait_readback_map(&dev.device, sub, &map_rx, layout.total_bytes);
-                            map_rx.recv().unwrap().unwrap();
-                            self.debug_scans_after_run(dev);
-                            let partial = decode_mapped_readback_f32(staging.buffer(), &layout);
-                            self.arm_static_once();
-                            return self.pack_readback_outputs(&plan, partial);
-                        }
+                        let map_rx = schedule_readback_map(&mut rb_enc, &staging_buf, &layout);
+                        crate::backend::note_device_submit();
+                        let sub = dev.queue.submit(std::iter::once(rb_enc.finish()));
+                        wait_readback_map(&dev.device, sub, &map_rx, layout.total_bytes);
+                        map_rx.recv().unwrap().unwrap();
+                        let partial = decode_mapped_readback_f32(&staging_buf, &layout);
+                        self.debug_scans_after_run(dev);
+                        self.arm_static_once();
+                        return self.pack_readback_outputs(&plan, partial);
                     }
                 }
                 let need_host_sync = step_i < self.schedule.len()
@@ -3651,9 +3649,7 @@ impl WgpuExecutable {
                             })
                             .collect();
                     }
-                    if let (Some((layout, map_rx, plan)), Some(staging)) =
-                        (fused_readback, self.readback_staging.as_ref())
-                    {
+                    if let Some((layout, map_rx, plan, staging)) = fused_readback {
                         report.open(Phase::Wait, step_i, &self.schedule);
                         wait_readback_map(
                             &dev.device,
@@ -3663,8 +3659,8 @@ impl WgpuExecutable {
                         );
                         map_rx.recv().unwrap().unwrap();
                         report.open(Phase::Readback, step_i, &self.schedule);
+                        let partial = decode_mapped_readback_f32(&staging, &layout);
                         self.debug_scans_after_run(dev);
-                        let partial = decode_mapped_readback_f32(staging.buffer(), &layout);
                         self.arm_static_once();
                         return self.pack_readback_outputs(&plan, partial);
                     }
@@ -3975,6 +3971,7 @@ impl WgpuExecutable {
                                 *w_byte_off as usize,
                                 *out_byte_off as usize,
                                 &mut report.marks(),
+                                self.gemm_coop,
                             );
                         if !ran {
                             crate::gguf_gpu::run_dequant_matmul_gguf_gpu(
@@ -3990,6 +3987,7 @@ impl WgpuExecutable {
                                 self.dequant_slab,
                                 *out_byte_off as usize,
                                 &mut report.marks(),
+                                self.gemm_coop,
                             );
                         }
                     }
@@ -4979,13 +4977,10 @@ impl WgpuExecutable {
         report.open(Phase::Readback, step_i, &self.schedule);
         let plan = self.readback_plan();
         let out_ids: Vec<_> = plan.iter().map(|&i| self.graph.outputs[i]).collect();
-        let partial = read_f32_many_pooled(
-            &self.arena,
-            &dev.device,
-            &dev.queue,
-            &out_ids,
-            &mut self.readback_staging,
-        );
+        let partial = {
+            let mut staging = self.staging();
+            read_f32_many_pooled(&self.arena, &dev.device, &dev.queue, &out_ids, &mut staging)
+        };
         self.pack_readback_outputs(&plan, partial)
     }
 }

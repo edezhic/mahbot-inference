@@ -17,6 +17,10 @@
 //! whole-context cache bounded to the rows that fit — the sink-plus-recent rule keeps the first
 //! sinks and the most recent ring, dropping the rest — and a call that cannot fit even the
 //! minimum rows is refused before any graph is compiled, naming the limit and what to change.
+//!
+//! A `Generator` keeps one stored prefix across calls (the policy is in `prefix.rs`), so a
+//! later prompt beginning with those tokens prefills only the differing tail. The stand's
+//! one-call measurement generator leaves reuse off; `MAHBOT_PREFIX_REUSE` is the A/B arm.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -29,9 +33,12 @@ use crate::device::{self, Cache};
 use crate::graphs::{self, Compiled, Lfm3Plan, Lfm3Sides, PlaneForm};
 use crate::host;
 use crate::loader::{Lfm3Config, Model};
+use crate::prefix::decode_f32;
 use crate::report::{self, Stopwatch};
 use crate::synth;
 use crate::tokenizer::{Decoder, Encoder};
+
+pub use crate::prefix::PREFIX_MAX_TOKENS;
 
 /// The fixed prompt-part size in tokens: machine-independent, so the same prompt takes the same
 /// split on every machine. The machine decides only how long a prompt is served at all.
@@ -116,7 +123,7 @@ impl std::fmt::Display for RetentionRule {
 pub struct Footprint {
     /// Tokens in the prompt arrangement, markers included.
     pub prompt_rows: usize,
-    /// Parts the prompt was split into.
+    /// Parts the prompt was split into (or its prefilled tail, after a reused prefix).
     pub chunks: usize,
     /// The fixed part size the split used, in tokens.
     pub part_rows: usize,
@@ -403,6 +410,25 @@ pub struct Answer {
     pub phases: Phases,
     /// This call's engine-side memory figures at its prompt length.
     pub footprint: Footprint,
+    /// Leading prompt tokens reused from an earlier call's stored prefix instead of being
+    /// prefilled; zero when nothing was reused. This is also the token position where the call
+    /// diverged from the stored prefix it resumed from, and never exceeds [`PREFIX_MAX_TOKENS`].
+    pub reused_prefix: usize,
+    /// Leading prompt tokens shared with the stored prefix, whether or not its retained layout
+    /// could restore them. It exceeds `reused_prefix` when part of the shared text was no longer
+    /// restorable (the window, the bound, or the [`PREFIX_MAX_TOKENS`] cap) and was computed again.
+    pub shared_prefix: usize,
+}
+
+/// What [`Generator::release_prefix`] gave back: the stored prefix's logical cache bytes and, when
+/// the platform reports one, the measured drop in the process's memory. Freeing a buffer need not
+/// return its pages to the OS, so the two can differ.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Released {
+    pub logical_bytes: u64,
+    pub measured_bytes: Option<u64>,
+    /// The basis `measured_bytes` was read from, e.g. `footprint` or `resident`.
+    pub measured_basis: Option<&'static str>,
 }
 
 /// What a call needs before anything is opened: text that carries a token, and a bound that asks for
@@ -411,7 +437,11 @@ pub fn check_request(text: &str, max_new: usize) -> Result<()> {
     if text.trim().is_empty() {
         bail!("the text is empty: a call needs at least one token to answer");
     }
-    if max_new == 0 {
+    check_steps(max_new)
+}
+
+fn check_steps(steps: usize) -> Result<()> {
+    if steps == 0 {
         bail!("the length bound is 0 tokens: a call asks for at least one");
     }
     Ok(())
@@ -566,24 +596,396 @@ struct Selection {
 }
 
 /// The call shape admission and forecasting depend on, apart from the whole-context row bound.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct CallShape<'a> {
     rows: usize,
     capacity: usize,
     part: usize,
-    chunks: &'a [usize],
+    chunks: Vec<usize>,
     plan: &'a Lfm3Plan,
+    capture: bool,
+}
+
+impl CallShape<'_> {
+    fn prefilled(&self) -> usize {
+        self.rows.saturating_sub(self.chunks.iter().sum::<usize>())
+    }
 }
 
 /// The shape a forecast depends on, apart from the whole-context row bound.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ForecastKey {
     rows: usize,
     capacity: usize,
     part: usize,
+    prefilled: usize,
+    capture: bool,
+    held_prefix: u64,
+    retained_prompt: Vec<usize>,
     prompt_cache: Cache,
     step_cache: Cache,
     device: mahbot_rlx_runtime::Device,
+}
+
+fn prompt_side(
+    outs: &[Option<(Vec<u8>, DType)>],
+    sides_base: usize,
+    at: usize,
+) -> Result<(Vec<u8>, DType)> {
+    let slot = at
+        .checked_sub(1)
+        .ok_or_else(|| anyhow!("the chunk output {at} has no requested slot"))?;
+    outs.get(sides_base + slot)
+        .and_then(Option::as_ref)
+        .cloned()
+        .ok_or_else(|| anyhow!("the prompt chunk answered no output {at}"))
+}
+
+/// One call's prompt and decode graphs, layout and capture: the state every phase of the call
+/// shares.
+struct CallContext<'a> {
+    cfg: &'a Lfm3Config,
+    plan: &'a Lfm3Plan,
+    chunk_plan: &'a Lfm3Plan,
+    capacity: usize,
+    bound: usize,
+    part: usize,
+    device: mahbot_rlx_runtime::Device,
+    step_cache: Cache,
+    prompt_plane: PlaneForm,
+    step_plane: PlaneForm,
+    chunk_graphs: BTreeMap<usize, Compiled>,
+    step: Compiled,
+    head: Compiled,
+    capture: Option<crate::prefix::PrefixCapture>,
+}
+
+impl CallContext<'_> {
+    /// Write one prompt chunk's attention and short-convolution side outputs into every prompt chunk
+    /// graph and the step graph, recording a half cache's raw key/value rows in the capture.
+    fn write_prompt_sides(
+        &mut self,
+        pos: usize,
+        chunk_rows: usize,
+        sides_base: usize,
+        outs: &[Option<(Vec<u8>, DType)>],
+    ) -> Result<()> {
+        for sides in &self.chunk_plan.layers {
+            match *sides {
+                Lfm3Sides::Attention {
+                    k,
+                    v,
+                    plane,
+                    window,
+                    ..
+                } => {
+                    let (kb, kd) = prompt_side(outs, sides_base, k)?;
+                    let (vb, vd) = prompt_side(outs, sides_base, v)?;
+                    // Every prompt chunk graph receives the chunk's rows and state, not only the
+                    // graph that just ran: a smaller remainder chunk has its own graph, and it must
+                    // already hold every earlier row when its turn comes. The same write also primes
+                    // the step graph's resident copy.
+                    if self.prompt_plane.pack.is_some() {
+                        if kd != DType::U8 || vd != DType::U8 {
+                            bail!(
+                                "the prompt chunk's keys and values are {kd:?} and {vd:?}, not the \
+                                 packed bytes its planes hold"
+                            );
+                        }
+                        let chunk = PlaneChunk {
+                            plane,
+                            start: pos,
+                            rows: chunk_rows,
+                            capacity: self.capacity,
+                            bound: self.bound,
+                            window,
+                            row_len: self.prompt_plane.row_elems,
+                            k: &kb,
+                            v: &vb,
+                        };
+                        for graph in self.chunk_graphs.values_mut() {
+                            write_plane_bytes_chunk(&mut graph.runner, &chunk)?;
+                        }
+                        write_plane_bytes_chunk(&mut self.step.runner, &chunk)?;
+                    } else {
+                        let kf = decode_f32(&kb, kd)?;
+                        let vf = decode_f32(&vb, vd)?;
+                        let chunk = PlaneChunk {
+                            plane,
+                            start: pos,
+                            rows: chunk_rows,
+                            capacity: self.capacity,
+                            bound: self.bound,
+                            window,
+                            row_len: self.plan.hkv,
+                            k: &kf,
+                            v: &vf,
+                        };
+                        for graph in self.chunk_graphs.values_mut() {
+                            write_plane_rows_chunk(&mut graph.runner, self.prompt_plane, &chunk)?;
+                        }
+                        write_plane_rows_chunk(&mut self.step.runner, self.step_plane, &chunk)?;
+                        if let Some(capture) = self.capture.as_mut() {
+                            capture.record_kv(plane, pos, chunk_rows, &kf, &vf)?;
+                        }
+                    }
+                }
+                Lfm3Sides::ShortConv { state, block } => {
+                    let (sb, sd) = prompt_side(outs, sides_base, state)?;
+                    let values = decode_f32(&sb, sd)?;
+                    for graph in self.chunk_graphs.values_mut() {
+                        graph
+                            .runner
+                            .write_lfm3_state_values(self.chunk_plan, block, &values)?;
+                    }
+                    self.step
+                        .runner
+                        .write_lfm3_state_values(self.plan, block, &values)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Restore the stored prefix's rows and convolution state at boundary `k` into every prompt
+    /// chunk graph and the step graph.
+    fn restore_prefix(&mut self, stored: &crate::prefix::StoredPrefix, k: usize) -> Result<()> {
+        let chunk_forms = self.chunk_graphs.len();
+        let mut runners: Vec<&mut graphs::Runner> = self
+            .chunk_graphs
+            .values_mut()
+            .map(|graph| &mut graph.runner)
+            .collect();
+        runners.push(&mut self.step.runner);
+        let mut forms = vec![self.prompt_plane; chunk_forms];
+        forms.push(self.step_plane);
+        crate::prefix::restore(
+            stored,
+            k,
+            self.plan,
+            self.cfg,
+            self.capacity,
+            self.bound,
+            &mut runners,
+            &forms,
+        )
+    }
+
+    /// Prepare this call's prefix capture and restore the stored prefix's state at `reuse_k` into
+    /// every prompt chunk graph and the step graph.
+    fn prepare_prefix(
+        &mut self,
+        old_prefix: Option<&crate::prefix::StoredPrefix>,
+        reuse: bool,
+        reuse_k: usize,
+        capture_limit: usize,
+    ) -> Result<()> {
+        let capture = if reuse {
+            Some(crate::prefix::PrefixCapture::new(
+                self.plan.blocks,
+                self.plan.planes,
+                self.cfg.d,
+                capture_limit,
+                self.step_plane.dtype == DType::F16,
+            ))
+        } else {
+            None
+        };
+        self.capture = capture;
+        if let Some(capture) = self.capture.as_mut()
+            && reuse_k > 0
+        {
+            let stored = old_prefix.ok_or_else(|| anyhow!("the stored prefix is missing"))?;
+            capture.seed_from(stored, reuse_k)?;
+        }
+        for graph in self.chunk_graphs.values_mut() {
+            graph.runner.zero_lfm3_states(self.chunk_plan)?;
+            graph.runner.zero_lfm3_planes(
+                self.chunk_plan,
+                self.capacity,
+                self.bound,
+                self.prompt_plane,
+            )?;
+        }
+        self.step
+            .runner
+            .zero_lfm3_planes(self.plan, self.capacity, self.bound, self.step_plane)?;
+        if reuse_k > 0 {
+            let stored = old_prefix.ok_or_else(|| anyhow!("the stored prefix is missing"))?;
+            self.restore_prefix(stored, reuse_k)?;
+        }
+        Ok(())
+    }
+
+    /// Prefill the prompt chunks, returning the last chunk's logits when there was one.
+    fn prefill_chunks(
+        &mut self,
+        generator: &Generator,
+        prompt: &[usize],
+        chunks: &[usize],
+        reuse_k: usize,
+    ) -> Result<Option<Vec<f32>>> {
+        let sides_len = self.chunk_plan.side_outputs.len();
+        let blocks = self.plan.blocks;
+        let mut prompt_logits = None;
+        let mut pos = reuse_k;
+        for (index, &chunk_rows) in chunks.iter().enumerate() {
+            let ids = &prompt[pos..pos + chunk_rows];
+            let embedded = generator.embed(ids)?;
+            let (cos_full, sin_full) = generator.rotation_rows(pos, chunk_rows, false);
+            let (cos_swa, sin_swa) = generator.rotation_rows(pos, chunk_rows, true);
+            let inputs = vec![
+                ("x".to_string(), embedded),
+                ("cos_full".to_string(), cos_full),
+                ("sin_full".to_string(), sin_full),
+                ("cos_swa".to_string(), cos_swa),
+                ("sin_swa".to_string(), sin_swa),
+                (
+                    "mask_global".to_string(),
+                    graphs::lfm3_chunk_mask(pos, chunk_rows, self.capacity, self.bound, None),
+                ),
+                (
+                    "mask_window".to_string(),
+                    graphs::lfm3_chunk_mask(
+                        pos,
+                        chunk_rows,
+                        self.capacity,
+                        self.bound,
+                        Some(self.cfg.window),
+                    ),
+                ),
+            ];
+            let mut read_indices: Vec<usize> = Vec::new();
+            let prompt_reads = crate::prefix::prompt_read_plan(
+                self.capture.as_ref(),
+                pos,
+                sides_len,
+                blocks,
+                &mut read_indices,
+            );
+            let sides_base = prompt_reads.as_ref().map_or(0, |reads| reads.sides_base);
+            let outs = self
+                .chunk_graphs
+                .get_mut(&chunk_rows)
+                .expect("a graph was built for every chunk size")
+                .runner
+                .run_read_bytes(&inputs, &read_indices);
+            self.write_prompt_sides(pos, chunk_rows, sides_base, &outs)?;
+            if let (Some(reads), Some(capture)) = (prompt_reads, self.capture.as_mut()) {
+                capture.record_prompt_outputs(&reads, pos, chunk_rows, blocks, &outs)?;
+            }
+            if index + 1 == chunks.len() {
+                let (lb, ld) = prompt_side(&outs, sides_base, sides_len + 1)?;
+                let last = decode_f32(&lb, ld)?;
+                if last.len() != self.cfg.d {
+                    bail!(
+                        "the prompt's last row is {} values, not {}",
+                        last.len(),
+                        self.cfg.d
+                    );
+                }
+                let out = self.head.run(&[("x".to_string(), last)]);
+                prompt_logits = Some(
+                    out.into_iter()
+                        .next()
+                        .ok_or_else(|| anyhow!("the head answered no logits"))?,
+                );
+            }
+            pos += chunk_rows;
+        }
+        Ok(prompt_logits)
+    }
+
+    /// Run one decode step against the resident planes and record its capture rows.
+    fn decode_step(
+        &mut self,
+        generator: &Generator,
+        written: usize,
+        next: usize,
+    ) -> Result<Vec<f32>> {
+        let (cos_full, sin_full) = generator.rotation(written, false);
+        let (cos_swa, sin_swa) = generator.rotation(written, true);
+        let inputs = vec![
+            ("x".to_string(), generator.embed(&[next])?),
+            ("cos_full".to_string(), cos_full),
+            ("sin_full".to_string(), sin_full),
+            ("cos_swa".to_string(), cos_swa),
+            ("sin_swa".to_string(), sin_swa),
+            (
+                "mask_global".to_string(),
+                graphs::lfm3_step_mask(written, self.capacity, self.bound, None),
+            ),
+            (
+                "mask_window".to_string(),
+                graphs::lfm3_step_mask(written, self.capacity, self.bound, Some(self.cfg.window)),
+            ),
+        ];
+        let whole_dst = graphs::Retention::of(self.bound).slot(written);
+        let step_reads = self.capture.as_ref().and_then(|capture| {
+            capture.step_reads(
+                written,
+                self.plan.step_capture_mixes(),
+                self.plan.step_capture_raws(),
+                self.step_plane,
+            )
+        });
+        let reads = step_reads
+            .as_ref()
+            .map_or_else(|| vec![1], |reads| reads.reads.clone());
+        let out = self
+            .step
+            .runner
+            .run_resident_planes_retained(
+                &inputs,
+                written,
+                whole_dst,
+                self.step_plane.row_elems,
+                &reads,
+            )
+            .ok_or_else(|| anyhow!("the resident planes refused step {written}"))?;
+        if self.plan.blocks > 0 && !self.step.runner.feed_state() {
+            bail!("the state blocks refused the move at step {written}");
+        }
+        match self.capture.as_mut() {
+            Some(capture) => {
+                capture.finish_step(written, step_reads, self.plan.blocks, self.plan.planes, out)
+            }
+            None => out
+                .into_iter()
+                .next()
+                .ok_or_else(|| anyhow!("the decode step answered no logits")),
+        }
+    }
+
+    /// Capture the completed call's prefix state under the call's key.
+    fn capture_prefix(
+        &mut self,
+        written: usize,
+        history: &[usize],
+    ) -> Result<crate::prefix::StoredPrefix> {
+        let capture = self
+            .capture
+            .take()
+            .ok_or_else(|| anyhow!("the prefix capture is missing"))?;
+        let tokens_len = written.min(crate::prefix::PREFIX_MAX_TOKENS);
+        let tokens_kept = history[..tokens_len].to_vec();
+        let planes = crate::prefix::capture_planes(
+            &self.step.runner,
+            self.plan,
+            self.capacity,
+            self.bound,
+            self.step_plane,
+            written,
+            tokens_len,
+        )?;
+        let key = crate::prefix::PrefixKey {
+            device: self.device,
+            cache: self.step_cache,
+            retention: crate::prefix::RetentionKey::of(self.capacity, self.bound),
+            part: self.part,
+        };
+        Ok(capture.into_stored(key, tokens_kept, planes))
+    }
 }
 
 pub struct Generator {
@@ -595,13 +997,18 @@ pub struct Generator {
     turn: usize,
     think: usize,
     end: usize,
-    prompt: BTreeMap<(usize, usize, usize), Compiled>,
-    step: Option<(usize, usize, Compiled)>,
+    prompt: BTreeMap<(usize, usize, usize, bool), Compiled>,
+    step: Option<(usize, usize, bool, Compiled)>,
     head: Option<Compiled>,
     /// The device and cache representation the cached graphs were built for; a change clears them
     /// rather than mixing graphs from two devices or cache forms.
     graph_key: Option<(mahbot_rlx_runtime::Device, Cache, Cache)>,
     last_forecast: Option<(ForecastKey, usize, Figures)>,
+    /// Whether this generator consults and keeps a stored prefix; the library default is on, the
+    /// stand's one-call measurement generator leaves it off.
+    reuse_allowed: bool,
+    /// The one stored prefix (the most recent successful call's sequence).
+    prefix: Option<crate::prefix::StoredPrefix>,
 }
 
 impl Generator {
@@ -646,7 +1053,48 @@ impl Generator {
             head: None,
             graph_key: None,
             last_forecast: None,
+            reuse_allowed: true,
+            prefix: None,
         })
+    }
+
+    /// A one-call measurement generator (the CLI and the stand): it neither consults nor keeps a
+    /// stored prefix, so each call pays no prefix capture and the stand's cold and warm calls
+    /// measure the same one-call work. Naming `MAHBOT_PREFIX_REUSE` explicitly still overrides
+    /// this (`on`).
+    pub fn open_single_call() -> Result<Self> {
+        let mut generator = Self::open()?;
+        generator.reuse_allowed = false;
+        Ok(generator)
+    }
+
+    /// Give the stored prefix back. Returns the logical cache bytes released and, when a memory
+    /// basis is available and a prefix was held, the measured drop in the process's memory with its
+    /// basis; a release with nothing held reports no measured figure.
+    pub fn release_prefix(&mut self) -> Released {
+        let Some(held) = self.prefix.take() else {
+            return Released::default();
+        };
+        let sample = || {
+            report::footprint()
+                .map(|(current, _)| ("footprint", current))
+                .or_else(|| report::resident_rss().map(|bytes| ("resident", bytes)))
+        };
+        let before = sample();
+        let logical_bytes = held.bytes();
+        drop(held);
+        let after = sample();
+        let (measured_bytes, measured_basis) = match (before, after) {
+            (Some((basis, before)), Some((_, after))) => {
+                (Some(before.saturating_sub(after)), Some(basis))
+            }
+            _ => (None, None),
+        };
+        Released {
+            logical_bytes,
+            measured_bytes,
+            measured_basis,
+        }
     }
 
     /// The context bound the file declares: the longest sequence, prompt and generation together,
@@ -672,6 +1120,13 @@ impl Generator {
     /// The tokens the arrangement gives `text`, markers included.
     pub fn prompt_rows(&self, text: &str) -> usize {
         self.prompt(text).len()
+    }
+
+    /// The token ids the arrangement gives `text`, markers included.
+    #[cfg(feature = "hand-run")]
+    #[doc(hidden)]
+    pub fn prompt_tokens(&self, text: &str) -> Vec<usize> {
+        self.prompt(text)
     }
 
     /// Text whose arrangement comes as close as whole words allow to `rows` prompt tokens, starting
@@ -728,8 +1183,62 @@ impl Generator {
         self.run(text, steps, Mode::Greedy, false)
     }
 
+    /// Test entry: decode from a raw token sequence, so generated tokens can appear in a later
+    /// prompt and be reused.
+    #[cfg(feature = "hand-run")]
+    #[doc(hidden)]
+    pub fn generate_token_ids_steps(&mut self, prompt: Vec<usize>, steps: usize) -> Result<Answer> {
+        if prompt.is_empty() {
+            bail!("a raw token prompt needs at least one token");
+        }
+        check_steps(steps)?;
+        self.run_prompt(prompt, steps, Mode::Greedy, false)
+    }
+
+    /// Test entry: how many prompt-chunk graphs the generator currently holds.
+    #[cfg(feature = "hand-run")]
+    #[doc(hidden)]
+    pub fn cached_prompt_graphs(&self) -> usize {
+        self.prompt.len()
+    }
+
     fn run(&mut self, text: &str, steps: usize, mode: Mode, stop_at_end: bool) -> Result<Answer> {
         check_request(text, steps)?;
+        let prompt = self.prompt(text);
+        self.run_prompt(prompt, steps, mode, stop_at_end)
+    }
+
+    /// The longest restorable boundary in the stored prefix for `prompt`.
+    fn reuse_boundary(
+        &self,
+        shared: usize,
+        part: usize,
+        capacity: usize,
+        plan: &Lfm3Plan,
+    ) -> usize {
+        let Some(stored) = self.prefix.as_ref() else {
+            return 0;
+        };
+        if stored.key.part != part {
+            return 0;
+        }
+        crate::prefix::choose_reuse(stored, shared, capacity, plan)
+    }
+
+    /// Leading prompt tokens shared with the stored prefix.
+    fn shared_prefix(&self, prompt: &[usize]) -> usize {
+        self.prefix.as_ref().map_or(0, |stored| {
+            crate::prefix::common_prefix(&stored.tokens, prompt)
+        })
+    }
+
+    fn run_prompt(
+        &mut self,
+        prompt: Vec<usize>,
+        steps: usize,
+        mode: Mode,
+        stop_at_end: bool,
+    ) -> Result<Answer> {
         let pick = match mode {
             Mode::Greedy => Pick::Greedy,
             Mode::Sample { seed } => {
@@ -742,7 +1251,6 @@ impl Generator {
                 }
             }
         };
-        let prompt = self.prompt(text);
         let rows = prompt.len();
         let context = self.context();
         if rows >= context {
@@ -752,256 +1260,205 @@ impl Generator {
         let reduced_to_fit = steps > context - rows;
         let capacity = rows + budget;
         let part = prompt_part_resolved()?;
-        let chunks = split_prompt(rows, part)?;
         let plan = Lfm3Plan::of(&self.cfg)?;
         let chunk_plan = Lfm3Plan::of_chunk(&self.cfg)?;
         let request = kv_bound_resolved()?;
-        let shape = CallShape {
+        let reuse = crate::prefix::reuse_enabled(self.reuse_allowed)?;
+        let capture_limit = capacity.min(crate::prefix::PREFIX_MAX_TOKENS);
+
+        // The boundary the stored prefix can offer before admission settles the call's key and
+        // bound: token match and layout restorability under the stored retention rule.
+        let mut shared_prefix = if reuse {
+            self.shared_prefix(&prompt)
+        } else {
+            0
+        };
+        let mut reuse_k = if reuse {
+            self.reuse_boundary(shared_prefix, part, capacity, &plan)
+        } else {
+            0
+        };
+        let mut shape = CallShape {
             rows,
             capacity,
             part,
-            chunks: &chunks,
+            chunks: split_prompt(rows - reuse_k, part)?,
             plan: &plan,
+            capture: reuse,
         };
-        let mut selection = self.select_device(&shape, request)?;
-        device::with_fallback_allowed(|| {
-            self.build(
-                &chunks,
-                capacity,
-                selection.bound,
-                selection.device,
-                selection.prompt_cache,
-                selection.step_cache,
-            )
-        })?;
-        // The graphs compiled inside `build`, so the device and its cache representation are
-        // settled now. A non-capacity graphics compile failure may have switched the device under
-        // automatic choice; discard every graph, admit the call again on the settled device, and
-        // rebuild the whole set there.
-        let mut settled = device::chosen_device().unwrap_or(selection.device);
-        if settled != selection.device {
-            // Only an automatic choice can switch devices mid-build, so the settled processor's
-            // cache and figures are re-derived and admitted before its graph set is compiled.
-            self.clear_graphs();
-            let asked = device::asked().map_err(|message| anyhow!(message))?;
-            selection = match self.resolve_on(&shape, settled, asked, request)? {
-                Candidate::Fits(selection) => selection,
-                Candidate::Refused(reason) => return Err(refused(reason)),
+
+        let (selection, shared_prefix) = loop {
+            let mut selection = self.select_device(&shape, request)?;
+            device::with_fallback_allowed(|| {
+                self.build(
+                    &shape.chunks,
+                    capacity,
+                    selection.bound,
+                    selection.device,
+                    selection.prompt_cache,
+                    selection.step_cache,
+                    reuse,
+                )
+            })?;
+            // The graphs compiled inside `build`, so the device and its cache representation are
+            // settled now. A non-capacity graphics compile failure may have switched the device
+            // under automatic choice; discard every graph, admit the call again on the settled
+            // device, and rebuild the whole set there.
+            let mut settled = device::chosen_device().unwrap_or(selection.device);
+            if settled != selection.device {
+                self.clear_graphs();
+                let asked = device::asked().map_err(|message| anyhow!(message))?;
+                selection = match self.resolve_on(&shape, settled, asked, request)? {
+                    Candidate::Fits(selection) => selection,
+                    Candidate::Refused(reason) => return Err(refused(reason)),
+                };
+                device::with_fallback_allowed(|| {
+                    self.build(
+                        &shape.chunks,
+                        capacity,
+                        selection.bound,
+                        selection.device,
+                        selection.prompt_cache,
+                        selection.step_cache,
+                        reuse,
+                    )
+                })?;
+                settled = device::chosen_device().unwrap_or(selection.device);
+            }
+            let Selection {
+                device,
+                prompt_cache,
+                step_cache,
+                bound,
+            } = selection;
+            let cache = device::cache()?;
+            if settled != device || cache != step_cache {
+                self.clear_graphs();
+                bail!("{}", settled_mismatch(device, step_cache, settled, cache));
+            }
+            let key = crate::prefix::PrefixKey {
+                device: settled,
+                cache,
+                retention: crate::prefix::RetentionKey::of(capacity, bound),
+                part,
             };
-            self.build(
-                &chunks,
-                capacity,
-                selection.bound,
-                selection.device,
-                selection.prompt_cache,
-                selection.step_cache,
-            )?;
-            settled = device::chosen_device().unwrap_or(selection.device);
-        }
+            if self.prefix.as_ref().is_some_and(|stored| stored.key != key) {
+                self.prefix = None;
+                shared_prefix = 0;
+                if reuse_k > 0 {
+                    reuse_k = 0;
+                    shape.chunks = split_prompt(rows, part)?;
+                    continue;
+                }
+            }
+            break (
+                Selection {
+                    device,
+                    prompt_cache,
+                    step_cache,
+                    bound,
+                },
+                shared_prefix,
+            );
+        };
         let Selection {
             device,
             prompt_cache,
             step_cache,
             bound,
         } = selection;
-        let cache = device::cache()?;
-        if settled != device || cache != step_cache {
-            self.clear_graphs();
-            bail!("{}", settled_mismatch(device, step_cache, settled, cache));
-        }
         let prompt_plane = PlaneForm::of(prompt_cache, plan.hkv, self.cfg.head_dim);
-        let step_plane = PlaneForm::of(cache, plan.hkv, self.cfg.head_dim);
+        let step_plane = PlaneForm::of(step_cache, plan.hkv, self.cfg.head_dim);
         let mut chunk_graphs: BTreeMap<usize, Compiled> = BTreeMap::new();
-        for size in chunks.iter().copied().collect::<BTreeSet<_>>() {
+        for size in shape.chunks.iter().copied().collect::<BTreeSet<_>>() {
             let graph = self
                 .prompt
-                .remove(&(size, capacity, bound))
+                .remove(&(size, capacity, bound, reuse))
                 .ok_or_else(|| anyhow!("the prompt chunk graph for {size} rows is missing"))?;
             chunk_graphs.insert(size, graph);
         }
-        let mut step = self
+        let step = self
             .step
             .take()
             .ok_or_else(|| anyhow!("the step graph is missing after the build"))?
-            .2;
-        let mut head = self
+            .3;
+        let head = self
             .head
             .take()
             .ok_or_else(|| anyhow!("the head graph is missing after the build"))?;
         let figures = {
             let settled = device::chosen_device().unwrap_or_else(device::of);
             let (_, weights_in_arena) = weight_policy(settled);
+            let retained = self.retained_prompt(&shape, bound, settled, prompt_cache, step_cache);
             let prompt_figures: Vec<GraphFigure> = chunk_graphs
                 .values()
                 .map(|graph| GraphFigure::compiled(graph, weights_in_arena))
+                .chain(
+                    retained
+                        .iter()
+                        .map(|&(_, graph)| GraphFigure::compiled(graph, weights_in_arena)),
+                )
                 .collect();
             self.call_figures(
                 &shape,
                 bound,
                 prompt_cache,
-                cache,
+                step_cache,
                 settled,
                 &prompt_figures,
                 GraphFigure::compiled(&step, weights_in_arena),
                 GraphFigure::compiled(&head, weights_in_arena),
             )
         };
-        // A call that fails puts its graphs back: the next call must not pay for them again.
-        let answer = (|| -> Result<Answer> {
+        let old_prefix = self.prefix.take();
+        let mut call = CallContext {
+            cfg: &self.cfg,
+            plan: &plan,
+            chunk_plan: &chunk_plan,
+            capacity,
+            bound,
+            part,
+            device,
+            step_cache,
+            prompt_plane,
+            step_plane,
+            chunk_graphs,
+            step,
+            head,
+            capture: None,
+        };
+        // A call that fails puts its graphs and its earlier stored prefix back: the next call must
+        // not pay for them again, and never sees half-written prefix state.
+        let outcome: Result<(Answer, Option<crate::prefix::StoredPrefix>)> = (|| {
             let prompt_clock = Stopwatch::start();
-            for graph in chunk_graphs.values_mut() {
-                graph.runner.zero_lfm3_states(&chunk_plan)?;
-                graph
-                    .runner
-                    .zero_lfm3_planes(&chunk_plan, capacity, bound, prompt_plane)?;
-            }
-            step.runner
-                .zero_lfm3_planes(&plan, capacity, bound, step_plane)?;
-            let sides_len = chunk_plan.side_outputs.len();
-            let read_indices: Vec<usize> = (1..=sides_len + 1).collect();
-            let mut prompt_logits: Option<Vec<f32>> = None;
-            let mut pos = 0usize;
-            for (index, &chunk_rows) in chunks.iter().enumerate() {
-                let ids = &prompt[pos..pos + chunk_rows];
-                let embedded = self.embed(ids)?;
-                let (cos_full, sin_full) = self.rotation_rows(pos, chunk_rows, false);
-                let (cos_swa, sin_swa) = self.rotation_rows(pos, chunk_rows, true);
-                let inputs = vec![
-                    ("x".to_string(), embedded),
-                    ("cos_full".to_string(), cos_full),
-                    ("sin_full".to_string(), sin_full),
-                    ("cos_swa".to_string(), cos_swa),
-                    ("sin_swa".to_string(), sin_swa),
-                    (
-                        "mask_global".to_string(),
-                        graphs::lfm3_chunk_mask(pos, chunk_rows, capacity, bound, None),
-                    ),
-                    (
-                        "mask_window".to_string(),
-                        graphs::lfm3_chunk_mask(
-                            pos,
-                            chunk_rows,
-                            capacity,
-                            bound,
-                            Some(self.cfg.window),
-                        ),
-                    ),
-                ];
-                let outs = chunk_graphs
-                    .get_mut(&chunk_rows)
-                    .expect("a graph was built for every chunk size")
-                    .runner
-                    .run_read_bytes(&inputs, &read_indices);
-                let side = |at: usize| -> Result<(Vec<u8>, DType)> {
-                    let slot = at
-                        .checked_sub(1)
-                        .ok_or_else(|| anyhow!("the chunk output {at} has no requested slot"))?;
-                    outs.get(slot)
-                        .and_then(Option::as_ref)
-                        .cloned()
-                        .ok_or_else(|| anyhow!("the prompt chunk answered no output {at}"))
-                };
-                for sides in &chunk_plan.layers {
-                    match *sides {
-                        Lfm3Sides::Attention {
-                            k,
-                            v,
-                            plane,
-                            window,
-                            ..
-                        } => {
-                            let (kb, kd) = side(k)?;
-                            let (vb, vd) = side(v)?;
-                            // Every prompt chunk graph receives the chunk's rows and state, not only
-                            // the graph that just ran: a smaller remainder chunk has its own graph,
-                            // and it must already hold every earlier row when its turn comes. The
-                            // same write also primes the step graph's resident copy.
-                            if prompt_plane.pack.is_some() {
-                                if kd != DType::U8 || vd != DType::U8 {
-                                    bail!(
-                                        "the prompt chunk's keys and values are {kd:?} and {vd:?}, \
-                                         not the packed bytes its planes hold"
-                                    );
-                                }
-                                let chunk = PlaneChunk {
-                                    plane,
-                                    start: pos,
-                                    rows: chunk_rows,
-                                    capacity,
-                                    bound,
-                                    window,
-                                    row_len: prompt_plane.row_elems,
-                                    k: &kb,
-                                    v: &vb,
-                                };
-                                for graph in chunk_graphs.values_mut() {
-                                    write_plane_bytes_chunk(&mut graph.runner, &chunk)?;
-                                }
-                                write_plane_bytes_chunk(&mut step.runner, &chunk)?;
-                            } else {
-                                let kf = decode_f32(&kb, kd)?;
-                                let vf = decode_f32(&vb, vd)?;
-                                let chunk = PlaneChunk {
-                                    plane,
-                                    start: pos,
-                                    rows: chunk_rows,
-                                    capacity,
-                                    bound,
-                                    window,
-                                    row_len: plan.hkv,
-                                    k: &kf,
-                                    v: &vf,
-                                };
-                                for graph in chunk_graphs.values_mut() {
-                                    write_plane_rows_chunk(
-                                        &mut graph.runner,
-                                        prompt_plane,
-                                        &chunk,
-                                    )?;
-                                }
-                                write_plane_rows_chunk(&mut step.runner, step_plane, &chunk)?;
-                            }
-                        }
-                        Lfm3Sides::ShortConv { state, block } => {
-                            let (sb, sd) = side(state)?;
-                            let values = decode_f32(&sb, sd)?;
-                            for graph in chunk_graphs.values_mut() {
-                                graph.runner.write_lfm3_state_values(
-                                    &chunk_plan,
-                                    block,
-                                    &values,
-                                )?;
-                            }
-                            step.runner.write_lfm3_state_values(&plan, block, &values)?;
-                        }
-                    }
+            call.prepare_prefix(old_prefix.as_ref(), reuse, reuse_k, capture_limit)?;
+            let prompt_logits = call.prefill_chunks(&*self, &prompt, &shape.chunks, reuse_k)?;
+            let prompt_logits = match prompt_logits {
+                Some(logits) => logits,
+                None => {
+                    let stored = old_prefix
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("the stored prefix is missing"))?;
+                    let hidden = stored.hidden_at(rows - 1, self.cfg.d).ok_or_else(|| {
+                        anyhow!(
+                            "the stored prefix has no hidden row at position {}",
+                            rows - 1
+                        )
+                    })?;
+                    call.head
+                        .run(&[("x".to_string(), hidden)])
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| anyhow!("the head answered no logits"))?
                 }
-                if index + 1 == chunks.len() {
-                    let (lb, ld) = side(sides_len + 1)?;
-                    let last = decode_f32(&lb, ld)?;
-                    if last.len() != self.cfg.d {
-                        bail!(
-                            "the prompt's last row is {} values, not {}",
-                            last.len(),
-                            self.cfg.d
-                        );
-                    }
-                    let out = head.run(&[("x".to_string(), last)]);
-                    prompt_logits = Some(
-                        out.into_iter()
-                            .next()
-                            .ok_or_else(|| anyhow!("the head answered no logits"))?,
-                    );
-                }
-                pos += chunk_rows;
-            }
-            let prompt_logits =
-                prompt_logits.ok_or_else(|| anyhow!("the prompt chunks answered no last row"))?;
+            };
             // The repetition penalty reads everything the call has seen, the prompt included.
             let mut history = prompt;
             let (mut next, mut margin) = pick.next(&prompt_logits, &history, 0);
             let mut margins: Vec<f32> = Vec::with_capacity(budget);
-            step.runner.register_lfm3_feeds(&plan, capacity)?;
+            call.step
+                .runner
+                .register_lfm3_feeds(call.plan, call.capacity)?;
             let prompt_ms = prompt_clock.ms();
 
             let decode_clock = Stopwatch::start();
@@ -1015,42 +1472,11 @@ impl Generator {
                     at_bound = false;
                     break;
                 }
-                let (cos_full, sin_full) = self.rotation(written, false);
-                let (cos_swa, sin_swa) = self.rotation(written, true);
-                let inputs = vec![
-                    ("x".to_string(), self.embed(&[next])?),
-                    ("cos_full".to_string(), cos_full),
-                    ("sin_full".to_string(), sin_full),
-                    ("cos_swa".to_string(), cos_swa),
-                    ("sin_swa".to_string(), sin_swa),
-                    (
-                        "mask_global".to_string(),
-                        graphs::lfm3_step_mask(written, capacity, bound, None),
-                    ),
-                    (
-                        "mask_window".to_string(),
-                        graphs::lfm3_step_mask(written, capacity, bound, Some(self.cfg.window)),
-                    ),
-                ];
-                let whole_dst = graphs::Retention::of(bound).slot(written);
-                let out = step
-                    .runner
-                    .run_resident_planes_retained(
-                        &inputs,
-                        written,
-                        whole_dst,
-                        step_plane.row_elems,
-                        &[1],
-                    )
-                    .ok_or_else(|| anyhow!("the resident planes refused step {written}"))?;
-                if plan.blocks > 0 && !step.runner.feed_state() {
-                    bail!("the state blocks refused the move at step {written}");
-                }
+                let logits = call.decode_step(&*self, written, next)?;
                 generated.push(next);
                 margins.push(margin);
                 history.push(next);
                 written += 1;
-                let logits = out.into_iter().next().expect("one output was read");
                 (next, margin) = pick.next(&logits, &history, generated.len());
             }
             let decode_ms = decode_clock.ms();
@@ -1063,7 +1489,7 @@ impl Generator {
             let kept_rows = written.min(bound);
             let footprint = Footprint {
                 prompt_rows: rows,
-                chunks: chunks.len(),
+                chunks: shape.chunks.len(),
                 part_rows: part,
                 capacity,
                 bound_rows: bound,
@@ -1078,22 +1504,43 @@ impl Generator {
                 attention_scratch: figures.attention_scratch,
                 prompt_host: figures.prompt_host,
             };
-            Ok(Answer {
-                tokens: generated,
-                text,
-                at_bound,
-                reduced_to_fit,
-                margins,
-                phases,
-                footprint,
-            })
+            let stored = if call.capture.is_some() {
+                Some(call.capture_prefix(written, &history)?)
+            } else {
+                None
+            };
+            Ok((
+                Answer {
+                    tokens: generated,
+                    text,
+                    at_bound,
+                    reduced_to_fit,
+                    margins,
+                    phases,
+                    footprint,
+                    reused_prefix: reuse_k,
+                    shared_prefix,
+                },
+                stored,
+            ))
         })();
-        for (rows, graph) in chunk_graphs {
-            self.prompt.insert((rows, capacity, bound), graph);
+        let CallContext {
+            chunk_graphs,
+            step,
+            head,
+            ..
+        } = call;
+        for (size, graph) in chunk_graphs {
+            self.prompt.insert((size, capacity, bound, reuse), graph);
         }
-        self.step = Some((capacity, bound, step));
+        self.step = Some((capacity, bound, reuse, step));
         self.head = Some(head);
-        answer
+        let (prefix, outcome) = match outcome {
+            Ok((value, stored)) => (stored.or(old_prefix), Ok(value)),
+            Err(error) => (old_prefix, Err(error)),
+        };
+        self.prefix = prefix;
+        outcome
     }
 
     /// One rotation class at one position.
@@ -1130,17 +1577,24 @@ impl Generator {
         bound: usize,
         prompt_cache: Cache,
         step_cache: Cache,
+        capture: bool,
     ) -> Result<(
-        BTreeMap<(usize, usize, usize), Compiled>,
+        BTreeMap<(usize, usize, usize, bool), Compiled>,
         Option<Compiled>,
         Option<Compiled>,
     )> {
         let wanted: BTreeSet<usize> = chunks.iter().copied().collect();
         let mut prompt = BTreeMap::new();
+        // Prompt chunks take the row-grouped packed GEMM route so a row's arithmetic does not
+        // depend on the chunk's row count; a restored prefix then matches a from-scratch call of
+        // any prompt sharing it. The route is a compile choice of these graphs, not a process
+        // toggle, so no other flow's graphs are affected.
+        let prompt_options = mahbot_rlx_runtime::CompileOptions::new().wgpu_gemm_coop(false);
         for rows in wanted {
-            if !self.prompt.contains_key(&(rows, capacity, bound)) {
-                let compiled = crate::report::compiled(
+            if !self.prompt.contains_key(&(rows, capacity, bound, capture)) {
+                let compiled = crate::report::compiled_with_options(
                     &graphs::lfm3_prompt_name(rows, capacity, bound),
+                    &prompt_options,
                     || {
                         graphs::lfm3_prompt_chunk(
                             Arc::clone(&self.model),
@@ -1148,19 +1602,28 @@ impl Generator {
                             capacity,
                             bound,
                             prompt_cache,
+                            capture,
                         )
                     },
                 )?;
-                prompt.insert((rows, capacity, bound), compiled);
+                prompt.insert((rows, capacity, bound, capture), compiled);
             }
         }
-        let step = if matches!(&self.step, Some((held_capacity, held_bound, _)) if *held_capacity == capacity && *held_bound == bound)
+        let step = if matches!(&self.step, Some((held_capacity, held_bound, held_capture, _)) if *held_capacity == capacity && *held_bound == bound && *held_capture == capture)
         {
             None
         } else {
             Some(crate::report::compiled(
                 &graphs::lfm3_step_name(capacity, bound),
-                || graphs::lfm3_step_with(Arc::clone(&self.model), capacity, bound, step_cache),
+                || {
+                    graphs::lfm3_step_capture(
+                        Arc::clone(&self.model),
+                        capacity,
+                        bound,
+                        step_cache,
+                        capture,
+                    )
+                },
             )?)
         };
         let head = if self.head.is_some() {
@@ -1184,6 +1647,7 @@ impl Generator {
         device: mahbot_rlx_runtime::Device,
         prompt_cache: Cache,
         step_cache: Cache,
+        capture: bool,
     ) -> Result<()> {
         let key = (device, prompt_cache, step_cache);
         if self.graph_key != Some(key) {
@@ -1192,23 +1656,28 @@ impl Generator {
         let wanted: BTreeSet<usize> = chunks.iter().copied().collect();
         // Drop graphs the new call cannot reuse before compiling, so a reused generator never
         // holds both the old capacity set and the new one.
-        self.prompt.retain(|&(rows, held_capacity, held_bound), _| {
-            held_capacity == capacity && held_bound == bound && wanted.contains(&rows)
-        });
+        let keep_all = wanted.is_empty();
+        self.prompt
+            .retain(|&(rows, held_capacity, held_bound, held_capture), _| {
+                held_capacity == capacity
+                    && held_bound == bound
+                    && held_capture == capture
+                    && (keep_all || wanted.contains(&rows))
+            });
         if self
             .step
             .as_ref()
-            .is_some_and(|(held_capacity, held_bound, _)| {
-                *held_capacity != capacity || *held_bound != bound
+            .is_some_and(|(held_capacity, held_bound, held_capture, _)| {
+                *held_capacity != capacity || *held_bound != bound || *held_capture != capture
             })
         {
             self.step = None;
         }
-        match self.compile_missing(chunks, capacity, bound, prompt_cache, step_cache) {
+        match self.compile_missing(chunks, capacity, bound, prompt_cache, step_cache, capture) {
             Ok((prompt, step, head)) => {
                 self.prompt.extend(prompt);
                 if let Some(step) = step {
-                    self.step = Some((capacity, bound, step));
+                    self.step = Some((capacity, bound, capture, step));
                 }
                 if let Some(head) = head {
                     self.head = Some(head);
@@ -1237,22 +1706,29 @@ impl Generator {
         device: mahbot_rlx_runtime::Device,
         bound: usize,
     ) -> Result<Figures> {
+        let retained = self.retained_prompt(shape, bound, device, prompt_cache, step_cache);
+        let mut retained_rows: Vec<usize> = retained.iter().map(|&(rows, _)| rows).collect();
+        retained_rows.sort_unstable();
         let key = ForecastKey {
             rows: shape.rows,
             capacity: shape.capacity,
             part: shape.part,
+            prefilled: shape.prefilled(),
+            capture: shape.capture,
+            held_prefix: self.prefix.as_ref().map_or(0, |prefix| prefix.bytes()),
+            retained_prompt: retained_rows,
             prompt_cache,
             step_cache,
             device,
         };
-        if let Some((held, held_bound, forecast)) = self.last_forecast
-            && held == key
-            && held_bound == bound
+        if let Some((held, held_bound, forecast)) = &self.last_forecast
+            && held == &key
+            && *held_bound == bound
         {
-            return Ok(forecast);
+            return Ok(*forecast);
         }
         let computed = device::catch_quiet(|| {
-            self.compute_forecast(shape, bound, prompt_cache, step_cache, device)
+            self.compute_forecast(shape, bound, prompt_cache, step_cache, device, &retained)
         });
         // The throwaway planned graphs leave their build record in this thread's emit thread-locals;
         // clear it so only a real compile owns the record.
@@ -1335,6 +1811,19 @@ impl Generator {
             .chain([step_graph.activation, head_graph.activation])
             .max()
             .unwrap_or(0);
+        let held = self.prefix.as_ref().map_or(0, |prefix| prefix.bytes());
+        let prefix_host = held
+            + if shape.capture {
+                crate::prefix::capture_host_bytes(
+                    shape.plan,
+                    &self.cfg,
+                    shape.capacity,
+                    step_plane,
+                    self.cfg.head.vocab(),
+                )
+            } else {
+                0
+            };
         Figures {
             weights,
             state,
@@ -1349,9 +1838,32 @@ impl Generator {
                 shape.capacity,
                 bound,
                 prompt_plane,
-            ),
+                shape.capture,
+            ) + prefix_host,
             max_graph_arena,
         }
+    }
+
+    /// Compiled prompt-chunk graphs a call keeps resident without using them: a full-prefix reuse
+    /// (no chunks) leaves the generator's same-shape prompt graphs in place.
+    fn retained_prompt(
+        &self,
+        shape: &CallShape<'_>,
+        bound: usize,
+        device: mahbot_rlx_runtime::Device,
+        prompt_cache: Cache,
+        step_cache: Cache,
+    ) -> Vec<(usize, &Compiled)> {
+        if !shape.chunks.is_empty() || self.graph_key != Some((device, prompt_cache, step_cache)) {
+            return Vec::new();
+        }
+        self.prompt
+            .iter()
+            .filter(|&(&(_, capacity, held_bound, capture), _)| {
+                capacity == shape.capacity && held_bound == bound && capture == shape.capture
+            })
+            .map(|(&(rows, ..), graph)| (rows, graph))
+            .collect()
     }
 
     fn compute_forecast(
@@ -1361,6 +1873,7 @@ impl Generator {
         prompt_cache: Cache,
         step_cache: Cache,
         device: mahbot_rlx_runtime::Device,
+        retained: &[(usize, &Compiled)],
     ) -> Result<Figures> {
         let unique: BTreeSet<usize> = shape.chunks.iter().copied().collect();
         let mut prompt_graphs = Vec::with_capacity(unique.len());
@@ -1371,14 +1884,26 @@ impl Generator {
                 shape.capacity,
                 bound,
                 prompt_cache,
+                shape.capture,
             )?;
             let graph = built.into_graph()?;
             let weights = graphs::built_weights_bytes(&graph);
             let arena = mahbot_rlx_runtime::planned_graph_bytes(graph, device);
             prompt_graphs.push(GraphFigure::planned(arena, weights));
         }
-        let built =
-            graphs::lfm3_step_with(Arc::clone(&self.model), shape.capacity, bound, step_cache)?;
+        let (_, weights_in_arena) = weight_policy(device);
+        prompt_graphs.extend(
+            retained
+                .iter()
+                .map(|&(_, graph)| GraphFigure::compiled(graph, weights_in_arena)),
+        );
+        let built = graphs::lfm3_step_capture(
+            Arc::clone(&self.model),
+            shape.capacity,
+            bound,
+            step_cache,
+            shape.capture,
+        )?;
         let graph = built.into_graph()?;
         let weights = graphs::built_weights_bytes(&graph);
         let arena = mahbot_rlx_runtime::planned_graph_bytes(graph, device);
@@ -1458,7 +1983,7 @@ impl Generator {
                 let base_shape = CallShape {
                     rows: shape.rows,
                     capacity: shape.rows,
-                    ..*shape
+                    ..shape.clone()
                 };
                 let base = self.forecast_for(
                     &base_shape,
@@ -1960,21 +2485,6 @@ fn ceiling_refusal(
 }
 
 /// The f32 values of a chunk output, from the dtype the backend answered.
-fn decode_f32(bytes: &[u8], dtype: DType) -> Result<Vec<f32>> {
-    match dtype {
-        DType::F32 => {
-            if !bytes.len().is_multiple_of(4) {
-                bail!("a f32 output of {} bytes is not whole values", bytes.len());
-            }
-            Ok(bytes
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect())
-        }
-        other => bail!("the prompt chunk answered {other:?}, not f32 values"),
-    }
-}
-
 /// The contiguous `(chunk row offset, slot, rows)` runs a prompt chunk of `rows` rows at `start`
 /// leaves in a resident plane: a windowed plane keeps the last rows its ring holds; a
 /// whole-context plane keeps the rows the sink-plus-recent rule still holds after the chunk, with

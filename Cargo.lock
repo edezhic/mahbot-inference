@@ -642,6 +642,7 @@ version = "0.3.0"
 dependencies = [
  "aes",
  "bincode",
+ "half",
  "serde",
  "serde_json",
  "smallvec",

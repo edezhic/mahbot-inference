@@ -43,7 +43,11 @@ impl Backend for WgpuBackend {
         };
         let (graph, io_manifest) = cpu_low_precision::prepare_f32_exec_graph(graph);
         Box::new(WgpuExecutableWrapper {
-            inner: WgpuExecutable::compile_rng(graph, options.rng),
+            inner: WgpuExecutable::compile_rng_with_gemm_coop(
+                graph,
+                options.rng,
+                options.wgpu_gemm_coop,
+            ),
             io_manifest,
         })
     }
@@ -54,7 +58,11 @@ impl Backend for WgpuBackend {
         let graph = prepare_fused_graph(graph, options, mahbot_rlx_wgpu::SUPPORTED_OPS, "wgpu");
         let (graph, io_manifest) = cpu_low_precision::prepare_f32_exec_graph(graph);
         Box::new(WgpuExecutableWrapper {
-            inner: WgpuExecutable::compile_rng(graph, options.rng),
+            inner: WgpuExecutable::compile_rng_with_gemm_coop(
+                graph,
+                options.rng,
+                options.wgpu_gemm_coop,
+            ),
             io_manifest,
         })
     }
@@ -194,6 +202,9 @@ impl ExecutableGraph for WgpuExecutableWrapper {
     }
     fn read_gpu_handle_rows(&self, rows: &[(&str, usize, usize)]) -> Vec<Option<Vec<f32>>> {
         self.inner.read_gpu_handle_rows(rows)
+    }
+    fn read_gpu_handle_spans(&self, spans: &[(&str, usize, usize)]) -> Vec<Option<Vec<u8>>> {
+        self.inner.read_gpu_handle_spans(spans)
     }
     fn prepare_resident_gpu_handle(&mut self, name: &str) -> bool {
         self.inner.prepare_resident_gpu_handle(name)

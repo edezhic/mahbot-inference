@@ -165,6 +165,13 @@ impl ExecutableGraph for DeferredExecutable {
         self.rng
     }
 
+    fn read_gpu_handle_spans(&self, spans: &[(&str, usize, usize)]) -> Vec<Option<Vec<u8>>> {
+        match &self.current {
+            Some((_, inner)) => inner.read_gpu_handle_spans(spans),
+            None => vec![None; spans.len()],
+        }
+    }
+
     fn clone_box(&self) -> Box<dyn ExecutableGraph> {
         panic!("DeferredExecutable (dynamic-shape graph) does not support clone_box");
     }

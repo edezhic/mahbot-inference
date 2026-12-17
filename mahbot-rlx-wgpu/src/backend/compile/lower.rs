@@ -1307,10 +1307,11 @@ fn note_host_reads(graph: &Graph, node: &mahbot_rlx_ir::Node) {
 pub(crate) fn compile_static_inner(
     graph: Graph,
     rng: std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
+    gemm_coop: bool,
 ) -> crate::backend::WgpuExecutable {
     let _bracket = crate::compile_report::Bracket::open();
     FOLDED_HOSTED.with(|f| f.set(false));
-    let exe = compile_static_with(graph.clone(), rng.clone(), true);
+    let exe = compile_static_with(graph.clone(), rng.clone(), gemm_coop, true);
     if FOLDED_HOSTED.with(|f| f.replace(false)) {
         if mahbot_rlx_ir::env::flag("RLX_WGPU_STRIPE_VERBOSE") {
             eprintln!(
@@ -1319,7 +1320,7 @@ pub(crate) fn compile_static_inner(
         }
         crate::compile_report::restart();
         drop(exe);
-        compile_static_with(graph, rng, false)
+        compile_static_with(graph, rng, gemm_coop, false)
     } else {
         exe
     }
@@ -1328,6 +1329,7 @@ pub(crate) fn compile_static_inner(
 fn compile_static_with(
     graph: Graph,
     rng: std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
+    gemm_coop: bool,
     folds: bool,
 ) -> crate::backend::WgpuExecutable {
     let dev = wgpu_device().expect("mahbot-rlx-wgpu: no compatible adapter found");
@@ -11920,6 +11922,7 @@ fn compile_static_with(
         range_coverage: HashMap::new(),
         active_extent: None,
         uniforms_active_extent: None,
+        gemm_coop,
         coop_f16_vk,
         coop_f16_b_param,
         coop_f16_vk_wide_b: HashSet::new(),
@@ -11927,7 +11930,7 @@ fn compile_static_with(
         coop_f16_vk_a_off,
         coop_f16_host_activations,
         stashed_params: HashMap::new(),
-        readback_staging: None,
+        readback_staging: std::sync::Mutex::new(None),
         tiny_readback: None,
         dispatch_only: false,
         gpu_handles: HashMap::new(),

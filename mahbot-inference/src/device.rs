@@ -12,7 +12,7 @@ use std::sync::{Mutex, OnceLock};
 use anyhow::{Result, anyhow, bail};
 use mahbot_rlx_ir::Graph;
 use mahbot_rlx_ir::cpu_features::Level;
-use mahbot_rlx_runtime::{CompiledGraph, Device, Session};
+use mahbot_rlx_runtime::{CompileOptions, CompiledGraph, Device, Session};
 
 const VAR: &str = "MAHBOT_DEVICE";
 
@@ -440,6 +440,19 @@ fn decide_cache() -> Result<Cache> {
 }
 
 pub(crate) fn compile(graph: &Graph) -> Result<CompiledGraph> {
+    compile_inner(graph, None)
+}
+
+/// Compile one graph with explicit options: a graph can choose its own graphics GEMM route at
+/// compile time without changing any other flow's graphs.
+pub(crate) fn compile_with_options(
+    graph: &Graph,
+    options: &CompileOptions,
+) -> Result<CompiledGraph> {
+    compile_inner(graph, Some(options))
+}
+
+fn compile_inner(graph: &Graph, options: Option<&CompileOptions>) -> Result<CompiledGraph> {
     mahbot_rlx_wgpu::device::require_buffer_bytes(LARGEST_BUFFER_BYTES);
     let asked = asked().map_err(|message| anyhow!("{message}"))?;
     match asked {
@@ -449,10 +462,11 @@ pub(crate) fn compile(graph: &Graph) -> Result<CompiledGraph> {
                 Some(FORCED_CPU),
                 Some(Arrival::Forced(Device::Cpu)),
             );
-            attempt(Device::Cpu, graph).map_err(|r| r.error(Device::Cpu))
+            attempt_with(Device::Cpu, graph, options).map_err(|r| r.error(Device::Cpu))
         }
         Asked::Gpu => {
-            let compiled = attempt(Device::Gpu, graph).map_err(|r| r.error(Device::Gpu))?;
+            let compiled =
+                attempt_with(Device::Gpu, graph, options).map_err(|r| r.error(Device::Gpu))?;
             settle(
                 Device::Gpu,
                 Some(FORCED_GPU),
@@ -461,22 +475,24 @@ pub(crate) fn compile(graph: &Graph) -> Result<CompiledGraph> {
             Ok(compiled)
         }
         Asked::Auto => match chosen() {
-            Some(Device::Gpu) => match attempt(Device::Gpu, graph) {
+            Some(Device::Gpu) => match attempt_with(Device::Gpu, graph, options) {
                 Ok(compiled) => Ok(compiled),
                 Err(refusal) if !matches!(refusal, Refusal::Capacity(_)) && fallback_allowed() => {
                     let reason = refusal.reason(&graph.name);
                     if !fallback_cpu(&reason, refusal.arrival()) {
                         return Err(refusal.error(Device::Gpu));
                     }
-                    match attempt(Device::Cpu, graph) {
+                    match attempt_with(Device::Cpu, graph, options) {
                         Ok(compiled) => Ok(compiled),
                         Err(cpu) => Err(no_device(refusal, cpu, &graph.name)),
                     }
                 }
                 Err(refusal) => Err(refusal.error(Device::Gpu)),
             },
-            Some(Device::Cpu) => attempt(Device::Cpu, graph).map_err(|r| r.error(Device::Cpu)),
-            None => decide(graph),
+            Some(Device::Cpu) => {
+                attempt_with(Device::Cpu, graph, options).map_err(|r| r.error(Device::Cpu))
+            }
+            None => decide(graph, options),
         },
     }
 }
@@ -501,14 +517,14 @@ fn fallback_cpu(reason: &str, arrival: Arrival) -> bool {
     true
 }
 
-fn decide(graph: &Graph) -> Result<CompiledGraph> {
+fn decide(graph: &Graph, options: Option<&CompileOptions>) -> Result<CompiledGraph> {
     let _deciding = DECIDING
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(device) = chosen() {
-        return attempt(device, graph).map_err(|r| r.error(device));
+        return attempt_with(device, graph, options).map_err(|r| r.error(device));
     }
-    match attempt(Device::Gpu, graph) {
+    match attempt_with(Device::Gpu, graph, options) {
         Ok(compiled) => {
             settle(Device::Gpu, None, None);
             Ok(compiled)
@@ -519,7 +535,7 @@ fn decide(graph: &Graph) -> Result<CompiledGraph> {
                 Some(&refusal.reason(&graph.name)),
                 Some(refusal.arrival()),
             );
-            match attempt(Device::Cpu, graph) {
+            match attempt_with(Device::Cpu, graph, options) {
                 Ok(compiled) => Ok(compiled),
                 Err(cpu) => Err(no_device(refusal, cpu, &graph.name)),
             }
@@ -671,14 +687,22 @@ impl Refusal {
     }
 }
 
-fn attempt(device: Device, graph: &Graph) -> std::result::Result<CompiledGraph, Refusal> {
+fn attempt_with(
+    device: Device,
+    graph: &Graph,
+    options: Option<&CompileOptions>,
+) -> std::result::Result<CompiledGraph, Refusal> {
     // A typed capacity refusal is not a `String`/`&str` payload, so the default hook would print
     // it as `Box<dyn Any>` beside the clean refusal that reaches the caller.
     let compiled = catch_quiet(|| {
         if !mahbot_rlx_runtime::is_available(device) {
             return Err(Refusal::Absent);
         }
-        Ok(Session::new(device).compile(graph.clone()))
+        let session = Session::new(device);
+        Ok(match options {
+            Some(options) => session.compile_with(graph.clone(), options),
+            None => session.compile(graph.clone()),
+        })
     });
     match compiled {
         Ok(compiled) => compiled,
@@ -844,7 +868,7 @@ mod tests {
             mahbot_rlx_ir::Shape::new(&[2, 4], mahbot_rlx_ir::DType::F32),
         );
         graph.set_outputs(vec![y]);
-        let refused = |device| match attempt(device, &graph) {
+        let refused = |device| match attempt_with(device, &graph, None) {
             Ok(_) => panic!("the {device:?} side compiled an op no registry knows"),
             Err(refusal) => refusal,
         };

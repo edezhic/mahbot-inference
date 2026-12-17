@@ -603,6 +603,9 @@ pub struct WgpuExecutable {
     /// schedule) skip the entire uniform-write loop. `None` ⇒ never
     /// written; `Some(x)` ⇒ uniforms hold params for active_extent=x.
     uniforms_active_extent: Option<Option<(usize, usize)>>,
+    /// Whether this graph may take the cooperative-matrix GEMM route for a multi-row GGUF
+    /// multiply; fixed when the graph compiles.
+    gemm_coop: bool,
     /// True when the schedule contains CoopF16Vk matmul.
     coop_f16_vk: bool,
     /// CoopF16Vk Param B offsets (f32 arena / 4) → param name for wide routing.
@@ -627,7 +630,7 @@ pub struct WgpuExecutable {
     /// read.
     stashed_params: HashMap<String, Vec<f32>>,
     /// Reused output readback staging (avoids per-run buffer alloc).
-    readback_staging: Option<ReadbackStaging>,
+    readback_staging: std::sync::Mutex<Option<ReadbackStaging>>,
     /// Persistent tiny readback buffer for single scalar outputs.
     tiny_readback: Option<TinyReadbackStaging>,
     /// When set, `run_inner` dispatches + submits all compute but skips the
@@ -896,6 +899,18 @@ enum LocatedRow<'a> {
 }
 
 impl WgpuExecutable {
+    fn staging(&self) -> std::sync::MutexGuard<'_, Option<ReadbackStaging>> {
+        self.readback_staging
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn read_f32(&self, device: &wgpu::Device, queue: &wgpu::Queue, id: NodeId) -> Vec<f32> {
+        let mut staging = self.staging();
+        self.arena
+            .read_f32_with_staging(device, queue, id, &mut staging)
+    }
+
     pub(crate) fn lazy_compile_for_inputs(&mut self, inputs: &[(&str, &[f32])]) {
         let unresolved = self
             .unresolved
@@ -918,7 +933,7 @@ impl WgpuExecutable {
         let resolved = bind_graph(unresolved, &binding);
         let original = self.unresolved.take();
 
-        let fresh = Self::compile_static_inner(resolved, self.rng.clone());
+        let fresh = Self::compile_static_inner(resolved, self.rng.clone(), self.gemm_coop);
 
         self.graph = fresh.graph;
         self.arena = fresh.arena;
@@ -943,6 +958,7 @@ impl WgpuExecutable {
         self.meta_buffers = fresh.meta_buffers;
         self.last_binding = Some(binding);
         self.uniforms_active_extent = None;
+        self.gemm_coop = fresh.gemm_coop;
         self.coop_f16_vk = fresh.coop_f16_vk;
         self.coop_f16_b_param = fresh.coop_f16_b_param;
         self.coop_f16_vk_wide_bind_groups = fresh.coop_f16_vk_wide_bind_groups;
@@ -984,6 +1000,7 @@ impl WgpuExecutable {
     pub(crate) fn deferred(
         graph: Graph,
         rng: std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
+        gemm_coop: bool,
     ) -> Self {
         let dev = wgpu_device().expect("mahbot-rlx-wgpu: no compatible adapter found");
         let placeholder = dev.device.create_buffer(&wgpu::BufferDescriptor {
@@ -1041,6 +1058,7 @@ impl WgpuExecutable {
             range_coverage: HashMap::new(),
             active_extent: None,
             uniforms_active_extent: None,
+            gemm_coop,
             coop_f16_vk: false,
             coop_f16_b_param: HashMap::new(),
             coop_f16_vk_wide_b: HashSet::new(),
@@ -1048,7 +1066,7 @@ impl WgpuExecutable {
             coop_f16_vk_a_off: HashMap::new(),
             coop_f16_host_activations: Vec::new(),
             stashed_params: HashMap::new(),
-            readback_staging: None,
+            readback_staging: std::sync::Mutex::new(None),
             tiny_readback: None,
             dispatch_only: false,
             gpu_handles: HashMap::new(),
@@ -1203,7 +1221,7 @@ impl WgpuExecutable {
             if elems == 0 {
                 continue;
             }
-            let data = self.arena.read_f32(&dev.device, &dev.queue, node.id);
+            let data = self.read_f32(&dev.device, &dev.queue, node.id);
             let nan_count = data.iter().filter(|v| v.is_nan()).count();
             let inf_count = data.iter().filter(|v| v.is_infinite()).count();
             if nan_count > 0 || inf_count > 0 {
@@ -1271,7 +1289,7 @@ impl WgpuExecutable {
         }
         for (shown, (i, node)) in candidates.into_iter().take(limit).enumerate() {
             let _ = shown;
-            let data = self.arena.read_f32(&dev.device, &dev.queue, node.id);
+            let data = self.read_f32(&dev.device, &dev.queue, node.id);
             let max = data.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
             let nz = data.iter().filter(|&&v| v != 0.0).count();
             let flat_s = if flat_probe < data.len() {
@@ -1296,7 +1314,7 @@ impl WgpuExecutable {
             if mahbot_rlx_ir::env::flag("RLX_WGPU_DUMP_INPUTS") {
                 for (j, &inp) in node.inputs.iter().enumerate() {
                     if self.arena.has(inp) {
-                        let d = self.arena.read_f32(&dev.device, &dev.queue, inp);
+                        let d = self.read_f32(&dev.device, &dev.queue, inp);
                         let mx = d.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
                         eprintln!(
                             "       in[{j}] {:?} op={:?} off={} max={mx:.6} n={}",
@@ -1311,6 +1329,8 @@ impl WgpuExecutable {
         }
     }
 
+    /// Scan node outputs for non-finite values when requested. Call after any readback staging has
+    /// been decoded/unmapped: the scan reads through the same shared staging buffer.
     pub(crate) fn debug_scans_after_run(&self, dev: &crate::device::WgpuDevice) {
         self.dump_node_stats_if_requested(dev);
         let scanner = {
@@ -1339,14 +1359,14 @@ impl WgpuExecutable {
                 {
                     continue;
                 }
-                let out = self.arena.read_f32(&dev.device, &dev.queue, node.id);
+                let out = self.read_f32(&dev.device, &dev.queue, node.id);
                 let mut owned: Vec<(mahbot_rlx_ir::NodeId, Vec<f32>)> = Vec::new();
                 for &inp in &node.inputs {
                     let ish = self.graph.node(inp).shape.dtype();
                     if self.arena.has(inp)
                         && !matches!(ish, mahbot_rlx_ir::DType::U8 | mahbot_rlx_ir::DType::I8)
                     {
-                        owned.push((inp, self.arena.read_f32(&dev.device, &dev.queue, inp)));
+                        owned.push((inp, self.read_f32(&dev.device, &dev.queue, inp)));
                     }
                 }
                 let inrefs: Vec<(mahbot_rlx_ir::NodeId, &[f32])> =
@@ -1387,7 +1407,7 @@ impl WgpuExecutable {
     pub fn read_gpu_handle(&self, name: &str) -> Option<Vec<f32>> {
         if let Some(id) = self.resolve_handle_slot(name) {
             let dev = wgpu_device()?;
-            return Some(self.arena.read_f32(&dev.device, &dev.queue, id));
+            return Some(self.read_f32(&dev.device, &dev.queue, id));
         }
         // No slot: the host mirror is the answer, and an empty one is a refusal, not a zero-element
         // tensor.
@@ -1425,7 +1445,11 @@ impl WgpuExecutable {
         let Some(id) = self.resolve_handle_slot(name) else {
             let (start, end) = Self::row_bounds(row, row_inner)?;
             let mirror = self.gpu_handles.get(name)?;
-            let declared = self.declared_extent_elems(*self.input_offsets.get(name)?, mirror.len());
+            let declared = mahbot_rlx_ir::span::declared_extent_elems(
+                &self.graph,
+                *self.input_offsets.get(name)?,
+                mirror.len(),
+            );
             if end > declared {
                 return None;
             }
@@ -1473,6 +1497,67 @@ impl WgpuExecutable {
             .flatten()
     }
 
+    pub fn read_gpu_handle_spans(&self, spans: &[(&str, usize, usize)]) -> Vec<Option<Vec<u8>>> {
+        let mut answers: Vec<Option<Vec<u8>>> = Vec::with_capacity(spans.len());
+        let mut pending: Vec<(usize, usize, usize)> = Vec::new();
+        for &(name, elem_start, elems) in spans {
+            if let Some(id) = self.resolve_handle_slot(name) {
+                if elems == 0 {
+                    answers.push((elem_start <= self.extent_elems(id)).then(Vec::new));
+                    continue;
+                }
+                match self.arena_span_range(id, elem_start, elems) {
+                    Some((byte_off, byte_len)) => {
+                        let slot = answers.len();
+                        answers.push(None);
+                        pending.push((slot, byte_off, byte_len));
+                    }
+                    None => answers.push(None),
+                }
+                continue;
+            }
+            let bytes = self.input_offsets.get(name).and_then(|&id| {
+                let mirror = self.gpu_handles.get(name)?;
+                let node = self.graph.node(id);
+                let slot_bytes = (self.arena.has(id) && self.arena.elem_bytes(id) == 2)
+                    .then(|| self.arena.len_of(id));
+                let dtype = mahbot_rlx_ir::span::span_storage_dtype(
+                    node.shape.dtype(),
+                    node.shape.num_elements().unwrap_or(0),
+                    slot_bytes,
+                )?;
+                let end = elem_start.checked_add(elems)?;
+                if end > mahbot_rlx_ir::span::declared_extent_elems(&self.graph, id, mirror.len()) {
+                    return None;
+                }
+                mahbot_rlx_ir::span::narrow_span_bytes(&mirror[elem_start..end], dtype)
+            });
+            answers.push(bytes);
+        }
+        if !pending.is_empty() {
+            let Some(dev) = wgpu_device() else {
+                return answers;
+            };
+            let ranges: Vec<(usize, usize)> =
+                pending.iter().map(|&(_, off, len)| (off, len)).collect();
+            let mut staging = self.staging();
+            let read = self
+                .arena
+                .read_bytes_ranges(&dev.device, &dev.queue, &ranges, &mut staging);
+            assert_eq!(
+                read.len(),
+                ranges.len(),
+                "mahbot-rlx-wgpu: a span readback answered {} of {} ranges",
+                read.len(),
+                ranges.len()
+            );
+            for (&(slot, _, _), bytes) in pending.iter().zip(read) {
+                answers[slot] = Some(bytes);
+            }
+        }
+        answers
+    }
+
     pub fn read_gpu_handle_rows(&self, rows: &[(&str, usize, usize)]) -> Vec<Option<Vec<f32>>> {
         let mut answers: Vec<Option<Vec<f32>>> = Vec::with_capacity(rows.len());
         let mut ranges: Vec<(usize, usize, usize)> = Vec::new();
@@ -1498,7 +1583,10 @@ impl WgpuExecutable {
             let Some(dev) = wgpu_device() else {
                 return answers;
             };
-            let read = self.arena.read_f32_ranges(&dev.device, &dev.queue, &ranges);
+            let mut staging = self.staging();
+            let read = self
+                .arena
+                .read_f32_ranges(&dev.device, &dev.queue, &ranges, &mut staging);
             // One answer per range, or the slots left `None` below would read as requests the batch refused.
             assert_eq!(
                 read.len(),
@@ -1523,11 +1611,13 @@ impl WgpuExecutable {
         let id = *self.graph.outputs.get(out_idx)?;
         let (byte_off, len) = self.arena_row_range(id, row, row_inner)?;
         let dev = wgpu_device()?;
+        let mut staging = self.staging();
         self.arena
             .read_f32_ranges(
                 &dev.device,
                 &dev.queue,
                 &[(byte_off, len, self.arena.elem_bytes(id))],
+                &mut staging,
             )
             .pop()
     }
@@ -1551,22 +1641,13 @@ impl WgpuExecutable {
     /// The extent the node behind `id` declares, in the slot's own elements, never more than `held` —
     /// the slot or mirror that carries its rows: an unresolved shape leaves the carrier itself as the
     /// extent.
-    fn declared_extent_elems(&self, id: NodeId, held: usize) -> usize {
-        self.graph
-            .node(id)
-            .shape
-            .num_elements()
-            .unwrap_or(held)
-            .min(held)
-    }
-
     fn extent_elems(&self, id: NodeId) -> usize {
         let slot = if self.arena.has(id) {
             self.arena.len_of(id) / self.arena.elem_bytes(id)
         } else {
             0
         };
-        self.declared_extent_elems(id, slot)
+        mahbot_rlx_ir::span::declared_extent_elems(&self.graph, id, slot)
     }
 
     pub fn clone_for_cache(&self) -> Self {
@@ -1574,7 +1655,7 @@ impl WgpuExecutable {
             .unresolved
             .clone()
             .unwrap_or_else(|| self.graph.clone());
-        let mut exe = Self::compile_rng(graph, self.rng());
+        let mut exe = Self::compile_rng_with_gemm_coop(graph, self.rng(), self.gemm_coop);
         for (k, v) in &self.pending_params {
             exe.set_param(k, v);
         }
@@ -1672,7 +1753,7 @@ impl WgpuExecutable {
                 if let Some(&id) = self.input_offsets.get(name.as_str())
                     && self.arena.has(id)
                 {
-                    let v = self.arena.read_f32(&dev.device, &dev.queue, id);
+                    let v = self.read_f32(&dev.device, &dev.queue, id);
                     eprintln!(
                         "[stage] {name}: in id={id:?} first={:?} resident={} host_len={}",
                         v.first(),

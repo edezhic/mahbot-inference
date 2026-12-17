@@ -1191,6 +1191,7 @@ pub fn lfm3_prompt_chunk(
     capacity: usize,
     bound: usize,
     cache: Cache,
+    capture: bool,
 ) -> Result<BuiltModel> {
     let mut weights = LoaderWeights::new(model.clone());
     let flow = ModelFlow::new(lfm3_prompt_name(rows, capacity, bound))
@@ -1204,6 +1205,7 @@ pub fn lfm3_prompt_chunk(
             capacity,
             bound,
             cache,
+            capture,
         })
         .output("hidden");
     flow.build(&mut weights).map_err(Into::into)
@@ -1233,6 +1235,18 @@ pub fn lfm3_step_with(
     bound: usize,
     cache: Cache,
 ) -> Result<BuiltModel> {
+    lfm3_step_capture(model, capacity, bound, cache, false)
+}
+
+/// One decode step, optionally publishing the per-token mixing rows and half-cache raw key/value
+/// rows a stored prefix captures.
+pub(crate) fn lfm3_step_capture(
+    model: Arc<Model>,
+    capacity: usize,
+    bound: usize,
+    cache: Cache,
+    capture: bool,
+) -> Result<BuiltModel> {
     let mut weights = LoaderWeights::new(model.clone());
     let flow = ModelFlow::new(lfm3_step_name(capacity, bound))
         .with_profile(profile())
@@ -1245,6 +1259,7 @@ pub fn lfm3_step_with(
             capacity,
             bound,
             cache,
+            capture,
         })
         .output("hidden");
     flow.build(&mut weights).map_err(Into::into)
@@ -1329,6 +1344,15 @@ impl Retention {
         }
     }
 
+    /// A plain ring of `slots` rows, with no pinned sinks.
+    pub(crate) fn ring(slots: usize) -> Self {
+        Self {
+            bound: slots,
+            sinks: 0,
+            recent: slots,
+        }
+    }
+
     /// The slot `position` occupies: the first `sinks` positions are pinned, the rest ring over the
     /// recent slots. While `position < bound` this is the position itself.
     pub(crate) fn slot(&self, position: usize) -> usize {
@@ -1337,6 +1361,77 @@ impl Retention {
         } else {
             self.sinks + (position - self.sinks) % self.recent
         }
+    }
+
+    /// The positions below the boundary `k` whose rows this layout still holds: every position
+    /// while `k` fits the bound, otherwise the sinks and the most recent ring rows.
+    pub(crate) fn positions(&self, k: usize) -> Vec<usize> {
+        if k <= self.bound {
+            return (0..k).collect();
+        }
+        let mut positions: Vec<usize> = (0..self.sinks).collect();
+        positions.extend(k.saturating_sub(self.recent)..k);
+        positions.sort_unstable();
+        positions.dedup();
+        positions
+    }
+
+    /// The position each of the bound slots holds after `written` positions, or `None` for an
+    /// untouched slot. This is the inverse of [`Retention::slot`].
+    pub(crate) fn slot_positions(&self, written: usize) -> Vec<Option<usize>> {
+        (0..self.bound)
+            .map(|slot| {
+                if slot < self.sinks {
+                    (slot < written).then_some(slot)
+                } else if self.recent > 0 && slot < written {
+                    Some(slot + ((written - 1 - slot) / self.recent) * self.recent)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+}
+
+/// The positions below the boundary `k` whose attention rows the call's retained layout still
+/// holds.
+pub(crate) fn retained_positions(
+    k: usize,
+    capacity: usize,
+    bound: usize,
+    window: Option<usize>,
+) -> Vec<usize> {
+    match window {
+        Some(w) => (k.saturating_sub(w)..k).collect(),
+        None => Retention::of(bound.min(capacity)).positions(k),
+    }
+}
+
+/// The slot one position occupies in the call's plane layout.
+pub(crate) fn retained_slot(
+    position: usize,
+    capacity: usize,
+    bound: usize,
+    window: Option<usize>,
+) -> usize {
+    match window {
+        Some(_) => position % ring_slots(capacity, window),
+        None => Retention::of(bound.min(capacity)).slot(position),
+    }
+}
+
+/// The position each resident slot holds after `written` positions, or `None` for an untouched
+/// slot: the inverse of the plane layout for both whole-context retention and the windowed ring.
+pub(crate) fn resident_slot_positions(
+    written: usize,
+    capacity: usize,
+    bound: usize,
+    window: Option<usize>,
+) -> Vec<Option<usize>> {
+    let slots = resident_slots(capacity, bound, window);
+    match window {
+        None => Retention::of(slots).slot_positions(written),
+        Some(_) => Retention::ring(slots).slot_positions(written),
     }
 }
 
@@ -1347,7 +1442,7 @@ pub fn resident_mask(written: usize, capacity: usize) -> Vec<f32> {
     mask
 }
 
-fn plane_name(kind: &str, l: usize) -> String {
+pub(crate) fn plane_name(kind: &str, l: usize) -> String {
     format!("{kind}{l}")
 }
 
@@ -1420,6 +1515,11 @@ pub struct Lfm3Stage {
     /// chunk graph is built with the same form (or wide for a half cache, whose chunk shows its
     /// keys in f32 and writes the half planes from the host).
     pub cache: Cache,
+    /// Publish each short-convolution layer's per-token mixing rows as side outputs (`mix{block}`),
+    /// after the plan's own sides and the chunk's `last` row: the prefix store rebuilds the
+    /// convolution state at any token boundary from them. A prompt chunk and a decode step both
+    /// publish them; a captured half-cache step also publishes its raw f32 key and value rows.
+    pub capture: bool,
 }
 
 /// Elements sharing one packed scale. The block divides the head width, so a block never straddles a
@@ -1637,6 +1737,7 @@ impl Lfm3Plan {
         capacity: usize,
         bound: usize,
         form: PlaneForm,
+        capture: bool,
     ) -> u64 {
         let d = cfg.d;
         let half = cfg.rope_dim / 2;
@@ -1670,7 +1771,12 @@ impl Lfm3Plan {
         let zero_seed = (ZERO_SEED_ROWS.min(resident_rows(capacity, bound, None)) * row_bytes
             + self.state_elems * 4) as u64;
         let scratch = (2 * rows * row_bytes) as u64;
-        embed + tables + full_mask + window_mask + readback + state + zero_seed + scratch
+        let captured = if capture {
+            ((self.blocks + 1) * rows * d * 4) as u64
+        } else {
+            0
+        };
+        embed + tables + full_mask + window_mask + readback + state + zero_seed + scratch + captured
     }
 
     /// The processor's per-execution attention score scratch for a graph over `rows` query rows at
@@ -1711,6 +1817,20 @@ impl Lfm3Plan {
     /// its layer sides begin after the primary hidden output alone.
     pub fn of_chunk(cfg: &Lfm3Config) -> Result<Self> {
         Self::with_sides_base(cfg, 1)
+    }
+
+    /// The output indices of a captured step's per-block mixing rows, published after the step's
+    /// layer sides.
+    pub fn step_capture_mixes(&self) -> std::ops::Range<usize> {
+        let base = 2 + self.side_outputs.len();
+        base..base + self.blocks
+    }
+
+    /// The output indices of a captured step's raw half-cache key and value rows, published after
+    /// the mixing rows.
+    pub fn step_capture_raws(&self) -> std::ops::Range<usize> {
+        let base = 2 + self.side_outputs.len() + self.blocks;
+        base..base + 2 * self.planes
     }
 
     fn with_sides_base(cfg: &Lfm3Config, sides_base: usize) -> Result<Self> {
@@ -1867,6 +1987,10 @@ impl LayerStage for Lfm3Stage {
         // One value per side output, in the plan's order; the plan names them when they are
         // published, so the emitter and the feeds cannot disagree about which is which.
         let mut sides: Vec<(HirNodeId, Shape)> = Vec::new();
+        let mut mixes: Vec<(usize, HirNodeId)> = Vec::new();
+        // A captured half-cache step publishes its pre-narrowing key and value rows, so a later
+        // prefix restored into a wide prompt graph keeps f32 precision instead of the f16 copy.
+        let mut raws: Vec<(usize, HirNodeId, HirNodeId)> = Vec::new();
         for (i, place) in self.plan.layers.iter().enumerate() {
             let p = format!("blk.{i}");
             let gamma = emit::f32_param(ctx, model, &format!("{p}.attn_norm.weight"), &[d])?;
@@ -1914,6 +2038,9 @@ impl LayerStage for Lfm3Stage {
                     let k = rotated(ctx, k, kv_heads);
                     let v = emit::reshape(ctx, v.hir_id(), &[1, rows as i64, hkv as i64]);
                     let (k_all, v_all, published) = if step {
+                        if self.capture && form.dtype == DType::F16 {
+                            raws.push((plane, k, v));
+                        }
                         let ring = resident_slots(self.capacity, self.bound, window);
                         let held = Shape::new(
                             &[
@@ -2052,6 +2179,9 @@ impl LayerStage for Lfm3Stage {
                     let scale = emit::narrow(ctx, proj.hir_id(), 1, d, d);
                     let value = emit::narrow(ctx, proj.hir_id(), 1, 2 * d, d);
                     let mixed = emit::mul(ctx, gate, value);
+                    if self.capture {
+                        mixes.push((block, mixed));
+                    }
                     let kept = {
                         let held = emit::h(ctx)
                             .input(format!("s{block}"), Shape::new(&[w - 1, d], DType::F32));
@@ -2121,6 +2251,26 @@ impl LayerStage for Lfm3Stage {
                 "last",
                 &FlowValue::new(last, Shape::new(&[1, d], DType::F32)),
             );
+        }
+        if self.capture {
+            mixes.sort_unstable_by_key(|&(block, _)| block);
+            for (block, mixed) in mixes {
+                ctx.publish_side_output(
+                    format!("mix{block}"),
+                    &FlowValue::new(mixed, Shape::new(&[rows, d], DType::F32)),
+                );
+            }
+        }
+        if !raws.is_empty() {
+            raws.sort_unstable_by_key(|&(plane, _, _)| plane);
+            let hkv = self.plan.hkv;
+            let shape = Shape::new(&[1, hkv], DType::F32);
+            for (plane, k, v) in raws {
+                let k = emit::reshape(ctx, k, &[1, hkv as i64]);
+                let v = emit::reshape(ctx, v, &[1, hkv as i64]);
+                ctx.publish_side_output(format!("kraw{plane}"), &FlowValue::new(k, shape.clone()));
+                ctx.publish_side_output(format!("vraw{plane}"), &FlowValue::new(v, shape.clone()));
+            }
         }
         Ok((
             FlowValue::new(x, hidden.clone()),
@@ -3435,7 +3585,23 @@ impl Upload {
 }
 
 impl Runner {
-    pub fn compile(mut built: BuiltModel) -> Result<Self> {
+    pub fn compile(built: BuiltModel) -> Result<Self> {
+        Self::compile_with(built, None)
+    }
+
+    /// Compile with explicit compile options, so a graph can choose its own graphics route at
+    /// compile time.
+    pub fn compile_with_options(
+        built: BuiltModel,
+        options: &mahbot_rlx_runtime::CompileOptions,
+    ) -> Result<Self> {
+        Self::compile_with(built, Some(options))
+    }
+
+    fn compile_with(
+        mut built: BuiltModel,
+        options: Option<&mahbot_rlx_runtime::CompileOptions>,
+    ) -> Result<Self> {
         let _scope = DeclaredScope;
         let host_width = emit::take_host_width();
         let scope = emit::scope_of(
@@ -3453,7 +3619,10 @@ impl Runner {
             .ok_or_else(|| anyhow!("flow built a non-HIR module"))?;
         let graph = mahbot_rlx_ir::hir_to_graph(hir)?;
         crate::packed::register();
-        let mut session = crate::device::compile(&graph)?;
+        let mut session = match options {
+            Some(options) => crate::device::compile_with_options(&graph, options)?,
+            None => crate::device::compile(&graph)?,
+        };
         let origins = emit::take_origins();
         let mut weights_bytes = 0u64;
         let mut holds_bytes: std::collections::HashSet<&str> = std::collections::HashSet::new();
@@ -3910,6 +4079,12 @@ impl Runner {
             .write_gpu_handle_rows(name, row, row_elems, rows)
     }
 
+    /// Read resident handle elements in their own storage dtype, as raw little-endian bytes,
+    /// batched into one round-trip where the backend supports it.
+    pub fn read_resident_spans(&self, spans: &[(&str, usize, usize)]) -> Vec<Option<Vec<u8>>> {
+        self.session.read_gpu_handle_spans(spans)
+    }
+
     pub fn resident_cache_planes(
         &mut self,
         layers: usize,
@@ -4187,6 +4362,14 @@ pub struct Compiled {
 impl Compiled {
     pub fn new(built: BuiltModel) -> Result<Self> {
         let runner = Runner::compile(built)?;
+        Ok(Self { runner })
+    }
+
+    pub fn new_with_options(
+        built: BuiltModel,
+        options: &mahbot_rlx_runtime::CompileOptions,
+    ) -> Result<Self> {
+        let runner = Runner::compile_with_options(built, options)?;
         Ok(Self { runner })
     }
 

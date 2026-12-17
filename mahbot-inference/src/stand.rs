@@ -221,7 +221,7 @@ fn generation(row: &Row, text: &str, steps: usize, deadline: &Deadline) -> Resul
     let cache = cold::Cache::over_models_root()?;
     cache.evict()?;
     let t = Stopwatch::start();
-    let mut generator = Generator::open()?;
+    let mut generator = Generator::open_single_call()?;
     deadline.beat();
     let text = match requested {
         Some(target) => match generator.text_for_prompt_rows(text, target) {
@@ -358,6 +358,19 @@ fn generation(row: &Row, text: &str, steps: usize, deadline: &Deadline) -> Resul
             json!(report::human(footprint.prompt_host)),
         ),
     ]);
+    if warm.reused_prefix > 0 || warm.shared_prefix > warm.reused_prefix {
+        if warm.reused_prefix > 0 {
+            detail.insert("reused_prefix".to_string(), json!(warm.reused_prefix));
+            detail.insert("divergence".to_string(), json!(warm.reused_prefix));
+        }
+        detail.insert(
+            "prefix_cap".to_string(),
+            json!(crate::generate::PREFIX_MAX_TOKENS),
+        );
+        if warm.shared_prefix > warm.reused_prefix {
+            detail.insert("shared_prefix".to_string(), json!(warm.shared_prefix));
+        }
+    }
     if footprint.bounded() {
         detail.insert(
             "engine_cache_rule".to_string(),

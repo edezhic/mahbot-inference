@@ -214,6 +214,7 @@ impl BenchConfig {
         crate::generate::kv_bound_of(env("MAHBOT_KV_BOUND")).map_err(Refused::new)?;
         crate::generate::prompt_tokens_of(env("MAHBOT_PROMPT_TOKENS")).map_err(Refused::new)?;
         crate::generate::prompt_part_of(env("MAHBOT_PROMPT_PART")).map_err(Refused::new)?;
+        crate::prefix::reuse_of(env("MAHBOT_PREFIX_REUSE"), true).map_err(Refused::new)?;
         let mut arms = crate::run::arm_reasons(|name| env(name).is_some());
         arms.extend(crate::run::engine_arm_reasons(|name| {
             !matches!(mahbot_rlx_ir::env::resolved_with(name, raw_env), Ok(None))
