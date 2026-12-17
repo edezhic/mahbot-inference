@@ -15,7 +15,7 @@ name = "libm"
 path = "src/lib.rs"
 
 [dependencies]
-mahbot-rlx-libm = { path = "../mahbot-rlx-libm", version = "0.3.0" }
+mahbot-rlx-libm = { path = "../mahbot-rlx-libm", version = "0.4.0" }
 
 [lints]
 workspace = true

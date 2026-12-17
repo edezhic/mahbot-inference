@@ -1,6 +1,6 @@
 [package]
 name = "mahbot-rlx-gpu-dispatch"
-version                = "0.3.0"
+version                = "0.4.0"
 edition.workspace      = true
 rust-version.workspace = true
 description = "Shape-keyed GPU kernel-variant dispatch table + tile parameter space."

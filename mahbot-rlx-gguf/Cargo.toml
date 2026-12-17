@@ -1,6 +1,6 @@
 [package]
 name = "mahbot-rlx-gguf"
-version                = "0.3.0"
+version                = "0.4.0"
 edition.workspace      = true
 rust-version.workspace = true
 description = "GGUF v1/v2/v3 parser + dequantization to f32, with the GGML type → RLX `QuantScheme` mapping."

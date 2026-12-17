@@ -31,7 +31,7 @@ members = [
 ]
 
 [workspace.package]
-version       = "0.3.0"
+version       = "0.4.0"
 edition       = "2024"
 rust-version  = "1.99.1"
 license       = "MIT OR Apache-2.0"
@@ -41,24 +41,24 @@ keywords      = ["ml", "tensor", "compiler", "neural-network", "inference"]
 categories    = ["science", "algorithms", "compilers"]
 
 [workspace.dependencies]
-mahbot-rlx-ir = { path = "mahbot-rlx-ir", version = "0.3.0" }
-mahbot-rlx-flow = { path = "mahbot-rlx-flow", version = "0.3.0" }
-mahbot-rlx-fusion = { path = "mahbot-rlx-fusion", version = "0.3.0" }
-mahbot-rlx-unfuse = { path = "mahbot-rlx-unfuse", version = "0.3.0" }
-mahbot-rlx-compile = { path = "mahbot-rlx-compile", version = "0.3.0" }
-mahbot-rlx-driver = { path = "mahbot-rlx-driver", version = "0.3.0" }
-mahbot-rlx-runtime = { path = "mahbot-rlx-runtime", version = "0.3.0" }
-mahbot-rlx-cpu = { path = "mahbot-rlx-cpu", version = "0.3.0" }
-mahbot-rlx-wgpu = { path = "mahbot-rlx-wgpu", version = "0.3.0" }
-mahbot-rlx-gpu-dispatch = { path = "mahbot-rlx-gpu-dispatch", version = "0.3.0" }
-mahbot-rlx-gpu-host = { path = "mahbot-rlx-gpu-host", version = "0.3.0" }
-mahbot-rlx-gguf = { path = "mahbot-rlx-gguf", version = "0.3.0" }
-mahbot-rlx-mlx-io = { path = "mahbot-rlx-mlx-io", version = "0.3.0" }  # shared host dequant
-mahbot-rlx-fastmath = { path = "mahbot-rlx-fastmath", version = "0.3.0" }
-mahbot-rlx-libm = { path = "mahbot-rlx-libm", version = "0.3.0" }
-mahbot-rlx-linux-ref = { path = "mahbot-rlx-linux-ref", version = "0.3.0" }
-mahbot-rlx-pocketfft = { path = "mahbot-rlx-pocketfft", version = "0.3.0" }
-mahbot-rlxsl = { path = "mahbot-rlxsl", version = "0.3.0" }
+mahbot-rlx-ir = { path = "mahbot-rlx-ir", version = "0.4.0" }
+mahbot-rlx-flow = { path = "mahbot-rlx-flow", version = "0.4.0" }
+mahbot-rlx-fusion = { path = "mahbot-rlx-fusion", version = "0.4.0" }
+mahbot-rlx-unfuse = { path = "mahbot-rlx-unfuse", version = "0.4.0" }
+mahbot-rlx-compile = { path = "mahbot-rlx-compile", version = "0.4.0" }
+mahbot-rlx-driver = { path = "mahbot-rlx-driver", version = "0.4.0" }
+mahbot-rlx-runtime = { path = "mahbot-rlx-runtime", version = "0.4.0" }
+mahbot-rlx-cpu = { path = "mahbot-rlx-cpu", version = "0.4.0" }
+mahbot-rlx-wgpu = { path = "mahbot-rlx-wgpu", version = "0.4.0" }
+mahbot-rlx-gpu-dispatch = { path = "mahbot-rlx-gpu-dispatch", version = "0.4.0" }
+mahbot-rlx-gpu-host = { path = "mahbot-rlx-gpu-host", version = "0.4.0" }
+mahbot-rlx-gguf = { path = "mahbot-rlx-gguf", version = "0.4.0" }
+mahbot-rlx-mlx-io = { path = "mahbot-rlx-mlx-io", version = "0.4.0" }  # shared host dequant
+mahbot-rlx-fastmath = { path = "mahbot-rlx-fastmath", version = "0.4.0" }
+mahbot-rlx-libm = { path = "mahbot-rlx-libm", version = "0.4.0" }
+mahbot-rlx-linux-ref = { path = "mahbot-rlx-linux-ref", version = "0.4.0" }
+mahbot-rlx-pocketfft = { path = "mahbot-rlx-pocketfft", version = "0.4.0" }
+mahbot-rlxsl = { path = "mahbot-rlxsl", version = "0.4.0" }
 
 [workspace.lints.rust]
 unused = { level = "warn" }

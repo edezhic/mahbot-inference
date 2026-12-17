@@ -1,6 +1,6 @@
 [package]
 name = "mahbot-rlx-gpu-host"
-version                = "0.3.0"
+version                = "0.4.0"
 edition.workspace      = true
 rust-version.workspace = true
 description = "Host-fallback kernels (D2H → CPU → H2D) for the wgpu backend."

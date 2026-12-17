@@ -1,6 +1,6 @@
 [package]
 name = "mahbot-rlx-driver"
-version                = "0.3.0"
+version                = "0.4.0"
 edition.workspace      = true
 rust-version.workspace = true
 description = "RLX driver layer — device handles, arenas, buffers, command streams"

@@ -525,7 +525,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "mahbot-inference"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -546,7 +546,7 @@ dependencies = [
 
 [[package]]
 name = "mahbot-rlx-compile"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "mahbot-rlx-fusion",
  "mahbot-rlx-ir",
@@ -554,7 +554,7 @@ dependencies = [
 
 [[package]]
 name = "mahbot-rlx-cpu"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "half",
  "libc",
@@ -574,7 +574,7 @@ dependencies = [
 
 [[package]]
 name = "mahbot-rlx-driver"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "half",
  "mahbot-rlx-ir",
@@ -582,14 +582,14 @@ dependencies = [
 
 [[package]]
 name = "mahbot-rlx-fastmath"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "mahbot-rlx-ir",
 ]
 
 [[package]]
 name = "mahbot-rlx-flow"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "half",
@@ -598,7 +598,7 @@ dependencies = [
 
 [[package]]
 name = "mahbot-rlx-fusion"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "mahbot-rlx-compile",
  "mahbot-rlx-cpu",
@@ -608,7 +608,7 @@ dependencies = [
 
 [[package]]
 name = "mahbot-rlx-gguf"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -622,11 +622,11 @@ dependencies = [
 
 [[package]]
 name = "mahbot-rlx-gpu-dispatch"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "mahbot-rlx-gpu-host"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytemuck",
  "half",
@@ -638,7 +638,7 @@ dependencies = [
 
 [[package]]
 name = "mahbot-rlx-ir"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes",
  "bincode",
@@ -650,15 +650,15 @@ dependencies = [
 
 [[package]]
 name = "mahbot-rlx-libm"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "mahbot-rlx-linux-ref"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "mahbot-rlx-mlx-io"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "half",
@@ -668,7 +668,7 @@ dependencies = [
 
 [[package]]
 name = "mahbot-rlx-pocketfft"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "mahbot-rlx-ir",
  "mahbot-rlx-libm",
@@ -677,7 +677,7 @@ dependencies = [
 
 [[package]]
 name = "mahbot-rlx-runtime"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "half",
  "mahbot-rlx-compile",
@@ -694,14 +694,14 @@ dependencies = [
 
 [[package]]
 name = "mahbot-rlx-unfuse"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "mahbot-rlx-ir",
 ]
 
 [[package]]
 name = "mahbot-rlx-wgpu"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytemuck",
  "half",
@@ -724,7 +724,7 @@ dependencies = [
 
 [[package]]
 name = "mahbot-rlxsl"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "mahbot-rlx-ir",
  "mahbot-rlx-libm",
