@@ -366,7 +366,8 @@ pub fn embed(pair: &Arc<Pair>, wav: &Path) -> Result<Vec<f32>> {
     if audio.is_empty() {
         bail!("the recording `{path}` is empty");
     }
-    let (mel, frames) = host::mel_24k(&audio);
+    let (mel, frames) =
+        host::mel_24k(&audio).map_err(|error| anyhow!("the recording `{path}`: {error}"))?;
     let graph = graphs::speaker_encoder(pair.sound.clone(), frames, pair.body.config().d)?;
     let mut speaker = Compiled::new(graph)?;
     let mut embed = speaker.run_slices(&[("mel", &mel)]);

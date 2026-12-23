@@ -2,12 +2,13 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! WAV writing, the mel filterbank and the RoPE memo.
+//! WAV reading and writing, resampling, the mel filterbanks, the threefry PRNG, logit selection
+//! and the RoPE memo.
 
 use std::path::Path;
 use std::sync::Mutex;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 
 /// The rotation's tables for `rows` positions from `from`, one row of `hd / 2` angles each: the
 /// angle is `p / (base^(2i/hd) * freqs[i])`, which is the reading under which a divisor of 1e30
@@ -28,8 +29,9 @@ pub fn rope_tables_at(
     angles(from, rows, hd, base, freqs)
 }
 
-/// The most rows the memo keeps for one `(base, head width)` pair. The longest prompt is 98
-/// rows, so this bounds a shape nothing in the tree reaches.
+/// The most rows the memo keeps for one `(base, head width)` pair. Longer prefix requests — a
+/// whole-recording transcript, or `generate` parts raised past it by `MAHBOT_PROMPT_PART` —
+/// bypass the memo and compute their angles directly.
 const ROPE_MEMO_ROWS: usize = 512;
 
 struct Prefix {
@@ -39,8 +41,9 @@ struct Prefix {
     sin: Vec<f64>,
 }
 
-/// Prefix tables only (`from == 0`), keyed on `(base, head width, rows)`: a memo keyed on the
-/// rung or the row count alone would hand one path another's table, silently.
+/// Prefix tables only (`from == 0`), keyed on `(base, head width)`: one entry per pair holds the
+/// longest prefix asked of it so far and a request takes its leading `rows` rows. A memo keyed
+/// on the rung or the row count alone would hand one path another's table, silently.
 static ROPE_MEMO: Mutex<Vec<Prefix>> = Mutex::new(Vec::new());
 
 fn angles(from: usize, rows: usize, hd: usize, base: f64, freqs: &[f64]) -> (Vec<f64>, Vec<f64>) {
@@ -166,7 +169,7 @@ pub fn draw_margin(
         p.push(value * inv_temp);
     }
     let margin = best - next;
-    let m = p.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let m = best * inv_temp;
     let mut sum = 0f32;
     for v in p.iter_mut() {
         *v = (*v - m).exp();
@@ -212,14 +215,14 @@ pub fn draw_margin(
                 *v = 0.0;
             }
         }
-        let inv = 1.0 / new_sum.max(1e-12);
+        let renorm = 1.0 / new_sum.max(1e-12);
         for v in p.iter_mut() {
-            *v *= inv;
+            *v *= renorm;
         }
     }
     let raw = (seed as u32, (seed >> 32) as u32);
     let key = threefry2x32_20((0, 0), raw);
-    let (mut best, mut picked) = (f32::NEG_INFINITY, 0usize);
+    let (mut best_score, mut picked) = (f32::NEG_INFINITY, 0usize);
     for (i, pr) in p.iter().enumerate() {
         if *pr <= 0.0 {
             continue;
@@ -228,8 +231,8 @@ pub fn draw_margin(
         let u = (r0 >> 8) as f32 / 16_777_216.0;
         let g = -(-u.max(1e-30).ln()).ln();
         let score = pr.ln() + g;
-        if score > best {
-            best = score;
+        if score > best_score {
+            best_score = score;
             picked = i;
         }
     }
@@ -630,14 +633,21 @@ pub fn mel_filters(bins: usize, n_freq: usize, sample_rate: f64, f_max: f64) -> 
     fb
 }
 
-pub fn mel_24k(samples: &[f32]) -> (Vec<f32>, usize) {
+pub fn mel_24k(samples: &[f32]) -> Result<(Vec<f32>, usize)> {
     const N: usize = 1024;
     const HOP: usize = 256;
     const BINS: usize = 128;
-    let pad = 384usize;
-    let mut padded = vec![0f32; samples.len() + 2 * pad];
+    const PAD: usize = 384;
+    if samples.len() <= PAD {
+        bail!(
+            "the 24 kHz mel front end reflect-pads {PAD} samples each side, so it needs more \
+             than {PAD} samples — got {}",
+            samples.len()
+        );
+    }
+    let mut padded = vec![0f32; samples.len() + 2 * PAD];
     for i in 0..padded.len() {
-        let src = i as isize - pad as isize;
+        let src = i as isize - PAD as isize;
         let j = if src < 0 {
             (-src) as usize
         } else if src as usize >= samples.len() {
@@ -677,7 +687,7 @@ pub fn mel_24k(samples: &[f32]) -> (Vec<f32>, usize) {
             out[m * frames + t] = sum.max(1e-5).ln();
         }
     }
-    (out, frames)
+    Ok((out, frames))
 }
 
 #[cfg(test)]
@@ -861,6 +871,21 @@ mod tests {
             "a shorter request is the entry's own first rows"
         );
         super::clear_rope_memo();
+    }
+
+    #[test]
+    fn the_twenty_four_kilohertz_mel_refuses_input_no_longer_than_its_pad() {
+        assert!(super::mel_24k(&[]).is_err(), "an empty recording");
+        assert!(
+            super::mel_24k(&vec![0.0; 384]).is_err(),
+            "a recording at the pad"
+        );
+        assert_eq!(
+            super::mel_24k(&vec![0.0; 385])
+                .expect("one sample past the pad")
+                .1,
+            1
+        );
     }
 
     #[test]
