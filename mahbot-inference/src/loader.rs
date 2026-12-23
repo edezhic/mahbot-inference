@@ -75,19 +75,31 @@ pub struct Plan {
     pub store: Store,
 }
 
+#[derive(Clone, Copy)]
+enum PlanStyle {
+    Body,
+    /// The mmproj file: non-2D quantized tensors are host-dequantized.
+    Sound,
+    /// The audio tagger: 2D F16 linears stay in the file.
+    Tagger,
+}
+
 impl Plan {
     pub fn in_out(&self) -> (usize, usize) {
         (self.ggml_shape[0], self.ggml_shape[1])
     }
 
-    fn of(name: String, ggml_shape: Vec<usize>, file: GgmlType, sound: bool) -> Result<Plan> {
+    fn of(name: String, ggml_shape: Vec<usize>, file: GgmlType, style: PlanStyle) -> Result<Plan> {
         let rank = ggml_shape.len();
         let class = classify(&name, rank);
         let dims = ggml_shape.iter().rev().copied().collect();
         let store = match quant_of(file) {
-            Some(_) if sound && rank != 2 => Store::HostDequant,
+            Some(_) if matches!(style, PlanStyle::Sound) && rank != 2 => Store::HostDequant,
             Some(_) => Store::Packed,
             None => match file {
+                GgmlType::F16 if class == Class::Linear2D && matches!(style, PlanStyle::Tagger) => {
+                    Store::F16Linear
+                }
                 GgmlType::F32 => Store::F32File,
                 GgmlType::F16 | GgmlType::BF16 => Store::F16Widened,
                 other => bail!("tensor {name} has unhandled type {}", other.name()),
@@ -102,6 +114,20 @@ impl Plan {
             store,
         })
     }
+}
+
+fn plans_of(file: &GgufFile, style: PlanStyle) -> Result<(Vec<Plan>, HashMap<String, usize>)> {
+    let mut plans: Vec<Plan> = Vec::with_capacity(file.tensors.len());
+    for t in file.tensors.values() {
+        plans.push(Plan::of(t.name.clone(), t.shape.clone(), t.dtype, style)?);
+    }
+    plans.sort_by(|a, b| a.name.cmp(&b.name));
+    let by_name = plans
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.name.clone(), i))
+        .collect();
+    Ok((plans, by_name))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -643,16 +669,12 @@ impl Model {
             None
         };
 
-        let mut plans: Vec<Plan> = Vec::with_capacity(file.tensors.len());
-        for t in file.tensors.values() {
-            plans.push(Plan::of(t.name.clone(), t.shape.clone(), t.dtype, sound)?);
-        }
-        plans.sort_by(|a, b| a.name.cmp(&b.name));
-        let by_name = plans
-            .iter()
-            .enumerate()
-            .map(|(i, p)| (p.name.clone(), i))
-            .collect();
+        let style = if sound {
+            PlanStyle::Sound
+        } else {
+            PlanStyle::Body
+        };
+        let (plans, by_name) = plans_of(&file, style)?;
 
         Ok(Self {
             path,
@@ -694,36 +716,8 @@ impl Model {
             );
         }
         let ced = merge_ced(&file, arch)?;
-        let mut plans: Vec<Plan> = Vec::with_capacity(file.tensors.len());
-        for t in file.tensors.values() {
-            let rank = t.shape.len();
-            let class = classify(&t.name, rank);
-            let dims: Vec<usize> = t.shape.iter().rev().copied().collect();
-            let store = match quant_of(t.dtype) {
-                Some(_) => Store::Packed,
-                None => match t.dtype {
-                    GgmlType::F16 if class == Class::Linear2D => Store::F16Linear,
-                    GgmlType::F32 => Store::F32File,
-                    GgmlType::F16 | GgmlType::BF16 => Store::F16Widened,
-                    other => bail!("tensor {} has unhandled type {}", t.name, other.name()),
-                },
-            };
-            plans.push(Plan {
-                name: t.name.clone(),
-                ggml_shape: t.shape.clone(),
-                dims,
-                file: t.dtype,
-                class,
-                store,
-            });
-        }
-        plans.sort_by(|a, b| a.name.cmp(&b.name));
+        let (plans, by_name) = plans_of(&file, PlanStyle::Tagger)?;
         check_ced_tensors(&file, &ced)?;
-        let by_name = plans
-            .iter()
-            .enumerate()
-            .map(|(i, p)| (p.name.clone(), i))
-            .collect();
         Ok(Self {
             path,
             file,
@@ -1587,7 +1581,7 @@ pub const LFM3_MODEL: &str = "LFM3-1.7B-Q8_0.gguf";
 impl Pair {
     pub fn of_role(role: Role) -> Result<Self> {
         let Some((body, sound)) = pair_files(role) else {
-            bail!("no `{}` pair — pairs: {}", role.name(), PAIRS.len());
+            bail!("no `{}` pair", role.name());
         };
         let dir = models_dir()?;
         let (body, sound) = (dir.join(body), dir.join(sound));
@@ -1615,8 +1609,10 @@ impl Pair {
             (first, second)
         };
 
-        let check = |expected: String, got: String| -> bool { expected == got };
-        let fail = |what: &str, expected: &str, got: &str| -> Result<Self> {
+        let fail = |what: &str,
+                    expected: &dyn std::fmt::Display,
+                    got: &dyn std::fmt::Display|
+         -> Result<Self> {
             bail!(
                 "pair `{}` + `{}`: {what} — expected {expected}, got {got}",
                 body.path.display(),
@@ -1624,50 +1620,33 @@ impl Pair {
             )
         };
 
-        let role_name = |m: &Model| {
-            m.role
-                .map_or_else(|| "no role".to_string(), |r| r.name().to_string())
-        };
-        let want_role = role_name(&body);
-        let got_role = role_name(&sound);
-        if !check(want_role.clone(), got_role.clone()) {
-            return fail("roles agree", &want_role, &got_role);
+        if body.role != sound.role {
+            let role_name = |m: &Model| m.role.map_or("no role", Role::name);
+            return fail("roles agree", &role_name(&body), &role_name(&sound));
         }
 
-        let head_kind = match body.config().head {
-            Head::Separate { vocab, .. } => format!("separate `output.weight`, {vocab} wide"),
-            Head::Tied { table, vocab } => format!("tied `{table}`, {vocab} wide"),
-        };
-        let head_ok = matches!(body.config().head, Head::Separate { .. });
-        if !check(
-            "separate".into(),
-            if head_ok {
-                "separate".into()
-            } else {
-                head_kind.clone()
-            },
-        ) {
-            return fail("body head", "a separate `output.weight`", &head_kind);
+        if let Head::Tied { table, vocab } = body.config().head {
+            let kind = format!("tied `{table}`, {vocab} wide");
+            return fail("body head", &"a separate `output.weight`", &kind);
         }
 
-        let d = body.config().d.to_string();
-        let proj = sound.clip().projection_dim.to_string();
-        if !check(d.clone(), proj.clone()) {
+        let d = body.config().d;
+        let proj = sound.clip().projection_dim;
+        if d != proj {
             return fail("audio projector width == body d", &d, &proj);
         }
 
         if let Some(gen_proj) = sound.clip().gen_projection_dim {
-            let gen_proj = gen_proj.to_string();
-            if !check(d.clone(), gen_proj.clone()) {
+            if d != gen_proj {
                 return fail("generative projector width == body d", &d, &gen_proj);
             }
-            let talker = sound.code_proj_widths()?.0.to_string();
-            if !check(d.clone(), talker.clone()) {
+            let talker = sound.code_proj_widths()?.0;
+            if d != talker {
                 return fail("code predictor input width == body d", &d, &talker);
             }
-            let vocab = body.config().head.vocab().to_string();
-            let table = sound.plan("a.gen.code.out_embd.weight")?.ggml_shape[1].to_string();
-            if !check(vocab.clone(), table.clone()) {
+            let vocab = body.config().head.vocab();
+            let table = sound.plan("a.gen.code.out_embd.weight")?.ggml_shape[1];
+            if vocab != table {
                 return fail("talker head vocab == code out_embd rows", &vocab, &table);
             }
         }
@@ -1681,8 +1660,13 @@ mod tests {
     use super::*;
 
     fn sound_plan(name: &str, ggml_shape: &[usize]) -> Plan {
-        Plan::of(name.to_string(), ggml_shape.to_vec(), GgmlType::Q8_0, true)
-            .expect("a Q8_0 tensor plans")
+        Plan::of(
+            name.to_string(),
+            ggml_shape.to_vec(),
+            GgmlType::Q8_0,
+            PlanStyle::Sound,
+        )
+        .expect("a Q8_0 tensor plans")
     }
 
     #[test]
