@@ -1005,17 +1005,7 @@ fn cast_f64_to_i32_truncates_toward_zero() {
     let wide = g.cast(xn, DType::F64);
     let ints = g.cast(wide, DType::I32);
     g.set_outputs(vec![ints]);
-    let bytes = run_graph_raw_bytes(&g, &[(xn, &x)], ints, x.len() * 4);
-    let got: Vec<i32> = (0..x.len())
-        .map(|i| {
-            i32::from_le_bytes([
-                bytes[i * 4],
-                bytes[i * 4 + 1],
-                bytes[i * 4 + 2],
-                bytes[i * 4 + 3],
-            ])
-        })
-        .collect();
+    let got = raw_i32(&g, &[(xn, &x)], ints, x.len());
     assert_eq!(
         got,
         vec![1, 2, -3, 0, 5, 0],
@@ -1033,14 +1023,7 @@ fn cast_f64_to_i64_truncates_toward_zero() {
     let wide = g.cast(xn, DType::F64);
     let ints = g.cast(wide, DType::I64);
     g.set_outputs(vec![ints]);
-    let bytes = run_graph_raw_bytes(&g, &[(xn, &x)], ints, x.len() * 8);
-    let got: Vec<i64> = (0..x.len())
-        .map(|i| {
-            let mut a = [0u8; 8];
-            a.copy_from_slice(&bytes[i * 8..i * 8 + 8]);
-            i64::from_le_bytes(a)
-        })
-        .collect();
+    let got = raw_i64(&g, &[(xn, &x)], ints, x.len());
     assert_eq!(
         got,
         vec![1, 2, -3, 100, -256],
@@ -1058,8 +1041,10 @@ fn cast_f64_to_bool_nonzero() {
     let wide = g.cast(xn, DType::F64);
     let bools = g.cast(wide, DType::Bool);
     g.set_outputs(vec![bools]);
-    let bytes = run_graph_raw_bytes(&g, &[(xn, &x)], bools, x.len());
-    let got: Vec<bool> = bytes.iter().map(|&b| b != 0).collect();
+    let got: Vec<bool> = raw_u8(&g, &[(xn, &x)], bools, x.len())
+        .into_iter()
+        .map(|b| b != 0)
+        .collect();
     assert_eq!(
         got,
         vec![false, true, true, false, true],
@@ -1078,17 +1063,7 @@ fn cast_i64_to_i32_narrows() {
     let wide = g.cast(xn, DType::I64);
     let narrow = g.cast(wide, DType::I32);
     g.set_outputs(vec![narrow]);
-    let bytes = run_graph_raw_bytes(&g, &[(xn, &x)], narrow, x.len() * 4);
-    let got: Vec<i32> = (0..x.len())
-        .map(|i| {
-            i32::from_le_bytes([
-                bytes[i * 4],
-                bytes[i * 4 + 1],
-                bytes[i * 4 + 2],
-                bytes[i * 4 + 3],
-            ])
-        })
-        .collect();
+    let got = raw_i32(&g, &[(xn, &x)], narrow, x.len());
     assert_eq!(
         got,
         vec![1, -2, 3, 40000, -70000],
@@ -1110,14 +1085,7 @@ fn cast_int_to_f64_converts() {
     let wi = g.cast(xn, DType::I64);
     let wf = g.cast(wi, DType::F64);
     g.set_outputs(vec![wf]);
-    let bytes = run_graph_raw_bytes(&g, &[(xn, &x)], wf, x.len() * 8);
-    let got: Vec<f64> = (0..x.len())
-        .map(|i| {
-            let mut a = [0u8; 8];
-            a.copy_from_slice(&bytes[i * 8..i * 8 + 8]);
-            f64::from_le_bytes(a)
-        })
-        .collect();
+    let got = raw_f64(&g, &[(xn, &x)], wf, x.len());
     assert_eq!(
         got,
         vec![1.0, -2.0, 3.0, 123456.0, -1.0],
@@ -1130,14 +1098,7 @@ fn cast_int_to_f64_converts() {
     let wi2 = g2.cast(yn, DType::I32);
     let wf2 = g2.cast(wi2, DType::F64);
     g2.set_outputs(vec![wf2]);
-    let bytes2 = run_graph_raw_bytes(&g2, &[(yn, &x)], wf2, x.len() * 8);
-    let got2: Vec<f64> = (0..x.len())
-        .map(|i| {
-            let mut a = [0u8; 8];
-            a.copy_from_slice(&bytes2[i * 8..i * 8 + 8]);
-            f64::from_le_bytes(a)
-        })
-        .collect();
+    let got2 = raw_f64(&g2, &[(yn, &x)], wf2, x.len());
     assert_eq!(
         got2,
         vec![1.0, -2.0, 3.0, 123456.0, -1.0],
@@ -1241,6 +1202,17 @@ fn raw_i32(g: &Graph, inputs: &[(NodeId, &[f32])], out: NodeId, n: usize) -> Vec
                 bytes[i * 4 + 2],
                 bytes[i * 4 + 3],
             ])
+        })
+        .collect()
+}
+
+fn raw_i64(g: &Graph, inputs: &[(NodeId, &[f32])], out: NodeId, n: usize) -> Vec<i64> {
+    let bytes = run_graph_raw_bytes(g, inputs, out, n * 8);
+    (0..n)
+        .map(|i| {
+            let mut a = [0u8; 8];
+            a.copy_from_slice(&bytes[i * 8..i * 8 + 8]);
+            i64::from_le_bytes(a)
         })
         .collect()
 }
