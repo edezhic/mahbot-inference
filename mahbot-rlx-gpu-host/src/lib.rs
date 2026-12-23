@@ -26,9 +26,7 @@ pub use gguf::{
 };
 pub use mlx::{mlx_dequant_gpu_disabled, run_dequant_grouped_matmul_mlx, run_dequant_matmul_mlx};
 pub use rng::{run_rng_normal, run_rng_uniform};
-pub use scan::{
-    HostTensorCache, run_host_op_packed_cached, run_host_op_span, run_indexing, run_scan_span,
-};
+pub use scan::{HostTensorCache, run_host_op_packed_cached, run_indexing, run_scan_span};
 pub use vision::{
     run_conv_transpose2d_nchw, run_conv_transpose3d_ncdhw, run_group_norm_nchw, run_gru,
     run_layer_norm2d_nchw, run_resize_nearest_2x, run_rnn,
@@ -72,47 +70,6 @@ pub(crate) fn dtoh_packed_bytes<A: DeviceArena>(a: &mut A, byte_off: usize, len:
 }
 
 // ── Whole-arena mirror ops ──────────────────────────────────────────────────
-
-pub fn run_gated_delta_net<A: DeviceArena>(
-    a: &mut A,
-    q_byte_off: usize,
-    k_byte_off: usize,
-    v_byte_off: usize,
-    g_byte_off: usize,
-    beta_byte_off: usize,
-    state_byte_off: usize,
-    dst_byte_off: usize,
-    batch: usize,
-    seq: usize,
-    heads: usize,
-    state_size: usize,
-    use_carry: bool,
-    gate_per_channel: bool,
-) {
-    assert!(
-        state_size <= mahbot_rlx_cpu::gdn::GDN_MAX_STATE,
-        "GatedDeltaNet: state_size {state_size} > {}",
-        mahbot_rlx_cpu::gdn::GDN_MAX_STATE
-    );
-    with_whole_arena(a, |host| unsafe {
-        mahbot_rlx_cpu::thunk::execute_gated_delta_net_f32(
-            q_byte_off,
-            k_byte_off,
-            v_byte_off,
-            g_byte_off,
-            beta_byte_off,
-            state_byte_off,
-            dst_byte_off,
-            batch,
-            seq,
-            heads,
-            state_size,
-            gate_per_channel,
-            use_carry,
-            host.as_mut_ptr(),
-        );
-    });
-}
 
 pub fn run_lstm<A: DeviceArena>(
     a: &mut A,

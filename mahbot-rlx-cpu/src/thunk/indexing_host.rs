@@ -288,7 +288,7 @@ fn rebase_indexing_thunk(thunk: Thunk, lo: usize) -> Thunk {
 }
 
 /// Contiguous host span covering every region an indexing thunk touches, with offsets rebased to the
-/// span start (wgpu readback mirror of [`super::HostOpSpan`]).
+/// span start (wgpu readback mirror of [`super::ScanHostSpan`]).
 #[derive(Clone)]
 pub struct IndexingHostSpan {
     pub lo: usize,

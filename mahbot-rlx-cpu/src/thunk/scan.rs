@@ -346,59 +346,6 @@ pub fn maybe_unroll_scans(graph: Graph, max_length: u32) -> Graph {
     mahbot_rlx_fusion::maybe_unroll_scans(graph, max_length)
 }
 
-/// Run `Op::Scan` against packed f32 host buffers (value-map paths).
-pub fn run_scan_packed_f32(
-    body: &Graph,
-    length: u32,
-    save_trajectory: bool,
-    num_bcast: usize,
-    num_xs: usize,
-    init: &[f32],
-    bcasts: &[Vec<f32>],
-    xs: &[Vec<f32>],
-    out_elems: usize,
-) -> Vec<f32> {
-    assert_eq!(bcasts.len(), num_bcast);
-    assert_eq!(xs.len(), num_xs);
-    let plan = compile_scan_body(body, num_bcast, num_xs);
-    let mut arena: Vec<u8> = Vec::new();
-    let init_off = arena.len();
-    arena.extend(init.iter().flat_map(|f| f.to_le_bytes()));
-    let mut bcast_outer: Vec<(usize, usize)> = Vec::with_capacity(num_bcast);
-    for v in bcasts {
-        let off = arena.len();
-        arena.extend(v.iter().flat_map(|f| f.to_le_bytes()));
-        bcast_outer.push((off, v.len() * 4));
-    }
-    let mut xs_outer: Vec<(usize, usize)> = Vec::with_capacity(num_xs);
-    for v in xs {
-        let total = v.len() * 4;
-        let off = arena.len();
-        arena.extend(v.iter().flat_map(|f| f.to_le_bytes()));
-        xs_outer.push((off, total / length as usize));
-    }
-    let final_off = arena.len();
-    arena.resize(final_off + out_elems * 4, 0);
-    let desc = ScanHostDesc {
-        plan: Arc::new(plan),
-        outer_init_off: init_off,
-        outer_final_off: final_off,
-        length,
-        save_trajectory,
-        xs_outer,
-        bcast_outer,
-    };
-    unsafe {
-        execute_scan_host_desc(arena.as_mut_ptr(), &desc);
-    }
-    arena[final_off..final_off + out_elems * 4]
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| f32::from_le_bytes(*c))
-        .collect()
-}
-
 /// Build a [`ScanHostDesc`] from `(graph, node, |nid| byte_offset)`.
 #[macro_export]
 macro_rules! rlx_scan_host_desc {
@@ -436,33 +383,6 @@ macro_rules! rlx_arena_stage_d2h {
         let $host_back = $host;
         $htod
     }};
-}
-
-/// D2H → CPU scan → H2D staging for discrete-GPU arenas.
-#[macro_export]
-macro_rules! rlx_scan_stage_d2h {
-    (
-        arena_size_bytes = $nbytes:expr,
-        desc = $desc:expr,
-        sync = $sync:block,
-        dtoh = |$host:ident| $dtoh:block,
-        htod = |$host_back:ident| $htod:block $(,)?
-    ) => {
-        $crate::rlx_arena_stage_d2h! {
-            arena_size_bytes = $nbytes,
-            sync = $sync,
-            dtoh = |$host| $dtoh,
-            on_host = |host_mut| {
-                unsafe {
-                    $crate::thunk::execute_scan_host_desc(
-                        host_mut.as_mut_ptr() as *mut u8,
-                        $desc,
-                    );
-                }
-            },
-            htod = |$host_back| $htod,
-        }
-    };
 }
 
 /// Prefer short-Scan IR unroll; leave long Scans intact.

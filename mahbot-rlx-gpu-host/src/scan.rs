@@ -7,8 +7,8 @@
 
 use crate::DeviceArena;
 use mahbot_rlx_cpu::thunk::{
-    HostOpDesc, HostOpSpan, INDEXING_CONTIGUOUS_SPAN_CAP, IndexingHostSpan, IndexingThunk,
-    ScanHostDesc, ScanHostSpan, execute_indexing_thunk_on_bytes, indexing_thunk_dst_region,
+    HostOpDesc, INDEXING_CONTIGUOUS_SPAN_CAP, IndexingHostSpan, IndexingThunk, ScanHostDesc,
+    ScanHostSpan, execute_indexing_thunk_on_bytes, indexing_thunk_dst_region,
     indexing_thunk_regions, remap_indexing_thunk_offsets,
 };
 
@@ -20,17 +20,6 @@ pub fn run_scan_span<A: DeviceArena>(a: &mut A, desc: ScanHostDesc) {
     a.dtoh(span.lo, &mut host);
     unsafe {
         mahbot_rlx_cpu::rlx_execute_scan_on_bytes!(host.as_mut_ptr(), &span.desc);
-    }
-    a.htod(span.lo, &host);
-}
-
-pub fn run_host_op_span<A: DeviceArena>(a: &mut A, desc: HostOpDesc) {
-    let span = HostOpSpan::from_desc(desc);
-    a.sync();
-    let mut host = vec![0u8; span.len()];
-    a.dtoh(span.lo, &mut host);
-    unsafe {
-        mahbot_rlx_cpu::rlx_execute_host_op_on_bytes!(host.as_mut_ptr(), &span.desc);
     }
     a.htod(span.lo, &host);
 }
@@ -173,9 +162,9 @@ impl HostTensorCache {
     }
 }
 
-/// Per-tensor HostOp staging for sharded / multi-GiB arenas: unlike
-/// [`run_host_op_span`] it never mirrors the contiguous gap between operands,
-/// which is required when inputs sit on different bind stripes.
+/// Per-tensor HostOp staging for sharded / multi-GiB arenas: it never mirrors
+/// the contiguous gap between operands, which is required when inputs sit on
+/// different bind stripes.
 pub fn run_host_op_packed_cached<A: DeviceArena>(
     a: &mut A,
     desc: &HostOpDesc,
