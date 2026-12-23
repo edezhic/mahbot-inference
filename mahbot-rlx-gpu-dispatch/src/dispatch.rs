@@ -1002,6 +1002,17 @@ mod tests {
     }
 
     #[test]
+    fn huge_tile_cache_row_is_rejected() {
+        clean(|| {
+            let text = "wgpu-Metal-Apple M4 Pro\tmatmul\t0.0.12\t\
+                        matmul_tiled:4294967295x4294967295x4294967295_t4294967295x4294967295_b4294967295x4294967295\n";
+            let r = load_overrides(text);
+            assert_eq!((r.applied, r.skipped), (0, 1));
+            assert_eq!(resolve(&arch(), &gemm_in_bucket(12)), DEFAULT);
+        });
+    }
+
+    #[test]
     fn explain_separates_measured_routes_and_groups_shapes() {
         clean(|| {
             let tuned = MATMUL_TILE_CANDIDATES[0];

@@ -32,6 +32,10 @@ pub enum TileError {
     /// Carried as a rendered string so this crate stays dependency-free.
     UnsoundSchedule(String),
     Zero(&'static str),
+    /// A product of tile fields overflows `u32`.
+    Overflow {
+        which: &'static str,
+    },
     TooManyThreads {
         threads: u32,
         max: u32,
@@ -86,6 +90,7 @@ impl fmt::Display for TileError {
         match self {
             Self::UnsoundSchedule(why) => write!(f, "tile's schedule does not verify: {why}"),
             Self::Zero(w) => write!(f, "{w} must be non-zero"),
+            Self::Overflow { which } => write!(f, "{which} overflows u32"),
             Self::TooManyThreads { threads, max } => {
                 write!(f, "{threads} threads/block exceeds the {max} ceiling")
             }
@@ -116,7 +121,7 @@ impl fmt::Display for TileError {
                 f,
                 "{which} staging tile of {elems} elements does not divide into \
                  float4 chunks across {threads} threads (need a multiple of {})",
-                threads * 4
+                threads.saturating_mul(4)
             ),
             Self::NotFloat4Aligned { which, value } => write!(
                 f,
@@ -180,12 +185,15 @@ impl TileParams {
     };
 
     pub const fn threads(&self) -> u32 {
-        self.bdx * self.bdy
+        self.bdx.saturating_mul(self.bdy)
     }
 
     /// Static shared memory the two staging tiles occupy, in bytes.
     pub const fn shared_bytes(&self) -> u32 {
-        (self.bm * self.bk + self.bk * self.bn) * 4
+        self.bm
+            .saturating_mul(self.bk)
+            .saturating_add(self.bk.saturating_mul(self.bn))
+            .saturating_mul(4)
     }
 
     /// Every invariant the kernel body relies on; an `Err` names the violated one.
@@ -200,19 +208,14 @@ impl TileParams {
             ("bdy", self.bdy),
         ] {
             if v == 0 {
-                return Err(TileError::Zero(match name {
-                    "bm" => "bm",
-                    "bn" => "bn",
-                    "bk" => "bk",
-                    "tm" => "tm",
-                    "tn" => "tn",
-                    "bdx" => "bdx",
-                    _ => "bdy",
-                }));
+                return Err(TileError::Zero(name));
             }
         }
 
-        let threads = self.threads();
+        let threads = self
+            .bdx
+            .checked_mul(self.bdy)
+            .ok_or(TileError::Overflow { which: "bdx * bdy" })?;
         if threads > MAX_THREADS_PER_BLOCK {
             return Err(TileError::TooManyThreads {
                 threads,
@@ -221,7 +224,7 @@ impl TileParams {
         }
 
         // The epilogue writes C at `row0 = blockIdx.y*BM + ty*TM`.
-        if self.bm != self.bdy * self.tm {
+        if self.bdy.checked_mul(self.tm) != Some(self.bm) {
             return Err(TileError::TileCoverage {
                 which: "M",
                 block: self.bm,
@@ -229,7 +232,7 @@ impl TileParams {
                 micro: self.tm,
             });
         }
-        if self.bn != self.bdx * self.tn {
+        if self.bdx.checked_mul(self.tn) != Some(self.bn) {
             return Err(TileError::TileCoverage {
                 which: "N",
                 block: self.bn,
@@ -251,8 +254,14 @@ impl TileParams {
             });
         }
 
-        let a_elems = self.bm * self.bk;
-        let b_elems = self.bk * self.bn;
+        let a_elems = self
+            .bm
+            .checked_mul(self.bk)
+            .ok_or(TileError::Overflow { which: "bm * bk" })?;
+        let b_elems = self
+            .bk
+            .checked_mul(self.bn)
+            .ok_or(TileError::Overflow { which: "bk * bn" })?;
         if !a_elems.is_multiple_of(threads) {
             return Err(TileError::StagingNotDivisible {
                 which: "A",
@@ -268,14 +277,16 @@ impl TileParams {
             });
         }
 
-        if !a_elems.is_multiple_of(threads * 4) {
+        // `threads <= MAX_THREADS_PER_BLOCK`, so the chunk size cannot overflow.
+        let chunk = threads * 4;
+        if !a_elems.is_multiple_of(chunk) {
             return Err(TileError::VectorNotDivisible {
                 which: "A",
                 elems: a_elems,
                 threads,
             });
         }
-        if !b_elems.is_multiple_of(threads * 4) {
+        if !b_elems.is_multiple_of(chunk) {
             return Err(TileError::VectorNotDivisible {
                 which: "B",
                 elems: b_elems,
@@ -291,7 +302,10 @@ impl TileParams {
             });
         }
 
-        let regs = self.tm * self.tn;
+        let regs = self
+            .tm
+            .checked_mul(self.tn)
+            .ok_or(TileError::Overflow { which: "tm * tn" })?;
         if regs > MAX_ACCUM_REGS {
             return Err(TileError::AccumulatorPressure {
                 regs,
@@ -299,7 +313,7 @@ impl TileParams {
             });
         }
 
-        let needed = threads * self.per_thread_regs();
+        let needed = threads.saturating_mul(self.per_thread_regs());
         if needed > REGISTER_FILE {
             return Err(TileError::RegisterFile {
                 needed,
@@ -313,7 +327,11 @@ impl TileParams {
     /// Estimated 32-bit registers one thread needs: the `TM×TN` accumulator, the
     /// `TM + TN` operands, and [`SCHEDULING_REG_OVERHEAD`].
     pub const fn per_thread_regs(&self) -> u32 {
-        self.tm * self.tn + self.tm + self.tn + SCHEDULING_REG_OVERHEAD
+        self.tm
+            .saturating_mul(self.tn)
+            .saturating_add(self.tm)
+            .saturating_add(self.tn)
+            .saturating_add(SCHEDULING_REG_OVERHEAD)
     }
 
     /// The `#define` prelude that pins this tile. Empty for the default tile: the
@@ -436,7 +454,15 @@ mod tests {
         let smem: Check = |e| matches!(e, TileError::SharedMemory { .. });
         let accum: Check = |e| matches!(e, TileError::AccumulatorPressure { regs: 256, .. });
         let threads: Check = |e| matches!(e, TileError::TooManyThreads { threads: 4096, .. });
-        let cases: [(TileParams, Check); 6] = [
+        let zero: Check = |e| matches!(e, TileError::Zero("bm"));
+        let cases: [(TileParams, Check); 7] = [
+            (
+                TileParams {
+                    bm: 0,
+                    ..TileParams::DEFAULT_MATMUL
+                },
+                zero,
+            ),
             (
                 TileParams {
                     tm: 2,
@@ -463,6 +489,40 @@ mod tests {
                 "{tile:?} rejected for the wrong reason: {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn huge_fields_are_rejected_instead_of_overflowing() {
+        let huge = t(
+            u32::MAX,
+            u32::MAX,
+            u32::MAX,
+            u32::MAX,
+            u32::MAX,
+            u32::MAX,
+            u32::MAX,
+        );
+        assert!(matches!(
+            huge.validate(),
+            Err(TileError::Overflow { which: "bdx * bdy" })
+        ));
+        // Passes every earlier rule, then overflows `bm * bk`.
+        let staging = t(4_096_000_000, 4, 16, 4_000_000, 4, 1, 1024);
+        assert!(matches!(
+            staging.validate(),
+            Err(TileError::Overflow { which: "bm * bk" })
+        ));
+        // `threads()`/`shared_bytes()` saturate rather than wrap or panic.
+        assert_eq!(huge.threads(), u32::MAX);
+        assert_eq!(huge.shared_bytes(), u32::MAX);
+        // Display must not overflow on a hand-constructed error either.
+        let shown = TileError::VectorNotDivisible {
+            which: "A",
+            elems: 0,
+            threads: u32::MAX,
+        }
+        .to_string();
+        assert!(shown.contains(&u32::MAX.to_string()));
     }
 
     /// Regression for a real launch failure: this tile satisfies every shape rule —

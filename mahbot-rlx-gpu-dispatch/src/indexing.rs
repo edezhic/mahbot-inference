@@ -155,8 +155,11 @@ fn row_major_strides(shape: &[u32]) -> Vec<u32> {
     strides
 }
 
-fn product(shape: &[u32]) -> u64 {
-    shape.iter().map(|&d| u64::from(d)).product::<u64>()
+/// Product of `shape`, or `None` when it overflows `u64`. An empty shape is 1.
+fn product(shape: &[u32]) -> Option<u64> {
+    shape
+        .iter()
+        .try_fold(1u64, |acc, &d| acc.checked_mul(u64::from(d)))
 }
 
 fn normalize_axis(axis: i32, rank: usize) -> usize {
@@ -192,15 +195,17 @@ pub fn plan_gather_nd(
     let b = (batch_dims.max(0) as usize)
         .min(data_shape.len())
         .min(indices_shape.len());
-    if k == 0 || b + k > data_shape.len() {
+    // The batch prefix consumes the whole indices rank: the kernel would read past
+    // the indices tensor for its `k` coordinates.
+    if k == 0 || b >= indices_shape.len() || k > data_shape.len() - b {
         return None;
     }
 
     let data_strides = row_major_strides(data_shape);
-    let slice = product(&data_shape[b + k..]).max(1);
-    let batch_count = product(&data_shape[..b]).max(1);
-    let tuples_per_batch = product(&indices_shape[b..indices_shape.len() - 1]).max(1);
-    let batch_stride = product(&data_shape[b..]).max(1);
+    let slice = product(&data_shape[b + k..])?.max(1);
+    let batch_count = product(&data_shape[..b])?.max(1);
+    let tuples_per_batch = product(&indices_shape[b..indices_shape.len() - 1])?.max(1);
+    let batch_stride = product(&data_shape[b..])?.max(1);
 
     let n = batch_count
         .checked_mul(tuples_per_batch)?
@@ -259,7 +264,7 @@ pub fn plan_gather_elements(
         ostride[k] = ostride[k + 1].saturating_mul(indices_shape[k + 1].max(1));
     }
 
-    let n = product(indices_shape).max(1).min(u64::from(out_len));
+    let n = product(indices_shape)?.max(1).min(u64::from(out_len));
     if n == 0 {
         return None;
     }
@@ -308,7 +313,7 @@ pub fn plan_scatter_elements(
         return None;
     }
     let n = u64::from(indices_len.min(updates_len));
-    if n == 0 || product(indices_shape) != n {
+    if n == 0 || product(indices_shape)? != n {
         return None;
     }
     let axis = normalize_axis(axis, rank);
@@ -359,13 +364,13 @@ pub fn plan_scatter_nd(
     if k == 0 || k > data_shape.len() {
         return None;
     }
-    if product(data_shape) != u64::from(data_len) {
+    if product(data_shape)? != u64::from(data_len) {
         return None;
     }
 
     let data_strides = row_major_strides(data_shape);
-    let slice = product(&data_shape[k..]).max(1);
-    let num_updates = product(&indices_shape[..indices_shape.len() - 1]).max(1);
+    let slice = product(&data_shape[k..])?.max(1);
+    let num_updates = product(&indices_shape[..indices_shape.len() - 1])?.max(1);
     let n = num_updates.checked_mul(slice)?;
     // The CPU kernel silently skips updates past the end of the buffer; decline
     // the shape rather than reproduce that on-device.
@@ -414,9 +419,21 @@ mod tests {
     fn shapes_outside_the_kernel_contract_are_declined() {
         assert!(plan_gather_nd(&[2, 2, 2], &[2, 1], 0, 7).is_none());
         assert!(plan_gather_nd(&[4], &[1, 2], 0, 1).is_none());
+        // The batch prefix reaches the indices rank: there are no tuple dims left.
+        assert!(plan_gather_nd(&[2, 3, 4], &[2, 1], 2, 4).is_none());
         assert!(plan_gather_elements(&[3, 3], &[3], 0, 3).is_none());
         assert!(plan_scatter_nd(&[2, 2, 2], &[2, 1], 8, 4).is_none());
         assert!(plan_scatter_nd(&[2, 2, 2], &[2, 1], 7, 8).is_none());
+    }
+
+    #[test]
+    fn overflowing_dimension_products_are_declined() {
+        // Three `u32::MAX` dims overflow `product`'s u64 accumulator.
+        let huge = [u32::MAX, u32::MAX, u32::MAX];
+        assert!(plan_gather_nd(&huge, &[1, 1], 0, 1).is_none());
+        assert!(plan_gather_elements(&huge, &huge, 0, 1).is_none());
+        assert!(plan_scatter_elements(&huge, &huge, 0, 1, 1).is_none());
+        assert!(plan_scatter_nd(&huge, &[1, 1], 1, 1).is_none());
     }
 
     #[test]
