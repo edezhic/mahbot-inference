@@ -261,35 +261,10 @@ impl ExecutableGraph for WgpuExecutableWrapper {
         &mut self,
         inputs: &[(&str, &[u8], mahbot_rlx_ir::DType)],
     ) -> Vec<(Vec<u8>, mahbot_rlx_ir::DType)> {
-        let mut owned: Vec<(String, Vec<f32>)> = Vec::with_capacity(inputs.len());
-        for (name, data, dt) in inputs {
-            let v: Vec<f32> = match *dt {
-                mahbot_rlx_ir::DType::F32 => mahbot_rlx_ir::bytes::decode_le_vec::<f32>(data),
-                mahbot_rlx_ir::DType::F16 => mahbot_rlx_ir::bytes::decode_le::<u16>(data)
-                    .iter()
-                    .map(|&b| half::f16::from_bits(b).to_f32())
-                    .collect(),
-                mahbot_rlx_ir::DType::BF16 => mahbot_rlx_ir::bytes::decode_le::<u16>(data)
-                    .iter()
-                    .map(|&b| half::bf16::from_bits(b).to_f32())
-                    .collect(),
-                mahbot_rlx_ir::DType::I64 => mahbot_rlx_ir::bytes::decode_le::<i64>(data)
-                    .iter()
-                    .map(|&x| x as f32)
-                    .collect(),
-                mahbot_rlx_ir::DType::I32 => mahbot_rlx_ir::bytes::decode_le::<i32>(data)
-                    .iter()
-                    .map(|&x| x as f32)
-                    .collect(),
-                mahbot_rlx_ir::DType::U8
-                | mahbot_rlx_ir::DType::I8
-                | mahbot_rlx_ir::DType::Bool => data.iter().map(|&b| b as f32).collect(),
-                other => {
-                    panic!("mahbot-rlx-wgpu run_typed: input '{name}' dtype {other:?} unsupported")
-                }
-            };
-            owned.push((name.to_string(), v));
-        }
+        let owned: Vec<(String, Vec<f32>)> = inputs
+            .iter()
+            .map(|(name, data, dt)| (name.to_string(), super::widen_bytes_to_f32(data, *dt)))
+            .collect();
         let refs: Vec<(&str, &[f32])> = owned
             .iter()
             .map(|(n, d)| (n.as_str(), d.as_slice()))
@@ -302,7 +277,7 @@ impl ExecutableGraph for WgpuExecutableWrapper {
                     .into_iter()
                     .chain(std::iter::repeat(mahbot_rlx_ir::DType::F32)),
             )
-            .map(|(v, dt)| (narrow_to_dtype(&v, dt), dt))
+            .map(|(v, dt)| (super::narrow_f32_to_bytes(&v, dt), dt))
             .collect()
     }
 
@@ -345,87 +320,5 @@ impl ExecutableGraph for WgpuExecutableWrapper {
 
     fn wgpu_arena_bytes(&self) -> Option<u64> {
         Some(self.inner.test_arena_bytes())
-    }
-}
-
-fn narrow_to_dtype(v: &[f32], dt: mahbot_rlx_ir::DType) -> Vec<u8> {
-    use mahbot_rlx_ir::DType;
-    match dt {
-        DType::F32 => {
-            let mut bytes = Vec::with_capacity(v.len() * 4);
-            for &x in v {
-                bytes.extend_from_slice(&x.to_le_bytes());
-            }
-            bytes
-        }
-        DType::F16 => {
-            let mut bytes = Vec::with_capacity(v.len() * 2);
-            for &x in v {
-                bytes.extend_from_slice(&half::f16::from_f32(x).to_le_bytes());
-            }
-            bytes
-        }
-        DType::BF16 => {
-            let mut bytes = Vec::with_capacity(v.len() * 2);
-            for &x in v {
-                bytes.extend_from_slice(&half::bf16::from_f32(x).to_le_bytes());
-            }
-            bytes
-        }
-        DType::F64 => {
-            let mut bytes = Vec::with_capacity(v.len() * 8);
-            for &x in v {
-                bytes.extend_from_slice(&(x as f64).to_le_bytes());
-            }
-            bytes
-        }
-        DType::I8 => v.iter().map(|&x| x as i8 as u8).collect(),
-        DType::U8 => v.iter().map(|&x| x as u8).collect(),
-        DType::I16 => {
-            let mut bytes = Vec::with_capacity(v.len() * 2);
-            for &x in v {
-                bytes.extend_from_slice(&(x as i16).to_le_bytes());
-            }
-            bytes
-        }
-        DType::I32 => {
-            let mut bytes = Vec::with_capacity(v.len() * 4);
-            for &x in v {
-                bytes.extend_from_slice(&(x as i32).to_le_bytes());
-            }
-            bytes
-        }
-        DType::U32 => {
-            let mut bytes = Vec::with_capacity(v.len() * 4);
-            for &x in v {
-                bytes.extend_from_slice(&(x as u32).to_le_bytes());
-            }
-            bytes
-        }
-        DType::I64 => {
-            let mut bytes = Vec::with_capacity(v.len() * 8);
-            for &x in v {
-                bytes.extend_from_slice(&(x as i64).to_le_bytes());
-            }
-            bytes
-        }
-        DType::Bool => v
-            .iter()
-            .map(|&x| if x != 0.0 { 1u8 } else { 0u8 })
-            .collect(),
-        DType::C64 => {
-            let mut bytes = Vec::with_capacity(v.len() * 4);
-            for &x in v {
-                bytes.extend_from_slice(&x.to_le_bytes());
-            }
-            bytes
-        }
-        DType::C128 => {
-            let mut bytes = Vec::with_capacity(v.len() * 8);
-            for &x in v {
-                bytes.extend_from_slice(&(x as f64).to_le_bytes());
-            }
-            bytes
-        }
     }
 }
