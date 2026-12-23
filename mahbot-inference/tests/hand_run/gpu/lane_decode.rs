@@ -92,13 +92,7 @@ fn a_lane_reads_what_its_own_one_row_step_reads() {
             .expect("the token's embedding")
             .remove(0)
     };
-    let rope = |at: usize| -> (Vec<f32>, Vec<f32>) {
-        let (cos, sin) = host::rope_tables_at(at, 1, hd, cfg.rope_base as f64, &[]);
-        (
-            cos.iter().map(|v| *v as f32).collect(),
-            sin.iter().map(|v| *v as f32).collect(),
-        )
-    };
+    let rope = |at: usize| host::rope_tables_at(at, 1, hd, cfg.rope_base as f64, &[]);
 
     // The reference: the shipped one-row decode body, re-seeded and stepped for each lane.
     let built = graphs::body_capacity_chain_planes(pair.body.clone(), CAPACITY)

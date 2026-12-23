@@ -3015,8 +3015,6 @@ impl LayerStage for CodePredictorFrameStage {
                 emit::gather_rows(ctx, &table, ids[s - 2], (s - 2) * vocab)
             };
             let (cos, sin) = crate::host::rope_tables_at(s, 1, head_dim, 1e6, &[]);
-            let cos: Vec<f32> = cos.iter().map(|v| *v as f32).collect();
-            let sin: Vec<f32> = sin.iter().map(|v| *v as f32).collect();
             let cos = f32_values(ctx, &[1, head_dim / 2], &cos);
             let sin = f32_values(ctx, &[1, head_dim / 2], &sin);
             let mask = f32_values(ctx, &[1, s + 1], &vec![1.0; s + 1]);

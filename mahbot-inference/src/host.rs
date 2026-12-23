@@ -18,8 +18,8 @@ pub fn rope_tables_at(
     rows: usize,
     hd: usize,
     base: f64,
-    freqs: &[f64],
-) -> (Vec<f64>, Vec<f64>) {
+    freqs: &[f32],
+) -> (Vec<f32>, Vec<f32>) {
     if hd / 2 == 0 || rows == 0 {
         return (Vec::new(), Vec::new());
     }
@@ -37,8 +37,8 @@ const ROPE_MEMO_ROWS: usize = 512;
 struct Prefix {
     base: f64,
     hd: usize,
-    cos: Vec<f64>,
-    sin: Vec<f64>,
+    cos: Vec<f32>,
+    sin: Vec<f32>,
 }
 
 /// Prefix tables only (`from == 0`), keyed on `(base, head width)`: one entry per pair holds the
@@ -46,23 +46,23 @@ struct Prefix {
 /// on the rung or the row count alone would hand one path another's table, silently.
 static ROPE_MEMO: Mutex<Vec<Prefix>> = Mutex::new(Vec::new());
 
-fn angles(from: usize, rows: usize, hd: usize, base: f64, freqs: &[f64]) -> (Vec<f64>, Vec<f64>) {
+fn angles(from: usize, rows: usize, hd: usize, base: f64, freqs: &[f32]) -> (Vec<f32>, Vec<f32>) {
     let half = hd / 2;
-    let mut cos = vec![0f64; rows * half];
-    let mut sin = vec![0f64; rows * half];
+    let mut cos = vec![0f32; rows * half];
+    let mut sin = vec![0f32; rows * half];
     for r in 0..rows {
         let p = from + r;
         for i in 0..half {
-            let divisor = freqs.get(i).copied().unwrap_or(1.0);
+            let divisor = freqs.get(i).map_or(1.0, |f| f64::from(*f));
             let theta = p as f64 / (base.powf(2.0 * i as f64 / hd as f64) * divisor);
-            cos[r * half + i] = theta.cos();
-            sin[r * half + i] = theta.sin();
+            cos[r * half + i] = theta.cos() as f32;
+            sin[r * half + i] = theta.sin() as f32;
         }
     }
     (cos, sin)
 }
 
-fn memo_prefix(rows: usize, hd: usize, base: f64) -> (Vec<f64>, Vec<f64>) {
+fn memo_prefix(rows: usize, hd: usize, base: f64) -> (Vec<f32>, Vec<f32>) {
     let half = hd / 2;
     let mut memo = ROPE_MEMO.lock().unwrap_or_else(|e| e.into_inner());
     let at = memo
@@ -93,7 +93,7 @@ fn memo_prefix(rows: usize, hd: usize, base: f64) -> (Vec<f64>, Vec<f64>) {
 pub fn rope_memo_bytes() -> u64 {
     let memo = ROPE_MEMO.lock().unwrap_or_else(|e| e.into_inner());
     memo.iter()
-        .map(|p| (p.cos.capacity() + p.sin.capacity()) as u64 * 8)
+        .map(|p| (p.cos.capacity() + p.sin.capacity()) as u64 * 4)
         .sum()
 }
 
@@ -893,13 +893,13 @@ mod tests {
 
     #[test]
     fn a_frequency_divisor_leaves_a_dimension_unrotated() {
-        let ones = vec![1.0f64; 4];
+        let ones = vec![1.0f32; 4];
         assert_eq!(
             super::rope_tables_at(0, 3, 8, 1e6, &ones),
             super::rope_tables_at(0, 3, 8, 1e6, &[]),
             "a table of ones is the unfactored rotation"
         );
-        let (cos, sin) = super::rope_tables_at(0, 3, 8, 1e6, &[1.0, 1.0, 1e30, 1e30]);
+        let (cos, sin) = super::rope_tables_at(0, 3, 8, 1e6, &[1.0f32, 1.0, 1e30, 1e30]);
         assert_eq!((cos[2], sin[2], cos[3], sin[3]), (1.0, 0.0, 1.0, 0.0));
         assert!(
             sin[4] != 0.0 && sin[5] != 0.0,

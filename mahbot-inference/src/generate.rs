@@ -1550,9 +1550,7 @@ impl Generator {
 
     fn rotation_rows(&self, pos: usize, rows: usize, windowed: bool) -> (Vec<f32>, Vec<f32>) {
         let (base, divisors) = self.cfg.rotation(windowed);
-        let (cos, sin) = host::rope_tables_at(pos, rows, self.cfg.rope_dim, base, &divisors);
-        let narrow = |table: Vec<f64>| table.into_iter().map(|v| v as f32).collect();
-        (narrow(cos), narrow(sin))
+        host::rope_tables_at(pos, rows, self.cfg.rope_dim, base, divisors)
     }
 
     fn embed(&self, ids: &[usize]) -> Result<Vec<f32>> {

@@ -351,13 +351,10 @@ impl Lfm3Config {
     /// One rotation class: the full-attention layers divide their angles by the file's own
     /// divisors at `rope_base`, the windowed ones rotate every dimension at `rope_base_swa`. The
     /// prompt pass and the decode step both take it from here, so they cannot disagree.
-    pub fn rotation(&self, windowed: bool) -> (f64, Vec<f64>) {
+    pub fn rotation(&self, windowed: bool) -> (f64, &[f32]) {
         match windowed {
-            true => (f64::from(self.rope_base_swa), Vec::new()),
-            false => (
-                f64::from(self.rope_base),
-                self.rope_freqs.iter().map(|f| f64::from(*f)).collect(),
-            ),
+            true => (f64::from(self.rope_base_swa), &[]),
+            false => (f64::from(self.rope_base), &self.rope_freqs),
         }
     }
 }

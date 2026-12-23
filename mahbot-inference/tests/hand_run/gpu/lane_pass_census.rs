@@ -220,8 +220,8 @@ fn a_lane_pass_census_names_every_step_it_pays_for() {
     for lane in 0..width {
         let (c, s) = host::rope_tables_at(written[lane], 1, hd, cfg.rope_base as f64, &[]);
         for i in 0..hd / 2 {
-            cos[lane * (hd / 2) + i] = c[i] as f32;
-            sin[lane * (hd / 2) + i] = s[i] as f32;
+            cos[lane * (hd / 2) + i] = c[i];
+            sin[lane * (hd / 2) + i] = s[i];
         }
     }
     let advance = |written: &mut Vec<usize>, mask: &mut Vec<f32>| {

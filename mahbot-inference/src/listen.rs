@@ -1058,8 +1058,8 @@ impl<'a> Clip<'a> {
             host::rope_tables_at(0, rows, self.cfg.head_dim, self.cfg.rope_base as f64, &[]);
         let inputs = vec![
             ("x".into(), prompt),
-            ("cos".into(), cos.iter().map(|v| *v as f32).collect()),
-            ("sin".into(), sin.iter().map(|v| *v as f32).collect()),
+            ("cos".into(), cos),
+            ("sin".into(), sin),
         ];
         let t = report::Stopwatch::start();
         let p = graph.lock().unwrap_or_else(|e| e.into_inner()).run(&inputs);
@@ -1208,8 +1208,6 @@ impl<'a> Clip<'a> {
             let row_read_ms = t_row.ms();
             let (cos, sin) =
                 host::rope_tables_at(written, 1, cfg.head_dim, cfg.rope_base as f64, &[]);
-            let cos: Vec<f32> = cos.iter().map(|v| *v as f32).collect();
-            let sin: Vec<f32> = sin.iter().map(|v| *v as f32).collect();
             let t = report::Stopwatch::start();
             let inputs = vec![
                 ("x".into(), hidden),
@@ -1571,8 +1569,8 @@ impl Lanes {
             let (c, s) =
                 host::rope_tables_at(self.written[slot], 1, hd, self.cfg.rope_base as f64, &[]);
             for i in 0..hd / 2 {
-                cos[slot * (hd / 2) + i] = c[i] as f32;
-                sin[slot * (hd / 2) + i] = s[i] as f32;
+                cos[slot * (hd / 2) + i] = c[i];
+                sin[slot * (hd / 2) + i] = s[i];
             }
         }
         let inputs = vec![

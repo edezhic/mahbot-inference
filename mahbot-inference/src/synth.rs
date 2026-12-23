@@ -378,8 +378,6 @@ impl Synthesis {
             self.cfg.rope_base as f64,
             &[],
         );
-        let cos: Vec<f32> = cos.iter().map(|v| *v as f32).collect();
-        let sin: Vec<f32> = sin.iter().map(|v| *v as f32).collect();
         let p = prefill.run_slices(&[("x", &prompt_x), ("cos", &cos), ("sin", &sin)]);
         if p.len() < 4 {
             return Err(anyhow!(
@@ -508,8 +506,6 @@ impl Synthesis {
                     self.cfg.rope_base as f64,
                     &[],
                 );
-                let cos: Vec<f32> = cos.iter().map(|v| *v as f32).collect();
-                let sin: Vec<f32> = sin.iter().map(|v| *v as f32).collect();
                 let body_o = body
                     .runner
                     .run_resident_planes(
@@ -666,8 +662,6 @@ impl Synthesis {
                 }
             }
             let (cos, sin) = host::rope_tables_at(a, run_len, wave_hd, 1e4, &[]);
-            let cos: Vec<f32> = cos.iter().map(|v| *v as f32).collect();
-            let sin: Vec<f32> = sin.iter().map(|v| *v as f32).collect();
             let mut inputs: Vec<(&str, &[f32])> = vec![
                 ("codes", &chunk),
                 ("cos", &cos),

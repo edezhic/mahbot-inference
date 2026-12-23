@@ -272,10 +272,6 @@ fn a_prompt_pass_carries_several_pieces_without_moving_a_row() {
     };
     let blocks: Vec<Vec<f32>> = (0..GROUP).map(block).collect();
     let (cos, sin) = host::rope_tables_at(0, GROUP_ROWS, cfg.head_dim, cfg.rope_base as f64, &[]);
-    let (cos, sin): (Vec<f32>, Vec<f32>) = (
-        cos.iter().map(|v| *v as f32).collect(),
-        sin.iter().map(|v| *v as f32).collect(),
-    );
     let inputs = |x: Vec<f32>| {
         vec![
             ("x".to_string(), x),
