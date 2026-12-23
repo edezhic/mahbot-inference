@@ -1966,6 +1966,79 @@ pub(crate) fn kernel_module(device: &wgpu::Device, label: &str, wgsl: &str) -> w
     unsafe { device.create_shader_module_trusted(descriptor, checks) }
 }
 
+pub(crate) const STORAGE_RW: wgpu::BufferBindingType =
+    wgpu::BufferBindingType::Storage { read_only: false };
+pub(crate) const STORAGE_RO: wgpu::BufferBindingType =
+    wgpu::BufferBindingType::Storage { read_only: true };
+pub(crate) const UNIFORM: wgpu::BufferBindingType = wgpu::BufferBindingType::Uniform;
+
+pub(crate) fn buffer_entry(
+    binding: u32,
+    ty: wgpu::BufferBindingType,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+/// Build a compute kernel from its binding layout: module via [`kernel_module`], bind-group layout,
+/// pipeline layout, then pipeline. `pipeline_label` and `compilation_options` cover the builders
+/// whose pipeline label differs from the module's or that specialize constants.
+fn kernel_with_options(
+    device: &wgpu::Device,
+    label: &'static str,
+    pipeline_label: &'static str,
+    wgsl: &str,
+    entry_point: &'static str,
+    entries: &[wgpu::BindGroupLayoutEntry],
+    compilation_options: wgpu::PipelineCompilationOptions<'_>,
+) -> Kernel {
+    let module = kernel_module(device, label, wgsl);
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(label),
+        entries,
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(label),
+        bind_group_layouts: &[Some(&bgl)],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(pipeline_label),
+        layout: Some(&layout),
+        module: &module,
+        entry_point: Some(entry_point),
+        compilation_options,
+        cache: None,
+    });
+    Kernel { pipeline, bgl }
+}
+
+fn kernel_with(
+    device: &wgpu::Device,
+    label: &'static str,
+    wgsl: &str,
+    entry_point: &'static str,
+    entries: &[wgpu::BindGroupLayoutEntry],
+) -> Kernel {
+    kernel_with_options(
+        device,
+        label,
+        label,
+        wgsl,
+        entry_point,
+        entries,
+        Default::default(),
+    )
+}
+
 /// Build a 4-binding compute kernel: storage(rw) / uniform / storage(ro) / storage(rw).
 /// `transpose_vec4.wgsl` is its user: binding 0 is the `vec4` arena (modes 1/2), binding 1 params,
 /// binding 2 the axis metadata, and binding 3 a scalar alias of the same window for mode 3's
@@ -1978,66 +2051,18 @@ fn build_kernel_4(
     wgsl: &str,
     entry_point: &'static str,
 ) -> Kernel {
-    let module = kernel_module(device, label, wgsl);
-    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some(label),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: false },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 3,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: false },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
+    kernel_with(
+        device,
+        label,
+        wgsl,
+        entry_point,
+        &[
+            buffer_entry(0, STORAGE_RW),
+            buffer_entry(1, UNIFORM),
+            buffer_entry(2, STORAGE_RO),
+            buffer_entry(3, STORAGE_RW),
         ],
-    });
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some(label),
-        bind_group_layouts: &[Some(&bgl)],
-        immediate_size: 0,
-    });
-    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some(label),
-        layout: Some(&layout),
-        module: &module,
-        entry_point: Some(entry_point),
-        compilation_options: Default::default(),
-        cache: None,
-    });
-    Kernel { pipeline, bgl }
+    )
 }
 
 fn build_kernel_3(
@@ -2056,58 +2081,22 @@ fn build_kernel_3_with(
     entry_point: &'static str,
     parts_read_only: bool,
 ) -> Kernel {
-    let module = kernel_module(device, label, wgsl);
-    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some(label),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: false },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+    kernel_with(
+        device,
+        label,
+        wgsl,
+        entry_point,
+        &[
+            buffer_entry(0, STORAGE_RW),
+            buffer_entry(1, UNIFORM),
+            buffer_entry(
+                2,
+                wgpu::BufferBindingType::Storage {
+                    read_only: parts_read_only,
                 },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage {
-                        read_only: parts_read_only,
-                    },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
+            ),
         ],
-    });
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some(label),
-        bind_group_layouts: &[Some(&bgl)],
-        immediate_size: 0,
-    });
-    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some(label),
-        layout: Some(&layout),
-        module: &module,
-        entry_point: Some(entry_point),
-        compilation_options: Default::default(),
-        cache: None,
-    });
-    Kernel { pipeline, bgl }
+    )
 }
 
 /// Binding layout: storage + uniform + storage + storage — the GGUF GEMV's x (arena window) +
@@ -2123,61 +2112,21 @@ fn build_kernel_ro_u_ro_rw(
     entry_point: &'static str,
     in_place_arena: bool,
 ) -> Kernel {
-    let module = kernel_module(device, label, wgsl);
-    let storage = |read_only: bool| wgpu::BindingType::Buffer {
-        ty: wgpu::BufferBindingType::Storage { read_only },
-        has_dynamic_offset: false,
-        min_binding_size: None,
+    let arena = wgpu::BufferBindingType::Storage {
+        read_only: !in_place_arena,
     };
-    let arena_read_only = !in_place_arena;
-    let entries = [
-        wgpu::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: storage(arena_read_only),
-            count: None,
-        },
-        wgpu::BindGroupLayoutEntry {
-            binding: 1,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        },
-        wgpu::BindGroupLayoutEntry {
-            binding: 2,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: storage(arena_read_only),
-            count: None,
-        },
-        wgpu::BindGroupLayoutEntry {
-            binding: 3,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: storage(false),
-            count: None,
-        },
-    ];
-    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some(label),
-        entries: &entries,
-    });
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some(label),
-        bind_group_layouts: &[Some(&bgl)],
-        immediate_size: 0,
-    });
-    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some(label),
-        layout: Some(&layout),
-        module: &module,
-        entry_point: Some(entry_point),
-        compilation_options: Default::default(),
-        cache: None,
-    });
-    Kernel { pipeline, bgl }
+    kernel_with(
+        device,
+        label,
+        wgsl,
+        entry_point,
+        &[
+            buffer_entry(0, arena),
+            buffer_entry(1, UNIFORM),
+            buffer_entry(2, arena),
+            buffer_entry(3, STORAGE_RW),
+        ],
+    )
 }
 
 /// Read-only stream (`stream_read.wgsl`): binding 0 is the read-only source, binding 1 params,
@@ -2189,169 +2138,36 @@ fn build_kernel_ro_u_rw(
     wgsl: &str,
     entry_point: &'static str,
 ) -> Kernel {
-    let module = kernel_module(device, label, wgsl);
-    let storage = |read_only: bool| wgpu::BindingType::Buffer {
-        ty: wgpu::BufferBindingType::Storage { read_only },
-        has_dynamic_offset: false,
-        min_binding_size: None,
-    };
-    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some(label),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: storage(true),
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: storage(false),
-                count: None,
-            },
+    kernel_with(
+        device,
+        label,
+        wgsl,
+        entry_point,
+        &[
+            buffer_entry(0, STORAGE_RO),
+            buffer_entry(1, UNIFORM),
+            buffer_entry(2, STORAGE_RW),
         ],
-    });
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some(label),
-        bind_group_layouts: &[Some(&bgl)],
-        immediate_size: 0,
-    });
-    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some(label),
-        layout: Some(&layout),
-        module: &module,
-        entry_point: Some(entry_point),
-        compilation_options: Default::default(),
-        cache: None,
-    });
-    Kernel { pipeline, bgl }
+    )
 }
 
-fn build_kernel_cast_f32_to_f16(
+fn build_kernel_rw_u_rw(
     device: &wgpu::Device,
     label: &'static str,
     wgsl: &str,
     entry_point: &'static str,
 ) -> Kernel {
-    let module = kernel_module(device, label, wgsl);
-    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some(label),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: false },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: false },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
+    kernel_with(
+        device,
+        label,
+        wgsl,
+        entry_point,
+        &[
+            buffer_entry(0, STORAGE_RW),
+            buffer_entry(1, UNIFORM),
+            buffer_entry(2, STORAGE_RW),
         ],
-    });
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some(label),
-        bind_group_layouts: &[Some(&bgl)],
-        immediate_size: 0,
-    });
-    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some(label),
-        layout: Some(&layout),
-        module: &module,
-        entry_point: Some(entry_point),
-        compilation_options: Default::default(),
-        cache: None,
-    });
-    Kernel { pipeline, bgl }
-}
-
-fn build_kernel_f32_rw_uniform_f16_rw(
-    device: &wgpu::Device,
-    label: &'static str,
-    wgsl: &str,
-    entry_point: &'static str,
-) -> Kernel {
-    let module = kernel_module(device, label, wgsl);
-    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some(label),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: false },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: false },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-        ],
-    });
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some(label),
-        bind_group_layouts: &[Some(&bgl)],
-        immediate_size: 0,
-    });
-    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some(label),
-        layout: Some(&layout),
-        module: &module,
-        entry_point: Some(entry_point),
-        compilation_options: Default::default(),
-        cache: None,
-    });
-    Kernel { pipeline, bgl }
+    )
 }
 
 fn build_kernel_coop_f16_vk(
@@ -2360,56 +2176,17 @@ fn build_kernel_coop_f16_vk(
     wgsl: &str,
     entry_point: &'static str,
 ) -> Kernel {
-    let module = kernel_module(device, label, wgsl);
-    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some(label),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: false },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
+    kernel_with(
+        device,
+        label,
+        wgsl,
+        entry_point,
+        &[
+            buffer_entry(0, STORAGE_RO),
+            buffer_entry(1, STORAGE_RW),
+            buffer_entry(2, UNIFORM),
         ],
-    });
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some(label),
-        bind_group_layouts: &[Some(&bgl)],
-        immediate_size: 0,
-    });
-    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some(label),
-        layout: Some(&layout),
-        module: &module,
-        entry_point: Some(entry_point),
-        compilation_options: Default::default(),
-        cache: None,
-    });
-    Kernel { pipeline, bgl }
+    )
 }
 
 /// A kernel the driver may refuse, as a value instead of the end of the process. wgpu 30's
@@ -2452,46 +2229,13 @@ fn build_kernel(
     wgsl: &str,
     entry_point: &'static str,
 ) -> Kernel {
-    let module = kernel_module(device, label, wgsl);
-    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some(label),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: false },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-        ],
-    });
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some(label),
-        bind_group_layouts: &[Some(&bgl)],
-        immediate_size: 0,
-    });
-    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some(label),
-        layout: Some(&layout),
-        module: &module,
-        entry_point: Some(entry_point),
-        compilation_options: Default::default(),
-        cache: None,
-    });
-    Kernel { pipeline, bgl }
+    kernel_with(
+        device,
+        label,
+        wgsl,
+        entry_point,
+        &[buffer_entry(0, STORAGE_RW), buffer_entry(1, UNIFORM)],
+    )
 }
 
 /// [`refused_as_none`] for a builder of this file's shape — `(device, label, wgsl, entry_point) ->
@@ -3265,7 +3009,7 @@ pub fn cast_f32_to_f16_kernel(device: &wgpu::Device) -> Option<&'static Kernel> 
         return None;
     }
     Some(CAST_F32_TO_F16.get_or_init(|| {
-        build_kernel_cast_f32_to_f16(
+        build_kernel_rw_u_rw(
             device,
             "mahbot-rlx-wgpu cast_f32_to_f16",
             CAST_F32_TO_F16_WGSL,
@@ -3369,7 +3113,7 @@ pub fn unary_f16_mirror_kernel(device: &wgpu::Device) -> Option<&'static Kernel>
         return None;
     }
     Some(UNARY_F16_MIRROR.get_or_init(|| {
-        build_kernel_f32_rw_uniform_f16_rw(
+        build_kernel_rw_u_rw(
             device,
             "mahbot-rlx-wgpu unary_f16_mirror",
             UNARY_F16_MIRROR_WGSL,
@@ -3511,47 +3255,20 @@ pub fn two_window_kernel(device: &wgpu::Device, entry: &'static str) -> &'static
         } else {
             CONV3D_CTILE_SPLIT_WGSL
         };
-        let module = kernel_module(device, "mahbot-rlx-wgpu two-window", src);
-        let storage = wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only: false },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        };
-        let entry_of = |binding, ty| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty,
-            count: None,
-        };
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("mahbot-rlx-wgpu two-window"),
-            entries: &[
-                entry_of(0, storage),
-                entry_of(
-                    1,
-                    wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                ),
-                entry_of(2, storage),
+        let kernel = kernel_with_options(
+            device,
+            "mahbot-rlx-wgpu two-window",
+            entry,
+            src,
+            entry,
+            &[
+                buffer_entry(0, STORAGE_RW),
+                buffer_entry(1, UNIFORM),
+                buffer_entry(2, STORAGE_RW),
             ],
-        });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("mahbot-rlx-wgpu two-window"),
-            bind_group_layouts: &[Some(&bgl)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(entry),
-            layout: Some(&layout),
-            module: &module,
-            entry_point: Some(entry),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        Box::leak(Box::new(Kernel { pipeline, bgl }))
+            Default::default(),
+        );
+        Box::leak(Box::new(kernel))
     })
 }
 
@@ -3574,53 +3291,28 @@ pub fn half_kernel(
             (false, true) => CONV3D_CTILE_SPLIT_WGSL,
             (false, false) => CONV3D_CTILE_WGSL,
         };
-        let module = kernel_module(device, "mahbot-rlx-wgpu half", src);
-        let storage = wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only: false },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        };
-        let entry_of = |binding, ty| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty,
-            count: None,
-        };
-        let uniform = wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Uniform,
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        };
         let entries = [
-            entry_of(0, storage),
-            entry_of(1, uniform),
-            entry_of(2, storage),
+            buffer_entry(0, STORAGE_RW),
+            buffer_entry(1, UNIFORM),
+            buffer_entry(2, STORAGE_RW),
         ];
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("mahbot-rlx-wgpu half"),
-            entries: if two { &entries[..] } else { &entries[..2] },
-        });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("mahbot-rlx-wgpu half"),
-            bind_group_layouts: &[Some(&bgl)],
-            immediate_size: 0,
-        });
         let constants = [
             ("IN_HALF", f64::from(half & 1)),
             ("OUT_HALF", f64::from((half >> 1) & 1)),
         ];
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(entry),
-            layout: Some(&layout),
-            module: &module,
-            entry_point: Some(entry),
-            compilation_options: wgpu::PipelineCompilationOptions {
+        let kernel = kernel_with_options(
+            device,
+            "mahbot-rlx-wgpu half",
+            entry,
+            src,
+            entry,
+            if two { &entries[..] } else { &entries[..2] },
+            wgpu::PipelineCompilationOptions {
                 constants: &constants,
                 ..Default::default()
             },
-            cache: None,
-        });
-        Box::leak(Box::new(Kernel { pipeline, bgl }))
+        );
+        Box::leak(Box::new(kernel))
     })
 }
 
@@ -3842,46 +3534,13 @@ fn build_kernel_region(
     wgsl: &str,
     entry_point: &'static str,
 ) -> Kernel {
-    let module = kernel_module(device, label, wgsl);
-    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some(label),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: false },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-        ],
-    });
-    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some(label),
-        bind_group_layouts: &[Some(&bgl)],
-        immediate_size: 0,
-    });
-    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some(label),
-        layout: Some(&pl),
-        module: &module,
-        entry_point: Some(entry_point),
-        compilation_options: Default::default(),
-        cache: None,
-    });
-    Kernel { pipeline, bgl }
+    kernel_with(
+        device,
+        label,
+        wgsl,
+        entry_point,
+        &[buffer_entry(0, STORAGE_RW), buffer_entry(1, STORAGE_RO)],
+    )
 }
 
 pub fn transpose_kernel(device: &wgpu::Device) -> &'static Kernel {
@@ -5107,35 +4766,13 @@ pub fn dequant_gemv_gguf_wide_ilp_kernel(
 
 pub fn gguf_subgroup_probe_kernel(device: &wgpu::Device) -> &'static Kernel {
     GGUF_SUBGROUP_PROBE.get_or_init(|| {
-        let label = "mahbot-rlx-wgpu gguf subgroup probe";
-        let module = kernel_module(device, label, GGUF_SUBGROUP_PROBE_WGSL);
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some(label),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: false },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some(label),
-            bind_group_layouts: &[Some(&bgl)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(label),
-            layout: Some(&layout),
-            module: &module,
-            entry_point: Some("gemv_subgroup_probe"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        Kernel { pipeline, bgl }
+        kernel_with(
+            device,
+            "mahbot-rlx-wgpu gguf subgroup probe",
+            GGUF_SUBGROUP_PROBE_WGSL,
+            "gemv_subgroup_probe",
+            &[buffer_entry(0, STORAGE_RW)],
+        )
     })
 }
 

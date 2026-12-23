@@ -383,30 +383,16 @@ pub fn probe_source(
 }
 
 fn probe_bgl(device: &wgpu::Device, operands: Operands) -> wgpu::BindGroupLayout {
-    let storage = |read_only: bool| wgpu::BindingType::Buffer {
-        ty: wgpu::BufferBindingType::Storage { read_only },
-        has_dynamic_offset: false,
-        min_binding_size: None,
-    };
-    let uniform = wgpu::BindingType::Buffer {
-        ty: wgpu::BufferBindingType::Uniform,
-        has_dynamic_offset: false,
-        min_binding_size: None,
-    };
+    use crate::kernels::{STORAGE_RO, STORAGE_RW, UNIFORM, buffer_entry};
     let tys = match operands {
-        Operands::ArenaF32 => vec![storage(false), uniform],
-        Operands::ArenaF32PlusF16Weights => vec![storage(false), uniform, storage(true)],
-        Operands::ArenaF16PlusF32Out => vec![storage(true), storage(false), uniform],
+        Operands::ArenaF32 => vec![STORAGE_RW, UNIFORM],
+        Operands::ArenaF32PlusF16Weights => vec![STORAGE_RW, UNIFORM, STORAGE_RO],
+        Operands::ArenaF16PlusF32Out => vec![STORAGE_RO, STORAGE_RW, UNIFORM],
     };
     let entries: Vec<_> = tys
         .into_iter()
         .enumerate()
-        .map(|(i, ty)| wgpu::BindGroupLayoutEntry {
-            binding: i as u32,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty,
-            count: None,
-        })
+        .map(|(i, ty)| buffer_entry(i as u32, ty))
         .collect();
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("mahbot-rlx-wgpu coop probe"),
