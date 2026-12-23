@@ -161,8 +161,8 @@ fn origin_label(model: &Model) -> Arc<str> {
 }
 
 fn bare_name(key: &str) -> &str {
-    let key = split_step(key).map_or(key, |(name, _)| name);
-    key.split('\0').next().unwrap_or(key)
+    let key = key.split('\0').next().unwrap_or(key);
+    split_step(key).map_or(key, |(name, _)| name)
 }
 
 fn note_origin(key: &str, model: &Model) {
@@ -1142,14 +1142,22 @@ mod tests {
         let two: Arc<str> = Arc::from("/models/two.gguf");
         super::note_origin_label("blk.0.attn_q.weight", &one);
         super::note_origin_label("blk.0.attn_k.weight#3", &one);
+        let packed = "blk.0.attn_k.weight#3\0q";
+        assert!(
+            super::is_model_weight(
+                &super::peek_origins().expect("the origins are recorded"),
+                packed
+            ),
+            "a packed stacked key resolves to the model weight it came from"
+        );
         assert_eq!(
             super::scope_of(
-                ["blk.0.attn_q.weight", "blk.0.attn_k.weight#3"].into_iter(),
+                ["blk.0.attn_q.weight", "blk.0.attn_k.weight#3", packed].into_iter(),
                 false
             )
             .as_deref(),
             Some("/models/one.gguf"),
-            "one model's names, with the `#step` a stacked tensor carries"
+            "one model's names, with the `#step` a stacked tensor carries and its packed suffix"
         );
         let origins = super::take_origins();
         assert_eq!(
