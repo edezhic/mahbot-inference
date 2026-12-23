@@ -32,3 +32,12 @@ impl DeviceArena for WgpuArena<'_> {
         self.arena.write_bytes_range(self.queue, byte_off, src);
     }
 }
+
+pub(crate) fn dtoh_f32(a: &mut WgpuArena<'_>, byte_off: usize, n: usize) -> Vec<f32> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut v = vec![0f32; n];
+    a.dtoh(byte_off, bytemuck::cast_slice_mut(&mut v));
+    v
+}

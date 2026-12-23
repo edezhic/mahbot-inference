@@ -5,9 +5,9 @@
 //! Bind or synthesize a vision-style attention mask (all-ones = no padding).
 
 use anyhow::Result;
-use mahbot_rlx_ir::hir::{HirModule, HirOp};
 use mahbot_rlx_ir::{DType, Shape};
 
+use super::find_input;
 use crate::context::FlowCtx;
 
 pub const ATTN_MASK: &str = "attn_mask";
@@ -51,15 +51,4 @@ impl AttnMaskStage {
         ctx.state.named.insert(ATTN_MASK.to_string(), id);
         Ok(())
     }
-}
-
-fn find_input(hir: &HirModule, name: &str) -> Result<mahbot_rlx_ir::HirNodeId> {
-    for node in hir.nodes() {
-        if let HirOp::Input { name: n } = &node.op {
-            if n == name {
-                return Ok(node.id);
-            }
-        }
-    }
-    Err(anyhow::anyhow!("attn mask flow missing input: {name}"))
 }

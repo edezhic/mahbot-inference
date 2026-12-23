@@ -6,7 +6,7 @@
 //! dequant-matmul → H2D, used when GPU kernels are disabled
 //! (`RLX_MLX_DEQUANT_GPU_DISABLE`) or as a reference fallback.
 
-use crate::DeviceArena;
+use crate::{DeviceArena, dtoh_packed_bytes};
 use mahbot_rlx_ir::quant::QuantScheme;
 use mahbot_rlx_mlx_io::{
     dequant_matvec_affine, dequant_mxfp4_f32, dequant_mxfp8_f32, pack_factor,
@@ -40,14 +40,6 @@ fn hd_dump() {
 /// When set, MLX `DequantMatMul` runs on the host instead of on GPU kernels.
 pub fn mlx_dequant_gpu_disabled() -> bool {
     mahbot_rlx_ir::env::flag("RLX_MLX_DEQUANT_GPU_DISABLE")
-}
-
-fn dtoh_packed_bytes<A: DeviceArena>(a: &mut A, byte_off: usize, len: usize) -> Vec<u8> {
-    let start_f32 = byte_off / 4;
-    let end_f32 = (byte_off + len).div_ceil(4);
-    let mut words = vec![0u8; (end_f32 - start_f32) * 4];
-    a.dtoh(start_f32 * 4, &mut words);
-    words[byte_off % 4..byte_off % 4 + len].to_vec()
 }
 
 fn bpp_for_bits(bits: u8) -> usize {

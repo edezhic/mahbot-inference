@@ -6,7 +6,7 @@
 //! arena, and when the GPU `dequant_gguf` path is unavailable this does
 //! D2H → `mahbot_rlx_cpu::gguf_matmul` → H2D. Scheme ids match the GPU kernels.
 
-use crate::DeviceArena;
+use crate::{DeviceArena, dtoh_packed_bytes};
 use mahbot_rlx_ir::quant::QuantScheme;
 
 pub fn gguf_scheme_id(scheme: QuantScheme) -> u32 {
@@ -18,15 +18,6 @@ pub fn gguf_scheme_id(scheme: QuantScheme) -> u32 {
 pub fn scheme_from_id(scheme_id: u32) -> QuantScheme {
     QuantScheme::from_gpu_dequant_scheme_id(scheme_id)
         .unwrap_or_else(|| panic!("mahbot-rlx-gpu-host gguf: bad scheme_id {scheme_id}"))
-}
-
-/// Read packed bytes that may start mid-f32-word.
-fn dtoh_packed_bytes<A: DeviceArena>(a: &mut A, byte_off: usize, len: usize) -> Vec<u8> {
-    let start_f32 = byte_off / 4;
-    let end_f32 = (byte_off + len).div_ceil(4);
-    let mut words = vec![0u8; (end_f32 - start_f32) * 4];
-    a.dtoh(start_f32 * 4, &mut words);
-    words[byte_off % 4..byte_off % 4 + len].to_vec()
 }
 
 /// Write packed bytes; aligned uploads skip the RMW round-trip.

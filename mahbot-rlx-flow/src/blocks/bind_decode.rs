@@ -5,8 +5,8 @@
 //! Bind decode graph inputs (RoPE slice, past K/V, optional mask).
 
 use anyhow::Result;
-use mahbot_rlx_ir::hir::{HirModule, HirNodeId, HirOp};
 
+use super::find_input;
 use crate::context::{DecodeBindings, FlowCtx};
 #[derive(Debug, Clone)]
 pub struct BindDecodeInputsStage {
@@ -72,15 +72,4 @@ impl BindDecodeInputsStage {
         });
         Ok(())
     }
-}
-
-fn find_input(hir: &HirModule, name: &str) -> Result<HirNodeId> {
-    for node in hir.nodes() {
-        if let HirOp::Input { name: n } = &node.op {
-            if n == name {
-                return Ok(node.id);
-            }
-        }
-    }
-    Err(anyhow::anyhow!("decode flow missing input: {name}"))
 }

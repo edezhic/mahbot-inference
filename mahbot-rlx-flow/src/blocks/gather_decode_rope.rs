@@ -6,8 +6,9 @@
 
 use anyhow::Result;
 use mahbot_rlx_ir::HirGraphExt;
-use mahbot_rlx_ir::hir::{HirModule, HirMut, HirNodeId, HirOp};
+use mahbot_rlx_ir::hir::HirMut;
 
+use super::find_input;
 use crate::context::FlowCtx;
 
 #[derive(Debug, Clone)]
@@ -44,15 +45,4 @@ impl GatherDecodeRopeStage {
         ctx.state.rope_sin = Some(sin_row);
         Ok(())
     }
-}
-
-fn find_input(hir: &HirModule, name: &str) -> Result<HirNodeId> {
-    for node in hir.nodes() {
-        if let HirOp::Input { name: n } = &node.op {
-            if n == name {
-                return Ok(node.id);
-            }
-        }
-    }
-    Err(anyhow::anyhow!("decode flow missing input: {name}"))
 }

@@ -5,7 +5,7 @@
 //! Host-side Int8 block `Op::DequantMatMul` for discrete wgpu (Vulkan/DX12).
 
 use crate::buffer::Arena;
-use crate::host_stage::WgpuArena;
+use crate::host_stage::{WgpuArena, dtoh_f32};
 use mahbot_rlx_gpu_host::DeviceArena;
 
 #[inline]
@@ -21,15 +21,6 @@ fn dtoh_bytes(a: &mut WgpuArena<'_>, byte_off: usize, n: usize) -> Vec<u8> {
     a.dtoh(byte_off, &mut raw);
     raw.truncate(n);
     raw
-}
-
-fn dtoh_f32(a: &mut WgpuArena<'_>, byte_off: usize, n: usize) -> Vec<f32> {
-    if n == 0 {
-        return Vec::new();
-    }
-    let mut raw = vec![0u8; n * 4];
-    a.dtoh(byte_off, &mut raw);
-    bytemuck::cast_slice(&raw).to_vec()
 }
 
 #[allow(clippy::too_many_arguments)]

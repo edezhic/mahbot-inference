@@ -59,6 +59,20 @@ pub(crate) fn with_whole_arena<A: DeviceArena>(a: &mut A, f: impl FnOnce(&mut [u
     a.htod(0, &host);
 }
 
+/// Read packed bytes that may start mid-f32-word: D2H the covering words, then
+/// slice out the exact byte range.
+#[inline]
+pub(crate) fn dtoh_packed_bytes<A: DeviceArena>(a: &mut A, byte_off: usize, len: usize) -> Vec<u8> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let start_f32 = byte_off / 4;
+    let end_f32 = (byte_off + len).div_ceil(4);
+    let mut words = vec![0u8; (end_f32 - start_f32) * 4];
+    a.dtoh(start_f32 * 4, &mut words);
+    words[byte_off % 4..byte_off % 4 + len].to_vec()
+}
+
 // ── Whole-arena mirror ops ──────────────────────────────────────────────────
 
 pub fn run_gated_delta_net<A: DeviceArena>(

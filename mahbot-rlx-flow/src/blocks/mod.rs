@@ -95,9 +95,22 @@ pub use vision_layer::VisionSwiGluFfnStage;
 pub use vit_attn::{VitSelfAttnSpec, VitSelfAttnStage};
 
 use anyhow::Result;
+use mahbot_rlx_ir::hir::{HirModule, HirNodeId, HirOp};
 
 use crate::context::FlowCtx;
 use crate::value::FlowValue;
+
+pub(crate) fn find_input(hir: &HirModule, name: &str) -> Result<HirNodeId> {
+    for node in hir.nodes() {
+        if let HirOp::Input { name: n } = &node.op {
+            if n == name {
+                return Ok(node.id);
+            }
+        }
+    }
+    Err(anyhow::anyhow!("flow missing input: {name}"))
+}
+
 /// Internal trait for block emission.
 pub(crate) trait BlockStage {
     fn emit(&self, ctx: &mut FlowCtx<'_>, input: FlowValue) -> Result<Option<FlowValue>>;
