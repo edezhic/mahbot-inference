@@ -2,19 +2,21 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! IR-level "unfusion" pass for the wgpu backend and the processor.
+//! IR-level "unfusion" pass for the wgpu backend.
 //!
 //! Decomposes composed ops into primitives and gives Binary / Compare / Where a
 //! broadcast prologue when input shapes mismatch. Device divergence is confined
-//! to [`DecomposePolicy`]; the default is the processor's (no native fused kernels).
+//! to [`DecomposePolicy`]; the default is a neutral all-off policy. The processor
+//! does not run [`unfuse`] (it uses `mahbot_rlx_fusion::unfuse::unfuse_fused_ops`),
+//! but still uses [`simple_broadcast`].
 
 use std::collections::HashMap;
 
 use mahbot_rlx_ir::op::{Activation, BinaryOp, MaskKind};
 use mahbot_rlx_ir::{DType, Graph, NodeId, Op, Shape};
 
-/// Per-device knobs that steer the shared decompose pass; wgpu overrides only
-/// the decisions where its lowering diverges.
+/// Knobs that steer the decompose pass; wgpu overrides only the decisions
+/// where its lowering diverges.
 pub trait DecomposePolicy {
     /// `FusedAttentionBlock` is listed so the driver *visits* it and expands it.
     fn should_unfuse(&self, op: &Op) -> bool {

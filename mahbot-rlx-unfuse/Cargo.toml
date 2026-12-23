@@ -3,7 +3,7 @@ name = "mahbot-rlx-unfuse"
 version                = "0.4.0"
 edition.workspace      = true
 rust-version.workspace = true
-description = "Shared IR-level unfusion/decompose pass for the GPU backends, parameterized by a per-backend DecomposePolicy."
+description = "IR-level unfusion/decompose pass for the wgpu backend, parameterized by a DecomposePolicy."
 authors.workspace      = true
 license.workspace      = true
 keywords.workspace     = true
@@ -15,8 +15,6 @@ mahbot-rlx-ir = { workspace = true }
 
 [lib]
 name = "mahbot_rlx_unfuse"
-# No unit tests in this target: the empty harness was pure launch cost.
-test = false
 # No doctests in this crate: the empty stage was pure rustdoc cost.
 doctest = false
 path = "src/lib.rs"
