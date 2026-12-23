@@ -164,7 +164,6 @@ fn maybe_unroll_scans_inner(g: Graph, max_length: u32) -> Graph {
     out
 }
 
-#[allow(clippy::too_many_arguments)]
 fn unroll_one_scan(
     out: &mut Graph,
     body: &Graph,

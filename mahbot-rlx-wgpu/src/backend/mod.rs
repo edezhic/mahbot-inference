@@ -2330,7 +2330,6 @@ fn arena_local_off_elems(arena: &Arena, id: NodeId, base: u64) -> u32 {
 /// read-only windows of the arena; the output goes to a dedicated read-write buffer that is copied
 /// back into the arena afterwards (the arena cannot also be bound read-write in the same dispatch —
 /// wgpu treats STORAGE_READ_WRITE as exclusive per buffer).
-#[allow(clippy::too_many_arguments)]
 fn run_gather_split(
     arena: &Arena,
     device: &wgpu::Device,
@@ -3482,7 +3481,6 @@ impl MatmulEligibility {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn derive_matmul_compute(
     dev: &wgpu::Device,
     graph: &Graph,
@@ -5004,7 +5002,6 @@ fn build_matmul_qkv_coop_f16_vk_bind_group(
 /// which is indexed by the same logical element as the arena window, so the offset is the source's
 /// own — and which is materialised here, because a pre-pass that feeds a mirror-reading kernel is
 /// itself a reader.
-#[allow(clippy::too_many_arguments)]
 fn push_cast_f32_to_f16_step(
     device: &wgpu::Device,
     arena: &Arena,
@@ -5086,7 +5083,6 @@ fn push_cast_f32_to_f16_step(
     bind_groups.push(bg);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_matmul_bind_group(
     device: &wgpu::Device,
     mm_k: &Kernel,

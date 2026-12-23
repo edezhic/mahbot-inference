@@ -350,7 +350,6 @@ fn normalize_axis(axis: i32, rank: usize) -> usize {
 }
 
 /// ONNX ScatterElements into `out` (starts as a copy of `data` when not aliased).
-#[allow(clippy::too_many_arguments)]
 pub fn scatter_elements_f32(
     data: &[f32],
     updates: &[f32],
@@ -543,7 +542,6 @@ impl CpuKernel for ScatterElementsKernel {
 }
 
 /// ONNX GatherElements / take_along_axis into `out` (shape = indices shape).
-#[allow(clippy::too_many_arguments)]
 pub fn gather_elements_bytes(
     data: &[u8],
     indices: &[i64],

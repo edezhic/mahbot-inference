@@ -1200,7 +1200,6 @@ fn gguf_matmul_bt_m1_packed(
 /// where one exists, else the division-free row loop, else — for a `k` that is not a whole number of
 /// the scheme's blocks — [`fold_blocks`], which is the one single-row shape no well-formed call
 /// reaches.
-#[allow(clippy::too_many_arguments)]
 fn gguf_matmul_bt_m1_generic(
     x_row: &[f32],
     w_bytes: &[u8],

@@ -597,7 +597,6 @@ pub(crate) fn exec_conv_transpose2d(t: &Thunk, base: *mut u8) {
 }
 
 /// Fast NCHW `ConvTranspose2d` forward via per-(batch,group) GEMM + `col2im`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn conv_transpose2d_forward_gemm(
     inp: &[f32],
     wt: &[f32],
@@ -990,7 +989,6 @@ pub(crate) fn exec_im2_col(t: &Thunk, base: *mut u8) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub unsafe fn execute_conv2d_forward_f32(
     src: usize,
     weight: usize,
@@ -1039,7 +1037,6 @@ pub unsafe fn execute_conv2d_forward_f32(
 }
 
 /// Host / interpreter kernel for NCDHW `Thunk::Conv3d`.
-#[allow(clippy::too_many_arguments)]
 pub unsafe fn execute_conv3d_forward_f32(
     src: usize,
     weight: usize,
@@ -1103,7 +1100,6 @@ pub unsafe fn execute_conv3d_forward_f32(
 }
 
 /// Host / interpreter kernel for NCDHW `Thunk::ConvTranspose3d`.
-#[allow(clippy::too_many_arguments)]
 pub unsafe fn execute_conv_transpose3d_ncdhw_f32(
     src: usize,
     weight: usize,
@@ -1235,7 +1231,6 @@ pub unsafe fn execute_resize_nearest_2x_f32(
 }
 
 /// im2col for one image (single batch + group slice).
-#[allow(clippy::too_many_arguments)]
 /// Is the optimized CPU path enabled (im2col+BLAS forward conv, rayon fans for pool / elementwise /
 /// bwd)? **On by default.** Set `RLX_FAST_CONV=0` (or `off`/`false`/`no`) for the reference scalar
 /// kernels — used by the unfused bench bar.
@@ -1257,7 +1252,6 @@ pub(crate) fn fast_conv_enabled() -> bool {
 }
 
 /// Reference forward convolution: a direct scalar nested loop.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn conv2d_forward_naive(
     inp: &[f32],
     wt: &[f32],
@@ -1410,7 +1404,6 @@ pub(crate) fn winograd_output_transform(m: &[f32; 16]) -> [f32; 4] {
 }
 
 /// Winograd F(2×2,3×3) forward convolution (3×3, stride 1, no dilation, groups 1, valid).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn conv2d_forward_winograd(
     inp: &[f32],
     wt: &[f32],
@@ -1541,7 +1534,6 @@ pub(crate) fn conv2d_forward_winograd(
 }
 
 /// Direct forward convolution for the stride-1, no-padding, dilation-1 case (the conv-net hot path).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn conv2d_forward_direct(
     inp: &[f32],
     wt: &[f32],
@@ -1610,7 +1602,6 @@ pub(crate) fn conv2d_forward_direct(
 
 /// im2col + BLAS forward convolution. For each (batch, group) we gather the receptive-field patches
 /// directly (matching `Conv2D1x1`).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn conv2d_forward_im2col(
     inp: &[f32],
     wt: &[f32],
@@ -1731,7 +1722,6 @@ pub(crate) fn conv2d_forward_im2col(
 }
 
 /// `im2col` with the patch gather parallelized over input channels.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn im2col_par(
     x: &[f32],
     col: &mut [f32],
@@ -1813,7 +1803,6 @@ pub(crate) fn im2col(
 
 /// One im2col row: kernel tap `(ki, kj)` of input channel `ci` at every output position, `[h_out ·
 /// w_out]`.
-#[allow(clippy::too_many_arguments)]
 #[inline]
 fn fill_col_row(
     x: &[f32],
@@ -1883,7 +1872,6 @@ fn wo_range(
 }
 
 /// col2im — inverse of `im2col` with scatter-accumulation.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn col2im(
     col: &[f32],
     x: &mut [f32],
@@ -1942,7 +1930,6 @@ pub(crate) fn col2im(
 mod tests {
     use super::*;
 
-    #[allow(clippy::too_many_arguments)]
     fn im2col_reference(
         x: &[f32],
         col: &mut [f32],
@@ -1982,7 +1969,6 @@ mod tests {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn col2im_reference(
         col: &[f32],
         x: &mut [f32],

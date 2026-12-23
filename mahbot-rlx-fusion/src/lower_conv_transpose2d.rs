@@ -43,7 +43,6 @@ fn dilate(g: &mut Graph, x: NodeId, axis: usize, s: usize) -> NodeId {
     g.narrow_(flat, axis, 0, (n - 1) * s + 1)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn lower_conv_transpose2d(
     g: &mut Graph,
     x: NodeId,

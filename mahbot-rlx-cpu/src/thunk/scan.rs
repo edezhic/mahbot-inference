@@ -347,7 +347,6 @@ pub fn maybe_unroll_scans(graph: Graph, max_length: u32) -> Graph {
 }
 
 /// Run `Op::Scan` against packed f32 host buffers (value-map paths).
-#[allow(clippy::too_many_arguments)]
 pub fn run_scan_packed_f32(
     body: &Graph,
     length: u32,

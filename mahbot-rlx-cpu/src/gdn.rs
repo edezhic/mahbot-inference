@@ -32,7 +32,6 @@ pub fn gdn_step_blas(
 /// One recurrent timestep with a **per-channel** log-gate (Kimi-K3 KDA): the state decays per key-row
 /// `S[i, j] *= exp(g_row[i])` instead of by a single scalar `exp(g_t)`.
 #[inline]
-#[allow(clippy::too_many_arguments)]
 pub fn gdn_step_blas_pc(
     s_mat: &mut [f32],
     q_row: &[f32],

@@ -5,7 +5,6 @@
 //! 2-D conv input-gradient kernel (im2col's adjoint), shared by the CPU thunk path and the GPU host
 //! fallback.
 
-#[allow(clippy::too_many_arguments)]
 fn col2im(
     col: &[f32],
     x: &mut [f32],
@@ -56,7 +55,6 @@ fn col2im(
 }
 
 /// Conv input-gradient (`col2im`) on a unified-memory arena slice (F32).
-#[allow(clippy::too_many_arguments)]
 pub unsafe fn execute_conv2d_backward_input_f32(
     base: *mut u8,
     dy: usize,

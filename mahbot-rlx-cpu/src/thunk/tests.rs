@@ -2615,7 +2615,6 @@ fn scaled_matmul_oracle_matches_f32() {
         dot / (na * nb)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run_scaled(
         lhs: &[f32],
         rhs: &[f32],

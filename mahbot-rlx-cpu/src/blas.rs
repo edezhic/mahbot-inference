@@ -91,7 +91,6 @@ pub fn vendor_blas_allowed() -> bool {
 // (`fb_*`) whenever [`vendor_blas_allowed`] is false, so the call sites are the same with and without
 // a vendor BLAS linked.
 #[cfg(rlx_cpu_blas)]
-#[allow(clippy::too_many_arguments)]
 #[inline]
 unsafe fn cblas_sgemv(
     order: i32,
@@ -115,7 +114,6 @@ unsafe fn cblas_sgemv(
 }
 
 #[cfg(rlx_cpu_blas)]
-#[allow(clippy::too_many_arguments)]
 #[inline]
 unsafe fn cblas_sger(
     order: i32,
@@ -137,7 +135,6 @@ unsafe fn cblas_sger(
 }
 
 #[cfg(rlx_cpu_blas)]
-#[allow(clippy::too_many_arguments)]
 #[inline]
 unsafe fn cblas_sscal(n: i32, alpha: f32, x: *mut f32, incx: i32) {
     if vendor_blas_allowed() {
@@ -148,7 +145,6 @@ unsafe fn cblas_sscal(n: i32, alpha: f32, x: *mut f32, incx: i32) {
 }
 
 #[cfg(rlx_cpu_blas)]
-#[allow(clippy::too_many_arguments)]
 #[inline]
 unsafe fn cblas_dgemm(
     order: i32,
@@ -189,7 +185,7 @@ use self::{
 
 /// Empty-dim-guarded wrapper over vendor `cblas_sgemm`.
 #[cfg(rlx_cpu_blas)]
-#[allow(non_snake_case, clippy::too_many_arguments)]
+#[allow(non_snake_case)]
 #[inline]
 unsafe fn cblas_sgemm(
     order: i32,
@@ -289,7 +285,7 @@ pub fn ensure_blas_threads(n: i32) {
     set_blas_num_threads(n);
 }
 
-#[allow(non_snake_case, clippy::too_many_arguments)]
+#[allow(non_snake_case)]
 #[inline]
 unsafe fn fb_cblas_sgemm(
     _order: i32,
@@ -351,7 +347,6 @@ unsafe fn fb_cblas_sgemm(
 ///
 /// # Safety
 /// Same contract as `cblas_sgemm`: the pointers cover the strided extents.
-#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn sgemm_fused(
     m: usize,
     n: usize,
@@ -386,7 +381,6 @@ pub(crate) unsafe fn sgemm_fused(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "fma")]
-#[allow(clippy::too_many_arguments)]
 unsafe fn sgemm_fused_x86(
     m: usize,
     n: usize,
@@ -410,7 +404,6 @@ unsafe fn sgemm_fused_x86(
 }
 
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
 unsafe fn sgemm_fused_body(
     m: usize,
     n: usize,
@@ -495,7 +488,6 @@ unsafe fn sgemm_fused_body(
 ///
 /// # Safety
 /// Same contract as `cblas_sgemm`: the pointers cover the strided extents.
-#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn sgemm_loops(
     m: usize,
     n: usize,
@@ -685,7 +677,6 @@ mod x86_gemm {
     }
 
     /// Scalar dot products for the trailing fewer-than-four B rows of a panel.
-    #[allow(clippy::too_many_arguments)]
     unsafe fn scalar_tail(
         m: usize,
         k: usize,
@@ -735,7 +726,6 @@ mod x86_gemm {
             $ops:ident
         ) => {
             #[target_feature(enable = $feat)]
-            #[allow(clippy::too_many_arguments)]
             pub(super) unsafe fn $name(
                 m: usize,
                 n: usize,
@@ -1017,7 +1007,6 @@ mod x86_gemm {
 /// Vectorised x86 f32 SGEMM: NN and NT (B `[n, k]`), dispatching AVX+FMA, AVX1 or SSE4.1 by runtime
 /// capability. Returns `false` for a transposed left operand or a host without SSE4.1.
 #[cfg(rlx_cpu_x86)]
-#[allow(clippy::too_many_arguments)]
 unsafe fn sgemm_x86(
     m: usize,
     n: usize,
@@ -1059,7 +1048,7 @@ unsafe fn sgemm_x86(
     true
 }
 
-#[allow(non_snake_case, clippy::too_many_arguments)]
+#[allow(non_snake_case)]
 #[inline]
 unsafe fn fb_cblas_sgemv(
     _order: i32,
@@ -1101,7 +1090,7 @@ unsafe fn fb_cblas_sgemv(
     }
 }
 
-#[allow(non_snake_case, clippy::too_many_arguments)]
+#[allow(non_snake_case)]
 #[inline]
 unsafe fn fb_cblas_sger(
     _order: i32,
@@ -1163,7 +1152,7 @@ unsafe extern "C" {
     );
 }
 
-#[allow(non_snake_case, clippy::too_many_arguments)]
+#[allow(non_snake_case)]
 #[inline]
 unsafe fn fb_cblas_dgemm(
     _order: i32,
@@ -2375,7 +2364,6 @@ mod tests {
 mod fallback_gemm_tests {
     use super::*;
 
-    #[allow(clippy::too_many_arguments)]
     fn scalar_ref(
         ta: bool,
         tb: bool,
@@ -2489,7 +2477,6 @@ mod x86_sgemm_tests {
         (*x as f32 / u32::MAX as f32) * 2.0 - 1.0
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn check_sgemm_case(
         seed: &mut u32,
         m: usize,

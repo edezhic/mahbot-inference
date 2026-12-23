@@ -66,7 +66,6 @@ impl RopeTablesStage {
     }
 
     /// Bake per-token MRoPE (Qwen-VL / Qwen3.5) cos/sin tables from explicit 3-D positions and publish them like any other RoPE table.
-    #[allow(clippy::too_many_arguments)]
     pub fn mrope(
         rope_theta: f64,
         head_dim: usize,

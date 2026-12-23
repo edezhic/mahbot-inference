@@ -955,7 +955,6 @@ fn dot4(a: &[f32], b: &[f32]) -> f32 {
 
 /// Reference / host-fallback entry for `Op::Lstm` (multi-layer, optionally bidirectional, optional
 /// decode carry).
-#[allow(clippy::too_many_arguments)]
 pub unsafe fn execute_lstm_f32(
     x: usize,
     w_ih: usize,
@@ -1086,7 +1085,6 @@ pub unsafe fn execute_lstm_f32(
 
 /// Reference / host-fallback for `Op::Gru` (PyTorch GRU; gate order r, z, n; multi-layer /
 /// bidirectional / carry).
-#[allow(clippy::too_many_arguments)]
 pub unsafe fn execute_gru_f32(
     x: usize,
     w_ih: usize,
@@ -1202,7 +1200,6 @@ pub unsafe fn execute_gru_f32(
 
 /// Reference / host-fallback for `Op::Rnn` (Elman; `act = relu` when `relu` else `tanh`; multi-layer /
 /// bidirectional / carry).
-#[allow(clippy::too_many_arguments)]
 pub unsafe fn execute_rnn_f32(
     x: usize,
     w_ih: usize,
@@ -1302,7 +1299,6 @@ pub unsafe fn execute_rnn_f32(
 }
 
 /// Reference for `Op::Mamba2` — SSD scalar-decay SSM scan.
-#[allow(clippy::too_many_arguments)]
 pub unsafe fn execute_mamba2_f32(
     x: usize,
     dt: usize,
@@ -1412,7 +1408,6 @@ pub unsafe fn execute_selective_scan_f32(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub unsafe fn execute_gated_delta_net_f32(
     q: usize,
     k: usize,

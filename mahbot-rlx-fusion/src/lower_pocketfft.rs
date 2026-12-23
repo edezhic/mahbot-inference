@@ -821,7 +821,6 @@ impl Builder<'_, '_> {
         out
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn blue(
         &mut self,
         c: V,

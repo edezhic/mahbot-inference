@@ -496,7 +496,6 @@ impl HirModule {
     }
 
     /// Gated DeltaNet with decode carry and a **per-channel** log-gate (KDA).
-    #[allow(clippy::too_many_arguments)]
     pub fn gated_delta_net_carry_pc(
         &mut self,
         q: HirNodeId,
@@ -522,7 +521,6 @@ impl HirModule {
 
     /// Multi-layer (optionally bidirectional) LSTM with packed weights.
     /// `out_shape` = `[batch, seq, D*hidden]`. See [`crate::Op::Lstm`].
-    #[allow(clippy::too_many_arguments)]
     pub fn lstm(
         &mut self,
         x: HirNodeId,
@@ -547,7 +545,6 @@ impl HirModule {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn gru(
         &mut self,
         x: HirNodeId,
@@ -575,7 +572,6 @@ impl HirModule {
 
     /// LSTM threading decode state: `h0`/`c0` `[L*D, batch, hidden]` in,
     /// `hn`/`cn` written back in place.
-    #[allow(clippy::too_many_arguments)]
     pub fn lstm_carry(
         &mut self,
         x: HirNodeId,
@@ -740,7 +736,6 @@ impl HirModule {
     }
 
     /// Qwen3.5 MTP draft head — see [`blocks::lower_qwen35_mtp_head`].
-    #[allow(clippy::too_many_arguments)]
     pub fn qwen35_mtp_head(
         &mut self,
         h_pre_norm: HirNodeId,

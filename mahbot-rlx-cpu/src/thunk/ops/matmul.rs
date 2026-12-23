@@ -400,7 +400,6 @@ mod tests {
         got
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn exec_layout(
         a: &[u8],
         w: &[u8],

@@ -10,7 +10,6 @@
 use crate::DeviceArena;
 
 /// Conv input-gradient (`col2im`) via compact scratch.
-#[allow(clippy::too_many_arguments)]
 pub fn run_conv2d_backward_input<A: DeviceArena>(
     a: &mut A,
     dy_f32_off: usize,

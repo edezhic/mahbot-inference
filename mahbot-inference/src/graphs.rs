@@ -2529,7 +2529,6 @@ impl DacStage {
         Ok(nchw)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn transpose_conv1d(
         &self,
         ctx: &mut FlowCtx<'_>,
@@ -2789,7 +2788,6 @@ struct PredictorBlocks {
     capacity: usize,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_predictor_blocks(
     ctx: &mut FlowCtx<'_>,
     model: &Arc<Model>,
@@ -3223,7 +3221,6 @@ impl LayerStage for WaveTfmStage {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn wave_block(
     ctx: &mut FlowCtx<'_>,
     model: &Arc<Model>,

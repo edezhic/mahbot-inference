@@ -1017,7 +1017,6 @@ fn pass11<T: Real>(fwd: bool, ido: usize, l1: usize, cc: &[Cx<T>], ch: &mut [Cx<
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 #[cfg_attr(
     all(target_arch = "x86_64", not(target_feature = "fma")),
     inline(always)
@@ -1520,7 +1519,6 @@ fn radf5<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 #[cfg_attr(
     all(target_arch = "x86_64", not(target_feature = "fma")),
     inline(always)
@@ -1923,7 +1921,6 @@ fn radb5<T: Real>(ido: usize, l1: usize, cc: &[T], ch: &mut [T], wa: &[T]) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 #[cfg_attr(
     all(target_arch = "x86_64", not(target_feature = "fma")),
     inline(always)

@@ -455,7 +455,6 @@ impl B {
         Ok(self.reshape(full, &out))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn attention(
         &mut self,
         ins: &[NodeId],

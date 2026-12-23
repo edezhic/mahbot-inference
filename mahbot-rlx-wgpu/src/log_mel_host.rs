@@ -7,7 +7,6 @@
 use crate::buffer::Arena;
 use crate::host_stage::WgpuArena;
 
-#[allow(clippy::too_many_arguments)]
 pub fn run_log_mel(
     arena: &Arena,
     device: &wgpu::Device,

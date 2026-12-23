@@ -23,7 +23,6 @@ fn dtoh_bytes(a: &mut WgpuArena<'_>, byte_off: usize, n: usize) -> Vec<u8> {
     raw
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn run_dequant_matmul_int8(
     arena: &Arena,
     device: &wgpu::Device,

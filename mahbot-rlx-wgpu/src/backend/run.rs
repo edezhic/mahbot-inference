@@ -4994,7 +4994,6 @@ fn clear_mirror(
 /// One-shot on-device Philox / Zero RNG fill (no host round-trip): binds a 256-byte-aligned arena
 /// window plus a params uniform, dispatches `kern` (`rng_philox.wgsl`), then marks the region
 /// GPU-dirty so later host reads re-fetch.
-#[allow(clippy::too_many_arguments)]
 fn wgpu_rng_dispatch(
     device: &wgpu::Device,
     queue: &wgpu::Queue,

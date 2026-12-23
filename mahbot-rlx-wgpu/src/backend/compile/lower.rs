@@ -237,7 +237,6 @@ fn builtin_gpu_window(
         .then_some((base, size))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn push_builtin_gpu_kernel(
     device: &wgpu::Device,
     arena: &crate::buffer::Arena,

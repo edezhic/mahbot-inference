@@ -453,7 +453,6 @@ fn expand_swiglu(
     out.binary(BinaryOp::Mul, up, silu_g, out_shape.clone())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn expand_fab(
     out: &mut Graph,
     src_graph: &Graph,
@@ -642,7 +641,6 @@ fn expand_fab(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn expand_ftl(
     out: &mut Graph,
     src_graph: &Graph,
@@ -973,7 +971,6 @@ fn broadcast_to(out: &mut Graph, src: NodeId, target: &Shape) -> NodeId {
 /// `[B, M, K]`, RHS to `[B, K, N]`, then back to the declared output shape.
 ///
 /// Multi-axis contracting needs no special case: K is their product.
-#[allow(clippy::too_many_arguments)]
 fn expand_dot_general(
     out: &mut Graph,
     src: &Graph,
@@ -1123,7 +1120,6 @@ fn expand_dot_general(
 /// A rank-4-only kernel gets reshape+transpose to `[B, H, S, D]` and an
 /// expanded `[B, H, S_q, S_k]` mask; a stride-capable one takes the rank-3
 /// tensors and the mask on its native strides.
-#[allow(clippy::too_many_arguments)]
 fn expand_attention_rank3(
     out: &mut Graph,
     src: &Graph,

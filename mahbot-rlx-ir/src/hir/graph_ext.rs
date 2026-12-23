@@ -53,7 +53,6 @@ impl<'a> HirMut<'a> {
 
     /// Asymmetric SDPA: V/output per-head width `v_head_dim` differs from the
     /// Q/K score width `head_dim` (MLA). Q/K/V only; kernel-synthesized mask.
-    #[allow(clippy::too_many_arguments)]
     pub fn attention_kind_vdim(
         &mut self,
         q: HirNodeId,
@@ -107,7 +106,6 @@ impl<'a> HirMut<'a> {
 
     /// [`Self::attention`] over packed key and value planes, read where they lie — see
     /// [`crate::op::KvPack`].
-    #[allow(clippy::too_many_arguments)]
     pub fn attention_packed(
         &mut self,
         q: HirNodeId,
@@ -393,7 +391,6 @@ impl<'a> HirMut<'a> {
 
     /// Gather one integer sample `(xi,yi)` from `table [S_in,C]`, weighted by
     /// `weight [S,1]` (× validity for zeros-padding). Returns `[S,C]`.
-    #[allow(clippy::too_many_arguments)]
     fn gs_tap(
         &mut self,
         table: HirNodeId,

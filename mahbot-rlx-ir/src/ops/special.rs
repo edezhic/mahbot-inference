@@ -155,7 +155,6 @@ impl Graph {
     }
 
     /// Carry variant with a **per-channel** log-gate (KDA).
-    #[allow(clippy::too_many_arguments)]
     pub fn gated_delta_net_carry_pc(
         &mut self,
         q: NodeId,
@@ -179,7 +178,6 @@ impl Graph {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn lstm(
         &mut self,
         x: NodeId,
@@ -206,7 +204,6 @@ impl Graph {
 
     /// Same as [`Self::lstm`] but threads decode state: `h0`/`c0`
     /// `[L*D, batch, hidden]` in, `hn`/`cn` written back in place.
-    #[allow(clippy::too_many_arguments)]
     pub fn lstm_carry(
         &mut self,
         x: NodeId,
@@ -233,7 +230,6 @@ impl Graph {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn gru(
         &mut self,
         x: NodeId,
@@ -265,7 +261,6 @@ impl Graph {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn rnn(
         &mut self,
         x: NodeId,

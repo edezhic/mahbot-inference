@@ -986,7 +986,6 @@ pub fn conv_transpose2d_output_shape(
 
 /// Output shape for NCDHW `Op::Conv3d` given weight `[C_out, C_in/g, kD, kH, kW]`.
 /// Reuses the 1-D `conv2d_spatial_output` formula per spatial axis.
-#[allow(clippy::too_many_arguments)]
 pub fn conv3d_output_shape(
     input: &Shape,
     weight: &Shape,
@@ -1027,7 +1026,6 @@ pub fn conv3d_output_shape(
 }
 
 /// Output shape for NCDHW `Op::ConvTranspose3d` (weight `[C_in, C_out/g, kD, kH, kW]`).
-#[allow(clippy::too_many_arguments)]
 pub fn conv_transpose3d_output_shape(
     input: &Shape,
     weight: &Shape,

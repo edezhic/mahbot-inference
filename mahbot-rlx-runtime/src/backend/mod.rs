@@ -491,7 +491,6 @@ pub trait ExecutableGraph: Send {
         false
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn feed_kv_batch_major_src(
         &mut self,
         src_row: usize,

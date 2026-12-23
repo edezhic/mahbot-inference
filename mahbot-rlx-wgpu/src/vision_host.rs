@@ -7,7 +7,6 @@
 use crate::buffer::Arena;
 use crate::host_stage::WgpuArena;
 
-#[allow(clippy::too_many_arguments)]
 pub fn run_group_norm(
     arena: &Arena,
     device: &wgpu::Device,
@@ -29,7 +28,6 @@ pub fn run_group_norm(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn run_layer_norm2d(
     arena: &Arena,
     device: &wgpu::Device,
@@ -62,7 +60,6 @@ pub fn run_reverse(
     mahbot_rlx_gpu_host::run_reverse(&mut a, src, dst, dims, rev_mask, elem_bytes);
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn run_gru(
     arena: &Arena,
     device: &wgpu::Device,
@@ -102,7 +99,6 @@ pub fn run_gru(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn run_rnn(
     arena: &Arena,
     device: &wgpu::Device,
@@ -142,7 +138,6 @@ pub fn run_rnn(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn run_argreduce(
     arena: &Arena,
     device: &wgpu::Device,
@@ -158,7 +153,6 @@ pub fn run_argreduce(
     mahbot_rlx_gpu_host::run_argreduce(&mut a, src, dst, outer, reduced, inner, is_max);
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn run_axial_rope2d(
     arena: &Arena,
     device: &wgpu::Device,
@@ -192,7 +186,6 @@ pub fn run_axial_rope2d(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn run_resize_nearest_2x(
     arena: &Arena,
     device: &wgpu::Device,

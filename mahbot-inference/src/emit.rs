@@ -685,7 +685,6 @@ pub fn conv_param(ctx: &mut FlowCtx<'_>, model: &Arc<Model>, name: &str) -> Resu
     f32_param(ctx, model, name, &dims)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn conv2d_dilated(
     ctx: &mut FlowCtx<'_>,
     x: HirNodeId,

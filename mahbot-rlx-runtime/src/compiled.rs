@@ -805,7 +805,6 @@ impl CompiledGraph {
             .feed_kv_batch_major(dst_row, batch, seq_cap, row_elems)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn feed_kv_batch_major_src(
         &mut self,
         src_row: usize,

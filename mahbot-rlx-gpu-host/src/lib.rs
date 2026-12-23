@@ -10,8 +10,6 @@
 //! arena in **bytes** (byte-pointer CPU kernels), others in **f32 elements**
 //! (typed CPU kernels).
 
-#![allow(clippy::too_many_arguments)]
-
 mod conv_bwd;
 mod custom;
 mod gguf;

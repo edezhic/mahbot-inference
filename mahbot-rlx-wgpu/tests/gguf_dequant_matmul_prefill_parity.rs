@@ -705,7 +705,6 @@ enum Weights {
     F32,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn add_weight(
     g: &mut Graph,
     params: &mut Vec<(String, Param)>,

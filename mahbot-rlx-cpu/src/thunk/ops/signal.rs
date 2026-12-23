@@ -483,7 +483,6 @@ impl FftArenaPtr {
 const FFT_Q_F32_EXACT_INT: i64 = 1 << 24;
 
 /// `Op::FftQ` against a staged span from an arena that stores integer tensors as f32 *values* — wgpu.
-#[allow(clippy::too_many_arguments)]
 pub fn fft1d_q32_f32_valued(
     host: &mut [u8],
     src_elem: usize,
@@ -1394,7 +1393,6 @@ pub(crate) fn fft_bluestein_inplace_f32(
 ///
 /// # Safety
 /// As `execute_fft1d_f64`: `base + src` / `base + dst` valid for `outer` rows.
-#[allow(clippy::too_many_arguments)]
 pub unsafe fn execute_fft1d_pocketfft(
     src: usize,
     dst: usize,

@@ -1751,7 +1751,6 @@ impl Generator {
     /// The one memory decomposition a call uses: the reported footprint and the admission forecast
     /// both feed their graph arenas, weight bytes and largest tensors here, so state, chunk copies,
     /// attention scratch, host prompt work and graph work cannot drift between them.
-    #[allow(clippy::too_many_arguments)]
     fn call_figures(
         &self,
         shape: &CallShape<'_>,

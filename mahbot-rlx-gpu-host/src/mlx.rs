@@ -69,7 +69,6 @@ fn mlx_weight_bytes(scheme: QuantScheme, k: usize, n: usize) -> Result<usize, St
 }
 
 /// Syncs around D2H/H2D.
-#[allow(clippy::too_many_arguments)]
 pub fn run_dequant_matmul_mlx<A: DeviceArena>(
     a: &mut A,
     m: usize,
@@ -180,7 +179,6 @@ pub fn run_dequant_matmul_mlx<A: DeviceArena>(
 /// MLX-affine MoE grouped matmul: the packed weight/scales/biases are
 /// `num_experts` contiguous slabs and `expert_idx` (`[m]` f32) selects the slab
 /// per row.
-#[allow(clippy::too_many_arguments)]
 pub fn run_dequant_grouped_matmul_mlx<A: DeviceArena>(
     a: &mut A,
     m: usize,

@@ -44,7 +44,6 @@ pub fn attention_kind_op(
 impl Graph {
     /// Scaled dot-product attention over packed key and value planes: the two operands are
     /// [`crate::op::KvPack`] rows, read where they lie rather than widened back.
-    #[allow(clippy::too_many_arguments)]
     pub fn attention_packed(
         &mut self,
         q: NodeId,
@@ -175,7 +174,6 @@ impl Graph {
         self.attention_bias_opts(q, k, v, bias, num_heads, head_dim, shape, None, None)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn attention_bias_opts(
         &mut self,
         q: NodeId,
@@ -203,7 +201,6 @@ impl Graph {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn attention_kind_vdim(
         &mut self,
         q: NodeId,

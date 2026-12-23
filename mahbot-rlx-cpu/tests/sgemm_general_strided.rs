@@ -19,7 +19,6 @@ fn fill(n: usize, seed: u64) -> Vec<f32> {
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn reference(
     a: &[f32],
     b: &[f32],

@@ -4,7 +4,6 @@
 
 //! NCHW conv2d forward (matches `Thunk::Conv2D` / PyTorch cross-correlation).
 
-#[allow(clippy::too_many_arguments)]
 pub fn conv2d_forward_nchw_f32(
     inp: &[f32],
     wt: &[f32],
@@ -75,7 +74,6 @@ pub fn conv2d_forward_nchw_f32(
 
 /// NCDHW conv3d forward (PyTorch cross-correlation; the depth-axis analogue of
 /// [`conv2d_forward_nchw_f32`]).
-#[allow(clippy::too_many_arguments)]
 pub fn conv3d_forward_ncdhw_f32(
     inp: &[f32],
     wt: &[f32],
@@ -136,7 +134,6 @@ pub fn conv3d_forward_ncdhw_f32(
 }
 
 /// [`conv3d_forward_ncdhw_f32`] with an explicit column budget.
-#[allow(clippy::too_many_arguments)]
 pub fn conv3d_forward_ncdhw_f32_budgeted(
     inp: &[f32],
     wt: &[f32],
@@ -320,7 +317,6 @@ const COL_BUDGET_F32: usize = 16 * 1024 * 1024;
 mod tests {
     use super::*;
 
-    #[allow(clippy::too_many_arguments)]
     fn reference(
         inp: &[f32],
         wt: &[f32],
@@ -412,7 +408,6 @@ mod tests {
             .collect()
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn check(
         name: &str,
         n: usize,

@@ -6,7 +6,6 @@
 
 use crate::{DeviceArena, with_whole_arena};
 
-#[allow(clippy::too_many_arguments)]
 pub fn run_group_norm_nchw<A: DeviceArena>(
     a: &mut A,
     src: usize,
@@ -38,7 +37,6 @@ pub fn run_group_norm_nchw<A: DeviceArena>(
 }
 
 /// Channel-wise NCHW LayerNorm.
-#[allow(clippy::too_many_arguments)]
 pub fn run_layer_norm2d_nchw<A: DeviceArena>(
     a: &mut A,
     src: usize,
@@ -67,7 +65,6 @@ pub fn run_layer_norm2d_nchw<A: DeviceArena>(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn run_gru<A: DeviceArena>(
     a: &mut A,
     x: usize,
@@ -106,7 +103,6 @@ pub fn run_gru<A: DeviceArena>(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn run_rnn<A: DeviceArena>(
     a: &mut A,
     x: usize,
@@ -146,7 +142,6 @@ pub fn run_rnn<A: DeviceArena>(
 }
 
 /// Nearest 2× upsample on NCHW.
-#[allow(clippy::too_many_arguments)]
 pub fn run_resize_nearest_2x<A: DeviceArena>(
     a: &mut A,
     src: usize,
@@ -169,7 +164,6 @@ pub fn run_resize_nearest_2x<A: DeviceArena>(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn run_conv_transpose2d_nchw<A: DeviceArena>(
     a: &mut A,
     src: usize,
@@ -218,7 +212,6 @@ pub fn run_conv_transpose2d_nchw<A: DeviceArena>(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn run_conv_transpose3d_ncdhw<A: DeviceArena>(
     a: &mut A,
     src: usize,

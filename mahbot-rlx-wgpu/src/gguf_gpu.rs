@@ -1100,7 +1100,6 @@ fn encode_out_slab_copy(
 /// For a multi-row Q8_0 call, whose per-row loop carries its one row alone, those same declines are
 /// the *refusal* below instead, its bisect lever `RLX_WGPU_Q8_0_GEMM_DISABLE` included. `allow_coop`
 /// is the executable's compile-time route choice: false refuses the cooperative-matrix arm.
-#[allow(clippy::too_many_arguments)]
 pub fn encode_dequant_matmul_gguf_into_pass(
     arena: &Arena,
     device: &wgpu::Device,
@@ -1215,7 +1214,6 @@ pub fn encode_dequant_matmul_gguf_into_pass(
 
 /// Encode the fused GGUF DequantMatMul ladder into `enc`, opening one compute pass. `allow_coop`
 /// is the executable's compile-time route choice: false refuses the cooperative-matrix arm.
-#[allow(clippy::too_many_arguments)]
 pub fn encode_dequant_matmul_gguf_into(
     arena: &Arena,
     device: &wgpu::Device,
@@ -1259,7 +1257,6 @@ pub fn encode_dequant_matmul_gguf_into(
 /// row-grouped GEMM above it for a tiled or a Q8_0 one), which the run may encode into the caller's
 /// enclosing batch instead of letting this entry point submit them. `allow_coop` is the
 /// executable's compile-time route choice: false refuses the cooperative-matrix arm.
-#[allow(clippy::too_many_arguments)]
 pub fn run_dequant_matmul_gguf_gemv_rows(
     arena: &Arena,
     device: &wgpu::Device,
@@ -1315,7 +1312,6 @@ pub fn run_dequant_matmul_gguf_gemv_rows(
     true
 }
 
-#[allow(clippy::too_many_arguments)]
 fn encode_dequant_matmul_gguf_gemm_q1_0(
     arena: &Arena,
     device: &wgpu::Device,
@@ -1661,7 +1657,6 @@ fn tiled_scheme_ok(scheme_id: u32, k: usize, n: usize) -> bool {
 /// one full pass over the whole weight per row — its Q4_K entry point's split chunk excepted, where
 /// the quant bytes still pass once but each block's 16-byte header passes twice (the paragraph
 /// below).
-#[allow(clippy::too_many_arguments)]
 fn encode_dequant_matmul_gguf_gemm_tiled(
     arena: &Arena,
     device: &wgpu::Device,
@@ -1891,7 +1886,6 @@ fn encode_dequant_matmul_gguf_gemm_tiled(
 /// in** — `x` and `y` of the arena, `weight` of the arena or of the separate weight buffer when the
 /// plan parks it there — all declared read_write for the dispatch: the one-row arm stores the row
 /// straight into the output node's own window (`gemv_in_place_out_window`).
-#[allow(clippy::too_many_arguments)]
 pub fn run_dequant_matmul_gguf_gemv(
     arena: &Arena,
     device: &wgpu::Device,
@@ -2068,7 +2062,6 @@ fn gemv_in_place_out_window(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn encode_dequant_matmul_gguf_gemv_one_into_out(
     arena: &Arena,
     device: &wgpu::Device,
@@ -2281,7 +2274,6 @@ struct GemmSetupKey {
     out_cap: u64,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn gemm_setup_key(
     p: DequantGemmGgufParams,
     tile: GemmTile,
@@ -2382,7 +2374,6 @@ impl GemvSetupCache {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn encode_dequant_matmul_gguf_gemv_one(
     arena: &Arena,
     device: &wgpu::Device,

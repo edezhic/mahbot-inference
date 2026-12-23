@@ -422,7 +422,6 @@ pub fn run_transpose_host_cached(
     store_f32_out(arena, device, queue, out_byte_off, out, cache.take());
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn run_narrow_host_cached(
     arena: &Arena,
     device: &wgpu::Device,

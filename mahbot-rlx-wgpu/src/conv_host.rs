@@ -29,7 +29,6 @@ fn dtoh_f32_cached(
 }
 
 /// Host-side NCHW Conv2d with an optional activation [`HostTensorCache`].
-#[allow(clippy::too_many_arguments)]
 pub fn run_conv2d_cached(
     arena: &Arena,
     device: &wgpu::Device,

@@ -11,7 +11,6 @@ use mahbot_rlx_ir::Shape;
 
 pub use mahbot_rlx_gpu_host::has_host_kernel;
 
-#[allow(clippy::too_many_arguments)]
 pub fn run_custom_host(
     arena: &Arena,
     device: &wgpu::Device,

@@ -6,7 +6,6 @@ use crate::thunk::*;
 
 /// Fused dequant + matmul (plan #5). Int8-blockwise weights: each `block_size` consecutive elements of
 /// a column share one f32 scale (and optionally a zero-point).
-#[allow(clippy::too_many_arguments)]
 pub fn dequant_matmul_int8(
     x: &[f32],       // [m, k]
     w_bytes: &[i8],  // [k, n]
@@ -58,7 +57,6 @@ pub fn dequant_matmul_int8(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn dequant_matmul_int4(
     x: &[f32],
     w_bytes: &[u8],
@@ -159,7 +157,6 @@ pub(crate) fn fp8_e5m2_to_f32(b: u8) -> f32 {
     sign * (1.0 + mant as f32 / 4.0) * 2f32.powi(exp as i32 - 15)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn dequant_matmul_fp8(
     x: &[f32],
     w_bytes: &[u8],
@@ -203,7 +200,6 @@ pub(crate) fn dequant_matmul_fp8(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn dequant_matmul_nvfp4(
     x: &[f32],
     w_bytes: &[u8],
@@ -267,7 +263,6 @@ pub fn dequant_matmul_nvfp4(
 
 /// MxFp4x2 (two-level residual E2M1) DequantMatMul reference — the CPU decode path for
 /// `QuantScheme::MxFp4x2Block`.
-#[allow(clippy::too_many_arguments)]
 pub fn dequant_matmul_mxfp4x2(
     x: &[f32],
     w_bytes: &[u8],
@@ -422,7 +417,6 @@ pub(crate) fn lowp_quantize(
 }
 
 /// TN scaled GEMM: lhs [m,k] codes, rhs [n,k] codes, out [m,n] f32.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn lowp_scaled_matmul(
     lhs: &[u8],
     rhs: &[u8],
@@ -904,7 +898,6 @@ pub(crate) fn exec_dequant_grouped_mat_mul_mlx(t: &Thunk, base: *mut u8) {
 
 /// Offset-based core shared by the CPU thunk and the GPU backends' host-delegate path
 /// ([`execute_dequant_grouped_matmul_mlx_f32`]).
-#[allow(clippy::too_many_arguments)]
 unsafe fn exec_dequant_grouped_mat_mul_mlx_inner(
     base: *mut u8,
     input: usize,
@@ -1008,7 +1001,6 @@ unsafe fn exec_dequant_grouped_mat_mul_mlx_inner(
 
 /// Slice-based grouped MLX-affine matmul for backends that host-delegate by value (the backend copies
 /// Arrays out as `Vec`s rather than sharing the CPU arena).
-#[allow(clippy::too_many_arguments)]
 pub fn dequant_grouped_matmul_affine_bt(
     x: &[f32],
     w_bytes: &[u8],
@@ -1058,7 +1050,6 @@ pub fn dequant_grouped_matmul_affine_bt(
 
 /// Grouped MLX **MXFP4** matmul (`x @ dequant(W_e)^T` per row) — the MXFP4 analog of
 /// [`dequant_grouped_matmul_affine_bt`], for a backend that host-delegates by value.
-#[allow(clippy::too_many_arguments)]
 pub fn dequant_grouped_matmul_mxfp4_bt(
     x: &[f32],
     w_bytes: &[u8],
@@ -1089,7 +1080,6 @@ pub fn dequant_grouped_matmul_mxfp4_bt(
 
 /// Host-delegate entry for a GPU backend (wgpu) that copies the routed inputs back and run the packed
 /// grouped MLX matmul on the CPU.
-#[allow(clippy::too_many_arguments)]
 pub unsafe fn execute_dequant_grouped_matmul_mlx_f32(
     input: usize,
     w_q: usize,

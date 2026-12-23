@@ -55,7 +55,6 @@ impl Graph {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn conv_transpose3d(
         &mut self,
         input: NodeId,

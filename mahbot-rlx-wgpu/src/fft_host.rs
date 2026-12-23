@@ -33,7 +33,6 @@ pub fn run_fft1d(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn run_fft1d_q(
     arena: &Arena,
     device: &wgpu::Device,

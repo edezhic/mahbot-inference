@@ -2346,7 +2346,6 @@ pub fn conv_transpose2d_nchw(
 }
 
 /// NCDHW transposed convolution (the depth-axis analogue of [`conv_transpose2d_nchw`]).
-#[allow(clippy::too_many_arguments)]
 pub fn conv_transpose3d_ncdhw(
     input: &[f32],
     weight: &[f32],

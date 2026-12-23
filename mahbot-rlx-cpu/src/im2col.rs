@@ -5,7 +5,6 @@
 //! NCHW im2col in `[M, C·kH·kW]` row layout (`M = N · H_out · W_out`).
 
 /// im2col in `[M, C·kH·kW]` row layout (`M = N · H_out · W_out`).
-#[allow(clippy::too_many_arguments)]
 pub fn im2col_rows_layout(
     x: &[f32],
     col: &mut [f32],
@@ -121,7 +120,6 @@ fn tap_range(w0: isize, kw: usize, w: usize) -> (usize, usize) {
 }
 
 /// Run im2col against a contiguous f32 arena (`base` is byte offset 0).
-#[allow(clippy::too_many_arguments)]
 pub unsafe fn execute_im2col_rows_layout(
     x_off: usize,
     col_off: usize,
@@ -186,7 +184,6 @@ pub unsafe fn execute_im2col_rows_layout(
 mod tests {
     use super::*;
 
-    #[allow(clippy::too_many_arguments)]
     fn naive(
         x: &[f32],
         col: &mut [f32],

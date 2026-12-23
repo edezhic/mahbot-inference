@@ -71,7 +71,6 @@ pub fn run_dequant_grouped_matmul_gguf(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn run_dequant_matmul_mlx(
     arena: &Arena,
     device: &wgpu::Device,
@@ -101,7 +100,6 @@ pub fn run_dequant_matmul_mlx(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn run_dequant_grouped_matmul_mlx(
     arena: &Arena,
     device: &wgpu::Device,

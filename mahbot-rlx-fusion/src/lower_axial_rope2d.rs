@@ -74,7 +74,6 @@ fn axial_tables(
     (coef_a, coef_b, pair)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn lower_axial_rope2d(
     g: &mut Graph,
     x: NodeId,

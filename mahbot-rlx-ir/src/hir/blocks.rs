@@ -12,7 +12,6 @@ use crate::shape::{self, Dim};
 use crate::{DType, Graph, NodeId, Shape};
 
 /// Lower [`super::HirOp::LlamaDecoderBlock`].
-#[allow(clippy::too_many_arguments)]
 pub fn lower_llama_decoder_block(
     g: &mut Graph,
     inputs: &[NodeId],
@@ -104,7 +103,6 @@ fn repeat_kv(
     g.concat_(pieces, last_ax)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn lower_qwen35_mtp_head(
     g: &mut Graph,
     inputs: &[NodeId],

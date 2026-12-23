@@ -39,7 +39,6 @@ fn col_panel_bytes(
         .saturating_mul(4) as u64
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn run_conv_transpose2d(
     arena: &Arena,
     device: &wgpu::Device,

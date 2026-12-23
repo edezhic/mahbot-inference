@@ -192,7 +192,6 @@ pub fn dequant_affine_f32(
 ///
 /// Accumulates in the same k-order as [`dequant_matmul_affine`], so the result is
 /// bit-exact with it. `w` is one expert's packed weight `[n, k]`.
-#[allow(clippy::too_many_arguments)]
 pub fn dequant_matvec_affine(
     x: &[f32],
     w: &[u8],
@@ -292,7 +291,6 @@ pub fn dequant_matvec_affine(
 
 /// Fused affine dequant + matmul: `x [m,k] @ w_dequant^T` for weights `[n, k]`,
 /// output `[m, n]`.
-#[allow(clippy::too_many_arguments)]
 pub fn dequant_matmul_affine(
     x: &[f32],
     w: &[u8],
@@ -402,7 +400,6 @@ pub fn dequant_matmul_mxfp4(
 ///
 /// `scales` is `[num_experts, n, n_groups]`; same accumulation order as
 /// [`dequant_matvec_mxfp4`].
-#[allow(clippy::too_many_arguments)]
 pub fn grouped_matmul_mxfp4_bt(
     x: &[f32],
     w_bytes: &[u8],
