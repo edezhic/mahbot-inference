@@ -164,10 +164,7 @@ pub fn clip_elementwise_regions(graph: Graph, limits: crate::limits::FusionLimit
 
         let region_inputs: Vec<NodeId> = node.inputs.iter().map(|id| rw.map(*id)).collect();
         let mut step_ids: Vec<NodeId> = Vec::with_capacity(chain.len());
-        let region_shape = node.shape.clone();
-        let region_dims: Vec<_> = region_shape.dims().to_vec();
         let mut step_dtypes: Vec<mahbot_rlx_ir::DType> = Vec::with_capacity(chain.len());
-        let region_dtype = region_shape.dtype();
         let dtype_of = |op: &ChainOperand,
                         ins: &[NodeId],
                         step_dt: &[mahbot_rlx_ir::DType],
@@ -270,7 +267,6 @@ pub fn clip_elementwise_regions(graph: Graph, limits: crate::limits::FusionLimit
             step_ids.push(new_id);
             step_dtypes.push(dt);
         }
-        let _ = (region_dtype, region_dims);
         let last = *step_ids
             .last()
             .expect("oversize region has non-empty chain");

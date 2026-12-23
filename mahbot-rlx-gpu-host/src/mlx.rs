@@ -210,7 +210,6 @@ pub fn run_dequant_grouped_matmul_mlx<A: DeviceArena>(
         Ok(v) => v,
         Err(e) => panic!("mahbot-rlx-gpu-host grouped mlx: {e}"),
     };
-    let sb = num_experts * n * n_groups; // scales/biases across all experts
     // Scales/biases may be BF16 on the arena (half the resident bytes); widen them.
     let scale_elt = if scale_bf16 { 2 } else { 4 };
     let widen = |bytes: &[u8]| -> Vec<f32> {
@@ -240,7 +239,6 @@ pub fn run_dequant_grouped_matmul_mlx<A: DeviceArena>(
 
     // Copy the tiny index back first, then only the routed experts' slabs: copying
     // all `num_experts` slabs every forward dominates a host-delegate MoE.
-    let _ = sb;
     let mut idx_bytes = vec![0u8; m * 4];
     a.dtoh(idx_byte_off, &mut idx_bytes);
     let idx_host: &[f32] = bytemuck::cast_slice(&idx_bytes);

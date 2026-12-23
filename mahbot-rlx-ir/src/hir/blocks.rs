@@ -114,7 +114,6 @@ pub fn lower_qwen35_mtp_head(
     n_rot: usize,
     n_embd: usize,
     n_ff: usize,
-    mtp_vocab: usize,
     eps: f32,
     out_shape: Shape,
 ) -> Result<NodeId, LowerError> {
@@ -365,7 +364,6 @@ pub fn lower_qwen35_mtp_head(
     let last_norm = g.rms_norm(last, head_norm_w, head_norm_b, eps);
     let logits = g.mm(last_norm, lm_head_w);
     debug_assert_eq!(g.shape(logits), &out_shape);
-    let _ = mtp_vocab;
     Ok(logits)
 }
 

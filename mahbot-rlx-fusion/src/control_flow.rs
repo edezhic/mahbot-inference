@@ -431,22 +431,6 @@ fn cond_to_f32_mask(cond_out: NodeId, out: &mut Graph) -> NodeId {
 
 fn expand_to_shape(src: NodeId, target: &mahbot_rlx_ir::Shape, out: &mut Graph) -> NodeId {
     let src_shape = out.node(src).shape.clone();
-    let src_n = src_shape
-        .dims()
-        .iter()
-        .filter_map(|d| match d {
-            Dim::Static(n) => Some(*n),
-            _ => None,
-        })
-        .product::<usize>();
-    let tgt_n = target
-        .dims()
-        .iter()
-        .filter_map(|d| match d {
-            Dim::Static(n) => Some(*n),
-            _ => None,
-        })
-        .product::<usize>();
     if src_shape.dims() == target.dims() {
         return src;
     }
@@ -466,8 +450,6 @@ fn expand_to_shape(src: NodeId, target: &mahbot_rlx_ir::Shape, out: &mut Graph) 
         let mut padded_dims: Vec<Dim> = std::iter::repeat_n(Dim::Static(1), tgt_rank - src_rank)
             .chain(src_shape.dims().iter().copied())
             .collect();
-        let _ = src_n;
-        let _ = tgt_n;
         let dtype = src_shape.dtype();
         let pad_dims_i64: Vec<i64> = padded_dims
             .iter()

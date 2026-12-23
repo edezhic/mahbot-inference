@@ -101,18 +101,6 @@ impl HwInfo {
             PLATFORM_CACHE_LINE
         }
     }
-
-    /// Fusion threshold: intermediates must fit in L1 for monolithic kernels.
-    #[allow(dead_code)]
-    fn fuse_attn_threshold(&self) -> usize {
-        if self.l1d_cache > 0 {
-            // L1 budget: ~60% for intermediates (rest for weights being streamed) Each fused layer needs:
-            // qkv(m×3h) + attn(m×h) + res(m×h) + normed(m×h) + ffn(m×int) ≈ m × 7h floats for BERT.
-            64
-        } else {
-            64
-        }
-    }
 }
 
 /// A worker width the caller asked for through `RLX_WORKERS` — the same key [`RuntimeConfig::install`]

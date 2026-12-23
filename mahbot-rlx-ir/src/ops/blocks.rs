@@ -69,7 +69,6 @@ impl Graph {
         up_w: NodeId,
         gate_w: NodeId,
         down_w: NodeId,
-        out_shape: Shape,
     ) -> NodeId {
         let wu_shape = self.shape(up_w);
         let wg_shape = self.shape(gate_w);
@@ -103,7 +102,6 @@ impl Graph {
             hidden_shape,
         );
 
-        let _ = out_shape;
         self.mm(hidden, down_w)
     }
 

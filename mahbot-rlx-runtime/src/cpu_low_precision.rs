@@ -4,42 +4,19 @@
 
 use mahbot_rlx_ir::{DType, Graph, NodeId, Op, Shape};
 use std::collections::HashMap;
-
 /// Declared boundary dtypes from the user graph (before f32 promotion).
 #[derive(Debug, Clone, Default)]
 pub struct IoDtypeManifest {
-    #[allow(dead_code)]
-    pub inputs: HashMap<String, DType>,
-    #[allow(dead_code)]
-    pub params: HashMap<String, DType>,
     pub outputs: Vec<DType>,
 }
-
 impl IoDtypeManifest {
     pub fn from_graph(g: &Graph) -> Self {
-        let mut inputs = HashMap::new();
-        let mut params = HashMap::new();
-        for node in g.nodes() {
-            match &node.op {
-                Op::Input { name } => {
-                    inputs.insert(name.clone(), node.shape.dtype());
-                }
-                Op::Param { name } => {
-                    params.insert(name.clone(), node.shape.dtype());
-                }
-                _ => {}
-            }
-        }
         let outputs = g
             .outputs
             .iter()
             .map(|&id| g.node(id).shape.dtype())
             .collect();
-        Self {
-            inputs,
-            params,
-            outputs,
-        }
+        Self { outputs }
     }
 
     pub fn output_dtype(&self, idx: usize, fallback: DType) -> DType {
@@ -57,24 +34,6 @@ pub fn prepare_f32_exec_graph(graph: Graph) -> (Graph, IoDtypeManifest) {
         graph
     };
     (exec, manifest)
-}
-
-/// Widen integer *control* `Param` nodes (duration carry, masks, trip counts)
-#[allow(dead_code)]
-pub fn widen_integer_control_params_to_f32(mut graph: Graph) -> Graph {
-    for node in graph.nodes_mut() {
-        if !matches!(node.op, Op::Param { .. }) {
-            continue;
-        }
-        let old = node.shape.dtype();
-        if matches!(
-            old,
-            DType::I32 | DType::I64 | DType::U32 | DType::Bool | DType::I16
-        ) {
-            node.shape = node.shape.clone().with_dtype(DType::F32);
-        }
-    }
-    graph
 }
 
 pub fn needs_f32_exec(g: &Graph) -> bool {

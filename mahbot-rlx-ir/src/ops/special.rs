@@ -429,7 +429,6 @@ impl Graph {
         inputs: Vec<NodeId>,
         mut fwd_body: Graph,
     ) -> MultiOutputHandle {
-        use crate::op::BinaryOp;
         let original_outputs = fwd_body.outputs.clone();
         assert!(
             !original_outputs.is_empty(),
@@ -485,7 +484,6 @@ impl Graph {
         }
         let concat_shape = Shape::from_dims(&[Dim::Static(total_len)], DType::F32);
         let concat = fwd_body.add_node(Op::Concat { axis: 0 }, flats.clone(), concat_shape);
-        let _ = BinaryOp::Add; // import preserved if we extend later
         fwd_body.set_outputs(vec![concat]);
 
         // Now build the outer custom_fn with the rewritten body. Reuses

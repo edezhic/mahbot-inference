@@ -153,7 +153,6 @@ impl GgufWriter {
 
         // Pad so each tensor starts at its declared offset in the segment.
         let data_start = w.stream_position()?;
-        let mut written: u64 = 0;
         for (t, &off) in self.tensors.iter().zip(&offsets) {
             let target = data_start + off;
             let cur = w.stream_position()?;
@@ -166,9 +165,7 @@ impl GgufWriter {
                 );
             }
             w.write_all(&t.bytes)?;
-            written = (w.stream_position()? - data_start).max(written);
         }
-        let _ = written;
         Ok(())
     }
 }

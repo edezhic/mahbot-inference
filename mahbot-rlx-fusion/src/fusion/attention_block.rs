@@ -188,11 +188,10 @@ impl FuseAttentionBlock {
                 None => continue,
             };
             let out_mm_node = graph.node(out_consumer_id);
-            let (out_in, out_w, out_b) = match fused_mm_bias_none(out_mm_node) {
+            let (_, out_w, out_b) = match fused_mm_bias_none(out_mm_node) {
                 Some(t) if t.0 == node.id => t,
                 _ => continue,
             };
-            let _ = out_in;
 
             matches.push(Match {
                 attn_id: node.id,

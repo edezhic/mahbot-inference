@@ -484,7 +484,6 @@ pub fn dequant_iq3_s(bytes: &[u8], n: usize) -> Result<Vec<f32>> {
             qs_walk += 8;
             signs_walk += 4;
             qh_walk += 2;
-            let _ = ib32;
         }
     }
     Ok(out)

@@ -131,7 +131,7 @@ pub fn lower_module(hir: HirModule) -> Result<MirModule, LowerError> {
                     });
                 }
                 if policy.is_direct() {
-                    g.fused_swiglu_ffn(inputs[0], inputs[1], inputs[2], inputs[3], node.shape)
+                    g.fused_swiglu_ffn(inputs[0], inputs[1], inputs[2], inputs[3])
                 } else {
                     g.swiglu_ffn(inputs[0], inputs[1], inputs[2], inputs[3])
                 }
@@ -397,7 +397,7 @@ pub fn lower_module(hir: HirModule) -> Result<MirModule, LowerError> {
                 n_rot,
                 n_embd,
                 n_ff,
-                mtp_vocab,
+                mtp_vocab: _,
                 eps,
             } => crate::hir::blocks::lower_qwen35_mtp_head(
                 &mut g,
@@ -408,7 +408,6 @@ pub fn lower_module(hir: HirModule) -> Result<MirModule, LowerError> {
                 *n_rot,
                 *n_embd,
                 *n_ff,
-                *mtp_vocab,
                 *eps,
                 node.shape,
             )?,

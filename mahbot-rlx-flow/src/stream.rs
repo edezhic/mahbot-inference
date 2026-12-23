@@ -4,7 +4,6 @@
 
 //! Named tensor streams — dual-/multi-stream models without IR in recipes.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -136,9 +135,4 @@ impl LoadStreamStage {
             .ok_or_else(|| anyhow::anyhow!("LoadStream missing `{}`", self.name))
             .map(Some)
     }
-}
-
-#[allow(dead_code)]
-pub(crate) fn stream_snapshot(state: &crate::context::FlowState) -> HashMap<String, FlowValue> {
-    state.streams.clone()
 }

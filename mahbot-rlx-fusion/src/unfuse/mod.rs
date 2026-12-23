@@ -139,12 +139,10 @@ pub fn expand_attention_block(
     let (in_rope_cos, in_rope_sin) = if has_rope {
         let c = new_inputs[next_idx];
         let s = new_inputs[next_idx + 1];
-        let _ = next_idx + 2;
         (Some(c), Some(s))
     } else {
         (None, None)
     };
-    let _ = next_idx;
 
     let h_shape = out.node(in_hidden).shape.clone();
     let dtype = h_shape.dtype();

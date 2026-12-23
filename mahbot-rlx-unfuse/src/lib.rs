@@ -699,7 +699,7 @@ fn expand_ftl(
         )
     } else {
         // layer_norm requires a beta input; synthesize a zero constant.
-        let zero = make_zero_const(out, &[h_shape[2].unwrap_static()], dtype);
+        let zero = make_zero_const(out, &[h_shape[2].unwrap_static()]);
         (
             inputs[0],
             inputs[1],
@@ -718,7 +718,6 @@ fn expand_ftl(
         )
     };
 
-    let h_dim = h_shape[2].unwrap_static();
     let inner = num_heads * head_dim;
     let proj_shape = Shape::new(&[batch, seq, inner], dtype);
     let qkv_shape = Shape::new(&[batch, seq, 3 * inner], dtype);
@@ -906,7 +905,6 @@ fn expand_ftl(
         None => out.matmul(fc1_act, fc2_w, out_shape.clone()),
     };
 
-    let _ = h_dim;
     if policy.fold_residual_ln() {
         out.add_node(
             Op::FusedResidualLN {
@@ -1120,10 +1118,6 @@ fn expand_dot_general(
     }
 }
 
-fn mask_dims_dtype(src: &Graph, id: NodeId) -> DType {
-    src.node(id).shape.dtype()
-}
-
 /// Promote (or pass through) a rank-3 `[B, S, H·D]` Attention call.
 ///
 /// A rank-4-only kernel gets reshape+transpose to `[B, H, S, D]` and an
@@ -1167,9 +1161,6 @@ fn expand_attention_rank3(
         // The kernel's per-axis strides handle either canonical [B, H, S, D] or
         // transpose-elided [B, S, H·D], so no Transpose dispatch is emitted; the
         // mask rides its native strides too.
-        let bsd_q = Shape::new(&[batch, seq_q, num_heads * head_dim], dtype);
-        let bsd_k = Shape::new(&[batch, seq_k, num_heads * head_dim], dtype);
-
         let mut attn_inputs = vec![new_inputs[0], new_inputs[1], new_inputs[2]];
         if matches!(mask_kind, MaskKind::Custom | MaskKind::Bias) {
             let mask_id = new_inputs[3];
@@ -1189,23 +1180,19 @@ fn expand_attention_rank3(
                 4 => mask_id,
                 _ => {
                     // Unusual shape — materialize [B, H, S_q, S_k] instead.
-                    let _ = mask_dims; // unused fallback path
-                    let reshaped = mask_id;
                     let target_i64: Vec<i64> =
                         vec![batch as i64, num_heads as i64, seq_q as i64, seq_k as i64];
                     out.add_node(
                         Op::Expand {
                             target_shape: target_i64,
                         },
-                        vec![reshaped],
+                        vec![mask_id],
                         Shape::new(&[batch, num_heads, seq_q, seq_k], dtype),
                     )
                 }
             };
             attn_inputs.push(mask_b);
         }
-        let _ = bsd_k;
-        let _ = bsd_q;
 
         // Output stays in the input's [B, S, H·D] layout, saving the inverse pair.
         out.add_node(
@@ -1271,7 +1258,7 @@ fn expand_attention_rank3(
                     out.reshape(
                         mask_id,
                         new_shape_i64,
-                        Shape::new(&padded_dims, mask_dims_dtype(src, orig_inputs[3])),
+                        Shape::new(&padded_dims, src.node(orig_inputs[3]).shape.dtype()),
                     )
                 } else {
                     mask_id
@@ -1480,10 +1467,9 @@ fn expand_while(
 }
 
 /// Allocate a zero Constant of the given shape (f32-uniform arena).
-fn make_zero_const(out: &mut Graph, dims: &[usize], dtype: DType) -> NodeId {
+fn make_zero_const(out: &mut Graph, dims: &[usize]) -> NodeId {
     let n: usize = dims.iter().product();
     // F32-only constants (f32-uniform arena); any other dtype is coerced.
-    let _ = dtype;
     let bytes = vec![0u8; n * 4];
     out.add_node(
         Op::Constant { data: bytes },
