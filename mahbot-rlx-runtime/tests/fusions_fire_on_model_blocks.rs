@@ -6,7 +6,6 @@ use std::collections::BTreeMap;
 
 use mahbot_rlx_flow::MapWeights;
 use mahbot_rlx_flow::prelude::*;
-use mahbot_rlx_ir::op::MaskKind;
 use mahbot_rlx_ir::{DType, Graph, OpKind, RopeStyle, Shape};
 use mahbot_rlx_runtime::{CompileOptions, Device, compile_graph_stages, registered_devices};
 
@@ -61,8 +60,6 @@ fn llama_layer() -> Graph {
         n_rot: HD,
         num_kv_heads: KV,
         eps: 1e-6,
-        mask: MaskKind::Causal,
-        hidden_shape: Shape::new(&[1, SEQ, D], DType::F32),
         rope_style: RopeStyle::NeoX,
     };
     let inv: Vec<f64> = (0..HD / 2)

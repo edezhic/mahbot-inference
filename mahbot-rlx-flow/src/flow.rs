@@ -7,8 +7,8 @@
 use std::collections::HashMap;
 
 use anyhow::Result;
-use mahbot_rlx_ir::hir::{HirModule, HirOp};
-use mahbot_rlx_ir::{Graph, GraphModule, GraphStage, HirNodeId, Op, Shape, hir_to_graph};
+use mahbot_rlx_ir::hir::HirModule;
+use mahbot_rlx_ir::{Graph, GraphModule, GraphStage, HirNodeId, Shape, hir_to_graph};
 
 use crate::context::{FlowCtx, FlowState};
 use crate::execution::ModelExecutionConfig;
@@ -125,7 +125,6 @@ impl ModelFlow {
             module,
             params: &mut params,
             weights,
-            profile: &self.profile,
             state: &mut state,
         };
 
@@ -139,26 +138,6 @@ impl ModelFlow {
         }
         for stage in &self.stages {
             value = stage.emit(&mut ctx, value)?;
-        }
-
-        // Other half of the decode cache contract: a flow declaring a spare row must have a layer that writes it.
-        if let Some(past_len) = ctx.state.decode.as_ref().and_then(|d| d.past_len) {
-            let appends = ctx
-                .hir()
-                .nodes()
-                .iter()
-                .filter(|n| matches!(n.op, HirOp::Mir(Op::KvAppend { .. })))
-                .count();
-            anyhow::ensure!(
-                appends > 0,
-                "decode cache contract: flow `{}` bound past_len={past_len} (so its K/V caches \
-                 carry a spare row) but the built graph contains no `Op::KvAppend` — the new \
-                 token would be `concat`-ed at row past_len + 1, leaving row past_len zeroed \
-                 mid-history. Route the decode layer's cache growth through \
-                 `mahbot_rlx_flow::blocks::append_kv_row` (it honours `DecodeBindings::past_len`), \
-                 or bind with `BindDecodeInputsStage` with `kv_past_len: None` and drop the spare row.",
-                self.name,
-            );
         }
 
         let primary = value.ok_or_else(|| anyhow::anyhow!("ModelFlow produced no output"))?;

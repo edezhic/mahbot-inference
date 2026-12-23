@@ -8,33 +8,25 @@ pub mod blocks;
 mod composite;
 mod context;
 mod dsl;
-pub mod escape;
 mod execution;
 mod extension;
 mod flow;
 mod layer;
 mod profile;
 pub mod rope;
-mod side;
 mod stage;
 mod stage_contract;
 pub mod storage;
-pub mod stream;
 mod value;
 mod weight;
 
 pub mod prelude;
 
 pub use blocks::RopeTablesStage;
-pub use blocks::{
-    BertEncoderLayerSpec, BertEncoderLayerStage, BertQkvStyle, ClsTokenPoolStage, FfnActivation,
-    GeluFfnStage, NomicEncoderLayerSpec, NomicEncoderLayerStage, Qwen3DecodeLayerSpec,
-    Qwen3DecoderSpec, Qwen3DecoderStage, VitSelfAttnSpec,
-};
+pub use blocks::{BertEncoderLayerSpec, BertEncoderLayerStage, BertQkvStyle};
 pub use composite::LayerComposition;
 // `FlowCtx` is the emission surface a downstream `LayerStage` receives, so it must be nameable outside the crate for the extension seam to be usable.
-pub use context::{DecodeBindings, FlowCtx, FlowState, GdnInputSlots, f64_format};
-pub use escape::Emit;
+pub use context::{FlowCtx, FlowState, f64_format};
 pub use execution::{ExecutionPreset, ModelExecutionConfig};
 pub use extension::FlowExtensionPlan;
 pub use flow::{BuiltModel, ModelFlow};
@@ -49,11 +41,9 @@ pub use rope::{
     mrope_row_for_sections, mrope_row_for_sections_ex, mrope_section_for_pair, mrope_sections4,
     ntk_scaled_inv_freq, yarn_mscale, yarn_scaled_inv_freq,
 };
-pub use side::SideOutputs;
 pub use stage::FlowStage;
-pub use stage_contract::{BlockAsLayer, DynStage, LayerStage, StageArtifacts};
+pub use stage_contract::{DynStage, LayerStage, StageArtifacts};
 pub use storage::{WEIGHT_STORAGE_ENV, WeightStorage};
-pub use stream::{DualStreamStage, LoadStreamStage, StoreStreamStage, id as stream_id};
 pub use value::FlowValue;
 pub use weight::{
     Aliased, CloningSource, Fallback, MapWeights, Mapped, Prefixed, Renamed, TensorLookup, Tracked,

@@ -22,192 +22,11 @@ pub struct SelfAttnPrefillSpec {
     pub num_kv_heads: usize,
     /// Number of leading per-head dimensions that get rotary-rotated.
     pub n_rot: usize,
-    /// Optional named RoPE table to use instead of the default (`state.rope_cos` / `state.rope_sin`).
-    pub rope_table: Option<String>,
-    /// Reuse the K projection as V (Gemma 4 `attention_k_eq_v`).
-    pub k_eq_v: bool,
     pub mask: MaskKind,
     pub score_scale: Option<f32>,
     pub attn_logit_softcap: Option<f32>,
     /// RoPE pairing flavor.
     pub rope_style: mahbot_rlx_ir::op::RopeStyle,
-    /// Per-head RMS norms on Q/K (and optionally V) before RoPE — Gemma 3/4.
-    pub head_norm: Option<HeadNormSpec>,
-    /// Name of a declared flow input holding an additive attention bias (`[batch, heads?, seq, seq]`).
-    pub bias_input: Option<String>,
-}
-
-/// Per-head RMS norms applied to the Q/K projections (and, for Gemma 4, a weightless one on V) before RoPE.
-#[derive(Debug, Clone, PartialEq)]
-pub struct HeadNormSpec {
-    pub q_key: String,
-    pub k_key: String,
-    /// Gemma's `x / rms(x) * (1 + w)` gain; plain `w` when false.
-    pub unit_offset: bool,
-    /// Weightless RMS norm on V (Gemma 4).
-    pub v_norm: bool,
-    pub eps: f32,
-}
-
-impl HeadNormSpec {
-    /// HF Gemma names under `prefix` (`model.layers.N`), `(1 + w)` gains.
-    pub fn gemma(prefix: &str, v_norm: bool, eps: f32) -> Self {
-        Self {
-            q_key: format!("{prefix}.self_attn.q_norm.weight"),
-            k_key: format!("{prefix}.self_attn.k_norm.weight"),
-            unit_offset: true,
-            v_norm,
-            eps,
-        }
-    }
-}
-
-/// [`HeadNormSpec`] with its gains loaded into the graph.
-pub(crate) struct LoadedHeadNorms {
-    q: mahbot_rlx_ir::HirNodeId,
-    k: mahbot_rlx_ir::HirNodeId,
-    q_ones: Option<mahbot_rlx_ir::HirNodeId>,
-    k_ones: Option<mahbot_rlx_ir::HirNodeId>,
-    v_ones: Option<mahbot_rlx_ir::HirNodeId>,
-    beta: mahbot_rlx_ir::HirNodeId,
-    eps: f32,
-    head_dim: usize,
-}
-
-impl LoadedHeadNorms {
-    pub(crate) fn load(
-        ctx: &mut FlowCtx<'_>,
-        spec: &HeadNormSpec,
-        head_dim: usize,
-    ) -> Result<Self> {
-        let q = ctx.load_param(&spec.q_key, false)?;
-        let k = ctx.load_param(&spec.k_key, false)?;
-        let ones = |ctx: &mut FlowCtx<'_>, name: String| {
-            synth_once(ctx, &name, vec![1.0; head_dim], head_dim)
-        };
-        let (q_ones, k_ones) = if spec.unit_offset {
-            (
-                Some(ones(ctx, format!("{}.ones", spec.q_key))),
-                Some(ones(ctx, format!("{}.ones", spec.k_key))),
-            )
-        } else {
-            (None, None)
-        };
-        let v_ones = spec
-            .v_norm
-            .then(|| ones(ctx, format!("head_norm.v.ones.{head_dim}")));
-        let beta = synth_once(
-            ctx,
-            &format!("head_norm.zero_beta.{head_dim}"),
-            vec![0.0; head_dim],
-            head_dim,
-        );
-        Ok(Self {
-            q,
-            k,
-            q_ones,
-            k_ones,
-            v_ones,
-            beta,
-            eps: spec.eps,
-            head_dim,
-        })
-    }
-
-    pub(crate) fn q(
-        &self,
-        gb: &mut HirMut,
-        x: mahbot_rlx_ir::HirNodeId,
-    ) -> mahbot_rlx_ir::HirNodeId {
-        let g = gain(gb, self.q, self.q_ones);
-        per_head_rms_any(gb, x, g, self.beta, self.head_dim, self.eps)
-    }
-
-    pub(crate) fn k(
-        &self,
-        gb: &mut HirMut,
-        x: mahbot_rlx_ir::HirNodeId,
-    ) -> mahbot_rlx_ir::HirNodeId {
-        let g = gain(gb, self.k, self.k_ones);
-        per_head_rms_any(gb, x, g, self.beta, self.head_dim, self.eps)
-    }
-
-    /// V unchanged unless the spec asks for the weightless V norm.
-    pub(crate) fn v(
-        &self,
-        gb: &mut HirMut,
-        x: mahbot_rlx_ir::HirNodeId,
-    ) -> mahbot_rlx_ir::HirNodeId {
-        match self.v_ones {
-            Some(ones) => per_head_rms_any(gb, x, ones, self.beta, self.head_dim, self.eps),
-            None => x,
-        }
-    }
-}
-
-fn gain(
-    gb: &mut HirMut,
-    w: mahbot_rlx_ir::HirNodeId,
-    ones: Option<mahbot_rlx_ir::HirNodeId>,
-) -> mahbot_rlx_ir::HirNodeId {
-    match ones {
-        Some(o) => gb.add(o, w),
-        None => w,
-    }
-}
-
-/// A synthesized `[len]` param registered once per name: several stages of a layer (KV tap, attention) ask for the same constant, and two `Param` nodes with one name would be two independent values to the runtime.
-pub(crate) fn synth_once(
-    ctx: &mut FlowCtx<'_>,
-    name: &str,
-    data: Vec<f32>,
-    len: usize,
-) -> mahbot_rlx_ir::HirNodeId {
-    let cache_key = format!("synth:{name}");
-    if let Some(&id) = ctx.state.loaded_params.get(&cache_key) {
-        return id;
-    }
-    let id = ctx.synth_param(
-        name,
-        data,
-        mahbot_rlx_ir::Shape::new(&[len], mahbot_rlx_ir::DType::F32),
-    );
-    ctx.state.loaded_params.insert(cache_key, id);
-    id
-}
-
-/// RMS-normalize each `head_dim`-wide head of `x` (`[…, heads·head_dim]`), whatever its leading shape; one leading dim may be dynamic.
-fn per_head_rms_any(
-    gb: &mut HirMut,
-    x: mahbot_rlx_ir::HirNodeId,
-    gamma: mahbot_rlx_ir::HirNodeId,
-    beta: mahbot_rlx_ir::HirNodeId,
-    head_dim: usize,
-    eps: f32,
-) -> mahbot_rlx_ir::HirNodeId {
-    let sh = gb.shape(x);
-    let rank = sh.rank();
-    let lead: Vec<i64> = (0..rank - 1)
-        .map(|i| {
-            let d = sh.dim(i);
-            if d.is_static() {
-                d.unwrap_static() as i64
-            } else {
-                -1
-            }
-        })
-        .collect();
-    let width = sh.dim(rank - 1).unwrap_static();
-    let heads = (width / head_dim) as i64;
-    let split: Vec<i64> = lead
-        .iter()
-        .copied()
-        .chain([heads, head_dim as i64])
-        .collect();
-    let merged: Vec<i64> = lead.iter().copied().chain([width as i64]).collect();
-    let r = gb.reshape_(x, split);
-    let n = gb.rms_norm(r, gamma, beta, eps);
-    gb.reshape_(n, merged)
 }
 
 impl SelfAttnPrefillSpec {
@@ -226,14 +45,10 @@ impl SelfAttnPrefillSpec {
             head_dim,
             num_kv_heads,
             n_rot: head_dim,
-            rope_table: None,
-            k_eq_v: false,
             mask: MaskKind::Causal,
             score_scale: None,
             attn_logit_softcap: None,
             rope_style: mahbot_rlx_ir::op::RopeStyle::NeoX,
-            head_norm: None,
-            bias_input: None,
         }
     }
 
@@ -246,31 +61,6 @@ impl SelfAttnPrefillSpec {
     /// Builder-style override for partial RoPE.
     pub fn with_n_rot(mut self, n_rot: usize) -> Self {
         self.n_rot = n_rot;
-        self
-    }
-
-    /// Switch this layer to a named RoPE table (see `crate::blocks::NamedRopeTablesStage`).
-    pub fn with_rope_table(mut self, name: impl Into<String>) -> Self {
-        self.rope_table = Some(name.into());
-        self
-    }
-
-    /// Enable Gemma 4 `attention_k_eq_v`: reuse the K projection output as V (pre-RoPE), skipping the V matmul + V weight load.
-    pub fn with_k_eq_v(mut self) -> Self {
-        self.k_eq_v = true;
-        self
-    }
-
-    /// Apply per-head Q/K (and optionally V) RMS norms before RoPE.
-    pub fn with_head_norm(mut self, norm: HeadNormSpec) -> Self {
-        self.head_norm = Some(norm);
-        self
-    }
-
-    /// Mask with the additive bias in flow input `name` ([`MaskKind::Bias`]).
-    pub fn with_bias_input(mut self, name: impl Into<String>) -> Self {
-        self.mask = MaskKind::Bias;
-        self.bias_input = Some(name.into());
         self
     }
 }
@@ -289,40 +79,23 @@ impl SelfAttnPrefillStage {
 impl BlockStage for SelfAttnPrefillStage {
     fn emit(&self, ctx: &mut FlowCtx<'_>, input: FlowValue) -> Result<Option<FlowValue>> {
         let spec = &self.spec;
-        let (cos, sin) = resolve_rope_handles(ctx, spec.rope_table.as_deref())?;
+        let cos = ctx
+            .state
+            .rope_cos
+            .ok_or_else(|| anyhow::anyhow!("self-attn requires RopeTables"))?;
+        let sin = ctx
+            .state
+            .rope_sin
+            .ok_or_else(|| anyhow::anyhow!("self-attn requires RopeTables"))?;
 
         let q_w = ctx.load_matrix(&spec.q_key, true)?;
         let k_w = ctx.load_matrix(&spec.k_key, true)?;
-        let v_w = if spec.k_eq_v {
-            None
-        } else {
-            Some(ctx.load_matrix(&spec.v_key, true)?)
-        };
-
-        let norms = match &spec.head_norm {
-            Some(n) => Some(LoadedHeadNorms::load(ctx, n, spec.head_dim)?),
-            None => None,
-        };
-        let bias =
-            match &spec.bias_input {
-                Some(name) => Some(ctx.state.inputs.get(name).map(|(id, _)| *id).ok_or_else(
-                    || anyhow::anyhow!("self-attn bias input `{name}` not declared"),
-                )?),
-                None => None,
-            };
+        let v_w = ctx.load_matrix(&spec.v_key, true)?;
 
         let mut gb = HirMut::new(ctx.hir());
         let q = gb.mm(input.id, q_w);
         let k = gb.mm(input.id, k_w);
-        // V is the pre-RoPE K projection when `attention_k_eq_v` — RoPE only affects positional info, which V doesn't need.
-        let v = match v_w {
-            Some(w) => gb.mm(input.id, w),
-            None => k,
-        };
-        let (q, k, v) = match &norms {
-            Some(n) => (n.q(&mut gb, q), n.k(&mut gb, k), n.v(&mut gb, v)),
-            None => (q, k, v),
-        };
+        let v = gb.mm(input.id, v_w);
         let q_rope = gb.rope_n_styled(q, cos, sin, spec.head_dim, spec.n_rot, spec.rope_style);
         let k_rope = gb.rope_n_styled(k, cos, sin, spec.head_dim, spec.n_rot, spec.rope_style);
 
@@ -331,66 +104,22 @@ impl BlockStage for SelfAttnPrefillStage {
         let v_rep = repeat_kv(&mut gb, v, spec.num_kv_heads, spec.head_dim, group);
 
         let attn_shape = shape::attention_shape(gb.shape(q_rope));
-        let attn = match bias {
-            Some(bias) => gb.inner().mir(
-                mahbot_rlx_ir::ops::attention::attention_kind_op(
-                    spec.num_heads,
-                    spec.head_dim,
-                    None,
-                    MaskKind::Bias,
-                    spec.score_scale,
-                    spec.attn_logit_softcap,
-                ),
-                vec![q_rope, k_rep, v_rep, bias],
-                attn_shape,
-            ),
-            None => gb.attention_kind_opts(
-                q_rope,
-                k_rep,
-                v_rep,
-                spec.num_heads,
-                spec.head_dim,
-                spec.mask,
-                attn_shape,
-                spec.score_scale,
-                spec.attn_logit_softcap,
-            ),
-        };
+        let attn = gb.attention_kind_opts(
+            q_rope,
+            k_rep,
+            v_rep,
+            spec.num_heads,
+            spec.head_dim,
+            spec.mask,
+            attn_shape,
+            spec.score_scale,
+            spec.attn_logit_softcap,
+        );
         Ok(Some(ctx.wrap(attn, input.shape.clone())))
     }
 }
 
-/// Resolve `(cos, sin)` HIR handles, honouring an optional named RoPE table.
-pub(crate) fn resolve_rope_handles(
-    ctx: &FlowCtx<'_>,
-    name: Option<&str>,
-) -> Result<(mahbot_rlx_ir::HirNodeId, mahbot_rlx_ir::HirNodeId)> {
-    if let Some(slot) = name {
-        let cos_key = format!("{slot}_cos");
-        let sin_key = format!("{slot}_sin");
-        let cos = ctx.state.named.get(&cos_key).copied().ok_or_else(|| {
-            anyhow::anyhow!(
-                "self-attn requested RoPE table `{slot}` but `{cos_key}` is missing from state.named — \
-                 emit a NamedRopeTablesStage before the layer block"
-            )
-        })?;
-        let sin = ctx.state.named.get(&sin_key).copied().ok_or_else(|| {
-            anyhow::anyhow!("self-attn requested RoPE table `{slot}` but `{sin_key}` is missing")
-        })?;
-        return Ok((cos, sin));
-    }
-    let cos = ctx
-        .state
-        .rope_cos
-        .ok_or_else(|| anyhow::anyhow!("self-attn requires RopeTables"))?;
-    let sin = ctx
-        .state
-        .rope_sin
-        .ok_or_else(|| anyhow::anyhow!("self-attn requires RopeTables"))?;
-    Ok((cos, sin))
-}
-
-pub(crate) fn repeat_kv(
+fn repeat_kv(
     g: &mut HirMut,
     x: mahbot_rlx_ir::HirNodeId,
     num_kv_heads: usize,

@@ -5,17 +5,14 @@
 //! Common imports for model flow authors.
 
 pub use crate::blocks::{
-    BertEncoderLayerSpec, BertEncoderLayerStage, BertQkvStyle, CustomStage, EmbedStage,
-    FfnActivation, GatherAddStage, GatherFromInputStage, GeluFfnStage, LayerNormStage, LinearStage,
-    LlamaDecodeLayerSpec, LlamaDecoderSpec, LmHeadStage, MlaAttnDecodeStage, MlaAttnPrefillSpec,
-    MlaAttnPrefillStage, NomicEncoderLayerSpec, NomicEncoderLayerStage, ResidualAddStage,
-    ResidualSaveStage, RmsNormStage, RopeTablesStage, SelfAttnPrefillSpec, SwiGluStage,
-    llama_prefill_layer_composed, llama_prefill_layer_fused,
+    BertEncoderLayerSpec, BertEncoderLayerStage, BertQkvStyle, LinearStage, LlamaDecoderSpec,
+    ResidualAddStage, ResidualSaveStage, RmsNormStage, RopeTablesStage, SelfAttnPrefillSpec,
+    SwiGluStage, llama_prefill_layer_composed,
 };
-pub use crate::context::{DecodeBindings, FlowState};
+pub use crate::context::FlowState;
 pub use crate::{
-    BuiltModel, CompileProfile, Emit, FlowStage, FlowValue, LayerStack, ModelFlow, SideOutputs,
-    WeightSource, WeightSourceExt,
+    BuiltModel, CompileProfile, FlowStage, FlowValue, LayerStack, ModelFlow, WeightSource,
+    WeightSourceExt,
 };
 // Downstream extension seam: implement `LayerStage` for a custom block and drop it into any flow via `ModelFlow::layer_stage` — no core `FlowStage` variant needed.
 pub use crate::{FlowCtx, LayerStage, StageArtifacts};

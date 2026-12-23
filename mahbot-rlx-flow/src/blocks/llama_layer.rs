@@ -2,22 +2,25 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! LLaMA-style prefill layer — fused (default) or small-block composition.
+//! LLaMA-style prefill layer composed from small blocks.
 
-use std::sync::Arc;
+use mahbot_rlx_ir::RopeStyle;
 
-use super::{LlamaDecoderSpec, LlamaDecoderStage, SelfAttnPrefillSpec};
+use super::SelfAttnPrefillSpec;
 use crate::layer::LayerStack;
 use crate::stage::FlowStage;
 
-/// Fused HIR composite — fastest path, same as [`LlamaDecoderStage`].
-pub fn llama_prefill_layer_fused(layer_idx: usize, spec: LlamaDecoderSpec) -> FlowStage {
-    FlowStage::Named {
-        name: format!("layer{layer_idx}"),
-        inner: Arc::new(FlowStage::LlamaDecoder(LlamaDecoderStage::layer(
-            layer_idx, spec,
-        ))),
-    }
+/// Configuration of a LLaMA-style decoder layer.
+#[derive(Debug, Clone)]
+pub struct LlamaDecoderSpec {
+    pub num_heads: usize,
+    pub head_dim: usize,
+    /// Leading per-head dims that get rotary-rotated (`head_dim` for plain RoPE; smaller for Phi-3 partial RoPE).
+    pub n_rot: usize,
+    pub num_kv_heads: usize,
+    pub eps: f32,
+    /// RoPE pairing flavor (GGUF Llama → [`mahbot_rlx_ir::RopeStyle::GptJ`]).
+    pub rope_style: RopeStyle,
 }
 
 /// Composed from small blocks — swap individual stages in recipes without touching IR.

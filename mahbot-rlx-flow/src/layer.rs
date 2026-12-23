@@ -7,8 +7,8 @@
 use std::sync::Arc;
 
 use crate::blocks::{
-    GatherAddStage, LayerNormStage, LinearStage, ResidualAddStage, ResidualSaveStage, RmsNormStage,
-    SelfAttnPrefillSpec, SelfAttnPrefillStage, SwiGluStage,
+    LinearStage, ResidualAddStage, ResidualSaveStage, RmsNormStage, SelfAttnPrefillSpec,
+    SelfAttnPrefillStage, SwiGluStage,
 };
 use crate::stage::FlowStage;
 
@@ -29,29 +29,6 @@ impl LayerStack {
             name: Some(name.into()),
             stages: Vec::new(),
         }
-    }
-
-    pub fn layer_norm(
-        mut self,
-        gamma_key: impl Into<String>,
-        beta_key: impl Into<String>,
-        eps: f32,
-    ) -> Self {
-        self.stages.push(FlowStage::LayerNorm(LayerNormStage::new(
-            gamma_key, beta_key, eps,
-        )));
-        self
-    }
-
-    pub fn gather_add(
-        mut self,
-        input_name: impl Into<String>,
-        weight_key: impl Into<String>,
-    ) -> Self {
-        self.stages.push(FlowStage::GatherAdd(GatherAddStage::new(
-            input_name, weight_key, 0,
-        )));
-        self
     }
 
     pub fn rms_norm(mut self, weight_key: impl Into<String>, eps: f32) -> Self {

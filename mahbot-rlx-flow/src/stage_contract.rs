@@ -9,7 +9,6 @@ use std::sync::Arc;
 use anyhow::Result;
 use mahbot_rlx_ir::Shape;
 
-use crate::blocks::BlockStage;
 use crate::context::FlowCtx;
 use crate::value::FlowValue;
 
@@ -57,30 +56,5 @@ impl DynStage {
 impl std::fmt::Debug for DynStage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("DynStage").field(&self.0.name()).finish()
-    }
-}
-
-/// Bridge existing `BlockStage` impls to [`LayerStage`] with hidden-only artifacts.
-pub struct BlockAsLayer<S>(pub S);
-
-impl<S: BlockStage + Send + Sync> LayerStage for BlockAsLayer<S> {
-    fn name(&self) -> &str {
-        "block"
-    }
-
-    fn emit_layer(
-        &self,
-        ctx: &mut FlowCtx<'_>,
-        input: FlowValue,
-    ) -> Result<(FlowValue, StageArtifacts)> {
-        let out = self.0.emit(ctx, input.clone())?;
-        let value = match out {
-            Some(v) => v,
-            None => input,
-        };
-        Ok((
-            value.clone(),
-            StageArtifacts::hidden_only(value.shape.clone()),
-        ))
     }
 }

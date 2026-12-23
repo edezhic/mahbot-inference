@@ -13,7 +13,6 @@ use mahbot_rlx_ir::quant::QuantScheme;
 use mahbot_rlx_ir::{DType, Dim, GraphModule, HirGraphExt, Shape};
 
 use crate::GgufPackedLinear;
-use crate::profile::CompileProfile;
 use crate::value::FlowValue;
 use crate::weight::WeightSource;
 
@@ -25,35 +24,16 @@ pub fn f64_format() -> bool {
         .is_some_and(|f| matches!(f, NumberFormat::F64 | NumberFormat::F64x2))
 }
 
-/// Handles for a [`Op::GatedDeltaNet`](mahbot_rlx_ir::Op::GatedDeltaNet) carry scan.
-#[derive(Debug, Clone, Copy)]
-pub struct GdnInputSlots {
-    pub q: HirNodeId,
-    pub k: HirNodeId,
-    pub v: HirNodeId,
-    pub g: HirNodeId,
-    pub beta: HirNodeId,
-}
-
-/// Cross-stage shared handles (RoPE tables, zero-beta, tied embed, …).
+/// Cross-stage shared handles (RoPE tables, zero-beta, residual skip, …).
 #[derive(Debug, Default)]
 pub struct FlowState {
     pub rope_cos: Option<HirNodeId>,
     pub rope_sin: Option<HirNodeId>,
     pub zero_beta: Option<HirNodeId>,
-    pub embed_weight: Option<HirNodeId>,
-    pub hidden_shape: Option<Shape>,
-    pub decode: Option<DecodeBindings>,
     pub residual_skip: Option<HirNodeId>,
     pub residual_shape: Option<Shape>,
-    /// Named tensor streams (`img`, `txt`, …) for multi-stream models.
-    pub streams: HashMap<String, FlowValue>,
-    /// Graph inputs beyond the primary tensor flow (`encoder`, `temb`, …).
+    /// Graph inputs beyond the primary tensor flow (e.g. `attention_mask`).
     pub inputs: HashMap<String, (HirNodeId, Shape)>,
-    /// Named scalar/tensor node refs (RoPE tables, mod params, carry state, …).
-    pub named: HashMap<String, HirNodeId>,
-    /// Last-published GDN q/k/v/g/beta handles for [`crate::blocks::GdnScanStage`].
-    pub gdn: Option<GdnInputSlots>,
     /// Reuse param nodes when several stages in one layer load the same key.
     pub loaded_params: HashMap<String, HirNodeId>,
     /// Auxiliary graph outputs, appended after the primary output by [`crate::ModelFlow::build`].
@@ -66,28 +46,11 @@ pub struct FlowState {
     pub packed_linears: HashMap<String, (HirNodeId, usize, QuantScheme)>,
 }
 
-/// KV-cache decode inputs bound by [`crate::blocks::BindDecodeInputsStage`].
-#[derive(Debug, Clone)]
-pub struct DecodeBindings {
-    pub cos: HirNodeId,
-    pub sin: HirNodeId,
-    pub mask: Option<HirNodeId>,
-    pub past_k: Vec<HirNodeId>,
-    pub past_v: Vec<HirNodeId>,
-    /// How many rows of `past_k`/`past_v` hold real history.
-    ///
-    /// Trap: `None` means axis 1 IS the history; `Some(n)` means spare capacity, so
-    /// a step writes row `n` in place. A capacity-shaped cache and a history-shaped
-    /// one are the same tensor, so the caller must state which.
-    pub past_len: Option<usize>,
-}
-
 /// Internal builder context.
 pub struct FlowCtx<'a> {
     pub(crate) module: GraphModule,
     pub(crate) params: &'a mut HashMap<String, Vec<f32>>,
     pub(crate) weights: &'a mut dyn WeightSource,
-    pub(crate) profile: &'a CompileProfile,
     pub(crate) state: &'a mut FlowState,
 }
 
@@ -257,7 +220,7 @@ impl FlowCtx<'_> {
     }
 
     /// First load of a packed weight: register the U8 blob, remember it, emit.
-    pub(crate) fn register_packed_linear(
+    fn register_packed_linear(
         &mut self,
         input: &FlowValue,
         weight_key: &str,
@@ -548,7 +511,7 @@ impl FlowState {
 }
 
 /// Load a matmul weight under the flow's [`crate::WeightStorage`]: a rank-2 tensor resolving to f16 / bf16 becomes a param of that dtype, else f32.
-pub(crate) fn load_matrix_into(
+fn load_matrix_into(
     hir: &mut HirModule,
     params: &mut HashMap<String, Vec<f32>>,
     weights: &mut dyn WeightSource,
