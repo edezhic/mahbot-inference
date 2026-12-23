@@ -4,16 +4,9 @@
 
 //! Host-side NCHW Conv2d for discrete wgpu (Vulkan/DX12).
 
-use crate::buffer::{Arena, is_weight_off};
+use crate::buffer::Arena;
 use crate::host_stage::WgpuArena;
 use mahbot_rlx_gpu_host::{DeviceArena, HostTensorCache};
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
-
-fn weight_cache() -> &'static Mutex<HashMap<(usize, usize), Vec<f32>>> {
-    static CACHE: OnceLock<Mutex<HashMap<(usize, usize), Vec<f32>>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 fn dtoh_f32(a: &mut WgpuArena<'_>, byte_off: usize, n: usize) -> Vec<f32> {
     if n == 0 {
@@ -40,19 +33,6 @@ fn dtoh_f32_cached(
     }
     if let Some(c) = act_cache {
         c.flush_range(a, byte_off, n * 4);
-    }
-    if is_weight_off(byte_off) {
-        let key = (byte_off, n);
-        if let Ok(guard) = weight_cache().lock() {
-            if let Some(hit) = guard.get(&key) {
-                return hit.clone();
-            }
-        }
-        let v = dtoh_f32(a, byte_off, n);
-        if let Ok(mut guard) = weight_cache().lock() {
-            guard.insert(key, v.clone());
-        }
-        return v;
     }
     dtoh_f32(a, byte_off, n)
 }
@@ -109,8 +89,7 @@ pub fn run_conv2d(
     );
 }
 
-/// Like [`run_conv2d`], with optional activation [`HostTensorCache`] and a process-wide weight D2H
-/// cache keyed by arena byte offset.
+/// Like [`run_conv2d`], with an optional activation [`HostTensorCache`].
 #[allow(clippy::too_many_arguments)]
 pub fn run_conv2d_cached(
     arena: &Arena,
