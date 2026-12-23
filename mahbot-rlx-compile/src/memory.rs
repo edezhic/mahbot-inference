@@ -80,7 +80,9 @@ pub fn is_pure_view(graph: &Graph, node: &mahbot_rlx_ir::Node) -> bool {
 /// A `Transpose(bank, [0,2,1])` that every reader folds away must not reserve arena: the
 /// transposed bank is a second full copy of the weights that is never written or read.
 /// One predicate shared with the backend, because planner and compiler must agree on exactly
-/// which nodes vanish. Gated by [`MemoryPlanOptions::elide_bank_transposes`].
+/// which nodes vanish. The planner elides only when
+/// [`MemoryPlanOptions::elide_bank_transposes`] is set; this entry point passes
+/// `require_small_m = false`, while liveness uses the ungated predicate (an over-approximation).
 pub fn is_elidable_bank_transpose(graph: &Graph, node: &mahbot_rlx_ir::Node) -> bool {
     is_elidable_bank_transpose_gated(graph, node, false)
 }
@@ -325,10 +327,10 @@ pub enum ScheduleHazard {
     },
 }
 
-/// The planner reasons about the op order it was *given*; backends then rewrite
-/// that order (fusing, unfusing, eliding, hoisting) after planning, so
-/// runs. The shared invariant:
-/// catches none of it — a step's write set is not the node it nominally computes.
+/// Checks a backend's step IO for hazards the planner cannot see: the planner reasons
+/// about the op order it was given, but backends rewrite that order (fusing, unfusing,
+/// eliding, hoisting) after planning. Reports overlapping writes, read-write overlap
+/// within a step, writes clobbering a later read's range, and opaque steps.
 pub fn schedule_hazards(steps: &[StepIo]) -> Vec<ScheduleHazard> {
     let mut out = Vec::new();
     let mut opaque_reported = vec![false; steps.len()];
@@ -410,8 +412,8 @@ fn resolve_view_root(graph: &Graph, mut id: NodeId) -> (NodeId, usize) {
     }
 }
 
-/// The planner is deliberately conservative (it extends liveness for every
-/// folding one the planner did not extend corrupts.
+/// Folds the planner must extend liveness for: an absorbed write or a read-through
+/// that liveness does not cover corrupts the schedule.
 #[derive(Debug, Default, Clone)]
 pub struct Conv3dEpilogueFolds {
     /// `absorbed[n] = conv`: `n`'s buffer is written by `conv`, earlier in the
@@ -550,11 +552,6 @@ fn extend_conv3d_epilogue_fold_liveness(
     }
 }
 
-#[allow(dead_code)]
-fn compute_live_ranges(graph: &Graph) -> HashMap<NodeId, (usize, usize)> {
-    compute_live_ranges_opts(graph, true)
-}
-
 fn compute_live_ranges_opts(
     graph: &Graph,
     pin_output_ancestors: bool,
@@ -587,13 +584,6 @@ fn compute_live_ranges_opts(
     }
 
     let last_step = graph.len();
-    for &out in &graph.outputs {
-        let (root, _off) = resolve_view_root(graph, out);
-        ranges.entry(root).and_modify(|r| r.1 = last_step);
-        if root != out {
-            ranges.entry(out).and_modify(|r| r.1 = last_step);
-        }
-    }
 
     {
         let mut stack: Vec<NodeId> = graph.outputs.clone();
@@ -607,7 +597,7 @@ fn compute_live_ranges_opts(
             if root != id {
                 ranges.entry(id).and_modify(|r| r.1 = last_step);
             }
-            // Walking the full transitive ancestor DAG pins almost every node of a
+            // Walking the full transitive ancestor DAG pins almost every node (a
             // HiFi-GAN decoder hit a 5 GB arena). `pin_output_ancestors=false` keeps
             // only the read-back protection, which suffices for in-order executors.
             if pin_output_ancestors {
@@ -635,8 +625,7 @@ fn compute_live_ranges_opts(
     ranges
 }
 
-/// Keep packed `[B,S,3,H,D]` QKV parents alive through Attention: liveness ends
-/// after the Narrow ops, but the fused paths still read Q/K/V from the parent.
+/// Pin `start`, its view root, and every transitive input to `last_step`.
 fn extend_node_chain_liveness_to_end(
     graph: &Graph,
     ranges: &mut HashMap<NodeId, (usize, usize)>,
@@ -977,6 +966,8 @@ fn extend_onnx_duration_epilogue_liveness(
     }
 }
 
+/// The duration-epilogue gate tests exported I64 outputs only, not the broader
+/// ConcatFromSequence node presence.
 fn graph_exports_onnx_duration(graph: &Graph) -> bool {
     graph
         .outputs
@@ -984,21 +975,8 @@ fn graph_exports_onnx_duration(graph: &Graph) -> bool {
         .any(|&id| graph.node(id).shape.dtype() == mahbot_rlx_ir::DType::I64)
 }
 
-#[allow(dead_code)]
-fn graph_uses_onnx_duration_epilogue(graph: &Graph) -> bool {
-    if graph.nodes().iter().any(|node| {
-        matches!(
-            &node.op,
-            Op::Custom { name, .. }
-                if name == "onnx.ConcatFromSequence"
-                    || name == "onnx.KittenConcatFromSequence"
-        )
-    }) {
-        return true;
-    }
-    graph_exports_onnx_duration(graph)
-}
-
+/// Keep packed `[B,S,3,H,D]` QKV parents alive through Attention: liveness ends
+/// after the Narrow ops, but the fused paths still read Q/K/V from the parent.
 fn extend_packed_qkv_parent_liveness(graph: &Graph, ranges: &mut HashMap<NodeId, (usize, usize)>) {
     for (step, node) in graph.nodes().iter().enumerate() {
         let mahbot_rlx_ir::Op::Attention { .. } = &node.op else {
@@ -1041,9 +1019,10 @@ pub struct MemoryPlanOptions {
     pub elide_bank_transposes: bool,
     pub fold_conv3d_epilogue: bool,
     pub elide_requires_small_m: bool,
-    /// Liveness alone cannot: an input dies at its consumer's step, so the ranges
-    /// touch even though every elementwise step reads element `i` and writes
-    /// element `i`. Refusals are listed on `elementwise_in_place_chains`.
+    /// Liveness alone cannot prove an elementwise op safe to run in place: an input
+    /// dies at its consumer's step, so the ranges touch even though every elementwise
+    /// step reads element `i` and writes element `i`. `elementwise_in_place_chains`
+    /// returns only the accepted chains.
     pub elementwise_in_place: bool,
 }
 
@@ -1114,7 +1093,8 @@ pub fn plan_memory_aligned(graph: &Graph, alignment: usize) -> MemoryPlan {
 }
 
 /// The output-ancestor pin [`plan_memory_f32_uniform`] derives — host indexing plus
-/// the `RLX_PIN_OUTPUT_ANCESTORS` override that planner alone honours.
+/// the `RLX_PIN_OUTPUT_ANCESTORS` override, which both this planner and
+/// `plan_memory_native_in_order_params` honour.
 fn f32_uniform_output_ancestor_pin(graph: &Graph) -> bool {
     graph_has_host_indexing(graph)
         || mahbot_rlx_ir::env::var("RLX_PIN_OUTPUT_ANCESTORS").as_deref() == Some("1")
@@ -1166,32 +1146,6 @@ pub fn plan_memory_native_in_order_params(
     plan_memory_aligned_inner(graph, alignment, opts, ArenaWidthPolicy::NativeHalfWidened)
 }
 
-/// Params and F16/BF16 activations keep their native width; every other node stays
-/// f32-uniform, so the bool/int widen-at-compute path is safe and a mixed graph
-/// packs without [`plan_memory_native`]'s integer-overrun risk.
-pub fn plan_memory_hybrid(graph: &Graph, alignment: usize) -> MemoryPlan {
-    let opts = MemoryPlanOptions {
-        pin_output_ancestors: graph_has_host_indexing(graph),
-        ..MemoryPlanOptions::default()
-    };
-    plan_memory_aligned_inner(graph, alignment, opts, ArenaWidthPolicy::Hybrid)
-}
-
-/// Comparing [`plan_memory_f32_uniform`] against [`plan_memory_aligned`] does not
-/// do that: they also differ in `pin_output_ancestors`, so the delta mixes two
-/// effects and comes out negative for an f32 graph, where width is free.
-pub fn plan_memory_with_policy(
-    graph: &Graph,
-    alignment: usize,
-    policy: ArenaWidthPolicy,
-) -> MemoryPlan {
-    let opts = MemoryPlanOptions {
-        pin_output_ancestors: graph_has_host_indexing(graph),
-        ..MemoryPlanOptions::default()
-    };
-    plan_memory_aligned_inner(graph, alignment, opts, policy)
-}
-
 /// Which named planner a [`plan_memory_with_dequant_guard`] call stands in for: the
 /// variant fixes the width policy, parameter allocation and output-ancestor pin.
 #[derive(Debug, Clone, Copy)]
@@ -1231,16 +1185,6 @@ impl GuardedPlanner {
             GuardedPlanner::Hybrid | GuardedPlanner::HybridNoParams => ArenaWidthPolicy::Hybrid,
         }
     }
-}
-
-pub fn plan_memory_f32_uniform_no_params(graph: &Graph, alignment: usize) -> MemoryPlan {
-    let pin = graph_has_host_indexing(graph);
-    let opts = MemoryPlanOptions {
-        pin_output_ancestors: pin,
-        allocate_params: false,
-        ..MemoryPlanOptions::default()
-    };
-    plan_memory_aligned_inner(graph, alignment, opts, ArenaWidthPolicy::F32Uniform)
 }
 
 pub fn plan_memory_with_dequant_guard(
@@ -1758,8 +1702,9 @@ fn plan_memory_aligned_once(
     }
 
     // ── In-place safety pass ─────────────────────────────────
-    // A node's output must never overlap one of its own inputs: an in-place
-    // Correct planning never fires this.
+    // A node's output must never overlap one of its own inputs: the op would
+    // read a clobbered value. Correct planning never fires this; it is a
+    // last-resort guard.
     if !opts.arena_no_reuse {
         let ids: Vec<NodeId> = buffers.iter().map(|b| b.id).collect();
         for id in ids {
