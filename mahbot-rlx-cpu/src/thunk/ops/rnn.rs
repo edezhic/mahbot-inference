@@ -1054,7 +1054,7 @@ pub unsafe fn execute_lstm_f32(
                             c[k] = c_new;
                             let h_new = o_g * crate::vmath::tanh_poly(c_new);
                             h[k] = h_new;
-                            // [batch, seq, D*hidden]; this direction owns the `dir*hidden ..
+                            // [batch, seq, D*hidden]; this direction owns the `dir*hidden .. dir*hidden+hidden` slice.
                             *lo.add((b * seq + t) * out_width + dir * hidden + k) = h_new;
                         }
                     }

@@ -1100,7 +1100,7 @@ pub struct AttentionParams {
     /// MASK address strides. Mask address math (per-element): addr = mask_off + b * mask_batch_stride +
     /// h * mask_head_stride + qi * seq_q_stride (per-query stride) + s * seq_k_stride (per-key stride)
     /// Setting some strides to 0 lets the kernel read a *broadcast* mask without materializing the
-    /// broadcast. e.g.
+    /// broadcast. e.g. BERT padding mask: mask_batch_stride=S, mask_head_stride=0, seq_q_stride=0, seq_k_stride=1.
     pub seq_q_stride: u32,
     pub seq_k_stride: u32,
     pub mask_batch_stride: u32,

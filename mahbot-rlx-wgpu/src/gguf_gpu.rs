@@ -79,8 +79,8 @@ fn gemv_wide_enabled() -> bool {
     }
 }
 
-/// The adapter's real `(subgroup_size, num_subgroups)`, probed once per process and cached. Metal
-/// says 4..64), and the host needs the number itself for three decisions: - whether to admit the
+/// The adapter's real `(subgroup_size, num_subgroups)`, probed once per process and cached. `AdapterInfo`
+/// reports only bucketed sizes (Metal says 4..64), and the host needs the number itself for three decisions: - whether to admit the
 /// arm at all — it takes one only where a 128-invocation workgroup divides into whole subgroups,
 /// which its per-column reduction requires ([`gemv_subgroup_width`]); - which column floor the pair
 /// entry has, since a narrow Q6_K chunk is a row of two 32-element units a lane (`k / 32 == 2 *

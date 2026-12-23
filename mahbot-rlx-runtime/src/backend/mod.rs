@@ -935,7 +935,7 @@ mod f64_boundary_tests {
         assert_eq!(widen_bytes_to_f32(&bytes, DType::F64), v.to_vec());
     }
 
-    /// C64 widen is a pure reinterpret: N complex host elements (`[re,im]`
+    /// C64 widen is a pure reinterpret: N complex host elements (`[re,im]` f32 pairs) → 2N f32 lanes, byte-identical.
     #[test]
     fn c64_widen_is_reinterpret() {
         let comps = [1.5f32, 2.5, -3.0, 4.0];

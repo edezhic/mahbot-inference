@@ -1710,8 +1710,9 @@ impl Arena {
     }
 
     /// Build an arena that keeps large params in a SEPARATE `weight_buffer` so the activation arena
-    /// stays under wgpu's `max_buffer_size` / bind caps. Qwen3 tied lm_head) do too — otherwise
-    /// NVIDIA's ~2 GiB storage bind virtual-shards the act arena and matmul panics.
+    /// stays under wgpu's `max_buffer_size` / bind caps. Packed U8/I8 quant and F32/F16 params larger
+    /// than 512 MiB (e.g. Qwen3 tied lm_head) go there — otherwise NVIDIA's ~2 GiB storage bind
+    /// virtual-shards the act arena and matmul panics.
     pub fn from_compact_plan_split(
         device: &wgpu::Device,
         graph: &Graph,
@@ -2726,7 +2727,7 @@ impl Arena {
     /// was declared with — or `None` when the record names no parameter's storage starting there.
     /// `None` is not "this is an activation": the record is keyed by byte offset alone, so it answers
     /// about a parameter's storage only where the caller already knows the operand is one
-    /// ([`first_unstageable_parameter_operand`] holds the graph that says so;
+    /// ([`first_unstageable_parameter_operand`] holds the graph that says so).
     pub(crate) fn param_storage_at(&self, off: usize) -> Option<ParamStorage> {
         self.param_slots.get(&off).copied()
     }

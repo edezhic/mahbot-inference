@@ -398,7 +398,7 @@ pub const CONV3D_TOPK: &str = "rlx_wgpu.conv3d_topk";
 
 /// `Op::Custom` name of a 2-D 3×3 conv (`conv3d_k3_c8`'s shape) with the element-wise `max` on its
 /// output folded in: flag bit 1, its output the elementwise `max` with a fourth input of its shape,
-/// taken in the store (`Conv3dParams::res_max`; The folded tensor is never written or read.
+/// taken in the store (`Conv3dParams::res_max`; see `fold_conv_max`). The folded tensor is never written or read.
 pub const CONV3D_K3: &str = "rlx_wgpu.conv3d_k3";
 
 fn conv3d_k3_word(op: &Op, k: usize) -> Option<u32> {

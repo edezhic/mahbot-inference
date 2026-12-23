@@ -3079,7 +3079,7 @@ fn arena_off_in_window_or_stage(
         // (e.g. a large per-block param tail-appended near a shard boundary) would otherwise get a local
         // offset whose tail reads past this shard's physical buffer (silently clamped/zeroed by wgpu),
         // corrupting exactly the columns/rows that spilled over — this produced a small-but-correlated
-        // wrong result (e.g.
+        // wrong result (e.g. AdaLN modulation Gemm) instead of a loud failure.
         if src_shard == win_shard && src_end_shard == win_shard {
             *base = win_shard * s;
             *size = s.min(max_binding).max(256);
@@ -3176,7 +3176,7 @@ fn arena_span_bytes(arena: &Arena, ids: &[NodeId]) -> u64 {
     let mut lo: u64 = u64::MAX;
     let mut hi: u64 = 0;
     for &id in ids {
-        // Zero-byte tensors (a zero-length dimension, e.g. They occupy nothing, so they must not anchor
+        // Zero-byte tensors (a zero-length dimension) occupy nothing, so they must not anchor
         // the window: including offset 0 here would stretch it back to the head of the arena.
         if !arena.has(id) || arena.len_of(id) == 0 {
             continue;

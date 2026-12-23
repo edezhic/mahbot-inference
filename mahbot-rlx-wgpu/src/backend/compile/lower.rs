@@ -1441,7 +1441,7 @@ fn compile_static_with(
     // The three tail zones. A flat arena carries them past the plan's own slots, so the plan grows by
     // each in turn and the offsets are the addresses the run writes them at; a split arena has no
     // tail, so two of the zones are refused there and the third is booked without an address (both
-    // below;
+    // below).
     let mut tail = plan.arena_size;
     let mut tail_zone = |bytes: usize| {
         if bytes == 0 {

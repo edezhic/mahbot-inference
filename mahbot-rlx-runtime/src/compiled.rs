@@ -29,6 +29,7 @@ pub struct CompiledGraph {
     /// Optional param-invariant prepare stage (None = ordinary graph).
     staging: Option<Box<Staging>>,
     io_dtypes: HashMap<String, mahbot_rlx_ir::DType>,
+    /// Round weights to a number format as they are uploaded (see
     /// [`CompileOptions::number_format`](crate::CompileOptions::number_format)).
     /// `None` uploads them as given.
     upload_rounding: Option<UploadRounding>,
