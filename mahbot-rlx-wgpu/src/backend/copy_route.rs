@@ -77,14 +77,9 @@ pub(crate) fn buffer_copy_route(i: &CopyRouteInputs) -> CopyRoute {
     } else {
         copy_span(i.src, i.dst, i.nbytes)
     };
-    let cross_shard = i.shard_size != 0 && !i.weight_operand && {
-        let s = i.shard_size;
-        let src_hi = i.src.saturating_add(i.nbytes.saturating_sub(1));
-        let dst_hi = i.dst.saturating_add(i.nbytes.saturating_sub(1));
-        i.src / s != src_hi / s || i.dst / s != dst_hi / s || i.src / s != i.dst / s
-    };
+    // Sharded (striped) arenas are the dangerous shape: a cross-stripe span silently produced wrong
+    // results, so every copy on a sharded arena goes through the host.
     if hi.saturating_sub(lo) > i.max_binding
-        || cross_shard
         || i.shard_size != 0
         || i.weight_operand
         || i.deferred_writes
@@ -201,16 +196,10 @@ mod tests {
         assert_eq!(buffer_copy_route(&over_span), CopyRoute::Host);
 
         let sharded = CopyRouteInputs {
-            shard_size: 1 << 20,
-            ..inputs(0, 4096, 64)
-        };
-        assert_eq!(buffer_copy_route(&sharded), CopyRoute::Host);
-
-        let cross_shard = CopyRouteInputs {
             shard_size: 4096,
             ..inputs(0, 8192, 64)
         };
-        assert_eq!(buffer_copy_route(&cross_shard), CopyRoute::Host);
+        assert_eq!(buffer_copy_route(&sharded), CopyRoute::Host);
 
         let weight = CopyRouteInputs {
             weight_operand: true,
