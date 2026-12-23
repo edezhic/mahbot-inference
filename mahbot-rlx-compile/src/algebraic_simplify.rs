@@ -6,7 +6,7 @@
 
 use mahbot_rlx_fusion::pass::Pass;
 use mahbot_rlx_ir::op::BinaryOp;
-use mahbot_rlx_ir::{Graph, NodeId, Op};
+use mahbot_rlx_ir::{DType, Graph, NodeId, Op};
 use std::collections::HashMap;
 
 fn decode_f32(data: &[u8]) -> Vec<f32> {
@@ -27,7 +27,9 @@ fn encode_f32(data: &[f32]) -> Vec<u8> {
 
 fn constant_f32_values(graph: &Graph, id: NodeId) -> Option<Vec<f32>> {
     match &graph.node(id).op {
-        Op::Constant { data } => Some(decode_f32(data)),
+        Op::Constant { data } if graph.node(id).shape.dtype() == DType::F32 => {
+            Some(decode_f32(data))
+        }
         _ => None,
     }
 }
@@ -57,7 +59,9 @@ pub fn algebraic_simplify(graph: &Graph) -> Graph {
 
     for node in graph.nodes() {
         let new_inputs: Vec<NodeId> = node.inputs.iter().map(|i| id_map[i]).collect();
-        let simplified = if let Op::Binary(op) = &node.op {
+        let simplified = if let Op::Binary(op) = &node.op
+            && node.shape.dtype() == DType::F32
+        {
             if new_inputs.len() != 2 {
                 None
             } else {
@@ -142,7 +146,6 @@ mod tests {
     use super::*;
     use mahbot_rlx_ir::Shape;
     use mahbot_rlx_ir::op::BinaryOp;
-    use mahbot_rlx_ir::*;
 
     #[test]
     fn mul_by_zero_scalar_zeros_output() {
@@ -161,5 +164,23 @@ mod tests {
 
         let out = algebraic_simplify(&g);
         assert!(matches!(out.node(out.outputs[0]).op, Op::Constant { .. }));
+    }
+    #[test]
+    fn mul_by_zero_scalar_leaves_non_f32_alone() {
+        let s = Shape::new(&[2], DType::F16);
+        let mut g = Graph::new("t");
+        let x = g.input("x", s.clone());
+        let z = g.add_node(
+            Op::Constant { data: vec![0u8; 4] },
+            vec![],
+            Shape::new(&[2], DType::F16),
+        );
+        let y = g.binary(BinaryOp::Mul, x, z, s.clone());
+        g.set_outputs(vec![y]);
+        let out = algebraic_simplify(&g);
+        assert!(matches!(
+            out.node(out.outputs[0]).op,
+            Op::Binary(BinaryOp::Mul)
+        ));
     }
 }
