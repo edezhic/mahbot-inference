@@ -49,8 +49,8 @@ pub struct FusionOptions {
     pub fuse_region_prologue: bool,
     pub fuse_batch_preprocess: bool,
     pub native_fk_regions: bool,
-    /// Activation codes (`activation_sub` numbering) the region kernel this
-    /// device, never an env knob: it is keyed to a kernel, not a target.
+    /// Activation codes (`activation_sub` numbering) the region kernel accepts;
+    /// filled from the device, never an env knob.
     pub region_kernel_activation_subs: Option<&'static [u32]>,
     pub fusion_limits: FusionLimits,
     pub disable_conv_bias_act_fusion: bool,
@@ -368,37 +368,28 @@ pub const FUSION_GATING_KINDS: &[OpKind] = &[
     OpKind::While,
 ];
 
-pub fn supported_for_target(target: FusionTarget) -> &'static [OpKind] {
+pub fn supported_for_target(_target: FusionTarget) -> &'static [OpKind] {
     use OpKind::*;
     // `FusedMatMulResidual` is deliberately absent: no backend claims it.
-    macro_rules! common {
-        ($($extra:ident),*) => {
-            &[
-                MatMul,
-                DotGeneral,
-                ElementwiseRegion,
-                TransformRegion,
-                BatchElementwiseRegion,
-                FusedSwiGLU,
-                FusedMatMulBiasAct,
-                FusedConvBiasAct,
-                FusedResidualLN,
-                FusedResidualRmsNorm,
-                FusedAttentionBlock,
-                FusedTransformerLayer,
-                AdaLayerNorm,
-                GatedResidual,
-                Fft,
-                WelchPeaks,
-                While,
-                $($extra),*
-            ]
-        };
-    }
-    match target {
-        FusionTarget::Cpu => common!(),
-        FusionTarget::Wgpu => common!(),
-    }
+    &[
+        MatMul,
+        DotGeneral,
+        ElementwiseRegion,
+        TransformRegion,
+        BatchElementwiseRegion,
+        FusedSwiGLU,
+        FusedMatMulBiasAct,
+        FusedConvBiasAct,
+        FusedResidualLN,
+        FusedResidualRmsNorm,
+        FusedAttentionBlock,
+        FusedTransformerLayer,
+        AdaLayerNorm,
+        GatedResidual,
+        Fft,
+        WelchPeaks,
+        While,
+    ]
 }
 
 fn finish_pipeline(mut passes: Vec<&'static dyn Pass>) -> Vec<&'static dyn Pass> {

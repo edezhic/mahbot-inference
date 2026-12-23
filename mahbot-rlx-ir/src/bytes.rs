@@ -19,6 +19,8 @@ pub unsafe trait LeBytes: Copy {
     const SIZE: usize;
     /// Decode one element from exactly `SIZE` little-endian bytes.
     fn from_le_slice(bytes: &[u8]) -> Self;
+    /// Encode one element into exactly `SIZE` little-endian bytes.
+    fn write_le(self, out: &mut [u8]);
 }
 
 macro_rules! impl_le_bytes {
@@ -29,12 +31,18 @@ macro_rules! impl_le_bytes {
             fn from_le_slice(bytes: &[u8]) -> Self {
                 <$t>::from_le_bytes(bytes.try_into().expect("from_le_slice: wrong width"))
             }
+            #[inline]
+            fn write_le(self, out: &mut [u8]) {
+                out.copy_from_slice(&self.to_le_bytes());
+            }
         }
     )*};
 }
 
 impl_le_bytes!(i8, u8, i16, u16, i32, u32, i64, u64, f32, f64);
 
+/// Decode little-endian bytes as `T`. The borrowed fast path reinterprets the
+/// buffer directly, which assumes a little-endian host.
 #[inline]
 pub fn decode_le<T: LeBytes>(data: &[u8]) -> Cow<'_, [T]> {
     let n = data.len() / T::SIZE;
@@ -53,6 +61,16 @@ pub fn decode_le<T: LeBytes>(data: &[u8]) -> Cow<'_, [T]> {
 #[inline]
 pub fn decode_le_vec<T: LeBytes>(data: &[u8]) -> Vec<T> {
     decode_le::<T>(data).into_owned()
+}
+
+/// Encode `values` as little-endian bytes, `T::SIZE` per element.
+#[inline]
+pub fn encode_le_vec<T: LeBytes>(values: &[T]) -> Vec<u8> {
+    let mut out = vec![0u8; values.len() * T::SIZE];
+    for (v, chunk) in values.iter().zip(out.chunks_exact_mut(T::SIZE)) {
+        v.write_le(chunk);
+    }
+    out
 }
 
 pub const ALIGNED_BYTES_ALIGN: usize = 64;

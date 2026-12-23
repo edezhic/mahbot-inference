@@ -2,27 +2,26 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Graph cleanup before the fusion/backend pipeline: custom-op lowering, param specialization, simplify, DCE, constant folding — in that order.
+//! Graph cleanup before the fusion/backend pipeline: custom-op lowering, param specialization, SimplifyTransposes, AlgebraicSimplify, SCCP, CSE, DCE, constant folding — in that order.
 
 use crate::CompileOptions;
 use mahbot_rlx_fusion::Pass as _;
 use mahbot_rlx_ir::Graph;
 
-/// Param specialization, algebraic simplify, DCE, and constant folding.
+/// Custom-op lowering, param specialization, and post-specialize cleanup
+/// (SimplifyTransposes, AlgebraicSimplify, SCCP, CSE, DCE, constant folding).
 pub fn precompile_cleanup(graph: Graph, options: &CompileOptions) -> Graph {
     let mut graph = mahbot_rlx_compile::lower_custom_ops(graph);
-    if options
-        .param_bindings
-        .as_ref()
-        .is_some_and(|b| !b.is_empty())
+    if let Some(bindings) = options.param_bindings.as_ref()
+        && !bindings.is_empty()
     {
-        let bindings = options.param_bindings.as_ref().unwrap();
         graph = mahbot_rlx_compile::specialize_params(&graph, bindings);
     }
     post_specialize_cleanup(graph, options)
 }
 
-/// DCE / fold after fusion — skips param specialization (already applied pre-fusion).
+/// Post-fusion cleanup (SimplifyTransposes, AlgebraicSimplify, SCCP, CSE, DCE,
+/// constant folding) — skips param specialization (already applied pre-fusion).
 pub fn post_fusion_cleanup(graph: Graph, options: &CompileOptions) -> Graph {
     post_specialize_cleanup(graph, options)
 }

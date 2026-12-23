@@ -5,30 +5,15 @@
 //! Algebraic identities over one constant operand (`mul(x, 0) → 0`).
 
 use mahbot_rlx_fusion::pass::Pass;
+use mahbot_rlx_ir::bytes::{decode_le_vec, encode_le_vec};
 use mahbot_rlx_ir::op::BinaryOp;
 use mahbot_rlx_ir::{DType, Graph, NodeId, Op};
 use std::collections::HashMap;
 
-fn decode_f32(data: &[u8]) -> Vec<f32> {
-    data.as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
-}
-
-fn encode_f32(data: &[f32]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(data.len() * 4);
-    for &v in data {
-        bytes.extend_from_slice(&v.to_le_bytes());
-    }
-    bytes
-}
-
 fn constant_f32_values(graph: &Graph, id: NodeId) -> Option<Vec<f32>> {
     match &graph.node(id).op {
         Op::Constant { data } if graph.node(id).shape.dtype() == DType::F32 => {
-            Some(decode_f32(data))
+            Some(decode_le_vec::<f32>(data))
         }
         _ => None,
     }
@@ -46,7 +31,7 @@ fn zeros_like(graph: &mut Graph, shape: &mahbot_rlx_ir::Shape) -> NodeId {
     let n = shape.num_elements().unwrap_or(1);
     graph.add_node(
         Op::Constant {
-            data: encode_f32(&vec![0.0; n]),
+            data: encode_le_vec::<f32>(&vec![0.0; n]),
         },
         vec![],
         shape.clone(),

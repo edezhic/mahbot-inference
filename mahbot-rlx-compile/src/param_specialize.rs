@@ -6,16 +6,9 @@
 //! time, so constant folding and DCE can remove dead paths.
 
 use mahbot_rlx_fusion::pass::Pass;
+use mahbot_rlx_ir::bytes::encode_le_vec;
 use mahbot_rlx_ir::{Graph, NodeId, Op};
 use std::collections::HashMap;
-
-fn encode_f32(data: &[f32]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(data.len() * 4);
-    for &v in data {
-        bytes.extend_from_slice(&v.to_le_bytes());
-    }
-    bytes
-}
 
 /// Substitute listed params with constants. Unlisted params are unchanged.
 pub fn specialize_params(graph: &Graph, bindings: &HashMap<String, Vec<f32>>) -> Graph {
@@ -38,7 +31,7 @@ pub fn specialize_params(graph: &Graph, bindings: &HashMap<String, Vec<f32>>) ->
                     );
                     out.add_node(
                         Op::Constant {
-                            data: encode_f32(values),
+                            data: encode_le_vec::<f32>(values),
                         },
                         vec![],
                         node.shape.clone(),

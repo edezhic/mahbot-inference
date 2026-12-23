@@ -7,6 +7,7 @@
 //! carries its provenance, so these are zero-false-positive findings.
 
 use crate::const_fold::{evaluate, is_pure};
+use mahbot_rlx_ir::bytes::decode_le_vec;
 use mahbot_rlx_ir::numeric_check::{BadValue, first_bad, fix_hint};
 use mahbot_rlx_ir::provenance::node_label;
 use mahbot_rlx_ir::{Graph, NodeId, Op};
@@ -39,14 +40,6 @@ impl std::fmt::Display for NumericLint {
     }
 }
 
-fn decode_f32(data: &[u8]) -> Vec<f32> {
-    data.as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
-}
-
 /// Walks in topological order, materializing constant values as it goes
 /// whose value is non-finite. Pure analysis — does not mutate the graph.
 pub fn lint_numerics(graph: &Graph) -> Vec<NumericLint> {
@@ -56,7 +49,7 @@ pub fn lint_numerics(graph: &Graph) -> Vec<NumericLint> {
     for node in graph.nodes() {
         match &node.op {
             Op::Constant { data } => {
-                let vals = decode_f32(data);
+                let vals = decode_le_vec::<f32>(data);
                 if let Some(hit) = first_bad(&vals) {
                     findings.push(NumericLint {
                         node: node.id,

@@ -45,13 +45,6 @@ fn needs_unfuse(kinds: &HashSet<OpKind>) -> bool {
     kinds.iter().any(|k| k.has(mahbot_rlx_ir::OpCaps::FUSED))
 }
 
-fn unsupported_kinds(graph: &Graph, supported: &[OpKind]) -> HashSet<OpKind> {
-    legalize_for_backend(graph, supported)
-        .err()
-        .map(|bad| bad.into_iter().map(|(_, k)| k).collect())
-        .unwrap_or_default()
-}
-
 /// The decomposition loop below dispatches a lowering whenever the offending op is
 /// still present, so a pass that changes nothing ends the loop.
 fn apply(graph: &mut Graph, changed: &mut bool, pass: &dyn Pass) {
@@ -146,13 +139,10 @@ pub fn rewrite_for_backend_with_config(
     }
 
     for _ in 0..16 {
-        if legalize_for_backend(&graph, supported).is_ok() {
-            return graph;
-        }
-        let bad = unsupported_kinds(&graph, supported);
-        if bad.is_empty() {
-            break;
-        }
+        let bad: HashSet<OpKind> = match legalize_for_backend(&graph, supported) {
+            Ok(()) => return graph,
+            Err(bad) => bad.into_iter().map(|(_, k)| k).collect(),
+        };
 
         let mut changed = false;
 

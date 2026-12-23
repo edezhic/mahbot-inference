@@ -27,8 +27,8 @@ pub fn with_fusion_target<T>(target: FusionTarget, f: impl FnOnce() -> T) -> T {
     with_fusion_context(target, FusionOptions::default(), f)
 }
 
-/// Run `f` with target + options installed for IO-gated passes, and with the
-/// [`mahbot_rlx_fusion::with_region_kernel_activation_subs`]).
+/// Run `f` with `target` and `opts` installed for IO-gated passes, including
+/// their region-kernel activation set.
 pub fn with_fusion_context<T>(
     target: FusionTarget,
     opts: FusionOptions,

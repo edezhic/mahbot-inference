@@ -16,8 +16,7 @@ use mahbot_rlx_ir::{Graph, GraphModule, GraphStage};
 
 use crate::debug_assert_graph;
 use crate::fusion_pipeline::{
-    FusionOptions, FusionTarget, fusion_limits_for_target, fusion_passes_for_supported,
-    supported_for_target,
+    FusionOptions, FusionTarget, fusion_passes_for_supported, supported_for_target,
 };
 use crate::fusion_target::with_fusion_context;
 use crate::legalize::{format_legalize_error, legalize_for_backend};
@@ -67,8 +66,6 @@ pub struct CompilePipeline {
     pub kernel_dispatch: KernelDispatchConfig,
     pub lint_numerics: bool,
     pub fusion_report: bool,
-    /// Disable IO-gated peaks-only fusion (`RLX_NO_IO_PEAKS_OUTPUT`).
-    pub no_io_peaks_output: bool,
 }
 
 impl Default for CompilePipeline {
@@ -83,7 +80,6 @@ impl Default for CompilePipeline {
             kernel_dispatch: KernelDispatchConfig::from_env(),
             lint_numerics: mahbot_rlx_ir::env_registry::flag("RLX_LINT_NUMERICS"),
             fusion_report: mahbot_rlx_ir::env_registry::flag("RLX_FUSION_REPORT"),
-            no_io_peaks_output: mahbot_rlx_ir::env_registry::flag("RLX_NO_IO_PEAKS_OUTPUT"),
         }
     }
 }
@@ -101,8 +97,7 @@ fn panic_payload_message(payload: &Box<dyn std::any::Any + Send>) -> String {
 
 impl CompilePipeline {
     pub fn new(target: FusionTarget) -> Self {
-        let mut opts = FusionOptions::for_target(target);
-        opts.fusion_limits = fusion_limits_for_target(target);
+        let opts = FusionOptions::for_target(target);
         Self {
             target,
             opts,

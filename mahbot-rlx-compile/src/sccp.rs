@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 
 use mahbot_rlx_fusion::pass::{IRStatus, Pass, PassResult};
+use mahbot_rlx_ir::bytes::{decode_le, decode_le_vec, encode_le_vec};
 use mahbot_rlx_ir::{DType, Graph, NodeId, Op, OpKind};
 
 use crate::const_fold::{evaluate, is_pure, static_dims};
@@ -31,31 +32,10 @@ enum Lat {
 fn decode_predicate(data: &[u8], dtype: DType, want: usize) -> Option<Vec<bool>> {
     let bits: Vec<bool> = match dtype {
         DType::Bool => data.iter().map(|&b| b != 0).collect(),
-        DType::F32 => data
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) != 0.0)
-            .collect(),
+        DType::F32 => decode_le::<f32>(data).iter().map(|&v| v != 0.0).collect(),
         _ => return None,
     };
     (bits.len() == want).then_some(bits)
-}
-
-fn decode_f32(data: &[u8]) -> Vec<f32> {
-    data.as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
-}
-
-fn encode_f32(values: &[f32]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(values.len() * 4);
-    for &v in values {
-        bytes.extend_from_slice(&v.to_le_bytes());
-    }
-    bytes
 }
 
 /// The byte fallback is still needed: the lattice carries F32 values, not `Bool`.
@@ -79,7 +59,7 @@ fn predicate_bits(
 }
 
 fn resolve(lattice: &HashMap<NodeId, Lat>, mut id: NodeId) -> NodeId {
-    // guards a future rule that forgets that invariant.
+    // Aliases point at strictly earlier nodes, so chains terminate; 64 bounds a rule that forgets that.
     for _ in 0..64 {
         match lattice.get(&id) {
             Some(Lat::Alias(target)) if *target != id => id = *target,
@@ -104,7 +84,7 @@ impl SCCPPass {
         for node in graph.nodes() {
             let lat = match &node.op {
                 Op::Constant { data } if node.shape.dtype() == DType::F32 => {
-                    Lat::Const(decode_f32(data))
+                    Lat::Const(decode_le_vec::<f32>(data))
                 }
 
                 Op::Where if node.inputs.len() == 3 => Self::transfer_where(graph, &lattice, node),
@@ -116,8 +96,8 @@ impl SCCPPass {
                     Lat::Bottom
                 }
 
-                // Constant only if every operand is. Deliberately not restricted
-                // derived predicate to resolve. Materialisation is gated below.
+                // Constant only if every operand is; not restricted to F32 so derived predicates
+                // resolve (materialisation is gated below).
                 op if is_pure(op) => Self::transfer_pure(graph, &lattice, node),
 
                 _ => Lat::Bottom,
@@ -281,7 +261,7 @@ impl Pass for SCCPPass {
                 {
                     out.add_node(
                         Op::Constant {
-                            data: encode_f32(values),
+                            data: encode_le_vec::<f32>(values),
                         },
                         vec![],
                         node.shape.clone(),
@@ -320,7 +300,7 @@ mod tests {
     fn f32_const(g: &mut Graph, values: &[f32]) -> NodeId {
         g.add_node(
             Op::Constant {
-                data: encode_f32(values),
+                data: encode_le_vec::<f32>(values),
             },
             vec![],
             f32s(&[values.len()]),
@@ -339,7 +319,7 @@ mod tests {
 
     fn constant_values(g: &Graph, id: NodeId) -> Option<Vec<f32>> {
         match &g.node(id).op {
-            Op::Constant { data } => Some(decode_f32(data)),
+            Op::Constant { data } => Some(decode_le_vec::<f32>(data)),
             _ => None,
         }
     }

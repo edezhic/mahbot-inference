@@ -9,6 +9,7 @@
 //! buffers and must not mis-decode a foreign dtype as f32 bit patterns.
 
 use mahbot_rlx_fusion::pass::Pass;
+use mahbot_rlx_ir::bytes::{decode_le_vec, encode_le_vec};
 use mahbot_rlx_ir::op::{Activation, BinaryOp, CmpOp};
 use mahbot_rlx_ir::{DType, Dim, Graph, NodeId, Op, Shape};
 use std::collections::{HashMap, HashSet};
@@ -220,14 +221,6 @@ fn const_erf(x: f32) -> f32 {
     s * y
 }
 
-fn encode_constant(data: &[f32]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(data.len() * 4);
-    for &v in data {
-        bytes.extend_from_slice(&v.to_le_bytes());
-    }
-    bytes
-}
-
 impl Pass for ConstantFolding {
     fn name(&self) -> &str {
         "constant_folding"
@@ -243,13 +236,7 @@ impl Pass for ConstantFolding {
                     continue;
                 }
                 folded.insert(node.id);
-                let f32s: Vec<f32> = data
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                    .collect();
-                values.insert(node.id, f32s);
+                values.insert(node.id, decode_le_vec::<f32>(data));
                 continue;
             }
             // Inputs/Params are NOT foldable (their values are runtime).
@@ -286,7 +273,7 @@ impl Pass for ConstantFolding {
                     DType::F32,
                     "constant folding must only replace F32 nodes"
                 );
-                let bytes = encode_constant(&values[&node.id]);
+                let bytes = encode_le_vec::<f32>(&values[&node.id]);
                 let new_id =
                     new_graph.add_node(Op::Constant { data: bytes }, vec![], node.shape.clone());
                 id_map.insert(node.id, new_id);
@@ -309,7 +296,7 @@ mod tests {
     use mahbot_rlx_ir::*;
 
     fn const_f32(g: &mut Graph, values: &[f32]) -> NodeId {
-        let data = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let data = encode_le_vec::<f32>(values);
         g.add_node(
             Op::Constant { data },
             vec![],

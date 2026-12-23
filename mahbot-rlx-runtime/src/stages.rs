@@ -35,12 +35,8 @@ pub fn pipeline_for(device: Device, options: &CompileOptions) -> CompilePipeline
         .fusion_target
         .unwrap_or_else(|| fusion_target_for(device));
     let mut opts = options.fusion_opts.merge_env();
-    if !opts.keep_elementwise_regions {
-        if matches!(target, FusionTarget::Cpu | FusionTarget::Wgpu)
-            && !opts.unfuse_elementwise_regions
-        {
-            opts.unfuse_elementwise_regions = true;
-        }
+    if !opts.keep_elementwise_regions && !opts.unfuse_elementwise_regions {
+        opts.unfuse_elementwise_regions = true;
     }
     let mut pipe = CompilePipeline::new(target);
     pipe.opts = opts;
@@ -62,7 +58,7 @@ pub fn pipeline_for(device: Device, options: &CompileOptions) -> CompilePipeline
     pipe.kernel_dispatch = options.kernel_dispatch;
     pipe.lint_numerics = options.lint_numerics;
     pipe.fusion_report = options.fusion_report;
-    pipe.no_io_peaks_output = options.no_io_peaks_output;
+    // These two `CompileOptions` fields win over env values merged above; other keys still merge.
     pipe.opts.disable_conv_bias_act_fusion = options.disable_conv_bias_act_fusion;
     pipe.opts.no_io_peaks_output = options.no_io_peaks_output;
     pipe
