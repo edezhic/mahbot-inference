@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The serde value tree behind symbolic-attribute generalization.
+//! The serde value tree behind symbolic-attribute binding.
 
 use serde::de::{self, DeserializeSeed, IntoDeserializer, Visitor};
 use serde::ser::{self, Serialize};
@@ -686,72 +686,6 @@ fn children_mut(v: &mut Value) -> Vec<(String, &mut Value)> {
     }
 }
 
-fn children(v: &Value) -> Vec<(String, &Value)> {
-    match v {
-        Value::Seq(items) | Value::Variant(_, Payload::Tuple(items)) => items
-            .iter()
-            .enumerate()
-            .map(|(i, x)| (i.to_string(), x))
-            .collect(),
-        Value::Struct(fields) | Value::Variant(_, Payload::Struct(fields)) => {
-            fields.iter().map(|(k, x)| (k.clone(), x)).collect()
-        }
-        _ => Vec::new(),
-    }
-}
-
-fn is_int(v: &Value) -> bool {
-    matches!(v, Value::Int(_) | Value::Byte(_)) && v.int().is_ok()
-}
-
-/// Where `a` and `b` differ, if only in integer leaves: each such leaf's
-/// path and its two values. `None` if anything else differs.
-pub(crate) fn int_diffs(a: &Value, b: &Value) -> Option<Vec<(Vec<String>, i128, i128)>> {
-    fn walk(
-        a: &Value,
-        b: &Value,
-        path: &mut Vec<String>,
-        out: &mut Vec<(Vec<String>, i128, i128)>,
-    ) -> bool {
-        if is_int(a) && is_int(b) {
-            let (x, y) = (a.int().unwrap_or(0), b.int().unwrap_or(0));
-            if x != y {
-                out.push((path.clone(), x, y));
-            }
-            return true;
-        }
-        let same_shape = match (a, b) {
-            (Value::Variant(n, p), Value::Variant(m, q)) => {
-                n == m && std::mem::discriminant(p) == std::mem::discriminant(q)
-            }
-            (Value::Seq(x), Value::Seq(y)) => x.len() == y.len(),
-            (Value::Struct(x), Value::Struct(y)) => x.len() == y.len(),
-            _ => return a == b,
-        };
-        if !same_shape {
-            return false;
-        }
-        let (ca, cb) = (children(a), children(b));
-        if ca.len() != cb.len() {
-            return false;
-        }
-        for ((ka, va), (kb, vb)) in ca.into_iter().zip(cb) {
-            if ka != kb {
-                return false;
-            }
-            path.push(ka);
-            let ok = walk(va, vb, path, out);
-            path.pop();
-            if !ok {
-                return false;
-            }
-        }
-        true
-    }
-    let mut out = Vec::new();
-    walk(a, b, &mut Vec::new(), &mut out).then_some(out)
-}
-
 /// The leaf at `path`.
 pub(crate) fn at_mut<'a>(v: &'a mut Value, path: &[String]) -> Option<&'a mut Value> {
     let Some((first, rest)) = path.split_first() else {
@@ -759,12 +693,6 @@ pub(crate) fn at_mut<'a>(v: &'a mut Value, path: &[String]) -> Option<&'a mut Va
     };
     let child = children_mut(v).into_iter().find(|(k, _)| k == first)?.1;
     at_mut(child, rest)
-}
-
-/// Where two ops differ, if only in integer attributes: each attribute's
-/// field path and its two values. For [`crate::dynamic::generalize`].
-pub(crate) fn op_int_diffs(a: &crate::Op, b: &crate::Op) -> Option<Vec<(Vec<String>, i128, i128)>> {
-    int_diffs(&to_value(a).ok()?, &to_value(b).ok()?)
 }
 
 /// `op` with the integer attribute at `path` set to `x`.

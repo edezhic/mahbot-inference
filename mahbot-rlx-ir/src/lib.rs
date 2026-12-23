@@ -24,7 +24,6 @@ pub mod hir;
 pub mod infer;
 pub mod infer_shape;
 pub mod inspect;
-pub mod layout;
 pub mod lir;
 pub mod logical_kernel;
 pub mod lowp_codec;
@@ -46,7 +45,6 @@ pub mod quant;
 pub mod region_encode;
 pub mod reproducible;
 pub mod residual;
-/// Decode state inside the graph (`stateful_decode`).
 pub mod retarget;
 pub mod rng;
 pub mod stateful;
@@ -100,7 +98,6 @@ pub use inspect::{
     inspect_buffer_plan, inspect_graph, inspect_graph_diff, inspect_hir, inspect_hir_stats,
     inspect_lir, inspect_mir, inspect_mir_diff, inspect_mir_stats,
 };
-pub use layout::{Coord2, Ragged, ShapeTuple, Strides3, Tile2, Tile3};
 pub use lir::{
     LirBufferPlan, LirBufferSlot, LirFingerprint, LirIoManifest, LirModule, LirViewAlias,
 };

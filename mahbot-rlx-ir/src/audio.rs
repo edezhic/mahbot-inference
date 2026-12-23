@@ -155,32 +155,6 @@ pub fn log_mel_block_f32(
     }
 }
 
-pub fn log_mel_interleaved_f32(
-    spectrum: &[f32],
-    filters: &[f32],
-    outer: usize,
-    n_fft: usize,
-    n_bins: usize,
-    n_mels: usize,
-    out: &mut [f32],
-) {
-    debug_assert_eq!(spectrum.len(), outer * n_fft * 2);
-    let bands = MelBands::from_dense(filters, n_mels, n_bins);
-    let mut power = vec![0f32; n_bins];
-    for b in 0..outer {
-        let spec_base = b * n_fft * 2;
-        let mel_base = b * n_mels;
-        for k in 0..n_bins {
-            let re = spectrum[spec_base + k * 2];
-            let im = spectrum[spec_base + k * 2 + 1];
-            power[k] = re * re + im * im;
-        }
-        let mel = &mut out[mel_base..mel_base + n_mels];
-        bands.apply(&power, mel);
-        compress_log_mel(mel);
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WelchPeaksMeta {
     pub welch_batch: usize,
@@ -324,6 +298,8 @@ pub fn welch_peaks_block_f32(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     fn power_to_log_mel_frame(
         power: &[f32],
         filters: &[f32],
@@ -375,43 +351,6 @@ mod tests {
 
             let dense = power_to_log_mel_frame(&power, &filters, n_mels, n_bins);
             assert_eq!(banded, dense, "banded diverged from dense (sign {sign})");
-        }
-    }
-
-    use super::*;
-
-    #[test]
-    fn block_and_interleaved_mel_match() {
-        let n_fft = 64;
-        let n_mels = 8;
-        let n_bins = n_fft / 2 + 1;
-        let filters: Vec<f32> = (0..n_mels * n_bins)
-            .map(|i| (i % 7) as f32 * 0.03 + 0.01)
-            .collect();
-        let mut block = vec![0f32; n_fft * 2];
-        for k in 0..n_bins {
-            block[k] = (k as f32 * 0.11).sin();
-            block[n_fft + k] = (k as f32 * 0.07).cos();
-        }
-        let mut interleaved = vec![0f32; n_fft * 2];
-        for k in 0..n_fft {
-            interleaved[k * 2] = block[k];
-            interleaved[k * 2 + 1] = block[n_fft + k];
-        }
-        let mut out_block = vec![0f32; n_mels];
-        let mut out_int = vec![0f32; n_mels];
-        log_mel_block_f32(&block, &filters, 1, n_fft, n_bins, n_mels, &mut out_block);
-        log_mel_interleaved_f32(
-            &interleaved,
-            &filters,
-            1,
-            n_fft,
-            n_bins,
-            n_mels,
-            &mut out_int,
-        );
-        for (a, b) in out_block.iter().zip(out_int.iter()) {
-            assert!((a - b).abs() < 1e-6, "block={a} interleaved={b}");
         }
     }
 }
