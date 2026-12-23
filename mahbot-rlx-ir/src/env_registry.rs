@@ -64,12 +64,6 @@ pub fn lookup(name: &str) -> Option<&'static EnvVarEntry> {
     REGISTRY
         .iter()
         .find(|e| e.name == name || e.aliases.contains(&name))
-        .or_else(|| {
-            // Deprecated rows are looked up by their own `name`.
-            REGISTRY
-                .iter()
-                .find(|e| matches!(e.stability, EnvStability::Deprecated { .. }) && e.name == name)
-        })
 }
 
 /// True when `name` is a registered canonical name or alias.

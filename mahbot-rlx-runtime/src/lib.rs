@@ -48,7 +48,6 @@ mod cpu_low_precision;
 mod deferred;
 pub mod device_bench;
 pub mod device_ext;
-pub mod device_parse;
 pub mod device_policy;
 pub mod graph_devices;
 pub mod io_check;
@@ -81,19 +80,18 @@ pub use device_ext::{
     legalize_graph_for_device_with_report, supports, supports_graph, supports_graph_with_options,
     supports_run_slots,
 };
-pub use device_parse::{ParseDeviceError, device_label, parse_device, parse_device_list};
 pub use device_policy::{
-    DeviceCandidate, DeviceFallbackError, DevicePickStrategy, DevicePolicy, advisory_capabilities,
-    device_chain_from_env, device_chain_from_env_key, device_from_env, device_from_env_key,
-    device_report, devices_for_with_policy, resolve_device, resolve_device_chain,
-    run_with_fallback,
+    DeviceCandidate, DeviceFallbackError, DeviceListError, DevicePickStrategy, DevicePolicy,
+    advisory_capabilities, device_chain_from_env, device_chain_from_env_key, device_from_env,
+    device_from_env_key, device_report, devices_for_with_policy, parse_device_list, resolve_device,
+    resolve_device_chain, run_with_fallback,
 };
 pub use graph_devices::{GraphDevices, graph_param_names};
 pub use io_check::{IoError, TensorInfo};
 pub use mahbot_rlx_compile::CapacityRefusal;
 /// Native low-precision GEMM config for [`CompileOptions::scaled_quant`].
 pub use mahbot_rlx_compile::scaled_quant_insert::ScaledQuantConfig;
-pub use mahbot_rlx_driver::{Buffer, BufferHandle, CommandStream, Device, DeviceArena, SyncStream};
+pub use mahbot_rlx_driver::Device;
 pub use options::{CompileOptions, HalfCasts};
 pub use precision::Precision;
 pub use registry::{BackendFactory, backend_for, register_backend, registered_devices};

@@ -37,12 +37,7 @@ pub mod gguf_matmul;
 mod gguf_mr;
 mod gguf_q6k;
 mod gguf_q8_0;
-pub mod gguf_scheme;
 mod gguf_tiled;
-pub mod routing;
-#[cfg(rlx_cpu_x86)]
-pub(crate) mod simd;
-pub use gguf_scheme::quant_scheme_for_ggml;
 pub mod im2col;
 pub mod int_storage;
 pub mod intrinsics;
@@ -55,6 +50,9 @@ pub mod onnx_control_flow;
 pub mod onnx_indexing;
 pub mod onnx_ref;
 pub mod op_registry;
+pub mod routing;
+#[cfg(rlx_cpu_x86)]
+pub(crate) mod simd;
 pub mod supported_ops;
 pub use supported_ops::SUPPORTED_OPS;
 pub mod pool;

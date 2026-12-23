@@ -244,7 +244,7 @@ pub(crate) fn from_label(label: &str) -> Option<Device> {
 }
 
 pub(crate) fn name(device: Device) -> &'static str {
-    if device == Device::Cpu { "cpu" } else { "gpu" }
+    device.as_arg()
 }
 
 /// The generation cache's representation: the exact 32-bit cache, half width, or eight bits an

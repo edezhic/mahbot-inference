@@ -2185,7 +2185,7 @@ mod tests {
         for ggml in schemes {
             let w: Vec<f32> = (0..k * n).map(|i| (i as f32 * 0.013).sin()).collect();
             let packed = mahbot_rlx_gguf::quantize(&w, ggml).expect("pack the weight");
-            let scheme = crate::gguf_scheme::quant_scheme_for_ggml(ggml).expect("a scheme");
+            let scheme = mahbot_rlx_gguf::quant_scheme(ggml).expect("a scheme");
             let block_elems = scheme.gguf_block_size() as usize;
             let x: Vec<f32> = (0..k).map(|i| (i as f32 * 0.007).cos()).collect();
             let mut pooled = vec![0f32; n];

@@ -803,11 +803,6 @@ fn declared_output_dtypes(
 
 // ── Convenience helpers preserved from older API ──────────────────────
 
-/// Compile at default options (F32, no policy).
-pub fn compile(backend: &dyn Backend, graph: Graph) -> Box<dyn ExecutableGraph> {
-    backend.compile(graph, &CompileOptions::default())
-}
-
 /// Compile HIR through the fusion-first pipeline.
 pub fn compile_hir(
     backend: &dyn Backend,
@@ -826,26 +821,6 @@ pub fn compile_module(
     options: &CompileOptions,
 ) -> Result<Box<dyn ExecutableGraph>, mahbot_rlx_ir::hir::LowerError> {
     backend.compile_module(module, device, options)
-}
-
-/// Compile at a specific precision (default policy = none).
-pub fn compile_with_precision(
-    backend: &dyn Backend,
-    graph: Graph,
-    precision: crate::Precision,
-) -> Box<dyn ExecutableGraph> {
-    backend.compile(graph, &CompileOptions::new().precision(precision))
-}
-
-fn _legacy_apply_policy(
-    graph: Graph,
-    policy: Option<mahbot_rlx_compile::PrecisionPolicy>,
-) -> Graph {
-    use mahbot_rlx_fusion::Pass as _;
-    match policy {
-        Some(p) => mahbot_rlx_compile::AutoMixedPrecision::new(p).run(graph),
-        None => graph,
-    }
 }
 
 // ── Backends ────────────────────────────────────────────────────────────

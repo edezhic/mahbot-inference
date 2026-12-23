@@ -7,7 +7,6 @@
 use mahbot_rlx_driver::Device;
 use mahbot_rlx_ir::Tick;
 
-use crate::device_parse::device_label;
 use crate::graph_devices::GraphDevices;
 
 /// One backend timed after compile + repeated execution.
@@ -50,7 +49,7 @@ pub fn benchmark_devices(
         let median_exec_ns = samples[samples.len() / 2];
         results.push(DeviceBenchResult {
             device,
-            label: device_label(device),
+            label: device.as_arg(),
             compile_ns,
             median_exec_ns,
         });

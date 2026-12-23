@@ -2,31 +2,9 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Backend-agnostic arena trait — the contract every backend's memory plan obeys.
-//!
-//! Byte offsets rather than slices, so one implementation serves host-resident
-//! memory and the graphics device.
+//! Host ↔ device typed-conversion helpers for arena slots.
 
-use mahbot_rlx_ir::{DType, NodeId};
-
-/// Per-backend arena interface; the byte layout is owned by the backend.
-pub trait DeviceArena {
-    /// `usize::MAX` for nodes without an arena slot (e.g. fused-away intermediates).
-    fn byte_offset(&self, id: NodeId) -> usize;
-
-    /// True if `id` has a real arena slot.
-    fn has_buffer(&self, id: NodeId) -> bool;
-
-    /// Total arena size in bytes.
-    fn size_bytes(&self) -> usize;
-
-    /// Write a host-side `f32` slice into `id`'s slot, casting to `dtype`.
-    /// Truncates to the buffer's capacity (no panic on overflow).
-    fn write_input_f32(&mut self, id: NodeId, dtype: DType, data: &[f32]);
-
-    /// Read `id`'s slot as a host-side `Vec<f32>`, casting from `dtype`.
-    fn read_output_f32(&self, id: NodeId, dtype: DType, n_elements: usize) -> Vec<f32>;
-}
+use mahbot_rlx_ir::DType;
 
 /// Helper: cast f32 input to bytes of `dtype` and write to `dst_ptr`.
 ///

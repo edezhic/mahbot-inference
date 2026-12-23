@@ -157,7 +157,7 @@ pub fn fastest_device_for_with_policy(
     policy: &crate::device_policy::DevicePolicy,
 ) -> Device {
     if let Some(s) = mahbot_rlx_ir::env::var("RLX_FORCE_DEVICE") {
-        if let Ok(dev) = crate::parse_device(&s) {
+        if let Ok(dev) = s.parse::<Device>() {
             return dev;
         }
     }

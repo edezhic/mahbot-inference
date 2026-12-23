@@ -36,10 +36,10 @@ impl Session {
             if crate::device_ext::feature_compiled(device) {
                 format!(
                     "the `{}` feature is enabled but no such device/driver was found on this host",
-                    feature_name(device)
+                    device.as_arg()
                 )
             } else {
-                format!("enable the `{}` Cargo feature", feature_name(device))
+                format!("enable the `{}` Cargo feature", device.as_arg())
             }
         );
         Self {
@@ -354,16 +354,9 @@ impl Session {
                 "no backend registered for device {} — enable feature `{}` \
                  (or call `mahbot_rlx_runtime::register_backend` for an external backend)",
                 self.device,
-                feature_name(self.device)
+                self.device.as_arg()
             )
         })
-    }
-}
-
-pub(crate) fn feature_name(device: Device) -> &'static str {
-    match device {
-        Device::Cpu => "cpu",
-        Device::Gpu => "gpu",
     }
 }
 

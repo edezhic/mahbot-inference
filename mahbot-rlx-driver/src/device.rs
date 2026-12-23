@@ -65,3 +65,15 @@ impl std::str::FromStr for Device {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Device;
+
+    #[test]
+    fn from_str_aliases() {
+        assert_eq!("GPU".parse::<Device>().unwrap(), Device::Gpu);
+        assert_eq!("wgpu".parse::<Device>().unwrap(), Device::Gpu);
+        assert_eq!(" cpu ".parse::<Device>().unwrap(), Device::Cpu);
+    }
+}

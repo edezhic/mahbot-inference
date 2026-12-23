@@ -9,8 +9,40 @@ use mahbot_rlx_ir::Graph;
 
 use crate::cost::fastest_device_for_with_policy;
 use crate::device_ext::{DEVICE_PRIORITY, is_available, supports_graph};
-use crate::device_parse::{device_label, parse_device, parse_device_list};
 use crate::registry::backend_for;
+
+/// Failed to parse a comma/semicolon/whitespace-separated device list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceListError(String);
+
+impl std::fmt::Display for DeviceListError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for DeviceListError {}
+
+/// Parse comma/semicolon/whitespace-separated device lists (`RLX_DEVICES=cpu,gpu`).
+pub fn parse_device_list(s: &str) -> Result<Vec<Device>, DeviceListError> {
+    let mut out = Vec::new();
+    for part in s.split([',', ';', ' ']) {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let dev = part
+            .parse::<Device>()
+            .map_err(|error| DeviceListError(error.to_string()))?;
+        if !out.contains(&dev) {
+            out.push(dev);
+        }
+    }
+    if out.is_empty() {
+        return Err(DeviceListError("device list is empty".into()));
+    }
+    Ok(out)
+}
 
 /// How `GraphDevices::resolve_with_inputs` picks a backend when no hint is set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -141,7 +173,7 @@ pub fn device_from_env() -> Option<Device> {
 /// Read `PREFIX_DEVICE` env var.
 pub fn device_from_env_key(prefix: &str) -> Option<Device> {
     let key = format!("{prefix}_DEVICE");
-    mahbot_rlx_ir::env::var(&key).and_then(|raw| parse_device(&raw).ok())
+    mahbot_rlx_ir::env::var(&key).and_then(|raw| raw.parse::<Device>().ok())
 }
 
 /// Backends on this host that can lower `graph`, filtered by `policy`.
@@ -221,7 +253,7 @@ pub fn device_report(graph: &Graph, policy: &DevicePolicy) -> Vec<DeviceCandidat
             };
             DeviceCandidate {
                 device,
-                label: device_label(device),
+                label: device.as_arg(),
                 available,
                 registered,
                 supports_graph: supports,
@@ -271,7 +303,7 @@ fn pick_from_candidates(
         "{source} requested {device} but viable backends are [{}]",
         candidates
             .iter()
-            .map(|d| device_label(*d))
+            .map(|d| d.as_arg())
             .collect::<Vec<_>>()
             .join(", ")
     ))
@@ -306,12 +338,12 @@ pub fn resolve_device_chain(
         "no device in chain [{}] can run this graph — viable: [{}]",
         chain
             .iter()
-            .map(|d| device_label(*d))
+            .map(|d| d.as_arg())
             .collect::<Vec<_>>()
             .join(", "),
         viable
             .iter()
-            .map(|d| device_label(*d))
+            .map(|d| d.as_arg())
             .collect::<Vec<_>>()
             .join(", ")
     ))
@@ -327,7 +359,7 @@ impl std::fmt::Display for DeviceFallbackError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "all backends failed:")?;
         for (d, e) in &self.attempts {
-            write!(f, "\n  {}: {e}", device_label(*d))?;
+            write!(f, "\n  {}: {e}", d.as_arg())?;
         }
         Ok(())
     }
@@ -381,6 +413,14 @@ mod tests {
         let x = g.input("x", Shape::new(&[2], DType::F32));
         g.set_outputs(vec![x]);
         g
+    }
+
+    #[test]
+    fn parse_device_list_aliases_dedup() {
+        assert_eq!(
+            parse_device_list("cpu, gpu;cpu").unwrap(),
+            vec![Device::Cpu, Device::Gpu]
+        );
     }
 
     #[test]
