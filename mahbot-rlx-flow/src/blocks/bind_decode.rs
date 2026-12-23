@@ -55,7 +55,7 @@ impl BindDecodeInputsStage {
                         "decode cache contract: past_k/v[{}] is {:?} with past_len={past_len}, \
                          so there is no spare row for an in-place KV append. Size the declared \
                          inputs to `past_len + kv_spare_rows(..)` (the same value passed here) \
-                         or bind with `bind_decode_inputs` instead.",
+                         or bind with `BindDecodeInputsStage` with `kv_past_len: None` instead.",
                         i % past_k.len().max(1),
                         dims.dims(),
                     );

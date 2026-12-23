@@ -113,11 +113,6 @@ impl ModelFlow {
         self
     }
 
-    /// Build from a composable recipe, then optionally patch before compile.
-    pub fn from_recipe(recipe: &impl crate::recipe::ModelRecipe) -> Self {
-        recipe.assemble()
-    }
-
     pub fn build(self, weights: &mut dyn WeightSource) -> Result<BuiltModel> {
         let mut module =
             GraphModule::hir(&self.name).with_fusion_policy(self.profile.fusion_policy());
@@ -156,7 +151,12 @@ impl ModelFlow {
                 .count();
             anyhow::ensure!(
                 appends > 0,
-                "decode cache contract: flow `{}` bound past_len={past_len} (so its K/V caches                  carry a spare row) but the built graph contains no `Op::KvAppend` — the new                  token would be `concat`-ed at row past_len + 1, leaving row past_len zeroed                  mid-history. Route the decode layer's cache growth through                  `mahbot_rlx_flow::blocks::append_kv_row` (it honours `DecodeBindings::past_len`), or                  bind with `bind_decode_inputs` and drop the spare row.",
+                "decode cache contract: flow `{}` bound past_len={past_len} (so its K/V caches \
+                 carry a spare row) but the built graph contains no `Op::KvAppend` — the new \
+                 token would be `concat`-ed at row past_len + 1, leaving row past_len zeroed \
+                 mid-history. Route the decode layer's cache growth through \
+                 `mahbot_rlx_flow::blocks::append_kv_row` (it honours `DecodeBindings::past_len`), \
+                 or bind with `BindDecodeInputsStage` with `kv_past_len: None` and drop the spare row.",
                 self.name,
             );
         }

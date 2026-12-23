@@ -13,9 +13,7 @@ mod execution;
 mod extension;
 mod flow;
 mod layer;
-mod plugin;
 mod profile;
-mod recipe;
 pub mod rope;
 mod side;
 mod stage;
@@ -41,12 +39,10 @@ pub use execution::{ExecutionPreset, ModelExecutionConfig};
 pub use extension::FlowExtensionPlan;
 pub use flow::{BuiltModel, ModelFlow};
 pub use layer::LayerStack;
-pub use plugin::{PluginStage, plugin, plugin_named};
 pub use profile::{
     BackendOverrides, CompileProfile, CpuBackendProfile, FusionPolicyKind, FusionProfile,
     FusionTargetKind, MixedPrecisionKind, PassProfile, PrecisionKind, PrecisionProfile,
 };
-pub use recipe::ModelRecipe;
 pub use rope::{
     Llama3Scaling, YarnScaling, build_default_tables, build_mrope_tables, build_mrope_text_tables,
     build_tables, build_yarn_tables, default_inv_freq, llama3_scaled_inv_freq,
