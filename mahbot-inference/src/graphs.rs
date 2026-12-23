@@ -4621,48 +4621,6 @@ pub fn dft_matrices(n: usize) -> (Vec<f32>, Vec<f32>) {
     (cos, sin)
 }
 
-pub fn mel_filters(bins: usize, n_freq: usize, sample_rate: f64, f_max: f64) -> Vec<f32> {
-    let f_sp = 200.0 / 3.0;
-    let min_log_hz = 1_000.0;
-    let min_log_mel = min_log_hz / f_sp;
-    let logstep = (6.4f64).ln() / 27.0;
-    let mel = |f: f64| {
-        if f >= min_log_hz {
-            min_log_mel + (f / min_log_hz).ln() / logstep
-        } else {
-            f / f_sp
-        }
-    };
-    let hz = |m: f64| {
-        if m >= min_log_mel {
-            min_log_hz * (logstep * (m - min_log_mel)).exp()
-        } else {
-            f_sp * m
-        }
-    };
-    let (m_lo, m_hi) = (mel(0.0), mel(f_max));
-    let points: Vec<f64> = (0..bins + 2)
-        .map(|i| hz(m_lo + (m_hi - m_lo) * i as f64 / (bins + 1) as f64))
-        .collect();
-    let mut fb = vec![0f32; n_freq * bins];
-    for m in 0..bins {
-        let (lo, mid, hi) = (points[m], points[m + 1], points[m + 2]);
-        let area = if hi > lo { 2.0 / (hi - lo) } else { 0.0 };
-        for f in 0..n_freq {
-            let freq = f as f64 * sample_rate / ((n_freq - 1) * 2) as f64;
-            let v = if freq >= lo && freq <= mid {
-                (freq - lo) / (mid - lo)
-            } else if freq > mid && freq <= hi {
-                (hi - freq) / (hi - mid)
-            } else {
-                0.0
-            };
-            fb[f * bins + m] = (v * area) as f32;
-        }
-    }
-    fb
-}
-
 pub struct MelStage {
     pub frames: usize,
     pub bins: usize,
@@ -4726,7 +4684,7 @@ impl LayerStage for MelStage {
 
         let fb = ctx.synth_param(
             "mel.filters",
-            mel_filters(bins, n_freq, MEL_SAMPLE_RATE, MEL_SAMPLE_RATE / 2.0),
+            crate::host::mel_filters(bins, n_freq, MEL_SAMPLE_RATE, MEL_SAMPLE_RATE / 2.0),
             Shape::new(&[n_freq, bins], DType::F32),
         );
         let mel = emit::h(ctx).mm(power, fb);

@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! WAV writing and the RoPE memo.
+//! WAV writing, the mel filterbank and the RoPE memo.
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -587,19 +587,24 @@ pub fn resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
     stage_out(samples, &stage)
 }
 
-fn mel_filters_slaney(bins: usize, n_freq: usize, sample_rate: f64, f_max: f64) -> Vec<f32> {
+/// Slaney mel filterbank; `bins` comes from model metadata, so this pinned formulation is kept as-is.
+pub fn mel_filters(bins: usize, n_freq: usize, sample_rate: f64, f_max: f64) -> Vec<f32> {
+    let f_sp = 200.0 / 3.0;
+    let min_log_hz = 1_000.0;
+    let min_log_mel = min_log_hz / f_sp;
+    let logstep = (6.4f64).ln() / 27.0;
     let mel = |f: f64| {
-        if f < 1000.0 {
-            3.0 * f / 200.0
+        if f >= min_log_hz {
+            min_log_mel + (f / min_log_hz).ln() / logstep
         } else {
-            15.0 + 27.0 * (f / 1000.0).ln() / 6.4f64.ln()
+            f / f_sp
         }
     };
     let hz = |m: f64| {
-        if m < 15.0 {
-            200.0 * m / 3.0
+        if m >= min_log_mel {
+            min_log_hz * (logstep * (m - min_log_mel)).exp()
         } else {
-            1000.0 * (6.4f64.ln() * (m - 15.0) / 27.0).exp()
+            f_sp * m
         }
     };
     let (m_lo, m_hi) = (mel(0.0), mel(f_max));
@@ -647,7 +652,7 @@ pub fn mel_24k(samples: &[f32]) -> (Vec<f32>, usize) {
         .map(|i| (0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / N as f64).cos()) as f32)
         .collect();
     let n_freq = N / 2 + 1;
-    let fb = mel_filters_slaney(BINS, n_freq, 24_000.0, 12_000.0);
+    let fb = mel_filters(BINS, n_freq, 24_000.0, 12_000.0);
     let mut out = vec![0f32; BINS * frames];
     for t in 0..frames {
         let mut re = vec![0f32; n_freq];
