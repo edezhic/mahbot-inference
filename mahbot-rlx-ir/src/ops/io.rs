@@ -4,7 +4,7 @@
 
 //! Graph I/O builders: inputs, parameters (plan #53).
 
-use crate::{Graph, NodeId, Op, Shape};
+use crate::{Graph, Node, NodeId, Op, Shape};
 
 impl Graph {
     /// Graph input (runtime-provided tensor).
@@ -22,6 +22,18 @@ impl Graph {
     /// Generic node constructor for custom ops.
     pub fn add_node(&mut self, op: Op, inputs: Vec<NodeId>, shape: Shape) -> NodeId {
         self.push(op, inputs, shape, None)
+    }
+
+    /// Add a copy of `node` with the given inputs, preserving its op, shape,
+    /// debug name and origin.
+    pub fn add_node_like(&mut self, node: &Node, inputs: Vec<NodeId>) -> NodeId {
+        self.push_ext(
+            node.op.clone(),
+            inputs,
+            node.shape.clone(),
+            node.name.clone(),
+            node.origin.clone(),
+        )
     }
 
     /// Materialize a row-major f32 `Op::Constant` tensor of the given shape.

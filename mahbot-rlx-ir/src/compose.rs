@@ -374,13 +374,7 @@ impl Graph {
                 .iter()
                 .map(|i| map[i.0 as usize].unwrap())
                 .collect();
-            map[node.id.0 as usize] = Some(g.push_ext(
-                node.op.clone(),
-                inputs,
-                node.shape.clone(),
-                node.name.clone(),
-                node.origin.clone(),
-            ));
+            map[node.id.0 as usize] = Some(g.add_node_like(node, inputs));
         }
         g.outputs = outputs.iter().map(|o| map[o.0 as usize].unwrap()).collect();
         g.set_sym_attrs(

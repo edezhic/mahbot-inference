@@ -85,10 +85,10 @@ fn sweep<M: MatchRewrite + ?Sized>(rewrite: &M, graph: &Graph) -> (Graph, bool) 
                     fired = true;
                     id
                 }
-                None => copy_node(&mut out, node, inputs),
+                None => out.add_node_like(node, inputs),
             }
         } else {
-            copy_node(&mut out, node, inputs)
+            out.add_node_like(node, inputs)
         };
 
         id_map.insert(node.id, new_id);
@@ -108,16 +108,6 @@ fn any_match<M: MatchRewrite + ?Sized>(rewrite: &M, graph: &Graph) -> bool {
     graph.nodes().iter().any(|n| {
         (triggers.is_empty() || triggers.contains(&n.op.kind())) && rewrite.matches(graph, n)
     })
-}
-
-fn copy_node(out: &mut Graph, node: &Node, inputs: Vec<NodeId>) -> NodeId {
-    let id = out.add_node(node.op.clone(), inputs, node.shape.clone());
-    if node.name.is_some() || node.origin.is_some() {
-        let n = out.node_mut(id);
-        n.name = node.name.clone();
-        n.origin = node.origin.clone();
-    }
-    id
 }
 
 pub fn apply_match_rewrite<M: MatchRewrite + ?Sized>(rewrite: &M, graph: Graph) -> PassResult {

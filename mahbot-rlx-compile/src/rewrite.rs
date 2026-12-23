@@ -36,7 +36,7 @@ use mahbot_rlx_fusion::lower_vae_ops::{
 use mahbot_rlx_fusion::pass::Pass;
 use mahbot_rlx_fusion::unfuse::unfuse_fused_ops;
 use mahbot_rlx_ir::logical_kernel::{KernelDispatchConfig, KernelDispatchPolicy};
-use mahbot_rlx_ir::{Graph, LowerContext, Node, NodeId, Op, OpKind, lookup_op};
+use mahbot_rlx_ir::{Graph, LowerContext, NodeId, Op, OpKind, lookup_op};
 
 use crate::legalize::legalize_for_backend;
 
@@ -60,15 +60,6 @@ fn apply_fn(graph: &mut Graph, changed: &mut bool, lower: impl FnOnce(Graph) -> 
     let out = lower(taken);
     *changed |= out.fingerprint() != before;
     *graph = out;
-}
-
-/// Copy a node into `out`, preserving its debug `name` and `origin`.
-fn copy_node(out: &mut Graph, node: &Node, inputs: Vec<NodeId>) -> NodeId {
-    let id = out.add_node(node.op.clone(), inputs, node.shape.clone());
-    let n = out.node_mut(id);
-    n.name = node.name.clone();
-    n.origin = node.origin.clone();
-    id
 }
 
 /// Inline every `Op::Custom` whose registered extension provides a `lower`,
@@ -96,10 +87,10 @@ pub fn lower_custom_ops(graph: Graph) -> Graph {
                 });
                 match lowered {
                     Some(id) => id,
-                    None => copy_node(&mut out, node, new_inputs),
+                    None => out.add_node_like(node, new_inputs),
                 }
             }
-            _ => copy_node(&mut out, node, new_inputs),
+            _ => out.add_node_like(node, new_inputs),
         };
         id_map.insert(node.id, new_id);
     }

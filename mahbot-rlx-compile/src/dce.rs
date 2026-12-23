@@ -36,12 +36,7 @@ impl Pass for DeadCodeElimination {
                 continue;
             }
             let new_inputs: Vec<NodeId> = node.inputs.iter().map(|id| id_map[id]).collect();
-            let new_id = new_graph.add_node(node.op.clone(), new_inputs, node.shape.clone());
-            if node.name.is_some() || node.origin.is_some() {
-                let n = new_graph.node_mut(new_id);
-                n.name = node.name.clone();
-                n.origin = node.origin.clone();
-            }
+            let new_id = new_graph.add_node_like(node, new_inputs);
             id_map.insert(node.id, new_id);
         }
         let new_outputs: Vec<NodeId> = graph.outputs.iter().map(|id| id_map[id]).collect();

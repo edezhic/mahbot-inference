@@ -133,24 +133,16 @@ fn one_round(g: &Graph) -> (Graph, bool) {
                     fired = true;
                     id
                 } else {
-                    copy(&mut out, n, inputs)
+                    out.add_node_like(n, inputs)
                 }
             }
-            _ => copy(&mut out, n, inputs),
+            _ => out.add_node_like(n, inputs),
         };
         map.insert(n.id, new_id);
         rev.entry(new_id).or_insert(n.id);
     }
     out.set_outputs(g.outputs.iter().map(|o| map[o]).collect());
     (out, fired)
-}
-
-fn copy(out: &mut Graph, n: &mahbot_rlx_ir::Node, inputs: Vec<NodeId>) -> NodeId {
-    let id = out.add_node(n.op.clone(), inputs, n.shape.clone());
-    let m = out.node_mut(id);
-    m.name = n.name.clone();
-    m.origin = n.origin.clone();
-    id
 }
 
 fn transpose(out: &mut Graph, src: NodeId, perm: &[usize]) -> NodeId {

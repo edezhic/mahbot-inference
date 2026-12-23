@@ -270,13 +270,7 @@ impl Pass for SCCPPass {
 
                 _ => {
                     let inputs: Vec<NodeId> = node.inputs.iter().map(|i| id_map[i]).collect();
-                    let id = out.add_node(node.op.clone(), inputs, node.shape.clone());
-                    if node.name.is_some() || node.origin.is_some() {
-                        let n = out.node_mut(id);
-                        n.name = node.name.clone();
-                        n.origin = node.origin.clone();
-                    }
-                    id
+                    out.add_node_like(node, inputs)
                 }
             };
             id_map.insert(node.id, new_id);

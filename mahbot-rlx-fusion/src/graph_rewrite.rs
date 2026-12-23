@@ -52,12 +52,7 @@ impl Rewriter {
             return existing;
         }
         let new_inputs = self.map_inputs(&node.inputs);
-        let new_id = self
-            .new_graph
-            .add_node(node.op.clone(), new_inputs, node.shape.clone());
-        let new_node = self.new_graph.node_mut(new_id);
-        new_node.name = node.name.clone();
-        new_node.origin = node.origin.clone();
+        let new_id = self.new_graph.add_node_like(node, new_inputs);
         self.id_map.insert(node.id, new_id);
         new_id
     }

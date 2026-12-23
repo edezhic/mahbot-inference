@@ -74,12 +74,7 @@ pub fn split_param_invariant(graph: &Graph) -> Option<HoistSplit> {
             main.input(name.as_str(), node.shape.clone())
         } else {
             let ins: Vec<NodeId> = node.inputs.iter().map(|i| id_map[i]).collect();
-            let nid = main.add_node(node.op.clone(), ins, node.shape.clone());
-            let src = graph.node(node.id);
-            let dst = main.node_mut(nid);
-            dst.name = src.name.clone();
-            dst.origin = src.origin.clone();
-            nid
+            main.add_node_like(node, ins)
         };
         id_map.insert(node.id, new_id);
     }

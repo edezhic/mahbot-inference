@@ -31,13 +31,7 @@ pub fn rebuild(
         let new = match f(&mut out, &mut attrs, node, &inputs)? {
             Some(id) => id,
             None => {
-                let id = out.push_ext(
-                    node.op.clone(),
-                    inputs,
-                    node.shape.clone(),
-                    node.name.clone(),
-                    node.origin.clone(),
-                );
+                let id = out.add_node_like(node, inputs);
                 for a in graph.sym_attrs().iter().filter(|a| a.node == node.id) {
                     attrs.push(SymAttr {
                         node: id,

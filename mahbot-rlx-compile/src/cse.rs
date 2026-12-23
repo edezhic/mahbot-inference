@@ -45,21 +45,11 @@ impl Pass for CommonSubexpressionElimination {
                     id_map.insert(node.id, existing);
                     continue;
                 }
-                let new_id = new_graph.add_node(node.op.clone(), new_inputs, node.shape.clone());
-                if node.name.is_some() || node.origin.is_some() {
-                    let n = new_graph.node_mut(new_id);
-                    n.name = node.name.clone();
-                    n.origin = node.origin.clone();
-                }
+                let new_id = new_graph.add_node_like(node, new_inputs);
                 buckets.entry(key).or_default().push(new_id);
                 id_map.insert(node.id, new_id);
             } else {
-                let new_id = new_graph.add_node(node.op.clone(), new_inputs, node.shape.clone());
-                if node.name.is_some() || node.origin.is_some() {
-                    let n = new_graph.node_mut(new_id);
-                    n.name = node.name.clone();
-                    n.origin = node.origin.clone();
-                }
+                let new_id = new_graph.add_node_like(node, new_inputs);
                 id_map.insert(node.id, new_id);
             }
         }
