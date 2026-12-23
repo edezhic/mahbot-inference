@@ -4,49 +4,41 @@
 
 //! Graph lowering match + schedule emission.
 
-#![allow(unused_imports)]
-
 use super::super::arena_binds_whole_at_zero;
-use crate::buffer::{
-    Arena, ReadbackLayout, ReadbackStaging, TinyReadbackStaging, decode_mapped_readback_f32,
-    decode_tiny_mapped_f32, encode_readback_copies, kv_row_bytes, kv_row_dst, kv_row_outer,
-    plan_f32_uniform, read_f32_many_pooled, schedule_readback_map, use_tiny_readback,
-    wait_readback_map,
-};
+use crate::buffer::{Arena, kv_row_bytes, kv_row_dst, kv_row_outer, plan_f32_uniform};
 use crate::device::wgpu_device;
 use crate::kernels::{
     AdaLayerNormParams, ArgmaxParams, AttentionMaskParams, AttentionParams, AxialRope2dParams,
     BatchElementwiseRegionParams, BatchNormInferenceParams, BinaryC64Params, BinaryParams,
     CastParams, ComplexCastParams, ComplexWirtingerParams, ConcatManyParams, Conv1dImplicitParams,
-    Conv1dParams, Conv2dParams, Conv3dParams, CopyParams, CumScanParams, CumsumParams,
-    DequantMatmulMlxParams, DequantMatmulParams, ElementwiseRegionParams, ExpandParams,
-    FftButterflyStageParams, FmaParams, FramesParams, FusedConvBiasActParams,
-    FusedResidualLnParams, FusedResidualLnTeeParams, FusedResidualRmsNormParams, FusedSwiGLUParams,
-    GatedDeltaNetParams, GatedResidualParams, GatherAxisParams, GatherPackedParams, GatherParams,
-    GroupNormParams, GroupedMatmulParams, GruParams, Im2Col2dParams, IndexingNdParams, Kernel,
-    KvPackParams, KvRead, KvUnpackParams, LayerNorm2dParams, LayerNormParams, LstmParams,
-    Mamba2Params, MatmulParams, MatmulQkvParams, MatmulStridedParams, NarrowConcatParams,
-    NarrowSplitParams, NormRopeParams, Pool1dParams, Pool2dParams, Pool3dParams, QUANT_I8_MAX_CHAN,
-    QuantI8Params, ReduceParams, ResizeNearest2xParams, ReverseParams, RnnParams, RopeParams,
-    RoundToFormatParams, SampleParams, ScaledLowpParams, ScatterAddParams, SelectiveScanParams,
-    SnakeBetaParams, SoftmaxParams, TopKParams, TransposeParams, UnaryParams, WelchPeaksGpuParams,
-    WhereParams, ada_layer_norm_kernel, argmax_kernel, attention_kernel, attention_mask_kernel,
+    Conv1dParams, Conv2dParams, Conv3dParams, CumScanParams, CumsumParams, DequantMatmulMlxParams,
+    DequantMatmulParams, ElementwiseRegionParams, ExpandParams, FftButterflyStageParams, FmaParams,
+    FramesParams, FusedConvBiasActParams, FusedResidualLnParams, FusedResidualLnTeeParams,
+    FusedResidualRmsNormParams, FusedSwiGLUParams, GatedDeltaNetParams, GatedResidualParams,
+    GatherAxisParams, GatherPackedParams, GatherParams, GroupNormParams, GroupedMatmulParams,
+    GruParams, Im2Col2dParams, IndexingNdParams, KvPackParams, KvRead, KvUnpackParams,
+    LayerNorm2dParams, LayerNormParams, LstmParams, Mamba2Params, MatmulParams, MatmulQkvParams,
+    MatmulStridedParams, NarrowConcatParams, NarrowSplitParams, NormRopeParams, Pool1dParams,
+    Pool2dParams, Pool3dParams, QUANT_I8_MAX_CHAN, QuantI8Params, ReduceParams,
+    ResizeNearest2xParams, ReverseParams, RnnParams, RopeParams, RoundToFormatParams, SampleParams,
+    ScaledLowpParams, ScatterAddParams, SelectiveScanParams, SnakeBetaParams, SoftmaxParams,
+    TopKParams, TransposeParams, UnaryParams, WelchPeaksGpuParams, WhereParams,
+    ada_layer_norm_kernel, argmax_kernel, attention_kernel, attention_mask_kernel,
     axial_rope2d_kernel, batch_elementwise_region_kernel, batch_norm_inference_kernel,
     binary_c64_kernel, binary_kernel, cast_f32_to_f16_kernel, cast_kernel, compare_kernel,
     complex_cast_kernel, complex_norm_sq_kernel, concat_kernel, concat_many_kernel,
     concat_vec4_kernel, conjugate_c64_kernel, conv_transpose2d_kernel, conv_transpose3d_kernel,
     conv1d_implicit_kernel, conv1d_kernel, conv1d_tiled_kernel, conv2d_kernel, conv3d_kernel,
-    copy_kernel, copy_sanitize_kernel, cum_scan_kernel, cumsum_kernel, dequant_matmul_kernel,
+    copy_sanitize_kernel, cum_scan_kernel, cumsum_kernel, dequant_matmul_kernel,
     dequant_matmul_mlx_kernel, dequantize_i8_kernel, elementwise_region_kernel,
     elementwise_region_spatial_kernel, expand_kernel, fft_butterfly_stage_kernel, fma_kernel,
     frames_kernel, fused_conv_bias_act_kernel, fused_residual_ln_kernel,
     fused_residual_ln_tee_kernel, fused_residual_ln_tee_vec4_kernel,
     fused_residual_rms_norm_kernel, fused_swiglu_kernel, gated_delta_net_kernel,
     gated_residual_kernel, gather_axis_kernel, gather_elements_kernel, gather_kernel,
-    gather_nd_kernel, gather_packed_kernel, gather_split_kernel, group_norm_kernel,
-    grouped_matmul_kernel, gru_kernel, im2col2d_kernel, kv_pack_kernel, kv_unpack_kernel,
-    layer_norm2d_kernel, layernorm_kernel, layernorm_vec4_kernel, lead_pack_uniform, lstm_kernel,
-    mamba2_kernel, matmul_bf16w_kernel, matmul_coop_f16_vulkan_active_kernel,
+    gather_nd_kernel, gather_packed_kernel, group_norm_kernel, grouped_matmul_kernel, gru_kernel,
+    im2col2d_kernel, kv_pack_kernel, kv_unpack_kernel, layer_norm2d_kernel, layernorm_kernel,
+    layernorm_vec4_kernel, lead_pack_uniform, lstm_kernel, mamba2_kernel, matmul_bf16w_kernel,
     matmul_coop_f32_active_kernel, matmul_coop16_kernel, matmul_f16_compute_kernel,
     matmul_f16w_kernel, matmul_kernel, matmul_qkv_coop_f16_vk_active_kernel,
     matmul_qkv_coop_f32_kernel, matmul_qkv_kernel, matmul_wide_active_kernel, matmul_wide_kernel,
@@ -56,20 +48,14 @@ use crate::kernels::{
     scaled_matmul_decode_kernel, scaled_quant_scale_kernel, scaled_quantize_kernel,
     scatter_add_kernel, scatter_elements_kernel, scatter_nd_reduce_kernel, selective_scan_kernel,
     snake_beta_kernel, softmax_kernel, topk_kernel, transpose_kernel, transpose_vec4_kernel,
-    unary_f16_mirror_kernel, unary_kernel, welch_peaks_gpu_kernel, where_kernel,
+    unary_kernel, welch_peaks_gpu_kernel, where_kernel,
 };
 use mahbot_rlx_gpu_dispatch::indexing::{KernelKind as IndexKind, Reduction as IndexReduction};
-use mahbot_rlx_ir::dynamic::{
-    bind_graph, has_dynamic_dims, infer_bindings_from_f32_inputs, same_binding,
-};
-use mahbot_rlx_ir::op::{Activation, AdaNormKind, BinaryOp, CmpOp, MaskKind, ReduceOp};
-use mahbot_rlx_ir::shape::DimBinding;
-use mahbot_rlx_ir::{Graph, NodeId, Op, ada_modulation_launch, ada_modulation_lead_pack};
+use mahbot_rlx_ir::op::{Activation, AdaNormKind, ReduceOp};
+use mahbot_rlx_ir::{Graph, NodeId, Op, ada_modulation_lead_pack};
 use std::collections::{HashMap, HashSet};
-use std::num::NonZeroU64;
 
 use super::super::*;
-use crate::backend::WgpuExecutable;
 
 /// f32 clamp bounds `[lo, hi]` for a float→int Cast destination (`Op::Cast` truncate+saturate on
 /// the f32-uniform arena).

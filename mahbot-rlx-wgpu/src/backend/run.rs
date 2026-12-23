@@ -2,48 +2,36 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-#![allow(unused_imports)]
-
 use crate::buffer::{
     Arena, ReadbackLayout, ReadbackStaging, TinyReadbackStaging, decode_mapped_readback_f32,
-    decode_tiny_mapped_f32, encode_readback_copies, plan_f32_uniform, read_f32_many_pooled,
-    schedule_readback_map, use_tiny_readback, wait_readback_map,
+    decode_tiny_mapped_f32, encode_readback_copies, read_f32_many_pooled, schedule_readback_map,
+    use_tiny_readback, wait_readback_map,
 };
 use crate::device::wgpu_device;
 use crate::kernels::{
-    AdaLayerNormParams, ArgmaxParams, AttentionParams, BatchElementwiseRegionParams, BinaryParams,
-    Conv1dParams, Conv2dParams, Conv3dParams, CopyParams, CumsumParams, DequantMatmulParams,
-    ElementwiseRegionParams, ExpandParams, FRAMES_WORKGROUP, FmaParams, FramesParams,
-    FusedResidualLnParams, FusedResidualLnTeeParams, FusedResidualRmsNormParams, FusedSwiGLUParams,
-    GatedDeltaNetParams, GatedResidualParams, GatherAxisParams, GatherParams, GroupedMatmulParams,
-    GruParams, Kernel, LayerNorm2dParams, LayerNormParams, Mamba2Params, MatmulParams,
-    MatmulQkvParams, NORM_VEC4_LANES, NarrowConcatParams, Pool1dParams, Pool2dParams, Pool3dParams,
-    ReduceParams, ReverseParams, RnnParams, RopeParams, SampleParams, ScatterAddParams,
-    SelectiveScanParams, SoftmaxParams, TopKParams, TransposeParams, UnaryParams,
-    WelchPeaksGpuParams, WhereParams, ada_layer_norm_kernel, argmax_kernel, attention_band_kernel,
-    attention_band_rows_for, attention_band_threads, attention_decode_eligible,
-    attention_decode_kernel, attention_decode_merge_kernel, attention_decode_online_kernel,
-    attention_kernel, attention_mask_kernel, axial_rope2d_kernel, batch_elementwise_region_kernel,
-    batch_norm_inference_kernel, binary_c64_kernel, binary_kernel, cast_f32_to_f16_kernel,
-    cast_kernel, compare_kernel, complex_cast_kernel, complex_norm_sq_kernel, concat_kernel,
-    concat_many_kernel, concat_vec4_kernel, conjugate_c64_kernel, conv_transpose2d_kernel,
-    conv_transpose3d_kernel, conv1d_implicit_kernel, conv1d_kernel, conv1d_tiled_kernel,
-    conv2d_kernel, conv3d_ctile_kernel, conv3d_kernel, copy_kernel, copy_sanitize_kernel,
-    cum_scan_kernel, cumsum_kernel, dequant_matmul_kernel, dequant_matmul_mlx_kernel,
-    dequantize_i8_kernel, double_single_kernel, elementwise_region_kernel,
+    CopyParams, FRAMES_WORKGROUP, MatmulParams, NORM_VEC4_LANES, ada_layer_norm_kernel,
+    argmax_kernel, attention_band_kernel, attention_band_rows_for, attention_band_threads,
+    attention_decode_eligible, attention_decode_kernel, attention_decode_merge_kernel,
+    attention_decode_online_kernel, attention_kernel, attention_mask_kernel, axial_rope2d_kernel,
+    batch_elementwise_region_kernel, batch_norm_inference_kernel, binary_c64_kernel, binary_kernel,
+    cast_f32_to_f16_kernel, cast_kernel, compare_kernel, complex_cast_kernel,
+    complex_norm_sq_kernel, concat_kernel, concat_many_kernel, concat_vec4_kernel,
+    conjugate_c64_kernel, conv_transpose2d_kernel, conv_transpose3d_kernel, conv1d_implicit_kernel,
+    conv1d_kernel, conv1d_tiled_kernel, conv2d_kernel, conv3d_ctile_kernel, conv3d_kernel,
+    copy_kernel, copy_sanitize_kernel, cum_scan_kernel, cumsum_kernel, dequant_matmul_kernel,
+    dequant_matmul_mlx_kernel, dequantize_i8_kernel, elementwise_region_kernel,
     elementwise_region_spatial_kernel, expand_kernel, fft_butterfly_stage_kernel, fma_kernel,
     frames_kernel, fused_conv_bias_act_kernel, fused_residual_ln_kernel,
     fused_residual_ln_tee_kernel, fused_residual_ln_tee_vec4_kernel,
     fused_residual_rms_norm_kernel, fused_swiglu_kernel, gated_delta_net_kernel,
     gated_residual_kernel, gather_axis_kernel, gather_elements_kernel, gather_kernel,
-    gather_nd_kernel, gather_packed_kernel, gather_split_kernel, group_norm_kernel,
-    grouped_matmul_kernel, gru_kernel, im2col2d_kernel, layer_norm2d_kernel, layernorm_kernel,
-    layernorm_vec4_kernel, lstm_kernel, mamba2_kernel, matmul_bf16w_kernel,
-    matmul_coop_f16_f32acc_kernel, matmul_coop_f16_vulkan_active_kernel,
-    matmul_coop_f32_active_kernel, matmul_coop_f32_direct_kernel, matmul_coop_f32_kernel_for,
-    matmul_coop16_kernel, matmul_f16_compute_kernel, matmul_f16w_kernel, matmul_gemv_kernel,
-    matmul_kernel, matmul_qkv_coop_f16_vk_active_kernel, matmul_qkv_coop_f32_kernel,
-    matmul_qkv_kernel, matmul_wide_active_kernel, matmul_wide_kernel, narrow_kernel,
+    gather_nd_kernel, gather_packed_kernel, group_norm_kernel, grouped_matmul_kernel, gru_kernel,
+    im2col2d_kernel, layer_norm2d_kernel, layernorm_kernel, layernorm_vec4_kernel, lstm_kernel,
+    mamba2_kernel, matmul_bf16w_kernel, matmul_coop_f16_f32acc_kernel,
+    matmul_coop_f16_vulkan_active_kernel, matmul_coop_f32_active_kernel,
+    matmul_coop_f32_direct_kernel, matmul_coop16_kernel, matmul_f16_compute_kernel,
+    matmul_f16w_kernel, matmul_gemv_kernel, matmul_kernel, matmul_qkv_coop_f16_vk_active_kernel,
+    matmul_qkv_coop_f32_kernel, matmul_qkv_kernel, matmul_wide_active_kernel, narrow_kernel,
     narrow_split_kernel, narrow_vec4_kernel, norm_rope_kernel, note_attention_band_route,
     note_attention_decomposed_route, note_attention_route, pool1d_kernel, pool2d_kernel,
     pool3d_kernel, quantize_i8_kernel, reduce_kernel, resize_nearest2x_kernel, reverse_kernel,
@@ -53,14 +41,6 @@ use crate::kernels::{
     topk_kernel, transpose_kernel, transpose_vec4_kernel, unary_f16_mirror_kernel, unary_kernel,
     welch_peaks_gpu_kernel, where_kernel,
 };
-use mahbot_rlx_ir::dynamic::{
-    bind_graph, has_dynamic_dims, infer_bindings_from_f32_inputs, same_binding,
-};
-use mahbot_rlx_ir::op::{Activation, BinaryOp, CmpOp, MaskKind, ReduceOp};
-use mahbot_rlx_ir::shape::DimBinding;
-use mahbot_rlx_ir::{Graph, NodeId, Op};
-use std::collections::HashMap;
-use std::num::NonZeroU64;
 
 use super::*;
 

@@ -2,48 +2,9 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-#![allow(unused_imports)]
-
-use crate::buffer::{
-    Arena, ReadbackLayout, ReadbackStaging, TinyReadbackStaging, decode_mapped_readback_f32,
-    decode_tiny_mapped_f32, encode_readback_copies, plan_f32_uniform, read_f32_many_pooled,
-    schedule_readback_map, use_tiny_readback, wait_readback_map,
-};
-use crate::device::wgpu_device;
-use crate::kernels::{
-    AdaLayerNormParams, ArgmaxParams, AttentionParams, BatchElementwiseRegionParams, BinaryParams,
-    Conv1dParams, Conv2dParams, Conv3dParams, CopyParams, CumsumParams, DequantMatmulParams,
-    ElementwiseRegionParams, ExpandParams, FmaParams, FusedResidualLnParams,
-    FusedResidualLnTeeParams, FusedResidualRmsNormParams, GatedDeltaNetParams, GatedResidualParams,
-    GatherAxisParams, GatherParams, GroupedMatmulParams, GruParams, Im2Col2dParams, Kernel,
-    LayerNormParams, Mamba2Params, MatmulParams, MatmulQkvParams, NarrowConcatParams, Pool1dParams,
-    Pool2dParams, Pool3dParams, ReduceParams, RnnParams, RopeParams, SampleParams,
-    ScatterAddParams, SelectiveScanParams, SoftmaxParams, TopKParams, TransposeParams, UnaryParams,
-    WelchPeaksGpuParams, WhereParams, ada_layer_norm_kernel, argmax_kernel, attention_kernel,
-    batch_elementwise_region_kernel, binary_kernel, cast_f32_to_f16_kernel, compare_kernel,
-    concat_kernel, conv1d_kernel, conv1d_tiled_kernel, conv2d_kernel, conv3d_kernel, copy_kernel,
-    cumsum_kernel, dequant_matmul_kernel, elementwise_region_kernel,
-    elementwise_region_spatial_kernel, expand_kernel, fma_kernel, fused_residual_ln_kernel,
-    fused_residual_ln_tee_kernel, fused_residual_rms_norm_kernel, gated_delta_net_kernel,
-    gated_residual_kernel, gather_axis_kernel, gather_kernel, gather_split_kernel,
-    grouped_matmul_kernel, gru_kernel, im2col2d_kernel, layernorm_kernel, lead_pack_uniform,
-    mamba2_kernel, matmul_coop_f16_vulkan_active_kernel, matmul_coop_f16_vulkan_kernel,
-    matmul_coop_f32_active_kernel, matmul_coop16_kernel, matmul_f16_compute_kernel,
-    matmul_f16w_kernel, matmul_kernel, matmul_qkv_coop_f16_vk_active_kernel,
-    matmul_qkv_coop_f16_vk_kernel, matmul_qkv_coop_f32_kernel, matmul_qkv_kernel,
-    matmul_wide_active_kernel, matmul_wide_kernel, narrow_kernel, pool1d_kernel, pool2d_kernel,
-    pool3d_kernel, reduce_kernel, rnn_kernel, rope_kernel, sample_kernel, scatter_add_kernel,
-    selective_scan_kernel, softmax_kernel, topk_kernel, transpose_kernel, unary_f16_mirror_kernel,
-    unary_kernel, welch_peaks_gpu_kernel, where_kernel,
-};
-use mahbot_rlx_ir::dynamic::{
-    bind_graph, has_dynamic_dims, infer_bindings_from_f32_inputs, same_binding,
-};
-use mahbot_rlx_ir::op::{Activation, AdaNormKind, BinaryOp, CmpOp, MaskKind, ReduceOp};
+use mahbot_rlx_ir::Graph;
+use mahbot_rlx_ir::dynamic::has_dynamic_dims;
 use mahbot_rlx_ir::shape::DimBinding;
-use mahbot_rlx_ir::{Graph, NodeId, Op, ada_modulation_launch, ada_modulation_lead_pack};
-use std::collections::{HashMap, HashSet};
-use std::num::NonZeroU64;
 
 use super::*;
 
