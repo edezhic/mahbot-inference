@@ -1246,8 +1246,7 @@ impl WgpuExecutable {
         if from_end {
             candidates.reverse();
         }
-        for (shown, (i, node)) in candidates.into_iter().take(limit).enumerate() {
-            let _ = shown;
+        for (i, node) in candidates.into_iter().take(limit) {
             let data = self.read_f32(&dev.device, &dev.queue, node.id);
             let max = data.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
             let nz = data.iter().filter(|&&v| v != 0.0).count();
@@ -2770,12 +2769,6 @@ fn arena_ensure_scratch_for_window(arena: &Arena, scratch: &mut u64, base: u64, 
         if *scratch >= stage && *scratch < stage_end {
             return;
         }
-        if stage >= base
-            && stage.saturating_add(arena_stage_cap().min(size)) <= base.saturating_add(size)
-        {
-            *scratch = stage;
-            return;
-        }
         *scratch = stage;
         return;
     }
@@ -2786,44 +2779,10 @@ fn arena_ensure_scratch_for_window(arena: &Arena, scratch: &mut u64, base: u64, 
         if *scratch >= stage && *scratch < stage_end {
             return;
         }
-        if stage >= base && stage < base.saturating_add(size) {
-            *scratch = stage;
-            return;
-        }
-        let _ = stage_end;
         *scratch = stage;
         return;
     }
     arena_ensure_scratch_in_window(scratch, base, size);
-}
-
-#[allow(dead_code)]
-fn arena_off_for_window(
-    arena: &Arena,
-    schedule: &mut Vec<Step>,
-    scratch: &mut u64,
-    id: NodeId,
-    _window_ids: &[NodeId],
-    mut base: u64,
-    mut size: u64,
-    max_binding: u64,
-    _fits_in_one_binding: bool,
-) -> u32 {
-    let src = arena.offset(id) as u64;
-    let len = arena.len_of(id) as u64;
-    if src >= base && src.saturating_add(len) <= base.saturating_add(size) {
-        arena_local_off_elems(arena, id, base)
-    } else {
-        arena_off_in_window_or_stage(
-            arena,
-            schedule,
-            scratch,
-            &mut base,
-            &mut size,
-            max_binding,
-            id,
-        )
-    }
 }
 
 fn f16_weight_binding<'a>(
@@ -3195,38 +3154,6 @@ fn arena_span_bytes(arena: &Arena, ids: &[NodeId]) -> u64 {
     } else {
         hi.saturating_sub(lo)
     }
-}
-
-#[allow(dead_code)]
-fn bind_two(
-    device: &wgpu::Device,
-    kernel: &Kernel,
-    buf0: &wgpu::Buffer,
-    buf1: &wgpu::Buffer,
-) -> wgpu::BindGroup {
-    let max_binding = device.limits().max_storage_buffer_binding_size;
-    if buf0.size() > max_binding {
-        panic!(
-            "mahbot-rlx-wgpu: bind_two buffer {} bytes exceeds max_storage_buffer_binding_size {}; \
-             use bind_two_buf0_window or bind_op_output_window",
-            buf0.size(),
-            max_binding
-        );
-    }
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("mahbot-rlx-wgpu bg"),
-        layout: &kernel.bgl,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: buf0.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: buf1.as_entire_binding(),
-            },
-        ],
-    })
 }
 
 /// Windowed arena bind around the op's output. This is the net under
@@ -3649,27 +3576,9 @@ fn apply_matmul_tuning(
     }
 }
 
-/// Bridge to the shared table's backend-agnostic variant enum. The consequence is exact and
-/// confined to the table: it can name that family (which then means whichever of the two the
-/// caller's eligibility admits, `CoopF16F32Acc` first), and `matmul_compute_from_dispatch` never
-/// returns `CoopF16F32Acc`, so no cached entry can select it.
-#[allow(dead_code)]
-pub(crate) fn matmul_compute_to_dispatch(
-    v: MatmulCompute,
-) -> mahbot_rlx_gpu_dispatch::dispatch::WgpuMatmul {
-    use mahbot_rlx_gpu_dispatch::dispatch::WgpuMatmul as D;
-    match v {
-        MatmulCompute::F32 => D::F32,
-        MatmulCompute::F16 => D::F16,
-        MatmulCompute::Coop16
-        | MatmulCompute::CoopF16F32Acc
-        | MatmulCompute::CoopF16F32AccScratch => D::Coop16,
-        MatmulCompute::CoopF32 => D::CoopF32,
-        MatmulCompute::CoopF16Vk => D::CoopF16Vk,
-        MatmulCompute::Bf16Packed => D::Bf16Packed,
-    }
-}
-
+/// Bridge from the shared table's backend-agnostic variant enum. It never returns
+/// `CoopF16F32Acc`: the table can name that family (which then means whichever of the two the
+/// caller's eligibility admits, `CoopF16F32Acc` first), but no cached tuning entry can select it.
 pub(crate) fn matmul_compute_from_dispatch(
     v: mahbot_rlx_gpu_dispatch::dispatch::WgpuMatmul,
 ) -> MatmulCompute {
@@ -3684,46 +3593,10 @@ pub(crate) fn matmul_compute_from_dispatch(
     }
 }
 
-/// Detects the BERT-style fused-QKV-then-narrow-then-attention pattern. EMPIRICAL FINDING: the
-/// obvious "skip the narrow + read attention directly from QKV with stride 3·H·D" optimization
-/// REGRESSED end- to-end perf 7-15× on Apple M4 Pro.
-#[allow(dead_code)]
-fn detect_qkv_narrow_pattern(
-    graph: &Graph,
-    q_id: NodeId,
-    k_id: NodeId,
-    v_id: NodeId,
-) -> Option<(NodeId, u32)> {
-    let unwrap_narrow = |id: NodeId| -> Option<(NodeId, usize, usize, usize)> {
-        let node = graph.node(id);
-        match &node.op {
-            Op::Narrow { axis, start, len } => Some((node.inputs[0], *axis, *start, *len)),
-            _ => None,
-        }
-    };
-    let (q_src, q_axis, q_start, q_len) = unwrap_narrow(q_id)?;
-    let (k_src, k_axis, k_start, k_len) = unwrap_narrow(k_id)?;
-    let (v_src, v_axis, v_start, v_len) = unwrap_narrow(v_id)?;
-    if q_src != k_src || k_src != v_src {
-        return None;
-    }
-    if q_len != k_len || k_len != v_len {
-        return None;
-    }
-    if q_start != 0 || k_start != q_len || v_start != q_len * 2 {
-        return None;
-    }
-    let src_rank = graph.node(q_src).shape.dims().len();
-    if q_axis + 1 != src_rank || k_axis + 1 != src_rank || v_axis + 1 != src_rank {
-        return None;
-    }
-    Some((q_src, q_len as u32))
-}
-
 /// Detects the (FusedMatMulBiasAct → Narrow×3) split-QKV pattern that shows up at the start of
 /// every BERT-style attention block. Different from the reverted "skip narrow + read attention
-/// strided" approach because reads from each Q/K/V buffer remain sequential — the prefetcher stays
-/// happy.
+/// strided" approach (which regressed end-to-end perf 7-15× on Apple M4 Pro) because reads from
+/// each Q/K/V buffer remain sequential — the prefetcher stays happy.
 fn detect_residual_ln_tee_pattern(
     graph: &Graph,
 ) -> (

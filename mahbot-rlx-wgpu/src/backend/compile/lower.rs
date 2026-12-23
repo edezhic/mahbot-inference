@@ -2366,10 +2366,6 @@ fn compile_static_with(
                 if param_anchor {
                     arena_ensure_scratch_for_window(&arena, &mut scratch, base, size);
                 }
-                if b_is_param && b_bytes > arena_stage_cap() && b_in_arena {
-                    let _b_off = arena.offset(b_id);
-                    let _ = _b_off;
-                }
                 let a_off_f32 = arena_off_in_bind_window(
                     &graph,
                     &param_offsets,
@@ -8409,8 +8405,6 @@ fn compile_static_with(
                     )
                 } else if use_gpu && can_pack {
                     let stage = arena.shard_stage_off(arena.offset(node.id)) as u64;
-                    let shard_base = (arena.offset(node.id) as u64 / arena.shard_size as u64)
-                        * arena.shard_size as u64;
                     let (bind_base, bind_size) =
                         arena_window_for_nodes(&dev.device, &arena, &[node.id]);
                     let mut cur = stage;
@@ -8450,7 +8444,6 @@ fn compile_static_with(
                         cur <= stage + crate::buffer::shard_stage_reserve() as u64,
                         "mahbot-rlx-wgpu GDN pack overflowed shard stage reserve"
                     );
-                    let _ = shard_base;
                     let reb = bind_base / 4;
                     (
                         bind_base,

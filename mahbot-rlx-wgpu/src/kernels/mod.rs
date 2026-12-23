@@ -2448,14 +2448,13 @@ pub fn matmul_gemv_kernel_cols(device: &wgpu::Device, cols: u32) -> &'static Ker
     })
 }
 
-pub fn gemv_cols_for(n: u32) -> u32 {
+pub fn gemv_cols_for() -> u32 {
     if let Some(c) =
         mahbot_rlx_ir::env::var("RLX_WGPU_GEMV_COLS").and_then(|v| v.parse::<u32>().ok())
         && matches!(c, 8 | 16 | 32 | 64)
     {
         return c;
     }
-    let _ = n;
     if crate::device::fast_math() { 32 } else { 64 }
 }
 

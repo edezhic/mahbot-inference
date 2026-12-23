@@ -1684,7 +1684,7 @@ impl WgpuExecutable {
                                         *batch,
                                     );
                                 } else if m_s <= 4 && !no_gemv {
-                                    let cols = crate::kernels::gemv_cols_for(n_geom);
+                                    let cols = crate::kernels::gemv_cols_for();
                                     let k = if cols == 32 {
                                         mm_gemv
                                     } else {

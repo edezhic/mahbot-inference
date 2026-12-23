@@ -61,16 +61,4 @@ impl WgpuExecutable {
             "mahbot-rlx-wgpu kv_feed_copy",
         );
     }
-
-    #[allow(dead_code)]
-    pub(crate) fn dispatch_arena_copy_between_nodes(
-        &self,
-        dev: &crate::device::WgpuDevice,
-        enc: &mut wgpu::CommandEncoder,
-        src_id: NodeId,
-        dst_id: NodeId,
-    ) {
-        let nbytes = self.arena.len_of(src_id).min(self.arena.len_of(dst_id));
-        self.dispatch_arena_copy_bytes(dev, enc, src_id, dst_id, nbytes);
-    }
 }
