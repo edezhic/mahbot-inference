@@ -20,7 +20,6 @@ pub mod rope;
 mod side;
 mod stage;
 mod stage_contract;
-mod stage_interfaces;
 pub mod storage;
 pub mod stream;
 mod value;
@@ -57,7 +56,6 @@ pub use rope::{
 pub use side::SideOutputs;
 pub use stage::FlowStage;
 pub use stage_contract::{BlockAsLayer, DynStage, LayerStage, StageArtifacts};
-pub use stage_interfaces::{AttentionStage, FfnStage, KvCacheContract, NormStage};
 pub use storage::{WEIGHT_STORAGE_ENV, WeightStorage};
 pub use stream::{DualStreamStage, LoadStreamStage, StoreStreamStage, id as stream_id};
 pub use value::FlowValue;

@@ -2,7 +2,6 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-mod attention_stage;
 mod attn_mask;
 mod bert_layer;
 mod bind_decode;
