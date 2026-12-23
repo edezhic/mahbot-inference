@@ -680,7 +680,7 @@ impl CpuExecutable {
         let elem_size = dtype.size_bytes();
         let max_elems = (buf.len() - off) / elem_size;
         unsafe {
-            write_f32_as(buf.as_mut_ptr().add(off), dtype, data, max_elems);
+            write_typed_from_f32(buf.as_mut_ptr().add(off), dtype, data, max_elems);
         }
     }
 
@@ -693,7 +693,7 @@ impl CpuExecutable {
         let off = self.arena.byte_offset(id) + start * dtype.size_bytes();
         let buf = self.arena.raw_buf_mut();
         unsafe {
-            write_f32_as(buf.as_mut_ptr().add(off), dtype, data, data.len());
+            write_typed_from_f32(buf.as_mut_ptr().add(off), dtype, data, data.len());
         }
     }
 
@@ -707,7 +707,7 @@ impl CpuExecutable {
             "mahbot-rlx-cpu: node {id:?} holds {} bytes of u8, which have no f32 readback",
             self.arena.byte_size(id)
         );
-        unsafe { read_as_f32(buf.as_ptr().add(off), dtype, n_elems) }
+        unsafe { read_typed_to_f32(buf.as_ptr().add(off), dtype, n_elems) }
     }
 
     /// The byte span of `elems` elements starting at `start` in an arena slot, after checking the
@@ -746,7 +746,7 @@ impl CpuExecutable {
             self.arena.byte_size(id)
         );
         let buf = self.arena.raw_buf();
-        Some(unsafe { read_as_f32(buf.as_ptr().add(off), dtype, len) })
+        Some(unsafe { read_typed_to_f32(buf.as_ptr().add(off), dtype, len) })
     }
 
     /// The arena slot that is the only copy of `name`, for a handle that has one.
@@ -1735,52 +1735,6 @@ impl CpuExecutable {
             buf[off..off + data.len()].copy_from_slice(data);
             self.mark_shared_written(name);
         }
-    }
-}
-
-/// # Safety
-/// `dst` must have room for `max_elems` elements of `dtype`.
-unsafe fn write_f32_as(dst: *mut u8, dtype: DType, src: &[f32], max_elems: usize) {
-    let n = src.len().min(max_elems);
-    match dtype {
-        DType::I32 => {
-            let d = dst as *mut i32;
-            for (i, v) in src[..n].iter().enumerate() {
-                unsafe { d.add(i).write_unaligned(*v as i32) };
-            }
-        }
-        DType::U32 => {
-            let d = dst as *mut u32;
-            for (i, v) in src[..n].iter().enumerate() {
-                unsafe { d.add(i).write_unaligned(*v as u32) };
-            }
-        }
-        DType::I64 => {
-            let d = dst as *mut i64;
-            for (i, v) in src[..n].iter().enumerate() {
-                unsafe { d.add(i).write_unaligned(*v as i64) };
-            }
-        }
-        _ => unsafe { write_typed_from_f32(dst, dtype, src, max_elems) },
-    }
-}
-
-/// `n` elements of a `dtype` slot as f32; the inverse of [`write_f32_as`].
-///
-/// # Safety
-/// `src` must hold `n` elements of `dtype`.
-unsafe fn read_as_f32(src: *const u8, dtype: DType, n: usize) -> Vec<f32> {
-    match dtype {
-        DType::I32 => (0..n)
-            .map(|i| unsafe { (src as *const i32).add(i).read_unaligned() } as f32)
-            .collect(),
-        DType::U32 => (0..n)
-            .map(|i| unsafe { (src as *const u32).add(i).read_unaligned() } as f32)
-            .collect(),
-        DType::I64 => (0..n)
-            .map(|i| unsafe { (src as *const i64).add(i).read_unaligned() } as f32)
-            .collect(),
-        _ => unsafe { read_typed_to_f32(src, dtype, n) },
     }
 }
 

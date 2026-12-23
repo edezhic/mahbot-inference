@@ -9,8 +9,8 @@ use mahbot_rlx_ir::DType;
 /// Helper: cast f32 input to bytes of `dtype` and write to `dst_ptr`.
 ///
 /// `max_elems` counts `dtype` ELEMENTS, so every arm must write
-/// `dtype.size_bytes()` per element; the 4 B/elem F32 fall-through is only
-/// sound for 4-byte dtypes and would overrun a narrower slot.
+/// `dtype.size_bytes()` per element; the F32 fall-through is only sound for
+/// 4-byte slots and would overrun a narrower slot.
 pub unsafe fn write_typed_from_f32(dst_ptr: *mut u8, dtype: DType, src: &[f32], max_elems: usize) {
     let n = src.len().min(max_elems);
     match dtype {
@@ -71,7 +71,25 @@ pub unsafe fn write_typed_from_f32(dst_ptr: *mut u8, dtype: DType, src: &[f32], 
                 *dst.add(i) = src[i] as i16;
             }
         },
-        // F32 / I32 / U32: 4 B/elem, so the width matches.
+        DType::I32 => unsafe {
+            let dst = dst_ptr as *mut i32;
+            for (i, v) in src[..n].iter().enumerate() {
+                dst.add(i).write_unaligned(*v as i32);
+            }
+        },
+        DType::U32 => unsafe {
+            let dst = dst_ptr as *mut u32;
+            for (i, v) in src[..n].iter().enumerate() {
+                dst.add(i).write_unaligned(*v as u32);
+            }
+        },
+        DType::I64 => unsafe {
+            let dst = dst_ptr as *mut i64;
+            for (i, v) in src[..n].iter().enumerate() {
+                dst.add(i).write_unaligned(*v as i64);
+            }
+        },
+        // F32: 4 B/elem, so the width matches.
         _ => unsafe {
             let dst = dst_ptr as *mut f32;
             std::ptr::copy_nonoverlapping(src.as_ptr(), dst, n);
@@ -128,6 +146,36 @@ pub unsafe fn read_typed_to_f32(src_ptr: *const u8, dtype: DType, n_elems: usize
             }
             out
         },
+        DType::I32 => {
+            let mut out = Vec::with_capacity(n_elems);
+            unsafe {
+                let src = src_ptr as *const i32;
+                for i in 0..n_elems {
+                    out.push(src.add(i).read_unaligned() as f32);
+                }
+            }
+            out
+        }
+        DType::U32 => {
+            let mut out = Vec::with_capacity(n_elems);
+            unsafe {
+                let src = src_ptr as *const u32;
+                for i in 0..n_elems {
+                    out.push(src.add(i).read_unaligned() as f32);
+                }
+            }
+            out
+        }
+        DType::I64 => {
+            let mut out = Vec::with_capacity(n_elems);
+            unsafe {
+                let src = src_ptr as *const i64;
+                for i in 0..n_elems {
+                    out.push(src.add(i).read_unaligned() as f32);
+                }
+            }
+            out
+        }
         // Trap: narrow slots deliberately keep the f32 read. Under
         // `ArenaWidthPolicy::Native` an integer/bool activation is written as
         // f32 ("widen at compute"), so this read runs past a natively-sized
