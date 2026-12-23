@@ -751,7 +751,7 @@ pub fn linear_encoder(
     let rank = x.shape.rank();
     let m = x.shape.dims()[rank - 2].unwrap_static();
     let (k, n) = p.in_out();
-    if !loader::f16_multiply_admits(m, k, n) {
+    if !loader::f16_multiply_admits(m, n, k) {
         bail!(
             "`{key}`: the f16 route was taken for another row count, but this multiply is \
              {m}×{k}×{n}, which does not admit the cooperative f16 kernel's tile \

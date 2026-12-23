@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
-use crate::loader::{Model, covers_a_group};
+use crate::loader::{Model, grouped_readahead};
 
 // 64 MiB: about sixteen tensor extents of these models, and below the 192 MiB at which the system's
 // advisory request blocks for its own duration instead of returning.
@@ -62,7 +62,7 @@ pub fn read_extents<T>(
     extents: &[Extent<T>],
     mut copy: impl FnMut(&Extent<T>, &[u8]) -> Result<()>,
 ) -> Result<()> {
-    if !covers_a_group() {
+    if !grouped_readahead() {
         for extent in extents.iter().rev() {
             extent
                 .model

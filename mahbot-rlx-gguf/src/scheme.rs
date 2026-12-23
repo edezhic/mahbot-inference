@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! [`GgmlType`] → RLX [`QuantScheme`]: the one table every consumer of packed GGUF
-//! weights maps file dtypes through.
+//! [`GgmlType`] → RLX [`QuantScheme`]: the full GGUF map of file dtypes to packed-quant
+//! schemes. The product admits a narrower subset (`mahbot-inference`'s `quant_of`).
 
 use crate::GgmlType;
 use mahbot_rlx_ir::quant::QuantScheme;

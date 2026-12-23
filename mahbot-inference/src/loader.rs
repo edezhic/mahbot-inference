@@ -35,10 +35,10 @@ pub(crate) fn opened(path: &Path) {
 }
 
 /// What a tensor is, by name and rank — a semantic label, not a storage decision: storage is the
-/// plan builder's, which may consult the class (the tagger reads `F16Linear` off it). So a class
-/// that names a role (the generation family's gate and post-norms) is still an ordinary weight,
-/// and a route that filters on `Class` must name every class it means to take rather than rely on
-/// `Linear2D` covering them.
+/// plan builder's, which derives `Store::F16Linear` for the tagger from `Class::Linear2D` plus
+/// F16 storage. So a class that names a role (the generation family's gate and post-norms) is
+/// still an ordinary weight, and a route that filters on `Class` must name every class it means
+/// to take rather than rely on `Linear2D` covering them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Class {
     Linear2D,
@@ -163,6 +163,8 @@ pub fn row_route(plan: &Plan) -> Rows {
     Rows::Packed(PackedRows { rows, cols, bytes })
 }
 
+/// The packed schemes the product admits, a subset of `mahbot_rlx_gguf::quant_scheme`'s full GGUF
+/// map.
 pub fn quant_of(dt: GgmlType) -> Option<QuantScheme> {
     Some(match dt {
         GgmlType::Q4K => QuantScheme::GgufQ4K,
@@ -177,7 +179,7 @@ pub fn quant_of(dt: GgmlType) -> Option<QuantScheme> {
 }
 
 #[must_use]
-pub fn f16_multiply_admits(m: usize, k: usize, n: usize) -> bool {
+pub fn f16_multiply_admits(m: usize, n: usize, k: usize) -> bool {
     mahbot_rlx_wgpu::coop_f16_f32acc_admits(m as u64, n as u64, k as u64)
 }
 
@@ -289,8 +291,9 @@ pub enum Lfm3Layer {
 }
 
 /// The generation family's declarations: one file, no projector, a head tied to its embedding
-/// table, and a per-layer array in place of one head count for the whole stack. The layer count
-/// is `kinds.len()`: the arrays are the declaration, not a number beside them.
+/// table, and a per-layer array in place of one head count for the whole stack. `lfm3.block_count`
+/// is required and must agree with both per-layer arrays; `kinds.len()` is only the in-memory
+/// count.
 #[derive(Clone, Debug)]
 pub struct Lfm3Config {
     /// `lfm3.context_length`: the longest sequence the file declares it is served over. The
@@ -572,9 +575,9 @@ pub fn classify(name: &str, rank: usize) -> Class {
     {
         return Class::ConvTranspose1D;
     }
-    // The generation family's own tensors. The short convolution's kernel is 2-D but is not a
+    // The generation family's own tensors: the short convolution's kernel is 2-D but is not a
     // matmul weight, so it cannot fall through to `Linear2D`; the gate and the two post-norms
-    // are named here so the block that reads them need not re-parse a name.
+    // are role labels (rank alone would call the post-norms `Vector`).
     if name.starts_with("blk.") {
         if name.ends_with(".shortconv.conv.weight") {
             return Class::ShortConvKernel;
@@ -968,14 +971,14 @@ impl Model {
         let bytes = self.file.tensor_bytes(t)?;
         let row_bytes = bytes_for_public(p.file, width)
             .ok_or_else(|| anyhow!("`{name}`: no byte size for {width} elements"))?;
-        let stride = p.ggml_shape[1];
+        let level_rows = p.ggml_shape[1];
         picks
             .iter()
             .map(|&(level, row)| {
-                if row >= stride {
-                    bail!("`{name}`: row {row} past the level's {stride} rows");
+                if row >= level_rows {
+                    bail!("`{name}`: row {row} past the level's {level_rows} rows");
                 }
-                let start = (level * stride + row) * row_bytes;
+                let start = (level * level_rows + row) * row_bytes;
                 let end = start + row_bytes;
                 if end > bytes.len() {
                     bail!("`{name}`: row {level}/{row} past {} bytes", bytes.len());
@@ -1012,7 +1015,9 @@ fn truncated(name: &str, start: u64, stop: u64, file_len: u64) -> anyhow::Error 
     )
 }
 
-pub(crate) fn covers_a_group() -> bool {
+/// Grouped readahead is macOS-only: it merges adjacent extents into one `F_RDADVISE` per group,
+/// while elsewhere each extent is mapped and advised on its own.
+pub(crate) fn grouped_readahead() -> bool {
     cfg!(target_os = "macos")
 }
 
