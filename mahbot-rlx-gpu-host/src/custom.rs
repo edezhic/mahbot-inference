@@ -99,22 +99,12 @@ pub fn run_custom_host_bytes<A: DeviceArena>(
         let n = sh.num_elements().unwrap_or(0);
         if is_byte_packed(sh.dtype()) {
             // U8/I8 are byte-packed, 4 elements per f32 slot: read the raw dtype
-            // bytes, never one f32 slot per element. Quantized weight params are
-            // immutable for the life of a compiled graph, so cache by arena offset.
-            let cached = PARAM_CACHE.with(|c| c.borrow().get(&byte_off).cloned());
-            let raw = if let Some(hit) = cached {
-                hit
-            } else {
-                let mut raw = vec![0u8; round_up_4(n)];
-                if n > 0 {
-                    a.dtoh(byte_off, &mut raw);
-                }
-                raw.truncate(n);
-                PARAM_CACHE.with(|c| {
-                    c.borrow_mut().insert(byte_off, raw.clone());
-                });
-                raw
-            };
+            // bytes, never one f32 slot per element.
+            let mut raw = vec![0u8; round_up_4(n)];
+            if n > 0 {
+                a.dtoh(byte_off, &mut raw);
+            }
+            raw.truncate(n);
             in_bufs.push(raw);
         } else {
             let mut raw = vec![0u8; n * 4];
@@ -161,16 +151,6 @@ pub fn run_custom_host_bytes<A: DeviceArena>(
             a.htod(out_byte_off, bytemuck::cast_slice(&out_f32));
         }
     }
-}
-
-thread_local! {
-    static PARAM_CACHE: std::cell::RefCell<std::collections::HashMap<usize, Vec<u8>>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
-}
-
-/// Drop cached int8/u8 params (after recompiling or swapping arenas).
-pub fn clear_custom_param_cache() {
-    PARAM_CACHE.with(|c| c.borrow_mut().clear());
 }
 
 /// U8/I8 live byte-packed (1 byte per element) in the f32-uniform arena, unlike Bool

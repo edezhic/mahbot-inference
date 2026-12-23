@@ -21,10 +21,7 @@ mod scan;
 mod vision;
 
 pub use conv_bwd::run_conv2d_backward_input;
-pub use custom::{
-    clear_custom_param_cache, dtype_bytes_to_f32, f32_slots_to_dtype, has_host_kernel,
-    run_custom_host_bytes,
-};
+pub use custom::{dtype_bytes_to_f32, f32_slots_to_dtype, has_host_kernel, run_custom_host_bytes};
 pub use gguf::{
     gguf_scheme_id, run_dequant_grouped_matmul_gguf, run_dequant_matmul_gguf, scheme_from_id,
     upload_param_bytes,
