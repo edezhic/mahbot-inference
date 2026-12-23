@@ -2984,7 +2984,7 @@ impl LayerStage for CodePredictorFrameStage {
 
         let hidden = emit::reshape(ctx, input.hir_id(), &[1, d_talker as i64]);
         let code0 = emit::h(ctx).input("code0_embed", Shape::new(&[1, d_talker], DType::F32));
-        let p = model.plan("a.gen.code.embd.weight")?.clone();
+        let p = model.plan("a.gen.code.embd.weight")?;
         let (d_embd, vocab, slots) = (p.ggml_shape[0], p.ggml_shape[1], p.ggml_shape[2]);
         assert_eq!(
             d_embd, d_talker,

@@ -1386,7 +1386,7 @@ impl Lanes {
             }
             Err(error) => {
                 self.build_ms = 0.0;
-                clip.owed_ms += owed;
+                clip.owed_ms = clip.owed_ms.max(owed);
                 Err(error)
             }
         }

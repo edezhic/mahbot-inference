@@ -90,13 +90,13 @@ pub fn is_placeholder(key: &str) -> bool {
 }
 
 /// Whether `name` is a parameter whose bytes came from a model file rather than one the build
-/// generated (a RoPE table, a zeros block).
+/// generated (for example the mel window, DFT tables and filters, or the CED position table).
 pub fn is_model_weight(origins: &HashMap<String, Arc<str>>, name: &str) -> bool {
     origins.contains_key(bare_name(name))
 }
 
 /// The file-backed model-weight bytes of the build whose origins are current on this thread. This
-/// is the same test [`crate::graphs::Runner::weights_bytes`] applies when it compiles; generated
+/// is the same test the compile applies inline in `graphs::Runner::compile_with`; generated
 /// parameters stay with graph work on both the planned and compiled sides.
 pub(crate) fn built_weights_bytes(graph: &mahbot_rlx_ir::Graph) -> u64 {
     let origins = peek_origins().unwrap_or_default();
@@ -438,7 +438,7 @@ impl WeightSource for LoaderWeights {
         if let Some((name, step)) = split_step(key) {
             return self.take_step_packed(name, step);
         }
-        let p = self.model.plan(key)?.clone();
+        let p = self.model.plan(key)?;
         match p.store {
             Store::Packed => {
                 let scheme = loader::quant_of(p.file)
@@ -479,7 +479,7 @@ impl LoaderWeights {
             }
             return self.take_step(name, step);
         }
-        let p = self.model.plan(key)?.clone();
+        let p = self.model.plan(key)?;
         if p.ggml_shape.len() == 2 {
             let (vals, k, n) = self.model.linear_f32(key)?;
             if transpose {
@@ -495,7 +495,7 @@ impl LoaderWeights {
     }
 
     fn take_step(&mut self, name: &str, step: usize) -> Result<(Vec<f32>, Vec<usize>)> {
-        let p = self.model.plan(name)?.clone();
+        let p = self.model.plan(name)?;
         let (k, n) = (p.ggml_shape[0], p.ggml_shape[1]);
         let (vals, _) = self.model.f32_file_order(name)?;
         let w = linear_slice(&vals, step, k, n);
@@ -503,7 +503,7 @@ impl LoaderWeights {
     }
 
     fn take_step_packed(&mut self, name: &str, step: usize) -> Result<Option<GgufPackedLinear>> {
-        let p = self.model.plan(name)?.clone();
+        let p = self.model.plan(name)?;
         if p.class != loader::Class::Stacked {
             bail!("`{name}#{step}`: `{name}` is not a stacked tensor");
         }
@@ -670,7 +670,7 @@ pub fn prefix_param(
 }
 
 pub fn conv_param(ctx: &mut FlowCtx<'_>, model: &Arc<Model>, name: &str) -> Result<HirNodeId> {
-    let p = model.plan(name)?.clone();
+    let p = model.plan(name)?;
     let dims = match p.dims.len() {
         4 => p.dims.clone(),
         3 => {
@@ -711,11 +711,10 @@ pub fn conv2d_dilated(
 
 pub fn conv_transpose_param(
     ctx: &mut FlowCtx<'_>,
-    model: &Model,
+    model: &Arc<Model>,
     name: &str,
 ) -> Result<(HirNodeId, usize, usize, usize)> {
-    note_origin(name, model);
-    let p = model.plan(name)?.clone();
+    let p = model.plan(name)?;
     if p.dims.len() != 3 {
         bail!(
             "`{name}`: expected a rank-3 ConvTranspose kernel, got {:?}",
@@ -723,8 +722,7 @@ pub fn conv_transpose_param(
         );
     }
     let (cin, cout, k) = (p.dims[0], p.dims[1], p.dims[2]);
-    let (vals, _) = model.f32_file_order(name)?;
-    let node = synth_param(ctx, name, vals, &[cin, cout, 1, k]);
+    let node = f32_param(ctx, model, name, &[cin, cout, 1, k])?;
     Ok((node, cin, cout, k))
 }
 

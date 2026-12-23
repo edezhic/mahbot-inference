@@ -118,9 +118,13 @@ impl Detector {
 #[doc(hidden)]
 pub const RECOGNISER_GAIN: f32 = 3.0;
 
-fn gain(samples: &[f32]) -> f32 {
+fn peak_reciprocal(samples: &[f32], floor: f32) -> f32 {
     let peak = samples.iter().fold(0f32, |m, v| m.max(v.abs()));
-    if peak > 0.0 { 1.0 / peak } else { 1.0 }
+    if peak > floor { 1.0 / peak } else { 1.0 }
+}
+
+fn gain(samples: &[f32]) -> f32 {
+    peak_reciprocal(samples, 0.0)
 }
 
 fn mask_of(audio: &[f32], detector: Detector) -> Vec<bool> {
@@ -145,8 +149,7 @@ fn condition(audio: &mut Cow<'_, [f32]>) -> f32 {
 }
 
 fn untouched_gain(samples: &[f32]) -> f32 {
-    let peak = samples.iter().fold(0f32, |m, v| m.max(v.abs()));
-    if peak > 1.0 { 1.0 / peak } else { 1.0 }
+    peak_reciprocal(samples, 1.0)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

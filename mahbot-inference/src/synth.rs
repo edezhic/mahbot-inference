@@ -26,13 +26,20 @@ pub const TTS_EOS_ID: usize = 151_673;
 pub const TTS_PAD_ID: usize = 151_671;
 pub const TTS_BOS_ID: usize = 151_672;
 pub const TTS_ROLE_IDS: [usize; 3] = [151_644, 77_091, 198];
-const TTS_PROMPT_ROWS: usize = TTS_ROLE_IDS.len() + 6;
 pub const TTS_CODEC_PAD: usize = 2_148;
 pub const TTS_CODEC_BOS: usize = 2_149;
 pub const TTS_CODEC_EOS: usize = 2_150;
 pub const TTS_CODEC_NOTTHINK: usize = 2_155;
 pub const TTS_CODEC_THINK_BOS: usize = 2_156;
 pub const TTS_CODEC_THINK_EOS: usize = 2_157;
+const TTS_CODEC_PROMPT: [usize; 5] = [
+    TTS_CODEC_NOTTHINK,
+    TTS_CODEC_THINK_BOS,
+    TTS_CODEC_THINK_EOS,
+    TTS_CODEC_PAD,
+    TTS_CODEC_BOS,
+];
+const TTS_PROMPT_ROWS: usize = TTS_ROLE_IDS.len() + TTS_CODEC_PROMPT.len() + 1;
 pub const TTS_REPEAT_PENALTY: f32 = 1.05;
 
 pub(crate) fn suppress_service(logits: &mut [f32], vocab: usize) {
@@ -89,15 +96,8 @@ pub(crate) fn talker_prompt(
     let mut wanted: Vec<usize> = Vec::new();
     wanted.extend_from_slice(&TTS_ROLE_IDS);
     wanted.extend_from_slice(text_ids);
-    wanted.push(first_text_id);
     wanted.extend_from_slice(&[TTS_EOS_ID, TTS_PAD_ID, TTS_BOS_ID]);
-    for &id in &[
-        TTS_CODEC_NOTTHINK,
-        TTS_CODEC_THINK_BOS,
-        TTS_CODEC_THINK_EOS,
-        TTS_CODEC_PAD,
-        TTS_CODEC_BOS,
-    ] {
+    for &id in &TTS_CODEC_PROMPT {
         wanted.push(TTS_TEXT_ROWS + id);
     }
     wanted.sort_unstable();
@@ -114,13 +114,15 @@ pub(crate) fn talker_prompt(
     let add = |a: &[f32], b: &[f32]| -> Vec<f32> { a.iter().zip(b).map(|(x, y)| x + y).collect() };
     let codec = |id: usize| row(TTS_TEXT_ROWS + id);
 
-    let mut codec_input: Vec<Vec<f32>> = Vec::with_capacity(6);
-    for id in [TTS_CODEC_NOTTHINK, TTS_CODEC_THINK_BOS, TTS_CODEC_THINK_EOS] {
+    let mut codec_input: Vec<Vec<f32>> = Vec::with_capacity(TTS_CODEC_PROMPT.len() + 1);
+    // The speaker row sits between the think markers and the pad/bos pair.
+    for &id in &TTS_CODEC_PROMPT[..3] {
         codec_input.push(codec(id)?);
     }
     codec_input.push(speaker_embed.to_vec());
-    codec_input.push(codec(TTS_CODEC_PAD)?);
-    codec_input.push(codec(TTS_CODEC_BOS)?);
+    for &id in &TTS_CODEC_PROMPT[3..] {
+        codec_input.push(codec(id)?);
+    }
     let pad = row(TTS_PAD_ID)?;
     let bos = row(TTS_BOS_ID)?;
     let mut prompt: Vec<Vec<f32>> = TTS_ROLE_IDS
@@ -313,6 +315,28 @@ impl Synthesis {
         self.build_ms
     }
 
+    fn draw_code(
+        &self,
+        logits: &mut [f32],
+        seen: &[usize],
+        seed: u64,
+        draw_index: &mut u64,
+    ) -> usize {
+        suppress_service(logits, self.body_vocab);
+        if !seen.is_empty() {
+            apply_repetition(logits, seen, TTS_REPEAT_PENALTY);
+        }
+        let code = host::draw(
+            logits,
+            self.top_k,
+            self.top_p,
+            self.temperature,
+            seed + *draw_index,
+        );
+        *draw_index += 1;
+        code
+    }
+
     fn generate(&mut self, text_ids: &[usize], seed: u64) -> Result<Vec<Vec<usize>>> {
         let d = self.cfg.d;
         if !fits_context(text_ids.len(), self.context) {
@@ -395,16 +419,7 @@ impl Synthesis {
 
         let mut code_seen: Vec<usize> = Vec::new();
         let mut draw_index = 0u64;
-        suppress_service(&mut logits, self.body_vocab);
-        apply_repetition(&mut logits, &code_seen, TTS_REPEAT_PENALTY);
-        let mut code0 = host::draw(
-            &logits,
-            self.top_k,
-            self.top_p,
-            self.temperature,
-            seed + draw_index,
-        );
-        draw_index += 1;
+        let mut code0 = self.draw_code(&mut logits, &code_seen, seed, &mut draw_index);
         let mut hidden = hidden;
         let mut all_codes: Vec<Vec<usize>> = Vec::new();
         let mut written = prompt_rows;
@@ -520,16 +535,7 @@ impl Synthesis {
                     .and_then(|v| v.get(..self.body_vocab))
                     .ok_or_else(|| anyhow!("the talker returned no logits at frame {f}"))?
                     .to_vec();
-                suppress_service(&mut logits, self.body_vocab);
-                apply_repetition(&mut logits, &code_seen, TTS_REPEAT_PENALTY);
-                code0 = host::draw(
-                    &logits,
-                    self.top_k,
-                    self.top_p,
-                    self.temperature,
-                    seed + draw_index,
-                );
-                draw_index += 1;
+                code0 = self.draw_code(&mut logits, &code_seen, seed, &mut draw_index);
             }
             all_codes.push(frame_codes);
         }

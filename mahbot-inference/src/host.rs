@@ -298,6 +298,9 @@ impl Chunks for &[u8] {
 
     fn read(&mut self, at: u64, into: &mut [u8]) -> usize {
         let from = at as usize;
+        if from >= self.len() {
+            return 0;
+        }
         let n = into.len().min(self.len().saturating_sub(from));
         into[..n].copy_from_slice(&self[from..from + n]);
         n
