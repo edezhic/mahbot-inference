@@ -61,13 +61,12 @@ fn compiled_with(
 }
 
 pub fn peak_rss() -> Option<u64> {
-    #[cfg(unix)]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        let mut usage = std::mem::MaybeUninit::<libc_rusage>::zeroed();
-        let rc = unsafe { getrusage(0, usage.as_mut_ptr()) };
+        let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+        let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
         if rc == 0 {
-            let usage = unsafe { usage.assume_init() };
-            let raw = usage.ru_maxrss as u64;
+            let raw = unsafe { usage.assume_init() }.ru_maxrss as u64;
             return Some(if cfg!(target_os = "macos") {
                 raw
             } else {
@@ -76,32 +75,6 @@ pub fn peak_rss() -> Option<u64> {
         }
     }
     None
-}
-
-#[cfg(unix)]
-#[repr(C)]
-struct libc_rusage {
-    ru_utime: [i64; 2],
-    ru_stime: [i64; 2],
-    ru_maxrss: i64,
-    ru_ixrss: i64,
-    ru_idrss: i64,
-    ru_isrss: i64,
-    ru_minflt: i64,
-    ru_majflt: i64,
-    ru_nswap: i64,
-    ru_inblock: i64,
-    ru_oublock: i64,
-    ru_msgsnd: i64,
-    ru_msgrcv: i64,
-    ru_nsignals: i64,
-    ru_nvcsw: i64,
-    ru_nivcsw: i64,
-}
-
-#[cfg(unix)]
-unsafe extern "C" {
-    fn getrusage(who: i32, usage: *mut libc_rusage) -> i32;
 }
 
 pub(crate) fn stdout_of(program: &str, args: &[&str]) -> Option<String> {
