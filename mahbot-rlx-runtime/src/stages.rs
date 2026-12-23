@@ -11,7 +11,6 @@ use mahbot_rlx_ir::Graph;
 use mahbot_rlx_ir::GraphModule;
 use mahbot_rlx_ir::OpKind;
 use mahbot_rlx_ir::hir::HirModule;
-use mahbot_rlx_ir::lir::LirModule;
 
 use crate::CompileOptions;
 
@@ -148,10 +147,6 @@ pub fn maybe_log_fusion(report: &FusionReport) {
     if mahbot_rlx_ir::env::flag("RLX_FUSION_REPORT") {
         eprintln!("{report}");
     }
-}
-
-pub fn graph_from_lir(lir: LirModule) -> Graph {
-    lir.into_graph()
 }
 
 #[cfg(test)]

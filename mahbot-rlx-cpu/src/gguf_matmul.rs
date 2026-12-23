@@ -868,19 +868,6 @@ pub fn grouped_moe_unpermute_out(
     }
 }
 
-/// Parallel fused matmul — delegates to [`gguf_matmul_bt_dispatch`].
-pub fn gguf_matmul_bt_parallel(
-    x: &[f32],
-    w_bytes: &[u8],
-    out: &mut [f32],
-    m: usize,
-    k: usize,
-    n: usize,
-    scheme: QuantScheme,
-) {
-    gguf_matmul_bt_dispatch(x, w_bytes, out, m, k, n, scheme);
-}
-
 /// Decode GEMV (`m == 1`) for a caller that allows no nesting ([`gguf_matmul_bt_serial`]) and for every
 /// shape below the packed arm's floor: one route at every pool width, so its readers — a multi-worker
 /// process's MoE groups and a small single-row multiply — keep the route and the answer they have.

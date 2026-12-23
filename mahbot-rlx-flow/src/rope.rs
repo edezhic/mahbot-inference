@@ -4,8 +4,6 @@
 
 //! Rotary Position Embedding (RoPE) frequency + table builders.
 
-use mahbot_rlx_ir::GraphExt;
-
 use std::f64::consts::PI;
 
 /// Per-pair inverse frequencies `inv_freq[i] = 1 / theta^(2i / head_dim)`; `head_dim` is the full rotary dimension, so the result has `head_dim / 2`.
@@ -387,42 +385,6 @@ pub fn rotary_time_tables(
         }
     }
     (cos, sin, nsin)
-}
-
-/// `rotate_half([x₀, x₁, x₂, x₃, …]) = [-x₁, x₀, -x₃, x₂, …]` on `[B, H, N, dₕ]` — the adjacent-lane (GptJ) pairing, built from shape ops because `Op::Rope` wants half-width cache rows and indexes a per-token table by `B·H·N` chunks.
-pub fn rotate_half_gptj(
-    g: &mut mahbot_rlx_ir::Graph,
-    x: mahbot_rlx_ir::NodeId,
-    b: usize,
-    h: usize,
-    n: usize,
-    dh: usize,
-) -> mahbot_rlx_ir::NodeId {
-    let d2 = (dh / 2) as i64;
-    let xr = g.reshape_(x, vec![b as i64, h as i64, n as i64, d2, 2]);
-    let x1 = g.narrow_(xr, 4, 0, 1);
-    let x2 = g.narrow_(xr, 4, 1, 1);
-    let nx2 = g.neg(x2);
-    let stacked = g.concat_(vec![nx2, x1], 4);
-    g.reshape_(stacked, vec![b as i64, h as i64, n as i64, dh as i64])
-}
-
-/// Apply a rotary rotation from supplied tables: `x·cos + rotate_half(x)·sin`.
-#[allow(clippy::too_many_arguments)]
-pub fn rotate_by_tables(
-    g: &mut mahbot_rlx_ir::Graph,
-    x: mahbot_rlx_ir::NodeId,
-    cos4: mahbot_rlx_ir::NodeId,
-    sin4: mahbot_rlx_ir::NodeId,
-    b: usize,
-    h: usize,
-    n: usize,
-    dh: usize,
-) -> mahbot_rlx_ir::NodeId {
-    let xc = g.mul(x, cos4);
-    let rh = rotate_half_gptj(g, x, b, h, n, dh);
-    let rs = g.mul(rh, sin4);
-    g.add(xc, rs)
 }
 
 #[cfg(test)]

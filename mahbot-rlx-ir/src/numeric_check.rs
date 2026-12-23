@@ -186,15 +186,6 @@ impl DebugScanner {
         self.mode != DebugMode::Off
     }
 
-    pub fn check_outputs(&self, graph: &Graph, outputs: &[Vec<f32>]) {
-        if self.mode == DebugMode::Off {
-            return;
-        }
-        for (buf, &id) in outputs.iter().zip(graph.outputs.iter()) {
-            self.check(graph, id, buf, &[]);
-        }
-    }
-
     pub fn check(
         &self,
         graph: &Graph,

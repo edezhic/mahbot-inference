@@ -121,46 +121,9 @@ impl Graph {
         self.narrow_(recovered, last, 0, n)
     }
 
-    /// 1D convolution via the convolution theorem (`rfft` → complex multiply → `irfft`).
-    pub fn fft_conv1d(&mut self, a: NodeId, b: NodeId, n_fft: usize, norm: FftNorm) -> NodeId {
-        let n_fft = n_fft.max(crate::fft::next_pow2(
-            self.shape(a).dim(self.shape(a).rank() - 1).unwrap_static()
-                + self.shape(b).dim(self.shape(b).rank() - 1).unwrap_static()
-                - 1,
-        ));
-        let pad_a = self.pad_axis_to_len(a, n_fft);
-        let pad_b = self.pad_axis_to_len(b, n_fft);
-        let (a_re, a_im) = self.rfft(pad_a, norm);
-        let (b_re, b_im) = self.rfft(pad_b, norm);
-        let ar_br = self.mul(a_re, b_re);
-        let ai_bi = self.mul(a_im, b_im);
-        let prod_re = self.sub(ar_br, ai_bi);
-        let ar_bi = self.mul(a_re, b_im);
-        let ai_br = self.mul(a_im, b_re);
-        let prod_im = self.add(ar_bi, ai_br);
-        let out_len = self.shape(a).dim(self.shape(a).rank() - 1).unwrap_static()
-            + self.shape(b).dim(self.shape(b).rank() - 1).unwrap_static()
-            - 1;
-        self.irfft(prod_re, prod_im, out_len.max(1), norm)
-    }
-
     fn reverse_last_axis(&mut self, x: NodeId) -> NodeId {
         let last = self.shape(x).rank() - 1;
         self.reverse(x, vec![last])
-    }
-
-    fn pad_axis_to_len(&mut self, x: NodeId, len: usize) -> NodeId {
-        let shape = self.shape(x).clone();
-        let last = shape.rank() - 1;
-        let n = shape.dim(last).unwrap_static();
-        if n >= len {
-            return self.narrow_(x, last, 0, len);
-        }
-        let pad_len = len - n;
-        let mut pad_dims: Vec<usize> = shape.dims().iter().map(|d| d.unwrap_static()).collect();
-        pad_dims[last] = pad_len;
-        let zeros = self.zeros_tensor(&Shape::new(&pad_dims, shape.dtype()));
-        self.concat_(vec![x, zeros], last)
     }
 
     fn zeros_tensor(&mut self, shape: &Shape) -> NodeId {

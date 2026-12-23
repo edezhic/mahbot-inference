@@ -33,10 +33,6 @@ fn nearest_i32(x: f32) -> i32 {
 
 // ── byte-count for encoder output ──
 
-pub fn encoded_bytes(dtype: GgmlType, n: usize) -> Option<usize> {
-    crate::bytes_for_public(dtype, n)
-}
-
 // ── legacy formats ──
 
 pub fn quantize_q8_0_block(src: &[f32], out: &mut [u8]) {

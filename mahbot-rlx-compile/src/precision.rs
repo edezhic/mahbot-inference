@@ -43,9 +43,6 @@ impl CastConfig {
             round_sf: false,
         }
     }
-    pub fn is_noop(&self, in_dtype: DType) -> bool {
-        self.out_dtype == in_dtype && self.sf_block.is_none()
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

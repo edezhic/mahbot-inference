@@ -80,13 +80,6 @@ pub struct MelBands {
 }
 
 impl MelBands {
-    /// Retained coefficients — how much of the dense bank actually mattered.
-    pub fn nonzeros(&self) -> usize {
-        self.weight.len()
-    }
-}
-
-impl MelBands {
     pub fn from_dense(filters: &[f32], n_mels: usize, n_bins: usize) -> Self {
         let mut offset = Vec::with_capacity(n_mels);
         let mut span = Vec::with_capacity(n_mels + 1);

@@ -72,25 +72,6 @@ impl HwModel {
         let neon_time = flops / self.neon_flops;
         neon_time < blas_time
     }
-
-    /// Should we fuse the entire transformer layer into one thunk? True when intermediates fit in L1 and
-    /// per-thunk overhead dominates.
-    pub fn prefer_fused_layer(
-        &self,
-        batch: usize,
-        seq: usize,
-        hidden: usize,
-        intermediate: usize,
-    ) -> bool {
-        let m = batch * seq;
-        // Estimate intermediate buffer sizes
-        let qkv_bytes = m * 3 * hidden * 4;
-        let attn_bytes = m * hidden * 4;
-        let ffn_bytes = m * intermediate * 4;
-        let total_bytes = qkv_bytes + 2 * attn_bytes + ffn_bytes;
-        // Fuse if total intermediates fit in L2 (L1 would be ideal but tight)
-        total_bytes <= self.l2_bytes / 2
-    }
 }
 
 /// Global hardware model singleton.

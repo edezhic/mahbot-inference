@@ -73,13 +73,6 @@ impl GgufWriter {
         }
     }
 
-    /// Persists as `general.alignment` in the output file.
-    pub fn with_alignment(mut self, alignment: u64) -> Self {
-        assert!(alignment.is_power_of_two() && alignment >= 8);
-        self.alignment = alignment;
-        self
-    }
-
     pub fn set_meta(&mut self, key: impl Into<String>, value: MetaValue) {
         self.metadata.insert(key.into(), value);
     }

@@ -47,10 +47,7 @@ pub use fk_fusion::{
     DecomposeFusionRegions, FuseBatchPreprocess, FuseRegionPrologue, MarkBatchSliceRegions,
     MarkTransformRegions,
 };
-pub use fk_graphs::{
-    batch_narrow_relu_primitive_graph, batch_narrow_relu_regions_graph, nchw, resize_relu_graph,
-    resize_relu_region_graph,
-};
+pub use fk_graphs::nchw;
 pub use fusion::{
     FuseAdaLayerNorm, FuseAttentionBlock, FuseConvAffineAct, FuseConvBiasAct, FuseGatedResidual,
     FuseMatMulBiasAct, FuseMatMulResidual, FuseResidualLN, FuseResidualRmsNorm, FuseRmsNormReshape,

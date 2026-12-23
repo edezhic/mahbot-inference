@@ -257,26 +257,6 @@ pub fn fft_meta(shape: &Shape) -> FftMeta {
     }
 }
 
-/// Prime factors of `n` (`n >= 2`), ascending.
-pub fn prime_factors(mut n: usize) -> Vec<usize> {
-    if n < 2 {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    let mut d = 2usize;
-    while d * d <= n {
-        while n.is_multiple_of(d) {
-            out.push(d);
-            n /= d;
-        }
-        d += 1;
-    }
-    if n > 1 {
-        out.push(n);
-    }
-    out
-}
-
 /// Byte span in the arena covering FFT src/dst row regions (for partial host sync).
 pub fn fft_arena_byte_span(
     src_byte_off: usize,

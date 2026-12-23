@@ -233,21 +233,6 @@ impl HirModule {
         id
     }
 
-    pub fn label_nodes_since(&mut self, from: usize, name: &str) {
-        if name.is_empty() {
-            return;
-        }
-        for i in from..self.nodes.len() {
-            let is_generic = {
-                let n = &self.nodes[i];
-                n.name.is_none() || n.name.as_deref() == default_hir_block_label(&n.op).as_deref()
-            };
-            if is_generic {
-                self.nodes[i].name = Some(name.to_string());
-            }
-        }
-    }
-
     fn push_block(
         &mut self,
         op: HirOp,
@@ -279,18 +264,6 @@ impl HirModule {
 
     pub fn input(&mut self, name: impl Into<String>, shape: Shape) -> HirNodeId {
         self.push(HirOp::Input { name: name.into() }, vec![], shape, None)
-    }
-
-    /// `[batch, seq, hidden]` input with symbolic leading axes.
-    pub fn input_batch_seq(
-        &mut self,
-        name: impl Into<String>,
-        batch: u32,
-        seq: u32,
-        hidden: usize,
-        dtype: crate::DType,
-    ) -> HirNodeId {
-        self.input(name, Shape::batch_seq(batch, seq, hidden, dtype))
     }
 
     pub fn param(&mut self, name: impl Into<String>, shape: Shape) -> HirNodeId {
@@ -868,22 +841,6 @@ impl HirModule {
     /// Lower this module to MIR.
     pub fn lower_to_mir(self) -> Result<MirModule, LowerError> {
         lower::lower_module(self)
-    }
-
-    /// Wrap an existing MIR `Graph` as a HIR module (`HirOp::Mir` per node).
-    /// Enables `Session::compile_hir` for legacy graph builders during migration.
-    pub fn wrap_mir_graph(graph: crate::Graph) -> Self {
-        use std::collections::HashMap;
-        let mut hir = Self::new(graph.name.clone()).with_fusion_policy(FusionPolicy::Direct);
-        let mut map: HashMap<crate::NodeId, HirNodeId> = HashMap::new();
-        for node in graph.nodes() {
-            let inputs: Vec<HirNodeId> = node.inputs.iter().map(|&id| map[&id]).collect();
-            let id = hir.mir(node.op.clone(), inputs, node.shape.clone());
-            map.insert(node.id, id);
-        }
-        let outputs: Vec<HirNodeId> = graph.outputs.iter().map(|&id| map[&id]).collect();
-        hir.set_outputs(outputs);
-        hir
     }
 }
 

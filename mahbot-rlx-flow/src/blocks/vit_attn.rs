@@ -31,36 +31,6 @@ impl VitSelfAttnStage {
     pub fn new(spec: VitSelfAttnSpec) -> Self {
         Self { spec }
     }
-
-    pub fn dinov2(layer_prefix: impl Into<String>, hidden_size: usize, num_heads: usize) -> Self {
-        let p = layer_prefix.into();
-        Self::new(VitSelfAttnSpec {
-            qkv_weight: format!("{p}.attn.qkv.weight"),
-            qkv_bias: format!("{p}.attn.qkv.bias"),
-            out_weight: format!("{p}.attn.proj.weight"),
-            out_bias: format!("{p}.attn.proj.bias"),
-            hidden_size,
-            num_heads,
-            head_dim: hidden_size / num_heads,
-        })
-    }
-
-    pub fn nomic_vision(
-        layer_prefix: impl Into<String>,
-        hidden_size: usize,
-        num_heads: usize,
-    ) -> Self {
-        let p = layer_prefix.into();
-        Self::new(VitSelfAttnSpec {
-            qkv_weight: format!("{p}.attn.Wqkv.weight"),
-            qkv_bias: format!("{p}.attn.Wqkv.bias"),
-            out_weight: format!("{p}.attn.out_proj.weight"),
-            out_bias: format!("{p}.attn.out_proj.bias"),
-            hidden_size,
-            num_heads,
-            head_dim: hidden_size / num_heads,
-        })
-    }
 }
 
 impl BlockStage for VitSelfAttnStage {

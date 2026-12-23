@@ -12,7 +12,6 @@ use anyhow::Result;
 
 use crate::context::FlowCtx;
 use crate::escape::Emit;
-use crate::stage::FlowStage;
 use crate::value::FlowValue;
 
 /// Well-known stream ids (conventions only — any string works).
@@ -142,16 +141,4 @@ impl LoadStreamStage {
 #[allow(dead_code)]
 pub(crate) fn stream_snapshot(state: &crate::context::FlowState) -> HashMap<String, FlowValue> {
     state.streams.clone()
-}
-
-pub fn dual_stream_stage(
-    name: impl Into<String>,
-    stream_a: impl Into<String>,
-    stream_b: impl Into<String>,
-    f: impl Fn(&mut Emit<'_>, FlowValue, FlowValue) -> Result<(FlowValue, FlowValue)>
-    + Send
-    + Sync
-    + 'static,
-) -> FlowStage {
-    FlowStage::DualStream(DualStreamStage::new(name, stream_a, stream_b, f))
 }

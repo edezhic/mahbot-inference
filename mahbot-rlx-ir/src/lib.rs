@@ -65,11 +65,10 @@ pub mod verify;
 
 pub use async_copy::{AsyncCopy, BarrierToken, DoubleBuffer, SyncCopy};
 pub use attention_layout::{
-    AttentionGeom, AttentionLaunchStrides, Rank4Layout, Rank4Undecided, attention_geom,
-    attention_launch_strides, cpu_attention_bshd, cpu_attention_packed_bshd_qkv,
-    detect_packed_bshd_qkv_attention, mask_strides_bhsd, mask_strides_for_shape,
-    packed_bshd_narrow_elidable, packed_bshd_qkv_strides, rank4_layout, strides_bhsd, strides_bshd,
-    strides_for_shape,
+    AttentionGeom, Rank4Layout, Rank4Undecided, attention_geom, cpu_attention_bshd,
+    cpu_attention_packed_bshd_qkv, detect_packed_bshd_qkv_attention, mask_strides_bhsd,
+    mask_strides_for_shape, packed_bshd_narrow_elidable, packed_bshd_qkv_strides, rank4_layout,
+    strides_bhsd, strides_bshd, strides_for_shape,
 };
 pub use capability::{N_KINDS, OpCaps, fused_kinds};
 pub use compose::{ComposeError, Part, Partition, Splice, Spliced};
@@ -101,7 +100,7 @@ pub use inspect::{
     inspect_buffer_plan, inspect_graph, inspect_graph_diff, inspect_hir, inspect_hir_stats,
     inspect_lir, inspect_mir, inspect_mir_diff, inspect_mir_stats,
 };
-pub use layout::{Coord2, Ragged, ShapeTuple, Strides2, Strides3, Tile2, Tile3};
+pub use layout::{Coord2, Ragged, ShapeTuple, Strides3, Tile2, Tile3};
 pub use lir::{
     LirBufferPlan, LirBufferSlot, LirFingerprint, LirIoManifest, LirModule, LirViewAlias,
 };
@@ -109,7 +108,7 @@ pub use logical_kernel::{
     KernelDispatchConfig, KernelDispatchPolicy, LogicalKernelEntry, logical_kinds_in_graph,
     registered_logical_kernels, should_lower_to_common,
 };
-pub use measure::{CacheBuster, Tick, time_ns};
+pub use measure::{CacheBuster, Tick};
 pub use mir::{MirModule, MirNode, MirNodeId, MirOp};
 pub use module::{GraphModule, GraphStage};
 pub use number_format::{FloatFormat, FormatScaling, NumberFormat};
@@ -151,7 +150,7 @@ pub fn hir_to_graph(hir: HirModule) -> Result<Graph, hir::LowerError> {
     Ok(hir.lower_to_mir()?.into_graph())
 }
 
-pub use binding_manifest::{BindingManifest, IoBindingEntry, WeightBlock};
+pub use binding_manifest::{BindingManifest, IoBindingEntry};
 pub use component::{CompilationMode, ModelComponent};
 pub use hir_extension::{
     HirExtensionFn, apply_hir_extensions, apply_hir_extensions_named, register_hir_extension,

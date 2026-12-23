@@ -2,16 +2,12 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use std::sync::Arc;
-
 use anyhow::Result;
 use mahbot_rlx_ir::HirGraphExt;
 use mahbot_rlx_ir::hir::HirMut;
 
-use super::{BlockStage, VitSelfAttnStage};
+use super::BlockStage;
 use crate::context::FlowCtx;
-use crate::layer::LayerStack;
-use crate::stage::FlowStage;
 use crate::value::FlowValue;
 
 /// NomicVision SwiGLU FFN with intermediate LayerNorm.
@@ -53,58 +49,5 @@ impl BlockStage for VisionSwiGluFfnStage {
         let down_mm = gb.mm(normed, fc2_w);
         let out = gb.add(down_mm, fc2_b);
         Ok(Some(ctx.wrap(out, input.shape.clone())))
-    }
-}
-
-/// Fused NomicVision encoder block.
-pub fn nomic_vision_layer_fused(
-    layer_idx: usize,
-    hidden_size: usize,
-    num_heads: usize,
-    eps: f32,
-) -> FlowStage {
-    let lp = format!("layers.{layer_idx}");
-    FlowStage::Named {
-        name: format!("layer{layer_idx}"),
-        inner: Arc::new(
-            LayerStack::named(lp.clone())
-                .residual_save()
-                .layer_norm(
-                    format!("{lp}.norm1.weight"),
-                    format!("{lp}.norm1.bias"),
-                    eps,
-                )
-                .stage(FlowStage::VitSelfAttn(VitSelfAttnStage::nomic_vision(
-                    &lp,
-                    hidden_size,
-                    num_heads,
-                )))
-                .residual_add()
-                .residual_save()
-                .layer_norm(
-                    format!("{lp}.norm2.weight"),
-                    format!("{lp}.norm2.bias"),
-                    eps,
-                )
-                .stage(FlowStage::VisionSwiGluFfn(VisionSwiGluFfnStage::new(
-                    &lp, eps,
-                )))
-                .residual_add()
-                .build()
-                .unwrap_sequence(),
-        ),
-    }
-}
-
-trait UnwrapSequence {
-    fn unwrap_sequence(self) -> FlowStage;
-}
-
-impl UnwrapSequence for FlowStage {
-    fn unwrap_sequence(self) -> FlowStage {
-        match self {
-            FlowStage::Named { inner, .. } => (*inner).clone(),
-            other => other,
-        }
     }
 }

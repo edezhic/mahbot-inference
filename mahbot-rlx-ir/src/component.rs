@@ -97,11 +97,6 @@ impl ModelComponent {
     pub fn dim_binding(&self) -> crate::DimBinding {
         self.variant.dim_binding()
     }
-
-    /// Stable on-disk prefix for `mahbot_rlx_runtime::AotCache` (`{base}__{binding_hash}` per variant).
-    pub fn aot_disk_base(&self) -> String {
-        format!("rlx_{:016x}", self.cache_key())
-    }
 }
 
 #[cfg(test)]

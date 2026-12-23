@@ -47,47 +47,6 @@ use super::run::copy_route_for;
 use super::*;
 
 impl WgpuExecutable {
-    /// Test hook: first `Step::Attention` Q sequence stride (600 = packed QKV).
-    #[doc(hidden)]
-    pub fn test_attn_q_seq_stride(&self) -> Option<u32> {
-        self.schedule.iter().find_map(|s| {
-            if let Step::Attention { params, .. } = s {
-                Some(params.q_seq_stride)
-            } else {
-                None
-            }
-        })
-    }
-
-    /// Test hook: `(q_off, k_off, v_off, q_seq_stride)` for the first attention step.
-    #[doc(hidden)]
-    pub fn test_attn_offsets_and_stride(&self) -> Option<(u32, u32, u32, u32)> {
-        self.schedule.iter().find_map(|s| {
-            if let Step::Attention { params, .. } = s {
-                Some((
-                    params.q_off,
-                    params.k_off,
-                    params.v_off,
-                    params.q_seq_stride,
-                ))
-            } else {
-                None
-            }
-        })
-    }
-
-    #[doc(hidden)]
-    pub fn test_arena_offset_elems(&self, id: NodeId) -> u32 {
-        (self.arena.offset(id) / 4) as u32
-    }
-
-    #[doc(hidden)]
-    pub fn test_slot_bytes(&self, id: NodeId) -> Option<(usize, usize)> {
-        self.arena
-            .has(id)
-            .then(|| (self.arena.offset(id), self.arena.len_of(id)))
-    }
-
     #[doc(hidden)]
     pub fn test_step_names(&self) -> Vec<&'static str> {
         self.schedule.iter().map(step_name).collect()

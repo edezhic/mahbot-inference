@@ -16,22 +16,6 @@ pub struct GatherLastTokenStage {
     pub input_name: String,
 }
 
-impl GatherLastTokenStage {
-    pub fn dynamic(batch: usize) -> Self {
-        Self {
-            batch,
-            input_name: "last_token_idx".into(),
-        }
-    }
-
-    pub fn static_last(batch: usize, seq: usize) -> Self {
-        Self {
-            batch,
-            input_name: format!("__static_last_{seq}"),
-        }
-    }
-}
-
 impl BlockStage for GatherLastTokenStage {
     fn emit(&self, ctx: &mut FlowCtx<'_>, input: FlowValue) -> Result<Option<FlowValue>> {
         let id = if self.input_name.starts_with("__static_last_") {

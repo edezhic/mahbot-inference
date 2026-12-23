@@ -62,11 +62,6 @@ impl OpCaps {
         self.0 & other.0 == other.0
     }
 
-    /// Does this set share any flag with `other`?
-    pub const fn intersects(self, other: Self) -> bool {
-        self.0 & other.0 != 0
-    }
-
     /// True when no capability is set.
     pub const fn is_empty(self) -> bool {
         self.0 == 0

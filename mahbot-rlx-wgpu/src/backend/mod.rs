@@ -1202,47 +1202,6 @@ impl WgpuExecutable {
         self.attention_dense_coop_declines
     }
 
-    /// Debug helper: run forward, then read every node slot back and
-    /// report the first node whose output contains a NaN, plus a
-    /// summary of the *previous* finite node's value range so the
-    /// caller can see the input that broke. Slow — diagnosis only.
-    pub fn debug_first_nan_node(
-        &mut self,
-        inputs: &[(&str, &[f32])],
-    ) -> Option<(usize, String, String)> {
-        let _ = self.run(inputs);
-        let dev = wgpu_device().expect("mahbot-rlx-wgpu: device gone");
-        let mut prev_summary = String::from("(none)");
-        for (i, node) in self.graph.nodes().iter().enumerate() {
-            if !self.arena.has(node.id) {
-                continue;
-            }
-            let elems = node.shape.num_elements().unwrap_or(0);
-            if elems == 0 {
-                continue;
-            }
-            let data = self.read_f32(&dev.device, &dev.queue, node.id);
-            let nan_count = data.iter().filter(|v| v.is_nan()).count();
-            let inf_count = data.iter().filter(|v| v.is_infinite()).count();
-            if nan_count > 0 || inf_count > 0 {
-                return Some((i, format!("{:?}", node.op), prev_summary));
-            }
-            let max = data.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let min = data.iter().copied().fold(f32::INFINITY, f32::min);
-            let abs_max = data.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
-            prev_summary = format!(
-                "node #{i} {:?} shape={:?}  min={min:.6e} max={max:.6e} |max|={abs_max:.6e}",
-                node.op,
-                node.shape
-                    .dims()
-                    .iter()
-                    .map(|d| format!("{d:?}"))
-                    .collect::<Vec<_>>()
-            );
-        }
-        None
-    }
-
     pub fn output_dtypes(&self) -> Vec<mahbot_rlx_ir::DType> {
         self.graph
             .outputs

@@ -44,56 +44,6 @@ pub struct Qwen3DecodeLayerStage {
     pub tap_out: Option<Arc<Mutex<Vec<mahbot_rlx_ir::HirNodeId>>>>,
 }
 
-impl Qwen3DecodeLayerStage {
-    pub fn layer(
-        layer_idx: usize,
-        spec: Qwen3DecodeLayerSpec,
-        kv_out: Arc<Mutex<Vec<mahbot_rlx_ir::HirNodeId>>>,
-    ) -> Self {
-        Self {
-            layer_prefix: format!("model.layers.{layer_idx}"),
-            spec,
-            layer_idx,
-            kv_out,
-            qk_out: None,
-            tap_out: None,
-        }
-    }
-
-    pub fn layer_with_qk(
-        layer_idx: usize,
-        spec: Qwen3DecodeLayerSpec,
-        kv_out: Arc<Mutex<Vec<mahbot_rlx_ir::HirNodeId>>>,
-        qk_out: Arc<Mutex<Vec<mahbot_rlx_ir::HirNodeId>>>,
-    ) -> Self {
-        Self {
-            layer_prefix: format!("model.layers.{layer_idx}"),
-            spec,
-            layer_idx,
-            kv_out,
-            qk_out: Some(qk_out),
-            tap_out: None,
-        }
-    }
-
-    /// Layer that also exports its residual-stream input to `tap_out`.
-    pub fn layer_with_tap(
-        layer_idx: usize,
-        spec: Qwen3DecodeLayerSpec,
-        kv_out: Arc<Mutex<Vec<mahbot_rlx_ir::HirNodeId>>>,
-        tap_out: Arc<Mutex<Vec<mahbot_rlx_ir::HirNodeId>>>,
-    ) -> Self {
-        Self {
-            layer_prefix: format!("model.layers.{layer_idx}"),
-            spec,
-            layer_idx,
-            kv_out,
-            qk_out: None,
-            tap_out: Some(tap_out),
-        }
-    }
-}
-
 impl BlockStage for Qwen3DecodeLayerStage {
     fn emit(&self, ctx: &mut FlowCtx<'_>, input: FlowValue) -> Result<Option<FlowValue>> {
         let decode = ctx

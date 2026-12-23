@@ -342,14 +342,6 @@ impl MetaValue {
             _ => None,
         }
     }
-    /// First element of an Array as `u32`, and a scalar as itself: GGUF writers
-    /// encode some fields per-layer and others as one scalar.
-    pub fn as_first_u32(&self) -> Option<u32> {
-        match self {
-            Self::Array(items) => items.first().and_then(MetaValue::as_u32),
-            other => other.as_u32(),
-        }
-    }
     pub fn as_array(&self) -> Option<&[MetaValue]> {
         match self {
             Self::Array(items) => Some(items.as_slice()),

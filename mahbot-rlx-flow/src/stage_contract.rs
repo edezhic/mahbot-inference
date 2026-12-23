@@ -27,11 +27,6 @@ impl StageArtifacts {
             side_outputs: Vec::new(),
         }
     }
-
-    pub fn with_side(mut self, name: impl Into<String>, shape: Shape) -> Self {
-        self.side_outputs.push((name.into(), shape));
-        self
-    }
 }
 
 /// Layer block with an explicit artifact contract (for new blocks and plugins).

@@ -89,16 +89,6 @@ fn cntfrq_hz() -> u64 {
     })
 }
 
-/// Time `f`, returning `(result, elapsed_ns)`. Inlined so the surrounding
-/// loop can keep the closure body in registers.
-#[inline(always)]
-pub fn time_ns<R>(f: impl FnOnce() -> R) -> (R, u64) {
-    let t0 = Tick::now();
-    let r = f();
-    let t1 = Tick::now();
-    (r, t1.elapsed_ns(t0))
-}
-
 pub struct CacheBuster {
     buf: Vec<u8>,
 }

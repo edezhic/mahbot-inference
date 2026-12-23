@@ -109,38 +109,6 @@ pub fn scheme_roundtrip_rows(
     ))
 }
 
-pub fn residual_matmul_ref(
-    a: &[f32],
-    b: &[f32],
-    m: usize,
-    k: usize,
-    n: usize,
-    fmt: ScaledFormat,
-    levels: usize,
-    block: usize,
-) -> Vec<f32> {
-    // A rows are K-vectors; B columns are K-vectors → quantize Bᵀ rows.
-    let aq = dequant_rows(a, m, k, fmt, levels, block);
-    let mut bt = vec![0.0f32; n * k];
-    for i in 0..k {
-        for j in 0..n {
-            bt[j * k + i] = b[i * n + j];
-        }
-    }
-    let bq = dequant_rows(&bt, n, k, fmt, levels, block);
-    let mut c = vec![0.0f32; m * n];
-    for r in 0..m {
-        for j in 0..n {
-            let mut s = 0.0f32;
-            for i in 0..k {
-                s += aq[r * k + i] * bq[j * k + i];
-            }
-            c[r * n + j] = s;
-        }
-    }
-    c
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

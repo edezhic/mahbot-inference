@@ -169,10 +169,6 @@ impl AnalysisManager {
         (self.hits, self.misses)
     }
 
-    pub fn is_cached<A: Analysis>(&self) -> bool {
-        self.cache.contains_key(&TypeId::of::<A>())
-    }
-
     pub fn len(&self) -> usize {
         self.cache.len()
     }
@@ -283,14 +279,6 @@ impl UseCounts {
     pub fn is_live(&self, id: NodeId) -> bool {
         self.live.get(id.0 as usize).copied().unwrap_or(false)
     }
-
-    pub fn dead_nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
-        self.live
-            .iter()
-            .enumerate()
-            .filter(|&(_, &live)| !live)
-            .map(|(i, _)| NodeId(i as u32))
-    }
 }
 
 /// [`UseCounts`] built on first use.
@@ -343,10 +331,6 @@ impl<'g> LazyUseCounts<'g> {
         }
     }
 
-    pub fn was_built(&self) -> bool {
-        self.cell.get().is_some()
-    }
-
     pub fn users(&self, id: NodeId) -> &[NodeId] {
         self.get().users(id)
     }
@@ -389,14 +373,6 @@ impl OpKindIndex {
 
     pub fn contains_any(&self, kinds: &[OpKind]) -> bool {
         kinds.iter().any(|&k| self.contains(k))
-    }
-
-    pub fn nodes_of(&self, kind: OpKind) -> &[NodeId] {
-        self.by_kind.get(&kind).map(Vec::as_slice).unwrap_or(&[])
-    }
-
-    pub fn distinct_kinds(&self) -> usize {
-        self.by_kind.len()
     }
 }
 

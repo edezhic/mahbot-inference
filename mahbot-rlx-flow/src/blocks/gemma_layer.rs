@@ -12,7 +12,6 @@ use super::{
 };
 use crate::layer::LayerStack;
 use crate::stage::FlowStage;
-use mahbot_rlx_ir::op::MaskKind;
 
 /// Per-architecture layer recipe (norm placement + FFN style).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,53 +35,6 @@ impl GemmaLayerStyle {
             GemmaLayerStyle::Gemma4 => Some(HeadNormSpec::gemma(prefix, true, eps)),
             _ => None,
         }
-    }
-}
-
-/// Build prefill self-attention spec for one layer.
-pub fn gemma_attn_spec(
-    layer: usize,
-    num_heads: usize,
-    head_dim: usize,
-    num_kv_heads: usize,
-    n_rot: usize,
-    mask: MaskKind,
-    score_scale: Option<f32>,
-    attn_logit_softcap: Option<f32>,
-) -> SelfAttnPrefillSpec {
-    let prefix = format!("model.layers.{layer}");
-    SelfAttnPrefillSpec {
-        q_key: format!("{prefix}.self_attn.q_proj.weight"),
-        k_key: format!("{prefix}.self_attn.k_proj.weight"),
-        v_key: format!("{prefix}.self_attn.v_proj.weight"),
-        num_heads,
-        head_dim,
-        num_kv_heads,
-        n_rot,
-        rope_table: None,
-        k_eq_v: false,
-        mask,
-        score_scale,
-        attn_logit_softcap,
-        // Gemma uses HF NeoX rotate-half rope.
-        rope_style: mahbot_rlx_ir::op::RopeStyle::NeoX,
-        // Set from the layer style by `gemma_prefill_layer_composed`.
-        head_norm: None,
-        bias_input: None,
-    }
-}
-
-/// Sliding-window mask for Gemma 2 local-attention layers.
-pub fn gemma2_layer_mask(_layer: usize, window: usize) -> MaskKind {
-    MaskKind::SlidingWindow(window)
-}
-
-/// Gemma 3 / 4 strided pattern: `stride-1` layers use full causal, others sliding.
-pub fn gemma_strided_layer_mask(layer: usize, window: usize, stride: usize) -> MaskKind {
-    if stride > 1 && (layer + 1).is_multiple_of(stride) {
-        MaskKind::Causal
-    } else {
-        MaskKind::SlidingWindow(window)
     }
 }
 

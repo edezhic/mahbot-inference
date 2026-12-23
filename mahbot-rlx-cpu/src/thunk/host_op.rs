@@ -141,24 +141,6 @@ pub fn run_scan_node_f32(
     )
 }
 
-/// Value-map path: load inputs via `get` and evaluate a nested-body op with [`eval_single_op_f32`].
-pub fn run_host_op_node_f32(
-    graph: &Graph,
-    node: &mahbot_rlx_ir::Node,
-    mut get: impl FnMut(NodeId) -> Vec<f32>,
-) -> Vec<f32> {
-    let staged: Vec<(Shape, Vec<f32>)> = node
-        .inputs
-        .iter()
-        .map(|&id| (graph.node(id).shape.clone(), get(id)))
-        .collect();
-    let refs: Vec<(Shape, &[f32])> = staged
-        .iter()
-        .map(|(sh, v)| (sh.clone(), v.as_slice()))
-        .collect();
-    eval_single_op_f32(&node.op, &node.shape, &refs)
-}
-
 /// Build a [`HostOpDesc`] from `(graph, node, |nid| byte_offset)`.
 #[macro_export]
 macro_rules! rlx_host_op_desc {

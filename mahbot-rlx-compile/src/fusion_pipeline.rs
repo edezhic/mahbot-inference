@@ -300,37 +300,6 @@ pub fn fusion_passes_for_supported(
     finish_pipeline(passes)
 }
 
-pub fn fk_passes_after_elementwise_regions(
-    supported: &[OpKind],
-    opts: FusionOptions,
-) -> Vec<&'static dyn Pass> {
-    let mut passes: Vec<&'static dyn Pass> = Vec::new();
-    if !opts.fk_fusion {
-        let backend_native_fk = supports_op(supported, OpKind::TransformRegion)
-            && supports_op(supported, OpKind::BatchElementwiseRegion);
-        let keep_native_fk = opts.native_fk_regions && backend_native_fk;
-        if opts.decompose_fusion_regions || !keep_native_fk {
-            passes.push(&DecomposeFusionRegions);
-        }
-        return finish_pipeline(passes);
-    }
-    passes.push(&MarkBatchSliceRegions);
-    passes.push(&MarkTransformRegions);
-    if opts.fuse_region_prologue {
-        passes.push(&FuseRegionPrologue);
-    }
-    if opts.fuse_batch_preprocess {
-        passes.push(&FuseBatchPreprocess);
-    }
-    let backend_native_fk = supports_op(supported, OpKind::TransformRegion)
-        && supports_op(supported, OpKind::BatchElementwiseRegion);
-    let keep_native_fk = opts.native_fk_regions && backend_native_fk;
-    if opts.decompose_fusion_regions || !keep_native_fk {
-        passes.push(&DecomposeFusionRegions);
-    }
-    finish_pipeline(passes)
-}
-
 pub fn should_fuse_with_target(
     target: FusionTarget,
     before: &crate::fusion_benefit::GraphIoProfile,

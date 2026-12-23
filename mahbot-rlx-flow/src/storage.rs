@@ -69,14 +69,6 @@ impl WeightStorage {
             },
         }
     }
-
-    /// Bytes per element of [`Self::resolve`].
-    pub fn bytes_per_elem(self, stored: Option<DType>) -> usize {
-        match self.resolve(stored) {
-            DType::F16 | DType::BF16 => 2,
-            _ => 4,
-        }
-    }
 }
 
 impl std::fmt::Display for WeightStorage {

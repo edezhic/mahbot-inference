@@ -91,15 +91,6 @@ impl<'a> Emit<'a> {
         )
     }
 
-    pub fn hir_and_params(&mut self) -> (&mut HirModule, &mut HashMap<String, Vec<f32>>) {
-        (
-            self.module
-                .as_hir_mut()
-                .expect("flow context requires HIR stage"),
-            self.params,
-        )
-    }
-
     pub fn wrap(&self, id: HirNodeId, shape: Shape) -> FlowValue {
         FlowValue::new(id, shape)
     }
@@ -112,10 +103,6 @@ impl<'a> Emit<'a> {
             .get(name)
             .ok_or_else(|| anyhow::anyhow!("flow input missing `{name}`"))?;
         Ok(FlowValue::new(*id, shape.clone()))
-    }
-
-    pub fn set_named(&mut self, key: impl Into<String>, id: HirNodeId) {
-        self.state.named.insert(key.into(), id);
     }
 
     pub fn named(&self, key: &str) -> Result<HirNodeId> {

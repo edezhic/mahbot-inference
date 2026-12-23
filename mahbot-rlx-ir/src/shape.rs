@@ -97,18 +97,6 @@ impl Shape {
         })
     }
 
-    pub fn gather_index_count(&self, axis: usize) -> usize {
-        if self.rank() > axis {
-            self.dim(axis).unwrap_static()
-        } else {
-            self.dims
-                .iter()
-                .map(|d| d.unwrap_static())
-                .product::<usize>()
-                .max(1)
-        }
-    }
-
     /// Set of dynamic dim symbols this shape references. Useful for
     /// "what bindings does this graph need?" queries on inputs.
     pub fn dynamic_symbols(&self) -> Vec<u32> {

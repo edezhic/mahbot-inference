@@ -3106,23 +3106,6 @@ pub fn decode_tiny_mapped_f32(staging: &wgpu::Buffer, len: usize) -> Vec<f32> {
     out
 }
 
-pub fn read_tiny_f32_after_submit(
-    device: &wgpu::Device,
-    staging: &wgpu::Buffer,
-    len: usize,
-) -> Vec<f32> {
-    let len = len.max(4);
-    let slice = staging.slice(..len as u64);
-    let (sender, receiver) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |r| {
-        let _ = sender.send(r);
-    });
-    crate::backend::note_device_wait();
-    let _ = device.poll(wgpu::PollType::wait_indefinitely());
-    receiver.recv().unwrap().unwrap();
-    decode_tiny_mapped_f32(staging, len)
-}
-
 impl ReadbackStaging {
     pub(crate) fn buffer(&self) -> &wgpu::Buffer {
         &self.buffer

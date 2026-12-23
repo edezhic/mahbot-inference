@@ -289,18 +289,6 @@ pub fn ensure_blas_threads(n: i32) {
     set_blas_num_threads(n);
 }
 
-/// Run `f` with a temporary BLAS thread count, then restore to 1.
-#[inline]
-pub fn with_blas_threads<R>(n: i32, f: impl FnOnce() -> R) -> R {
-    if n <= 1 || rayon::current_thread_index().is_some() {
-        return f();
-    }
-    set_blas_num_threads(n);
-    let out = f();
-    set_blas_num_threads(1);
-    out
-}
-
 #[allow(non_snake_case, clippy::too_many_arguments)]
 #[inline]
 unsafe fn fb_cblas_sgemm(

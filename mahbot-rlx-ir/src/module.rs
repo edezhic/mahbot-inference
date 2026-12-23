@@ -13,7 +13,7 @@ use crate::mir::MirModule;
 use crate::op::Activation;
 use crate::op::MaskKind;
 use crate::quant::QuantScheme;
-use crate::{Graph, NodeId, Op, Shape};
+use crate::{Graph, NodeId, Shape};
 
 /// Which stage of the HIR → MIR → LIR pipeline a [`GraphModule`] holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,16 +134,6 @@ impl GraphModule {
                 .mir
                 .set_outputs(outputs.into_iter().map(|h| NodeId(h.0)).collect()),
         }
-    }
-
-    pub fn set_hir_outputs(&mut self, outputs: Vec<HirNodeId>) {
-        self.set_outputs(outputs);
-    }
-
-    /// Finish HIR construction and set the module output.
-    pub fn finish_hir(mut self, output: HirNodeId) -> Self {
-        self.set_hir_outputs(vec![output]);
-        self
     }
 
     fn hir_mut(&mut self) -> &mut HirModule {
@@ -331,10 +321,6 @@ impl GraphModule {
         out_shape: Shape,
     ) -> HirNodeId {
         self.hir_mut().rms_norm(x, gamma, beta, eps, out_shape)
-    }
-
-    pub fn hir_mir(&mut self, op: Op, inputs: Vec<HirNodeId>, shape: Shape) -> HirNodeId {
-        self.hir_mut().mir(op, inputs, shape)
     }
 
     pub fn named(

@@ -73,33 +73,6 @@ impl GeluFfnStage {
             format!("{p}.output.dense.bias"),
         )
     }
-
-    /// DINOv2 ViT MLP (`mlp.fc1` / `mlp.fc2`) with tanh-approx GELU.
-    pub fn dinov2(layer_prefix: impl Into<String>) -> Self {
-        Self::dinov2_with(layer_prefix, true)
-    }
-
-    /// DINOv2 ViT MLP with exact (erf) GELU, for parity with `torch.nn.GELU()` checkpoints.
-    pub fn dinov2_exact(layer_prefix: impl Into<String>) -> Self {
-        Self::dinov2_with(layer_prefix, false)
-    }
-
-    /// DINOv2 ViT MLP, choosing tanh-approx (`approx=true`) or exact-erf GELU.
-    pub fn dinov2_with(layer_prefix: impl Into<String>, approx: bool) -> Self {
-        let p = layer_prefix.into();
-        let activation = if approx {
-            FfnActivation::GeluTanh
-        } else {
-            FfnActivation::GeluErf
-        };
-        Self::with_activation(
-            format!("{p}.mlp.fc1.weight"),
-            format!("{p}.mlp.fc1.bias"),
-            format!("{p}.mlp.fc2.weight"),
-            format!("{p}.mlp.fc2.bias"),
-            activation,
-        )
-    }
 }
 
 impl BlockStage for GeluFfnStage {

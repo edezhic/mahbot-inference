@@ -32,8 +32,7 @@ pub use blocks::RopeTablesStage;
 pub use blocks::{
     BertEncoderLayerSpec, BertEncoderLayerStage, BertQkvStyle, ClsTokenPoolStage, FfnActivation,
     GeluFfnStage, NomicEncoderLayerSpec, NomicEncoderLayerStage, Qwen3DecodeLayerSpec,
-    Qwen3DecoderSpec, Qwen3DecoderStage, VitSelfAttnSpec, dinov2_layer_fused, dit_ada_gated_linear,
-    nomic_vision_layer_fused, transformer_encoder_layer,
+    Qwen3DecoderSpec, Qwen3DecoderStage, VitSelfAttnSpec,
 };
 pub use composite::LayerComposition;
 // `FlowCtx` is the emission surface a downstream `LayerStage` receives, so it must be nameable outside the crate for the extension seam to be usable.
@@ -60,9 +59,7 @@ pub use stage::FlowStage;
 pub use stage_contract::{BlockAsLayer, DynStage, LayerStage, StageArtifacts};
 pub use stage_interfaces::{AttentionStage, FfnStage, KvCacheContract, NormStage};
 pub use storage::{WEIGHT_STORAGE_ENV, WeightStorage};
-pub use stream::{
-    DualStreamStage, LoadStreamStage, StoreStreamStage, dual_stream_stage, id as stream_id,
-};
+pub use stream::{DualStreamStage, LoadStreamStage, StoreStreamStage, id as stream_id};
 pub use value::FlowValue;
 pub use weight::{
     Aliased, CloningSource, Fallback, MapWeights, Mapped, Prefixed, Renamed, TensorLookup, Tracked,
@@ -75,12 +72,6 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, Default)]
 pub struct GgufPackedParams {
     pub linears: HashMap<String, GgufPackedLinear>,
-}
-
-impl GgufPackedParams {
-    pub fn get_linear(&self, key: &str) -> Option<&GgufPackedLinear> {
-        self.linears.get(key)
-    }
 }
 
 /// One packed linear weight: quantized bytes + bias.

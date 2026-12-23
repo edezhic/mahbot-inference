@@ -883,48 +883,6 @@ pub(crate) fn reduce_sum_f64(
     }
 }
 
-/// Host-side RNG fill against a byte arena (unified-memory host fallback).
-///
-/// # Safety
-/// `arena` must point to a valid allocation with at least `dst_off + len * 4` bytes.
-pub unsafe fn fill_rng_normal_arena(
-    dst_off: usize,
-    len: usize,
-    mean: f32,
-    scale: f32,
-    key: u64,
-    op_seed: Option<f32>,
-    opts: mahbot_rlx_ir::RngOptions,
-    arena: *mut u8,
-) {
-    if len == 0 {
-        return;
-    }
-    unsafe {
-        let out = std::slice::from_raw_parts_mut((arena.add(dst_off)) as *mut f32, len);
-        mahbot_rlx_ir::fill_normal_like(out, mean, scale, opts, key, op_seed);
-    }
-}
-
-pub unsafe fn fill_rng_uniform_arena(
-    dst_off: usize,
-    len: usize,
-    low: f32,
-    high: f32,
-    key: u64,
-    op_seed: Option<f32>,
-    opts: mahbot_rlx_ir::RngOptions,
-    arena: *mut u8,
-) {
-    if len == 0 {
-        return;
-    }
-    unsafe {
-        let out = std::slice::from_raw_parts_mut((arena.add(dst_off)) as *mut f32, len);
-        mahbot_rlx_ir::fill_uniform_like(out, low, high, opts, key, op_seed);
-    }
-}
-
 #[cfg(test)]
 mod softmax_axis_tests {
     use super::*;

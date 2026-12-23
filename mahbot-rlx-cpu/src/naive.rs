@@ -105,49 +105,6 @@ pub fn matmul_bias_gelu(
     }
 }
 
-/// Naive SDPA: softmax(Q @ K^T * scale + mask) @ V mask: per-position mask where 0.0 = attend, 1.0 =
-/// ignore.
-pub fn sdpa(
-    q: &[f32],
-    k: &[f32],
-    v: &[f32],
-    output: &mut [f32],
-    mask: &[f32],
-    seq: usize,
-    head_dim: usize,
-    scale: f32,
-) {
-    let mut scores = vec![0f32; seq * seq];
-    for i in 0..seq {
-        for j in 0..seq {
-            let mut dot = 0f32;
-            for d in 0..head_dim {
-                dot += q[i * head_dim + d] * k[j * head_dim + d];
-            }
-            scores[i * seq + j] = dot * scale;
-            // Apply mask: if mask[j] == 1.0 (padding), set to -inf
-            if !mask.is_empty() && mask[j] > 0.5 {
-                scores[i * seq + j] = -1e9;
-            }
-        }
-    }
-    softmax(&mut scores, seq, seq);
-    matmul(&scores, v, output, seq, seq, head_dim);
-}
-
-/// Backward-compat wrapper without mask.
-pub fn sdpa_no_mask(
-    q: &[f32],
-    k: &[f32],
-    v: &[f32],
-    output: &mut [f32],
-    seq: usize,
-    head_dim: usize,
-    scale: f32,
-) {
-    sdpa(q, k, v, output, &[], seq, head_dim, scale);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -6,8 +6,6 @@
 //! one `fadd`/`fmul`/`fdiv`/`fsqrt` does; [`F80::to_f64`] is the store to a
 //! `double`. Finite values only.
 
-use std::cmp::Ordering;
-
 /// An x87 extended value: `(-1)^neg · m · 2^(e-63)` with `m`'s top bit set, or zero.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct F80 {
@@ -246,10 +244,6 @@ impl F80 {
             return (sign, 0);
         }
         (sign | (self.e + 16383) as u16, self.m)
-    }
-
-    pub fn cmp_abs(self, o: F80) -> Ordering {
-        (self.m != 0, self.e, self.m).cmp(&(o.m != 0, o.e, o.m))
     }
 }
 

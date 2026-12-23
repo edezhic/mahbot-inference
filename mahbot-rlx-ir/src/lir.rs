@@ -108,10 +108,6 @@ impl LirBufferPlan {
         self.view_aliases.contains_key(&id)
     }
 
-    pub fn phase_of(&self, id: NodeId) -> Option<Phase> {
-        self.phases.get(id)
-    }
-
     pub fn nodes_in_phase(&self, phase: Phase) -> Vec<NodeId> {
         self.phases.nodes_in_ordered(phase, Some(&self.schedule))
     }

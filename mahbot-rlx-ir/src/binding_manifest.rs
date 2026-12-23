@@ -77,48 +77,6 @@ impl BindingManifest {
     pub fn input_names(&self) -> impl Iterator<Item = &str> {
         self.inputs.iter().map(|p| p.name.as_str())
     }
-
-    pub fn param_byte_size(&self, name: &str) -> Option<usize> {
-        self.params
-            .iter()
-            .find(|p| p.name == name)
-            .map(|p| p.byte_size)
-    }
-
-    pub fn total_param_bytes(&self) -> usize {
-        self.params.iter().map(|p| p.byte_size).sum()
-    }
-
-    /// Group parameters by dot-prefix (`layer0.attn` → block `layer0`).
-    pub fn weight_blocks(&self) -> Vec<WeightBlock> {
-        let mut blocks: std::collections::HashMap<String, Vec<IoBindingEntry>> =
-            std::collections::HashMap::new();
-        for p in &self.params {
-            let block = p.name.split('.').next().unwrap_or(&p.name).to_string();
-            blocks.entry(block).or_default().push(p.clone());
-        }
-        let mut out: Vec<WeightBlock> = blocks
-            .into_iter()
-            .map(|(prefix, params)| {
-                let byte_size = params.iter().map(|e| e.byte_size).sum();
-                WeightBlock {
-                    prefix,
-                    params,
-                    byte_size,
-                }
-            })
-            .collect();
-        out.sort_by(|a, b| a.prefix.cmp(&b.prefix));
-        out
-    }
-}
-
-/// Nested parameter block (Slang PerFrame / material grouping).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WeightBlock {
-    pub prefix: String,
-    pub params: Vec<IoBindingEntry>,
-    pub byte_size: usize,
 }
 
 fn entry_for_node(

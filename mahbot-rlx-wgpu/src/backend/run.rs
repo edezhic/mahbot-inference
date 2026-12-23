@@ -554,17 +554,6 @@ impl WgpuExecutable {
         self.in_snapshot = false;
     }
 
-    /// True when the compiled schedule contains host-executed ops (GGUF dequant, LSTM/GRU, FFT-host,
-    /// …). Read off the plan-time classification, deliberately: it stays pessimistic, and stays
-    /// correct, because the host arms remain reachable in the run-time route ladder — a packed multiply
-    /// and a buffer copy whose route answers `Device` are joined by a run-time decision, and either
-    /// runs on the host whenever its own ladder answer is not device-only.
-    pub fn requires_host_execution(&self) -> bool {
-        self.schedule
-            .iter()
-            .any(|s| super::step_runs_on_host(s) || super::step_is_tail_host(s))
-    }
-
     fn buffer_copy_is_gpu_only(&self, step: &Step) -> bool {
         let Some((src_byte_off, dst_byte_off, nbytes)) = step.copy_geometry().map(|c| c.extent())
         else {

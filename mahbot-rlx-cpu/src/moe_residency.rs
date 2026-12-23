@@ -113,10 +113,6 @@ pub fn host_expert_weight_ptr(ord: usize, expert: usize) -> Option<*const f32> {
     ptrs.get(expert).copied()
 }
 
-pub fn peek_stats() -> Option<MoeResidencyStats> {
-    CTX.with(|c| c.borrow().as_ref().map(|ctx| ctx.stats.clone()))
-}
-
 /// Stats from the most recent forward on this thread (set when the residency guard drops).
 pub fn take_last_forward_stats() -> Option<MoeResidencyStats> {
     LAST_STATS.write().unwrap().take()

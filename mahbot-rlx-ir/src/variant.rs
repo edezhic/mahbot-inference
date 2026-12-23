@@ -62,11 +62,6 @@ impl ModelVariant {
         }
     }
 
-    pub fn with_extra(mut self, symbol: u32, size: usize) -> Self {
-        self.extra.push((symbol, size));
-        self
-    }
-
     /// Stable cache key: phase + bound leading dims + extra symbols.
     pub fn cache_key(&self) -> u64 {
         let mut h = DefaultHasher::new();

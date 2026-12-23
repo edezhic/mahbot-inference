@@ -31,12 +31,6 @@ impl GdnScanStage {
             state_key: None,
         }
     }
-
-    pub fn with_carry(mut self, state_key: impl Into<String>) -> Self {
-        self.carry_state = true;
-        self.state_key = Some(state_key.into());
-        self
-    }
 }
 
 impl BlockStage for GdnScanStage {

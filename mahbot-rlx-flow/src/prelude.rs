@@ -10,7 +10,7 @@ pub use crate::blocks::{
     LlamaDecodeLayerSpec, LlamaDecoderSpec, LmHeadStage, MlaAttnDecodeStage, MlaAttnPrefillSpec,
     MlaAttnPrefillStage, NomicEncoderLayerSpec, NomicEncoderLayerStage, ResidualAddStage,
     ResidualSaveStage, RmsNormStage, RopeTablesStage, SelfAttnPrefillSpec, SwiGluStage,
-    llama_prefill_layer_composed, llama_prefill_layer_fused, transformer_encoder_layer,
+    llama_prefill_layer_composed, llama_prefill_layer_fused,
 };
 pub use crate::context::{DecodeBindings, FlowState};
 pub use crate::{

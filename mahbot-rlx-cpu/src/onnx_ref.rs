@@ -279,7 +279,3 @@ pub fn register_onnx_reference_kernels() {
     register_cpu_kernel(Arc::new(VocoderWaveformSliceKernel));
     crate::onnx_indexing::register_onnx_indexing_kernels();
 }
-
-pub fn onnx_concat_from_sequence_name() -> &'static str {
-    CONCAT_FROM_SEQUENCE
-}

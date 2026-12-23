@@ -179,9 +179,6 @@ pub enum Twiddles {
 }
 
 impl Twiddles {
-    pub fn exact_here(self) -> bool {
-        !matches!(self, Twiddles::AppleSinCos) || cfg!(target_os = "macos")
-    }
     fn merged(self) -> bool {
         match self {
             Twiddles::Platform => mahbot_rlx_libm::platform::macos_reference(),

@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use mahbot_rlx_driver::Device;
-use mahbot_rlx_ir::{DType, Graph, Op};
+use mahbot_rlx_ir::{DType, Graph};
 
 use crate::compiled::CompiledGraph;
 use crate::cost::fastest_device_for_with_policy;
@@ -18,18 +18,6 @@ use crate::device_policy::{
     device_report, devices_for_with_policy, resolve_device, resolve_device_chain,
 };
 use crate::session::Session;
-
-/// Param names declared in `graph` (`Op::Param`).
-pub fn graph_param_names(graph: &Graph) -> Vec<String> {
-    graph
-        .nodes()
-        .iter()
-        .filter_map(|n| match &n.op {
-            Op::Param { name } => Some(name.clone()),
-            _ => None,
-        })
-        .collect()
-}
 
 #[derive(Debug, Clone)]
 enum CachedParam {
@@ -136,13 +124,6 @@ impl GraphDevices {
         );
         for compiled in self.cache.values_mut() {
             compiled.set_param_typed(name, data, dtype);
-        }
-    }
-
-    /// Re-apply stored params to all cached backends (after manual cache changes).
-    pub fn sync_params_to_all(&mut self) {
-        for compiled in self.cache.values_mut() {
-            apply_cached_params(compiled, &self.params);
         }
     }
 

@@ -236,27 +236,6 @@ pub fn rank4_layout(
     }
 }
 
-/// Strides passed to GPU attention kernels (Q/K/V/out + mask).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AttentionLaunchStrides {
-    pub q_batch: u32,
-    pub q_head: u32,
-    pub q_seq: u32,
-    pub k_batch: u32,
-    pub k_head: u32,
-    pub k_seq: u32,
-    pub v_batch: u32,
-    pub v_head: u32,
-    pub v_seq: u32,
-    pub o_batch: u32,
-    pub o_head: u32,
-    pub o_seq: u32,
-    pub mask_batch: u32,
-    pub mask_head: u32,
-    pub mask_q: u32,
-    pub mask_k: u32,
-}
-
 /// Canonical `[B, H, S_q, S_k]` mask strides (unused when mask_kind is causal/none).
 pub fn mask_strides_bhsd(heads: u32, seq_q: u32, seq_k: u32) -> (u32, u32, u32, u32) {
     (heads * seq_q * seq_k, seq_q * seq_k, seq_k, 1)
@@ -286,47 +265,6 @@ pub fn mask_strides_for_shape(
             bc(dim(3), 1),
         ),
         _ => mask_strides_bhsd(heads, seq_q, seq_k),
-    }
-}
-
-/// Q/K/V/out strides for a forward attention launch.
-pub fn attention_launch_strides(
-    geom: AttentionGeom,
-    q_shape: &[Dim],
-    k_shape: &[Dim],
-    v_shape: &[Dim],
-    out_shape: &[Dim],
-    mask_shape: Option<&[Dim]>,
-) -> AttentionLaunchStrides {
-    let h = geom.heads as u32;
-    let hd = geom.head_dim as u32;
-    let sq = geom.seq_q as u32;
-    let sk = geom.seq_k as u32;
-    let stride = |shape: &[Dim], seq: u32| strides_for_shape(shape, h, hd, seq, geom.bhsd);
-    let (qb, qh, qs) = stride(q_shape, sq);
-    let (kb, kh, ks) = stride(k_shape, sk);
-    let (vb, vh, vs) = stride(v_shape, sk);
-    let (ob, oh, os) = stride(out_shape, sq);
-    let (mb, mh, mq, mk) = mask_shape
-        .map(|m| mask_strides_for_shape(m, h, sq, sk))
-        .unwrap_or_else(|| mask_strides_bhsd(h, sq, sk));
-    AttentionLaunchStrides {
-        q_batch: qb,
-        q_head: qh,
-        q_seq: qs,
-        k_batch: kb,
-        k_head: kh,
-        k_seq: ks,
-        v_batch: vb,
-        v_head: vh,
-        v_seq: vs,
-        o_batch: ob,
-        o_head: oh,
-        o_seq: os,
-        mask_batch: mb,
-        mask_head: mh,
-        mask_q: mq,
-        mask_k: mk,
     }
 }
 

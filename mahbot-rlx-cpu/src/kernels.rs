@@ -1186,40 +1186,6 @@ pub fn residual_bias_rms_norm(
     residual_bias_rms_norm_scalar(a, b, bias, gamma, beta, output, n, h, eps);
 }
 
-/// Parallel residual + bias + LayerNorm.
-pub fn par_residual_bias_ln(
-    a: &[f32],
-    b: &[f32],
-    bias: &[f32],
-    gamma: &[f32],
-    beta: &[f32],
-    output: &mut [f32],
-    n: usize,
-    h: usize,
-    eps: f32,
-) {
-    let cfg = crate::config::RuntimeConfig::global();
-    if n * h < cfg.par_threshold || n < cfg.min_rows_per_thread {
-        residual_bias_layer_norm(a, b, bias, gamma, beta, output, n, h, eps);
-        return;
-    }
-    let a_ptr = a.as_ptr() as usize;
-    let b_ptr = b.as_ptr() as usize;
-    let o_ptr = output.as_mut_ptr() as usize;
-    let bias_ptr = bias.as_ptr() as usize;
-    let gamma_ptr = gamma.as_ptr() as usize;
-    let beta_ptr = beta.as_ptr() as usize;
-    pool::par_for(n, cfg.min_rows_per_thread, &|off, cnt| unsafe {
-        let a_s = std::slice::from_raw_parts((a_ptr as *const f32).add(off * h), cnt * h);
-        let b_s = std::slice::from_raw_parts((b_ptr as *const f32).add(off * h), cnt * h);
-        let o_s = std::slice::from_raw_parts_mut((o_ptr as *mut f32).add(off * h), cnt * h);
-        let bi = std::slice::from_raw_parts(bias_ptr as *const f32, h);
-        let g = std::slice::from_raw_parts(gamma_ptr as *const f32, h);
-        let be = std::slice::from_raw_parts(beta_ptr as *const f32, h);
-        residual_bias_layer_norm(a_s, b_s, bi, g, be, o_s, cnt, h, eps);
-    });
-}
-
 // ── Softmax (NEON / runtime AVX2 / parallel rows) ───────────────────────
 
 /// Row-parallel wrapper: each row is independent so Rayon can split the outer loop when there is enough

@@ -14,7 +14,6 @@ use mahbot_rlx_ir::mir::MirModule;
 use mahbot_rlx_ir::phase::derive_phases;
 use mahbot_rlx_ir::{Graph, GraphModule, GraphStage};
 
-use crate::DeadCodeElimination;
 use crate::debug_assert_graph;
 use crate::fusion_pipeline::{
     FusionOptions, FusionTarget, fusion_limits_for_target, fusion_passes_for_supported,
@@ -111,11 +110,6 @@ impl CompilePipeline {
         }
     }
 
-    pub fn with_assert_fusion_clean(mut self, assert: bool) -> Self {
-        self.assert_fusion_clean = assert;
-        self
-    }
-
     pub fn lower_hir(hir: HirModule) -> Result<MirModule, mahbot_rlx_ir::hir::LowerError> {
         let name = hir.name.clone();
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Self::lower_hir_inner(hir)))
@@ -149,36 +143,6 @@ impl CompilePipeline {
             }
         }
         Ok(mir)
-    }
-
-    pub fn preprocess_mir(mir: MirModule) -> MirModule {
-        use mahbot_rlx_fusion::pass::Pass as _;
-        let graph = mahbot_rlx_fusion::control_flow::LowerControlFlow.run(mir.into_graph());
-        let graph = DeadCodeElimination.run(graph);
-        MirModule::from_graph(graph)
-    }
-
-    pub fn with_supported_ops(mut self, ops: &'static [OpKind]) -> Self {
-        self.supported_ops = Some(ops);
-        self
-    }
-
-    pub fn with_backend_label(mut self, label: &'static str) -> Self {
-        self.backend_label = Some(label);
-        self
-    }
-
-    pub fn with_kernel_dispatch(
-        mut self,
-        policy: mahbot_rlx_ir::logical_kernel::KernelDispatchPolicy,
-    ) -> Self {
-        self.kernel_dispatch.policy = policy;
-        self
-    }
-
-    pub fn with_kernel_dispatch_config(mut self, config: KernelDispatchConfig) -> Self {
-        self.kernel_dispatch = config;
-        self
     }
 
     fn effective_supported(&self) -> &'static [OpKind] {

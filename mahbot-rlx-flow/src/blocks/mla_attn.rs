@@ -62,66 +62,6 @@ pub struct MlaAttnPrefillSpec {
 }
 
 impl MlaAttnPrefillSpec {
-    /// Standard DeepSeek-V2/V3 layer with the canonical `{prefix}.self_attn.*` key layout.
-    #[allow(clippy::too_many_arguments)]
-    pub fn deepseek_layer(
-        prefix: impl Into<String>,
-        num_heads: usize,
-        q_lora_rank: usize,
-        kv_lora_rank: usize,
-        qk_nope_head_dim: usize,
-        qk_rope_head_dim: usize,
-        v_head_dim: usize,
-        eps: f32,
-    ) -> Self {
-        Self {
-            prefix: prefix.into(),
-            num_heads,
-            q_lora_rank: Some(q_lora_rank),
-            kv_lora_rank,
-            qk_nope_head_dim,
-            qk_rope_head_dim,
-            v_head_dim,
-            eps,
-            mask: MaskKind::Causal,
-            score_scale: None,
-            rope_style: RopeStyle::NeoX,
-            rope_table: None,
-        }
-    }
-
-    /// DeepSeek-V2-Lite layer: no query LoRA.
-    #[allow(clippy::too_many_arguments)]
-    pub fn deepseek_lite_layer(
-        prefix: impl Into<String>,
-        num_heads: usize,
-        kv_lora_rank: usize,
-        qk_nope_head_dim: usize,
-        qk_rope_head_dim: usize,
-        v_head_dim: usize,
-        eps: f32,
-    ) -> Self {
-        Self {
-            prefix: prefix.into(),
-            num_heads,
-            q_lora_rank: None,
-            kv_lora_rank,
-            qk_nope_head_dim,
-            qk_rope_head_dim,
-            v_head_dim,
-            eps,
-            mask: MaskKind::Causal,
-            score_scale: None,
-            rope_style: RopeStyle::NeoX,
-            rope_table: None,
-        }
-    }
-
-    /// Per-head score dim (`qk_nope_head_dim + qk_rope_head_dim`) — the padded head-dim the underlying [`mahbot_rlx_ir::op::Op::Attention`] sees.
-    pub fn qk_head_dim(&self) -> usize {
-        self.qk_nope_head_dim + self.qk_rope_head_dim
-    }
-
     /// Builder-style override for the RoPE pairing flavor.
     pub fn with_rope_style(mut self, style: RopeStyle) -> Self {
         self.rope_style = style;
@@ -279,11 +219,6 @@ impl MlaAttnDecodeStage {
             layer_idx,
             kv_out,
         }
-    }
-
-    /// Floats cached per token per layer: `kv_lora_rank + qk_rope_head_dim`.
-    pub fn latent_dim(&self) -> usize {
-        self.spec.kv_lora_rank + self.spec.qk_rope_head_dim
     }
 }
 

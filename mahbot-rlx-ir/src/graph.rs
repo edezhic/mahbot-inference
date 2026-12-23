@@ -106,11 +106,6 @@ impl Graph {
         self.vars = vars;
     }
 
-    /// The variable fed by `input`, if it is one: its output index.
-    pub fn var_output(&self, input: NodeId) -> Option<usize> {
-        self.vars.iter().find(|(i, _)| *i == input).map(|(_, o)| *o)
-    }
-
     pub fn name_output(&mut self, index: usize, name: impl Into<String>) {
         let name = name.into();
         match self.output_names.binary_search_by_key(&index, |(i, _)| *i) {
@@ -193,10 +188,6 @@ impl Graph {
     pub fn set_outputs(&mut self, outputs: Vec<NodeId>) {
         self.output_names.retain(|(i, _)| *i < outputs.len());
         self.outputs = outputs;
-    }
-
-    pub fn set_inputs(&mut self, id: NodeId, inputs: Vec<NodeId>) {
-        self.nodes[id.0 as usize].inputs = inputs;
     }
 
     pub fn node_mut(&mut self, id: NodeId) -> &mut Node {
@@ -298,11 +289,6 @@ impl Graph {
         (0..self.nodes.len()).map(|i| NodeId(i as u32))
     }
 
-    /// Reverse topological order (outputs first).
-    pub fn reverse_topo(&self) -> impl Iterator<Item = NodeId> + '_ {
-        (0..self.nodes.len()).rev().map(|i| NodeId(i as u32))
-    }
-
     // ── HIR / MIR / LIR pipeline (higher-order DX) ─────────────────
 
     pub fn define(
@@ -325,11 +311,6 @@ impl Graph {
     /// Lower a HIR module to a MIR graph.
     pub fn from_hir(hir: crate::hir::HirModule) -> Result<Self, crate::hir::LowerError> {
         hir.lower_to_mir().map(|m| m.into_graph())
-    }
-
-    /// View as `MirModule`.
-    pub fn to_mir(self) -> crate::MirModule {
-        crate::MirModule::from_graph(self)
     }
 
     /// Extract the MIR graph from optimized LIR.
@@ -355,11 +336,6 @@ impl Graph {
     /// Specialize symbolic dims to concrete sizes.
     pub fn bind(&self, bindings: &crate::DimBinding) -> Self {
         crate::dynamic::bind_graph(self, bindings)
-    }
-
-    /// Stage-aware dump when wrapped in `GraphModule`.
-    pub fn inspect_module(module: &crate::GraphModule) -> String {
-        module.inspect()
     }
 }
 

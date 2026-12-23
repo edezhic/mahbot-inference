@@ -43,44 +43,6 @@ pub struct Qwen3DecoderStage {
     pub qk_sink: Option<Arc<Mutex<Vec<mahbot_rlx_ir::HirNodeId>>>>,
 }
 
-impl Qwen3DecoderStage {
-    pub fn layer(layer_idx: usize, spec: Qwen3DecoderSpec) -> Self {
-        Self {
-            layer_prefix: format!("model.layers.{layer_idx}"),
-            spec,
-            kv_sink: None,
-            qk_sink: None,
-        }
-    }
-
-    pub fn layer_with_kv(
-        layer_idx: usize,
-        spec: Qwen3DecoderSpec,
-        kv_sink: Arc<Mutex<Vec<mahbot_rlx_ir::HirNodeId>>>,
-    ) -> Self {
-        Self {
-            layer_prefix: format!("model.layers.{layer_idx}"),
-            spec,
-            kv_sink: Some(kv_sink),
-            qk_sink: None,
-        }
-    }
-
-    pub fn layer_with_kv_qk(
-        layer_idx: usize,
-        spec: Qwen3DecoderSpec,
-        kv_sink: Arc<Mutex<Vec<mahbot_rlx_ir::HirNodeId>>>,
-        qk_sink: Arc<Mutex<Vec<mahbot_rlx_ir::HirNodeId>>>,
-    ) -> Self {
-        Self {
-            layer_prefix: format!("model.layers.{layer_idx}"),
-            spec,
-            kv_sink: Some(kv_sink),
-            qk_sink: Some(qk_sink),
-        }
-    }
-}
-
 impl BlockStage for Qwen3DecoderStage {
     fn emit(&self, ctx: &mut FlowCtx<'_>, input: FlowValue) -> Result<Option<FlowValue>> {
         let lp = &self.layer_prefix;

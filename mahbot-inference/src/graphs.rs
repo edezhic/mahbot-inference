@@ -6,7 +6,6 @@
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Result, anyhow, bail};
 use mahbot_rlx_flow::{BuiltModel, FlowCtx, FlowValue, LayerStage, ModelFlow, StageArtifacts};
@@ -3442,21 +3441,6 @@ impl LayerStage for QuantDecodeStage {
     }
 }
 
-static SUBMITS: AtomicU64 = AtomicU64::new(0);
-static WAITS: AtomicU64 = AtomicU64::new(0);
-
-pub fn device_counts() -> (u64, u64) {
-    (
-        SUBMITS.load(Ordering::Relaxed),
-        WAITS.load(Ordering::Relaxed),
-    )
-}
-
-fn bump(submits: u64, waits: u64) {
-    SUBMITS.fetch_add(submits, Ordering::Relaxed);
-    WAITS.fetch_add(waits, Ordering::Relaxed);
-}
-
 struct DeclaredScope;
 
 impl Drop for DeclaredScope {
@@ -3853,7 +3837,6 @@ impl Runner {
             .iter()
             .map(|(n, v)| (n.as_str(), v.as_slice()))
             .collect();
-        bump(1, 1);
         self.session.run(&ins)
     }
 
@@ -3862,7 +3845,6 @@ impl Runner {
             .iter()
             .map(|(n, v)| (n.as_str(), v.as_slice()))
             .collect();
-        bump(1, 1);
         self.session.run_read_outputs(&ins, Some(read))
     }
 
@@ -3875,12 +3857,10 @@ impl Runner {
             .iter()
             .map(|(n, v)| (n.as_str(), v.as_slice()))
             .collect();
-        bump(1, 1);
         self.session.run_read_output_bytes(&ins, read)
     }
 
     pub fn run_slices(&mut self, inputs: &[(&str, &[f32])]) -> Vec<Vec<f32>> {
-        bump(1, 1);
         self.session.run(inputs)
     }
 
@@ -4296,7 +4276,6 @@ impl Runner {
         read: &[usize],
     ) -> Option<Vec<Vec<f32>>> {
         let out = self.run_read(inputs, read);
-        bump(1, 1);
         if !self
             .session
             .feed_kv_row_split(0, position, whole_dst, row_elems)
@@ -4344,7 +4323,6 @@ impl Runner {
         read: &[usize],
     ) -> Option<Vec<Vec<f32>>> {
         let out = self.run_read(inputs, read);
-        bump(1, 1);
         if !self
             .session
             .feed_kv_batch_major_ragged(0, 1, dst_rows, seq_cap, row_elems)
@@ -4611,54 +4589,6 @@ impl FrontGraphs {
     }
 }
 
-pub struct SampleStage {
-    pub rows: usize,
-    pub sampler: SampleSpec,
-}
-
-impl LayerStage for SampleStage {
-    fn name(&self) -> &str {
-        "sample"
-    }
-
-    fn emit_layer(
-        &self,
-        ctx: &mut FlowCtx<'_>,
-        input: FlowValue,
-    ) -> Result<(FlowValue, StageArtifacts)> {
-        let rows = self.rows;
-        let ids = emit::h(ctx).add_node(
-            Op::Sample {
-                top_k: self.sampler.top_k,
-                top_p: self.sampler.top_p,
-                temperature: self.sampler.temperature,
-                seed: self.sampler.seed,
-            },
-            vec![input.hir_id()],
-            Shape::new(&[rows], DType::F32),
-        );
-        let sh = Shape::new(&[rows], DType::F32);
-        Ok((
-            FlowValue::new(ids, sh.clone()),
-            StageArtifacts::hidden_only(sh),
-        ))
-    }
-}
-
-pub fn sample_graph(vocab: usize, rows: usize, sampler: SampleSpec) -> Result<BuiltModel> {
-    let mut weights = NoWeights;
-    let flow = ModelFlow::new(format!("sample_{vocab}_{rows}"))
-        .with_profile(profile())
-        .input("logits", Shape::new(&[rows, vocab], DType::F32))
-        .layer_stage(SampleStage { rows, sampler })
-        .output("ids");
-    flow.build(&mut weights).map_err(Into::into)
-}
-
-pub fn sample_graph_one(vocab: usize, sampler: SampleSpec) -> Result<BuiltModel> {
-    sample_graph(vocab, 1, sampler)
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct SampleSpec {
     pub top_k: usize,
@@ -4865,41 +4795,6 @@ impl mahbot_rlx_flow::WeightSource for NoWeights {
     fn has(&self, _key: &str) -> bool {
         false
     }
-}
-
-pub fn stream_bytes(graph: &mahbot_rlx_ir::Graph) -> u64 {
-    let mut live: std::collections::HashSet<mahbot_rlx_ir::NodeId> =
-        graph.outputs.iter().copied().collect();
-    let mut stack: Vec<mahbot_rlx_ir::NodeId> = graph.outputs.clone();
-    while let Some(id) = stack.pop() {
-        for &input in &graph.node(id).inputs {
-            if live.insert(input) {
-                stack.push(input);
-            }
-        }
-    }
-    let mut total = 0u64;
-    for node in graph.nodes() {
-        let reads_weights = matches!(
-            node.op,
-            mahbot_rlx_ir::Op::DequantMatMul { .. }
-                | mahbot_rlx_ir::Op::MatMul
-                | mahbot_rlx_ir::Op::Conv { .. }
-                | mahbot_rlx_ir::Op::ConvTranspose2d { .. }
-        );
-        if !reads_weights || !live.contains(&node.id) {
-            continue;
-        }
-        let Some(weight) = node.inputs.get(1) else {
-            continue;
-        };
-        let weight = graph.node(*weight);
-        if !matches!(weight.op, mahbot_rlx_ir::Op::Param { .. }) {
-            continue;
-        }
-        total += weight.shape.size_bytes().unwrap_or(0) as u64;
-    }
-    total
 }
 
 #[cfg(test)]

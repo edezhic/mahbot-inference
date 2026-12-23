@@ -27,33 +27,6 @@ pub fn resize_activation_graph(
     g
 }
 
-pub fn resize_relu_graph(name: &str, n: usize, c: usize, h: usize, w: usize) -> Graph {
-    resize_activation_graph(name, Activation::Relu, n, c, h, w)
-}
-
-pub fn resize_relu_region_graph(name: &str, n: usize, c: usize, h: usize, w: usize) -> Graph {
-    let mut g = Graph::new(name);
-    let x = g.input("x", nchw(n, c, h, w));
-    let chain = vec![ChainStep::Activation(
-        Activation::Relu,
-        ChainOperand::Input(0),
-    )];
-    let out = g.add_node(
-        Op::ElementwiseRegion {
-            chain,
-            num_inputs: 1,
-            scalar_input_mask: 0,
-            input_modulus: [0; 16],
-            prologue: RegionPrologue::ResizeNearest2x,
-            prologue_input: 0,
-        },
-        vec![x],
-        nchw(n, c, h * 2, w * 2),
-    );
-    g.set_outputs(vec![out]);
-    g
-}
-
 pub fn batch_narrow_activation_regions_graph(
     name: &str,
     act: Activation,
@@ -94,16 +67,6 @@ pub fn batch_narrow_activation_regions_graph(
     g
 }
 
-pub fn batch_narrow_relu_regions_graph(
-    name: &str,
-    batch_n: usize,
-    c: usize,
-    h: usize,
-    w: usize,
-) -> Graph {
-    batch_narrow_activation_regions_graph(name, Activation::Relu, batch_n, c, h, w)
-}
-
 pub fn batch_narrow_activation_primitive_graph(
     name: &str,
     act: Activation,
@@ -130,14 +93,4 @@ pub fn batch_narrow_activation_primitive_graph(
     let out = g.add_node(Op::Concat { axis: 0 }, slices, nchw(batch_n, c, h, w));
     g.set_outputs(vec![out]);
     g
-}
-
-pub fn batch_narrow_relu_primitive_graph(
-    name: &str,
-    batch_n: usize,
-    c: usize,
-    h: usize,
-    w: usize,
-) -> Graph {
-    batch_narrow_activation_primitive_graph(name, Activation::Relu, batch_n, c, h, w)
 }

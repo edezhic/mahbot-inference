@@ -27,21 +27,6 @@ pub struct Coord2 {
     pub col: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Strides2 {
-    pub row: usize,
-    pub col: usize,
-}
-
-impl Strides2 {
-    pub const fn row_major(cols: usize) -> Self {
-        Self { row: cols, col: 1 }
-    }
-    pub const fn col_major(rows: usize) -> Self {
-        Self { row: 1, col: rows }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShapeTuple {
     /// Single concrete dimension.

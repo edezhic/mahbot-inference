@@ -7,15 +7,11 @@
 use std::sync::Arc;
 
 use crate::blocks::{
-    AttnMaskStage, BertEncoderLayerSpec, BertEncoderLayerStage, BertQkvStyle,
-    BindDecodeInputsStage, ClsTokenPoolStage, CustomStage, EmbedStage, FfnActivation,
-    GatherAddStage, GatherDecodeRopeStage, GatherFromInputStage, GatherLastTokenStage,
-    GeluFfnStage, LayerNormStage, LinearStage, LlamaDecodeLayerStage, LlamaDecoderSpec,
-    LlamaDecoderStage, LlamaKvTapStage, LmHeadStage, NomicEncoderLayerSpec, NomicEncoderLayerStage,
-    RepeatStage, ResidualAddStage, ResidualSaveStage, RmsNormStage, RopeTablesStage,
-    SelfAttnPrefillSpec, SelfAttnPrefillStage, SwiGluStage, dinov2_layer_fused,
-    dinov2_layer_fused_exact, llama_prefill_layer_composed, llama_prefill_layer_fused,
-    nomic_vision_layer_fused, transformer_encoder_layer,
+    BertEncoderLayerSpec, BertEncoderLayerStage, BindDecodeInputsStage, CustomStage, EmbedStage,
+    GatherAddStage, GatherDecodeRopeStage, GatherFromInputStage, GeluFfnStage, LayerNormStage,
+    LinearStage, LlamaDecodeLayerStage, LlamaDecoderSpec, LlamaKvTapStage, LmHeadStage,
+    ResidualAddStage, ResidualSaveStage, RmsNormStage, RopeTablesStage, SelfAttnPrefillSpec,
+    SelfAttnPrefillStage, SwiGluStage, llama_prefill_layer_composed, llama_prefill_layer_fused,
 };
 use crate::escape::Emit;
 use crate::flow::ModelFlow;
@@ -23,7 +19,6 @@ use crate::layer::LayerStack;
 use crate::profile::CompileProfile;
 use crate::side::SideOutputs;
 use crate::stage::FlowStage;
-use crate::stream::{DualStreamStage, LoadStreamStage, StoreStreamStage};
 use crate::value::FlowValue;
 
 impl ModelFlow {
@@ -78,149 +73,11 @@ impl ModelFlow {
         self
     }
 
-    /// Repeat NomicBERT encoder layers.
-    pub fn repeat_nomic_layers(
-        self,
-        count: usize,
-        hidden_size: usize,
-        num_heads: usize,
-        head_dim: usize,
-        eps: f32,
-    ) -> Self {
-        self.repeat_layers(count, move |i| FlowStage::Named {
-            name: format!("layer{i}"),
-            inner: std::sync::Arc::new(FlowStage::NomicEncoderLayer(NomicEncoderLayerStage::new(
-                NomicEncoderLayerSpec::hf(
-                    format!("encoder.layers.{i}"),
-                    hidden_size,
-                    num_heads,
-                    head_dim,
-                    eps,
-                ),
-            ))),
-        })
-    }
-
     /// BERT-style encoder layer (fused QKV + padding-mask attention + GELU FFN).
     pub fn bert_encoder_layer(mut self, spec: BertEncoderLayerSpec) -> Self {
         self.stages
             .push(FlowStage::BertEncoderLayer(BertEncoderLayerStage::new(
                 spec,
-            )));
-        self
-    }
-
-    /// Repeat BERT encoder layers with auto-named prefixes.
-    pub fn repeat_bert_layers(
-        self,
-        count: usize,
-        prefix: impl Into<String>,
-        qkv_style: BertQkvStyle,
-        hidden_size: usize,
-        num_heads: usize,
-        eps: f32,
-    ) -> Self {
-        let prefix = prefix.into();
-        self.repeat_layers(count, move |i| {
-            let lp = if prefix.is_empty() {
-                format!("encoder.layer.{i}")
-            } else {
-                format!("{prefix}.encoder.layer.{i}")
-            };
-            FlowStage::Named {
-                name: format!("layer{i}"),
-                inner: std::sync::Arc::new(FlowStage::BertEncoderLayer(
-                    BertEncoderLayerStage::new(BertEncoderLayerSpec::hf(
-                        lp,
-                        qkv_style,
-                        hidden_size,
-                        num_heads,
-                        eps,
-                    )),
-                )),
-            }
-        })
-    }
-
-    /// Synthesize an all-ones attention mask for vision encoders (no padding).
-    pub fn attn_mask_ones(mut self, batch: usize, seq: usize) -> Self {
-        self.stages
-            .push(FlowStage::AttnMask(AttnMaskStage::ones(batch, seq)));
-        self
-    }
-
-    /// Repeat DINOv2 ViT encoder blocks.
-    pub fn repeat_dinov2_layers(
-        self,
-        count: usize,
-        hidden_size: usize,
-        num_heads: usize,
-        eps: f32,
-    ) -> Self {
-        self.repeat_layers(count, move |i| {
-            dinov2_layer_fused(i, hidden_size, num_heads, eps)
-        })
-    }
-
-    /// Like `repeat_dinov2_layers` but with exact (erf) GELU in the FFN, for parity with `torch.nn.GELU()` checkpoints.
-    pub fn repeat_dinov2_layers_exact(
-        self,
-        count: usize,
-        hidden_size: usize,
-        num_heads: usize,
-        eps: f32,
-    ) -> Self {
-        self.repeat_layers(count, move |i| {
-            dinov2_layer_fused_exact(i, hidden_size, num_heads, eps)
-        })
-    }
-
-    /// Repeat configurable `nn.TransformerEncoderLayer` blocks (pre- or post-norm, GELU or ReLU FFN) with `layers.{i}.*` weight keys.
-    pub fn repeat_transformer_encoder_layers(
-        self,
-        count: usize,
-        hidden_size: usize,
-        num_heads: usize,
-        eps: f32,
-        norm_first: bool,
-        act: FfnActivation,
-    ) -> Self {
-        self.repeat_layers(count, move |i| {
-            transformer_encoder_layer(i, hidden_size, num_heads, eps, norm_first, act)
-        })
-    }
-
-    /// Repeat NomicVision encoder blocks.
-    pub fn repeat_vision_layers(
-        self,
-        count: usize,
-        hidden_size: usize,
-        num_heads: usize,
-        eps: f32,
-    ) -> Self {
-        self.repeat_layers(count, move |i| {
-            nomic_vision_layer_fused(i, hidden_size, num_heads, eps)
-        })
-    }
-
-    /// Compatibility shim: repeat SigLIP-style vision layers.
-    pub fn repeat_siglip_layers(
-        self,
-        count: usize,
-        hidden_size: usize,
-        num_heads: usize,
-        eps: f32,
-    ) -> Self {
-        self.repeat_layers(count, move |i| {
-            nomic_vision_layer_fused(i, hidden_size, num_heads, eps)
-        })
-    }
-
-    /// Pool CLS token: `[batch, seq, hidden]` → `[batch, hidden]`.
-    pub fn cls_token_pool(mut self, batch: usize, hidden: usize) -> Self {
-        self.stages
-            .push(FlowStage::ClsTokenPool(ClsTokenPoolStage::new(
-                batch, hidden,
             )));
         self
     }
@@ -249,11 +106,6 @@ impl ModelFlow {
         self.stages
             .push(FlowStage::Embed(EmbedStage::token_host(weight_key, hidden)));
         self
-    }
-
-    /// HuggingFace-style token embedding table.
-    pub fn token_embed(self) -> Self {
-        self.embed("model.embed_tokens.weight")
     }
 
     /// Precomputed RoPE sin/cos tables stored as params.
@@ -315,32 +167,6 @@ impl ModelFlow {
                 need_past_kv: true,
                 kv_past_len: Some(past_len),
             }));
-        self
-    }
-
-    /// [`Self::bind_decode_inputs`] or [`Self::bind_decode_inputs_with_capacity`], chosen by `kv_spare`.
-    pub fn bind_decode_inputs_for_kv_spare(
-        self,
-        num_layers: usize,
-        custom_mask: bool,
-        past_len: usize,
-        kv_spare: usize,
-    ) -> Self {
-        if kv_spare == 0 {
-            self.bind_decode_inputs(num_layers, custom_mask, true)
-        } else {
-            self.bind_decode_inputs_with_capacity(num_layers, custom_mask, past_len)
-        }
-    }
-
-    /// Repeat a per-layer stage `count` times (layer index passed to closure).
-    pub fn repeat_layers(
-        mut self,
-        count: usize,
-        stage_for_layer: impl Fn(usize) -> FlowStage + Send + Sync + 'static,
-    ) -> Self {
-        self.stages
-            .push(FlowStage::Repeat(RepeatStage::new(count, stage_for_layer)));
         self
     }
 
@@ -417,18 +243,6 @@ impl ModelFlow {
         self
     }
 
-    pub fn store_stream(mut self, name: impl Into<String>) -> Self {
-        self.stages
-            .push(FlowStage::StoreStream(StoreStreamStage::new(name)));
-        self
-    }
-
-    pub fn load_stream(mut self, name: impl Into<String>) -> Self {
-        self.stages
-            .push(FlowStage::LoadStream(LoadStreamStage::new(name)));
-        self
-    }
-
     /// Bind declared graph inputs into named streams (multi-input models).
     pub fn bind_inputs_to_streams(
         mut self,
@@ -454,25 +268,6 @@ impl ModelFlow {
         self
     }
 
-    pub fn dual_stream<F>(
-        mut self,
-        name: impl Into<String>,
-        stream_a: impl Into<String>,
-        stream_b: impl Into<String>,
-        f: F,
-    ) -> Self
-    where
-        F: Fn(&mut Emit<'_>, FlowValue, FlowValue) -> anyhow::Result<(FlowValue, FlowValue)>
-            + Send
-            + Sync
-            + 'static,
-    {
-        self.stages.push(FlowStage::DualStream(DualStreamStage::new(
-            name, stream_a, stream_b, f,
-        )));
-        self
-    }
-
     pub fn plugin<F>(mut self, f: F) -> Self
     where
         F: Fn(&mut Emit<'_>, Option<FlowValue>) -> anyhow::Result<Option<FlowValue>>
@@ -493,23 +288,6 @@ impl ModelFlow {
     {
         self.stages.push(crate::plugin::plugin_named(name, f));
         self
-    }
-
-    /// Hidden states output (no LM head).
-    pub fn hidden_states(self) -> Self {
-        self.output("hidden")
-    }
-
-    /// LLaMA prefill decoder block at `layer_idx`.
-    pub fn llama_decoder_layer(
-        self,
-        layer_idx: usize,
-        spec: crate::blocks::LlamaDecoderSpec,
-    ) -> Self {
-        self.named_layer(
-            format!("layer{layer_idx}"),
-            FlowStage::LlamaDecoder(LlamaDecoderStage::layer(layer_idx, spec)),
-        )
     }
 
     /// LLaMA decode block with KV-cache concat.
@@ -549,31 +327,9 @@ impl ModelFlow {
         self
     }
 
-    /// Final RMSNorm before LM head (`model.norm.weight` by default).
-    pub fn final_norm(self, eps: f32) -> Self {
-        self.rms_norm("model.norm.weight", eps)
-    }
-
     pub fn rms_norm(mut self, weight_key: impl Into<String>, eps: f32) -> Self {
         self.stages
             .push(FlowStage::RmsNorm(RmsNormStage::new(weight_key, eps)));
-        self
-    }
-
-    /// Gather last token (dynamic `last_token_idx` input).
-    pub fn gather_last_token_dynamic(mut self, batch: usize) -> Self {
-        self.stages
-            .push(FlowStage::GatherLastToken(GatherLastTokenStage::dynamic(
-                batch,
-            )));
-        self
-    }
-
-    /// Gather last token at fixed sequence length.
-    pub fn gather_last_token_at(mut self, batch: usize, seq: usize) -> Self {
-        self.stages.push(FlowStage::GatherLastToken(
-            GatherLastTokenStage::static_last(batch, seq),
-        ));
         self
     }
 
@@ -626,19 +382,6 @@ impl ModelFlow {
             + 'static,
     {
         self.stages.push(FlowStage::Custom(CustomStage::new(f)));
-        self
-    }
-
-    /// Named custom subgraph (shows up in fusion / inspect dumps).
-    pub fn custom_named<F>(mut self, name: impl Into<String>, f: F) -> Self
-    where
-        F: Fn(&mut Emit<'_>, Option<FlowValue>) -> anyhow::Result<Option<FlowValue>>
-            + Send
-            + Sync
-            + 'static,
-    {
-        self.stages
-            .push(FlowStage::Custom(CustomStage::named(name, f)));
         self
     }
 

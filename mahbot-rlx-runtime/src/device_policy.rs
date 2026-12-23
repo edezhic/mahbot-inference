@@ -76,24 +76,6 @@ impl DevicePolicy {
         }
     }
 
-    /// Exclude specific backends from consideration.
-    pub fn with_deny(mut self, devices: impl IntoIterator<Item = Device>) -> Self {
-        self.deny.extend(devices);
-        self
-    }
-
-    /// Prefer these backends when cost models tie or are unavailable.
-    pub fn with_prefer(mut self, devices: impl IntoIterator<Item = Device>) -> Self {
-        self.prefer.extend(devices);
-        self
-    }
-
-    /// Pick the fastest backend via a one-time micro-benchmark (needs inputs at resolve time).
-    pub fn with_benchmark_pick(mut self, runs: usize) -> Self {
-        self.pick = DevicePickStrategy::Benchmark { runs: runs.max(1) };
-        self
-    }
-
     pub fn pick_strategy(&self) -> DevicePickStrategy {
         self.pick
     }

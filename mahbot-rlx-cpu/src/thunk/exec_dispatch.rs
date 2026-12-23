@@ -4,38 +4,6 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::thunk::*;
 
-/// Execute a thunk schedule on a raw arena buffer.
-pub fn execute_compiled(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
-    let base = arena_buf.as_mut_ptr();
-    // `RLX_CPU_WATCH=<byte_offset>:<n_floats>` reports every thunk that changes the watched region.
-    if let Some(spec) = mahbot_rlx_ir::env::var("RLX_CPU_WATCH") {
-        let mut it = spec
-            .split(':')
-            .filter_map(|t| t.trim().parse::<usize>().ok());
-        if let (Some(off), Some(len)) = (it.next(), it.next()) {
-            let mut prev: Option<Vec<f32>> = None;
-            for (i, f) in schedule.compiled_fns.iter().enumerate() {
-                f(base);
-                let cur: Vec<f32> =
-                    unsafe { std::slice::from_raw_parts(base.add(off) as *const f32, len) }
-                        .to_vec();
-                if prev.as_deref() != Some(cur.as_slice()) {
-                    let tabs: f64 = cur.iter().map(|&v| v.abs() as f64).sum();
-                    eprintln!(
-                        "[rlx-cpu-watch] thunk {i} {:?} changed watch: tabs={tabs:.6}",
-                        schedule.thunks.get(i).map(std::mem::discriminant)
-                    );
-                    prev = Some(cur);
-                }
-            }
-            return;
-        }
-    }
-    for f in &schedule.compiled_fns {
-        f(base);
-    }
-}
-
 /// Active-extent execution stub. The runtime calls this when it has an active-extent hint set.
 pub fn execute_thunks_active(
     schedule: &ThunkSchedule,

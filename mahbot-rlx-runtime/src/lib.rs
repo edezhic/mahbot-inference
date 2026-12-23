@@ -86,7 +86,7 @@ pub use device_policy::{
     device_from_env_key, device_report, devices_for_with_policy, parse_device_list, resolve_device,
     resolve_device_chain, run_with_fallback,
 };
-pub use graph_devices::{GraphDevices, graph_param_names};
+pub use graph_devices::GraphDevices;
 pub use io_check::{IoError, TensorInfo};
 pub use mahbot_rlx_compile::CapacityRefusal;
 /// Native low-precision GEMM config for [`CompileOptions::scaled_quant`].
@@ -121,7 +121,7 @@ pub use stages::{
 };
 
 pub use mahbot_rlx_ir::{AsyncCopy, BarrierToken, DoubleBuffer, SyncCopy};
-pub use mahbot_rlx_ir::{CacheBuster, Tick, time_ns};
+pub use mahbot_rlx_ir::{CacheBuster, Tick};
 
 pub use mahbot_rlx_compile::FusionOptions;
 pub use mahbot_rlx_compile::{OpKind, PrecisionPolicy};
@@ -135,17 +135,10 @@ pub use mahbot_rlx_ir::logical_kernel::{KernelDispatchConfig, KernelDispatchPoli
 pub use mahbot_rlx_ir::op;
 pub use mahbot_rlx_ir::{
     BindingManifest, CompilationMode, DType, Graph, HirExtensionFn, IoBindingEntry, ModelComponent,
-    ModelPhase, ModelVariant, Node, NodeId, Op, RngBackend, RngOptions, Shape, WeightBlock,
+    ModelPhase, ModelVariant, Node, NodeId, Op, RngBackend, RngOptions, Shape,
     apply_hir_extensions, register_hir_extension, registered_hir_extensions,
 };
 /// Number formats for [`CompileOptions::number_format`].
 pub use mahbot_rlx_ir::{FloatFormat, FormatScaling, NumberFormat};
-
-pub fn set_gpu_fast_math(on: bool) {
-    #[cfg(feature = "gpu")]
-    mahbot_rlx_wgpu::set_fast_math(on);
-    #[cfg(not(feature = "gpu"))]
-    let _ = on;
-}
 
 pub const HAS_GPU_BACKEND: bool = cfg!(feature = "gpu");

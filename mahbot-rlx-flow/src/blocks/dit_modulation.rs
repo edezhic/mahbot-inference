@@ -9,9 +9,8 @@ use mahbot_rlx_ir::HirGraphExt;
 use mahbot_rlx_ir::hir::HirMut;
 use mahbot_rlx_ir::op::AdaNormKind;
 
-use super::{BlockStage, LinearStage};
+use super::BlockStage;
 use crate::context::FlowCtx;
-use crate::stage::FlowStage;
 use crate::value::FlowValue;
 
 /// Apply [`Op::AdaLayerNorm`](mahbot_rlx_ir::Op::AdaLayerNorm) using named modulation inputs already bound in [`FlowCtx`] state (`scale_input` / `shift_input`).
@@ -96,23 +95,4 @@ impl BlockStage for GatedResidualStage {
         ctx.state.residual_shape = None;
         Ok(Some(ctx.wrap(id, shape)))
     }
-}
-
-/// One DiT-style sublayer: residual-save → adaLN → linear → gated residual.
-pub fn dit_ada_gated_linear(
-    prefix: impl Into<String>,
-    weight_key: impl Into<String>,
-    norm: AdaNormKind,
-    eps: f32,
-) -> FlowStage {
-    let prefix = prefix.into();
-    let scale = format!("{prefix}.scale");
-    let shift = format!("{prefix}.shift");
-    let gate = format!("{prefix}.gate");
-    FlowStage::Sequence(vec![
-        FlowStage::ResidualSave(super::ResidualSaveStage),
-        FlowStage::AdaLayerNorm(AdaLayerNormStage::new(scale, shift, norm, eps)),
-        FlowStage::Linear(LinearStage::new(weight_key, true)),
-        FlowStage::GatedResidual(GatedResidualStage::new(gate)),
-    ])
 }
