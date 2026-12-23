@@ -6,7 +6,6 @@
 //! `IndexingThunk` on-device instead, and the scalars and `meta` words the launch needs.
 //! Returning `None` is always safe — the caller keeps the host route.
 
-use mahbot_rlx_cpu::onnx_indexing::scatter_nd_reduction_to_attrs;
 use mahbot_rlx_cpu::thunk::{IndexingThunk, Thunk};
 use mahbot_rlx_gpu_dispatch::indexing::{self as plan, KernelKind, Prologue};
 
@@ -49,7 +48,12 @@ fn elem_off(byte_off: usize) -> Option<u32> {
 
 /// The reduction, if the GPU kernels implement it.
 fn reduction_of(r: mahbot_rlx_ir::ScatterNdReduction) -> Option<plan::Reduction> {
-    plan::Reduction::from_code(i32::from_le_bytes(scatter_nd_reduction_to_attrs(r)))
+    use mahbot_rlx_ir::ScatterNdReduction as R;
+    match r {
+        R::None => Some(plan::Reduction::Overwrite),
+        R::Add => Some(plan::Reduction::Add),
+        R::Mul | R::Max | R::Min => None,
+    }
 }
 
 /// Plan an on-device launch for `thunk`, or `None` to keep the host route.

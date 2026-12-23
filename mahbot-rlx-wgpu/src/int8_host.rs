@@ -8,21 +8,6 @@ use crate::buffer::Arena;
 use crate::host_stage::{WgpuArena, dtoh_f32};
 use mahbot_rlx_gpu_host::DeviceArena;
 
-#[inline]
-fn round_up_4(n: usize) -> usize {
-    n.div_ceil(4) * 4
-}
-
-fn dtoh_bytes(a: &mut WgpuArena<'_>, byte_off: usize, n: usize) -> Vec<u8> {
-    if n == 0 {
-        return Vec::new();
-    }
-    let mut raw = vec![0u8; round_up_4(n)];
-    a.dtoh(byte_off, &mut raw);
-    raw.truncate(n);
-    raw
-}
-
 pub fn run_dequant_matmul_int8(
     arena: &Arena,
     device: &wgpu::Device,
@@ -43,7 +28,7 @@ pub fn run_dequant_matmul_int8(
     let scale_elems = blocks * n;
 
     let x = dtoh_f32(&mut a, x_byte_off, m * k);
-    let w_raw = dtoh_bytes(&mut a, w_byte_off, k * n);
+    let w_raw = mahbot_rlx_gpu_host::dtoh_packed_bytes(&mut a, w_byte_off, k * n);
     let w_i8: Vec<i8> = w_raw.iter().map(|&b| b as i8).collect();
     let scales = dtoh_f32(&mut a, scale_byte_off, scale_elems);
     let zps = if is_asymmetric {

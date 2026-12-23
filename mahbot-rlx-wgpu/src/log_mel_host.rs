@@ -29,6 +29,5 @@ pub fn run_log_mel(
         n_fft,
         n_bins,
         n_mels,
-        /* pre_sync */ false,
     );
 }

@@ -27,6 +27,5 @@ pub fn run_welch_peaks(
         n_fft,
         n_segments,
         k,
-        /* pre_sync */ false,
     );
 }

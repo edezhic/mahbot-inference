@@ -100,12 +100,7 @@ pub fn run_custom_host_bytes<A: DeviceArena>(
         if is_byte_packed(sh.dtype()) {
             // U8/I8 are byte-packed, 4 elements per f32 slot: read the raw dtype
             // bytes, never one f32 slot per element.
-            let mut raw = vec![0u8; round_up_4(n)];
-            if n > 0 {
-                a.dtoh(byte_off, &mut raw);
-            }
-            raw.truncate(n);
-            in_bufs.push(raw);
+            in_bufs.push(crate::dtoh_packed_bytes(a, byte_off, n));
         } else {
             let mut raw = vec![0u8; n * 4];
             if n > 0 {
@@ -143,7 +138,7 @@ pub fn run_custom_host_bytes<A: DeviceArena>(
         // Byte-packed output: raw dtype bytes, padded to the allocated f32-slot
         // boundary.
         let mut packed = out;
-        packed.resize(round_up_4(out_n), 0);
+        packed.resize(out_n.next_multiple_of(4), 0);
         a.htod(out_byte_off, &packed);
     } else {
         let out_f32 = dtype_bytes_to_f32(&out, out_shape.dtype());
@@ -158,10 +153,4 @@ pub fn run_custom_host_bytes<A: DeviceArena>(
 #[inline]
 fn is_byte_packed(dtype: DType) -> bool {
     matches!(dtype, DType::U8 | DType::I8)
-}
-
-/// Round a byte length up to the arena's f32-slot boundary.
-#[inline]
-fn round_up_4(n: usize) -> usize {
-    n.div_ceil(4) * 4
 }

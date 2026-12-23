@@ -58,7 +58,7 @@ pub(crate) fn with_whole_arena<A: DeviceArena>(a: &mut A, f: impl FnOnce(&mut [u
 /// Read packed bytes that may start mid-f32-word: D2H the covering words, then
 /// slice out the exact byte range.
 #[inline]
-pub(crate) fn dtoh_packed_bytes<A: DeviceArena>(a: &mut A, byte_off: usize, len: usize) -> Vec<u8> {
+pub fn dtoh_packed_bytes<A: DeviceArena>(a: &mut A, byte_off: usize, len: usize) -> Vec<u8> {
     if len == 0 {
         return Vec::new();
     }
@@ -145,12 +145,7 @@ pub fn run_im2col<A: DeviceArena>(
     let col_len = m * k;
     let span_start = x_byte_off.min(col_byte_off);
     let span_end = (x_byte_off + x_len * 4).max(col_byte_off + col_len * 4);
-    let span_len = span_end.saturating_sub(span_start);
-
-    a.sync();
-    let mut host = vec![0u8; span_len];
-    a.dtoh(span_start, &mut host);
-    unsafe {
+    stage_span(a, span_start, span_end, |host| unsafe {
         mahbot_rlx_cpu::im2col::execute_im2col_rows_layout(
             x_byte_off - span_start,
             col_byte_off - span_start,
@@ -170,11 +165,9 @@ pub fn run_im2col<A: DeviceArena>(
             dw_dil,
             host.as_mut_ptr(),
         );
-    }
-    a.htod(span_start, &host);
+    });
 }
 
-/// `pre_sync` gates the device sync — some call sites already synced.
 pub fn run_welch_peaks<A: DeviceArena>(
     a: &mut A,
     spec_byte_off: usize,
@@ -183,7 +176,6 @@ pub fn run_welch_peaks<A: DeviceArena>(
     n_fft: usize,
     n_segments: usize,
     k: usize,
-    pre_sync: bool,
 ) {
     let spec_len = welch_batch * n_segments * n_fft * 2;
     let dst_len = welch_batch * k * 2;
@@ -200,15 +192,7 @@ pub fn run_welch_peaks<A: DeviceArena>(
         0,
         "welch_peaks_host: span_len must be f32-aligned"
     );
-
-    if pre_sync {
-        a.sync();
-    }
-
-    let mut host = vec![0u8; span_len];
-    a.dtoh(span_off, &mut host);
-
-    unsafe {
+    stage_span(a, span_off, span_end, |host| unsafe {
         mahbot_rlx_cpu::thunk::execute_welch_peaks_f32(
             spec_byte_off - span_off,
             dst_byte_off - span_off,
@@ -218,9 +202,7 @@ pub fn run_welch_peaks<A: DeviceArena>(
             k,
             host.as_mut_ptr(),
         );
-    }
-
-    a.htod(span_off, &host);
+    });
 }
 
 pub fn run_log_mel<A: DeviceArena>(
@@ -232,7 +214,6 @@ pub fn run_log_mel<A: DeviceArena>(
     n_fft: usize,
     n_bins: usize,
     n_mels: usize,
-    pre_sync: bool,
 ) {
     let spec_len = outer * n_fft * 2;
     let filt_len = n_mels * n_bins;
@@ -252,15 +233,7 @@ pub fn run_log_mel<A: DeviceArena>(
         0,
         "log_mel_host: span_len must be f32-aligned"
     );
-
-    if pre_sync {
-        a.sync();
-    }
-
-    let mut host = vec![0u8; span_len];
-    a.dtoh(span_off, &mut host);
-
-    unsafe {
+    stage_span(a, span_off, span_end, |host| unsafe {
         mahbot_rlx_cpu::thunk::execute_log_mel_f32(
             spec_byte_off - span_off,
             filt_byte_off - span_off,
@@ -271,9 +244,7 @@ pub fn run_log_mel<A: DeviceArena>(
             n_mels,
             host.as_mut_ptr(),
         );
-    }
-
-    a.htod(span_off, &host);
+    });
 }
 
 pub fn run_fft1d<A: DeviceArena>(
@@ -300,13 +271,7 @@ pub fn run_fft1d<A: DeviceArena>(
         mahbot_rlx_ir::fft::fft_arena_byte_span(src_byte_off, dst_byte_off, row_bytes, outer);
     assert_eq!(span_off % 4, 0, "fft_host: span_off must be f32-aligned");
     assert_eq!(span_len % 4, 0, "fft_host: span_len must be f32-aligned");
-
-    a.sync();
-
-    let mut host = vec![0u8; span_len];
-    a.dtoh(span_off, &mut host);
-
-    unsafe {
+    stage_span(a, span_off, span_off + span_len, |host| unsafe {
         mahbot_rlx_cpu::thunk::execute_fft1d(
             src_byte_off - span_off,
             dst_byte_off - span_off,
@@ -317,9 +282,7 @@ pub fn run_fft1d<A: DeviceArena>(
             dtype,
             host.as_mut_ptr(),
         );
-    }
-
-    a.htod(span_off, &host);
+    });
 }
 
 /// `Op::FftQ` for an arena that holds f32 *values* rather than raw i32 bytes: reads
@@ -344,38 +307,34 @@ pub fn run_fft1d_q_valued<A: DeviceArena>(
         mahbot_rlx_ir::fft::fft_arena_byte_span(src_byte_off, dst_byte_off, row_bytes, outer);
     assert_eq!(span_off % 4, 0, "fft_host: span_off must be 4-aligned");
     assert_eq!(span_len % 4, 0, "fft_host: span_len must be 4-aligned");
+    stage_span(a, span_off, span_off + span_len, |host| {
+        let src_elem = (src_byte_off - span_off) / 4;
+        let dst_elem = (dst_byte_off - span_off) / 4;
 
-    a.sync();
-    let mut host = vec![0u8; span_len];
-    a.dtoh(span_off, &mut host);
-
-    let src_elem = (src_byte_off - span_off) / 4;
-    let dst_elem = (dst_byte_off - span_off) / 4;
-
-    mahbot_rlx_cpu::thunk::fft1d_q32_f32_valued(
-        &mut host,
-        src_elem,
-        dst_elem,
-        outer,
-        n_complex,
-        inverse,
-        mahbot_rlx_ir::fft::FftNorm::from_tag(norm_tag),
-        mahbot_rlx_ir::fft::FftQScale::from_tag(scale_tag),
-    )
-    .unwrap_or_else(|e| panic!("{e}"));
-
-    a.htod(span_off, &host);
+        mahbot_rlx_cpu::thunk::fft1d_q32_f32_valued(
+            host,
+            src_elem,
+            dst_elem,
+            outer,
+            n_complex,
+            inverse,
+            mahbot_rlx_ir::fft::FftNorm::from_tag(norm_tag),
+            mahbot_rlx_ir::fft::FftQScale::from_tag(scale_tag),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    });
 }
 
 /// Sync, copy `[span_start, span_end)` device→host (rounded out to f32 boundaries
-/// so byte-oriented spans stay 4-aligned), run `body` against the host base
-/// (offsets must be span-relative), copy host→device. `span_start` is f32-aligned.
+/// so byte-oriented spans stay 4-aligned), run `body` against the staged host
+/// slice (offsets must be span-relative), copy host→device. `span_start` is
+/// f32-aligned.
 #[inline]
-fn stage_span<A: DeviceArena>(
+pub(crate) fn stage_span<A: DeviceArena>(
     a: &mut A,
     span_start: usize,
     span_end: usize,
-    body: impl FnOnce(*mut u8),
+    body: impl FnOnce(&mut [u8]),
 ) {
     if span_end <= span_start {
         return;
@@ -385,7 +344,7 @@ fn stage_span<A: DeviceArena>(
     let span_end_f32 = span_end.div_ceil(4);
     let mut host = vec![0u8; (span_end_f32 - span_start_f32) * 4];
     a.dtoh(span_start_f32 * 4, &mut host);
-    body(host.as_mut_ptr());
+    body(&mut host);
     a.htod(span_start_f32 * 4, &host);
 }
 
@@ -401,14 +360,14 @@ pub fn run_reverse<A: DeviceArena>(
     let bytes = total * elem_bytes;
     let span_start = src.min(dst);
     let span_end = (src + bytes).max(dst + bytes);
-    stage_span(a, span_start, span_end, |base| unsafe {
+    stage_span(a, span_start, span_end, |host| unsafe {
         mahbot_rlx_cpu::thunk::execute_reverse(
             src - span_start,
             dst - span_start,
             dims,
             rev_mask,
             elem_bytes,
-            base,
+            host.as_mut_ptr(),
         );
     });
 }
@@ -427,7 +386,7 @@ pub fn run_argreduce<A: DeviceArena>(
     let out_bytes = outer * inner * 4;
     let span_start = src.min(dst);
     let span_end = (src + in_bytes).max(dst + out_bytes);
-    stage_span(a, span_start, span_end, |base| unsafe {
+    stage_span(a, span_start, span_end, |host| unsafe {
         mahbot_rlx_cpu::thunk::execute_argreduce_f32(
             src - span_start,
             dst - span_start,
@@ -435,7 +394,7 @@ pub fn run_argreduce<A: DeviceArena>(
             reduced,
             inner,
             is_max,
-            base,
+            host.as_mut_ptr(),
         );
     });
 }
@@ -457,7 +416,7 @@ pub fn run_axial_rope2d<A: DeviceArena>(
     let bytes = batch * seq * hidden * 4;
     let span_start = src.min(dst);
     let span_end = (src + bytes).max(dst + bytes);
-    stage_span(a, span_start, span_end, |base| unsafe {
+    stage_span(a, span_start, span_end, |host| unsafe {
         mahbot_rlx_cpu::thunk::execute_axial_rope2d_f32(
             src - span_start,
             dst - span_start,
@@ -470,7 +429,7 @@ pub fn run_axial_rope2d<A: DeviceArena>(
             num_heads,
             theta,
             repeat_factor,
-            base,
+            host.as_mut_ptr(),
         );
     });
 }

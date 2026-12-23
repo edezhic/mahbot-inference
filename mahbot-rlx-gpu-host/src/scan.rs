@@ -15,13 +15,9 @@ use mahbot_rlx_cpu::thunk::{
 /// Span-rebased Scan.
 pub fn run_scan_span<A: DeviceArena>(a: &mut A, desc: ScanHostDesc) {
     let span = ScanHostSpan::from_desc(desc);
-    a.sync();
-    let mut host = vec![0u8; span.len()];
-    a.dtoh(span.lo, &mut host);
-    unsafe {
+    crate::stage_span(a, span.lo, span.lo + span.len(), |host| unsafe {
         mahbot_rlx_cpu::rlx_execute_scan_on_bytes!(host.as_mut_ptr(), &span.desc);
-    }
-    a.htod(span.lo, &host);
+    });
 }
 
 /// Host-side tensor mirror for consecutive HostOp / ConvHost chains, so
@@ -121,44 +117,34 @@ impl HostTensorCache {
     /// `cache + pos·row`, then the cache read whole at `cache`).
     pub fn flush_range<A: DeviceArena>(&mut self, a: &mut A, byte_off: usize, len: usize) {
         let hi = byte_off + len;
-        let overlaps = |k: usize, v: &[f32]| k < hi && byte_off < k + v.len() * 4;
-        let mut kept = Vec::with_capacity(self.pending.len());
-        for (k, v) in std::mem::take(&mut self.pending) {
-            if overlaps(k, &v) {
-                if !v.is_empty() {
-                    a.htod(k, bytemuck::cast_slice(&v));
-                }
-            } else {
-                kept.push((k, v));
-            }
-        }
-        self.pending = kept;
+        self.flush_if(a, |k, v| k < hi && byte_off < k + v.len() * 4);
     }
 
     /// Write all deferred host outputs to the device (call before a GPU pass),
     /// oldest write first.
     pub fn flush_to_device<A: DeviceArena>(&mut self, a: &mut A) {
-        for (off, v) in std::mem::take(&mut self.pending) {
-            if !v.is_empty() {
-                a.htod(off, bytemuck::cast_slice(&v));
-            }
-        }
+        self.flush_if(a, |_, _| true);
     }
 
     /// Flush the deferred writes at one offset, before a cache-miss D2H that would
     /// otherwise read zeros.
     pub fn flush_offset<A: DeviceArena>(&mut self, a: &mut A, byte_off: usize) {
-        let mut kept = Vec::with_capacity(self.pending.len());
-        for (k, v) in std::mem::take(&mut self.pending) {
-            if k == byte_off {
+        self.flush_if(a, |k, _| k == byte_off);
+    }
+
+    /// H2D every pending write `hit` selects, oldest first, dropping it from the
+    /// pending list; unselected writes stay in host order.
+    fn flush_if<A: DeviceArena>(&mut self, a: &mut A, hit: impl Fn(usize, &[f32]) -> bool) {
+        self.pending.retain(|(off, v)| {
+            if hit(*off, v) {
                 if !v.is_empty() {
-                    a.htod(k, bytemuck::cast_slice(&v));
+                    a.htod(*off, bytemuck::cast_slice(&v[..]));
                 }
+                false
             } else {
-                kept.push((k, v));
+                true
             }
-        }
-        self.pending = kept;
+        });
     }
 }
 

@@ -21,8 +21,11 @@ pub fn scheme_from_id(scheme_id: u32) -> QuantScheme {
 }
 
 /// Write packed bytes; aligned uploads skip the RMW round-trip.
-fn htod_packed_bytes<A: DeviceArena>(a: &mut A, byte_off: usize, data: &[u8]) {
-    if byte_off.is_multiple_of(4) && data.len().is_multiple_of(4) && !data.is_empty() {
+pub fn upload_param_bytes<A: DeviceArena>(a: &mut A, byte_off: usize, data: &[u8]) {
+    if data.is_empty() {
+        return;
+    }
+    if byte_off.is_multiple_of(4) && data.len().is_multiple_of(4) {
         a.htod(byte_off, data);
         return;
     }
@@ -32,10 +35,6 @@ fn htod_packed_bytes<A: DeviceArena>(a: &mut A, byte_off: usize, data: &[u8]) {
     a.dtoh(start_f32 * 4, &mut words);
     words[byte_off % 4..byte_off % 4 + data.len()].copy_from_slice(data);
     a.htod(start_f32 * 4, &words);
-}
-
-pub fn upload_param_bytes<A: DeviceArena>(a: &mut A, byte_off: usize, data: &[u8]) {
-    htod_packed_bytes(a, byte_off, data);
 }
 
 /// Syncs around D2H/H2D.
