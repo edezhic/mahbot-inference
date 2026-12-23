@@ -2,7 +2,9 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Opening the tagger while the predictor frame compiles — one side compiles, the other touches no compile state.
+//! A scoped worker thread that runs one task while the calling thread runs another — the tagger open
+//! alongside the transcription pair's decoder, the vocabulary alongside the predictor frame's compile.
+//! Caller precondition: the worker must touch no compile state.
 
 use anyhow::{Result, anyhow};
 

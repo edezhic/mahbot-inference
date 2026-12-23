@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Stripping comments and test items from Rust source, for the tests that scan it.
+//! Stripping comments and test items from Rust source, for the tree digest and the tests that scan it.
 
 pub(crate) fn rust_code(source: &[u8]) -> Vec<u8> {
     normalize_code(&strip_test_items(&strip_comments(source)))

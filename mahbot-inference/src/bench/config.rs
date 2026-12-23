@@ -199,7 +199,8 @@ impl BenchConfig {
             None => sets::NUM_VERIFICATION_VOICES,
         };
         let swap_growth_mib = crate::guard::swap_growth_ceiling(&env).map_err(Refused::new)?;
-        crate::host_width::resolved_of(env("MAHBOT_HOST_F16")).map_err(Refused::new)?;
+        crate::device::boolean_of("MAHBOT_HOST_F16", env("MAHBOT_HOST_F16"))
+            .map_err(Refused::new)?;
         let raw_env = |key: &str| match env(key) {
             Some(value) => value
                 .into_string()

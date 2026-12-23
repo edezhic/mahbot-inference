@@ -1283,19 +1283,7 @@ enum Language<'a> {
 }
 
 pub(crate) fn resolved() -> Result<(bool, bool)> {
-    resolved_of(std::env::var_os("MAHBOT_LANGUAGE"))
-}
-
-fn resolved_of(value: Option<std::ffi::OsString>) -> Result<(bool, bool)> {
-    let Some(value) = value else {
-        return Ok((true, false));
-    };
-    let enabled = match value.to_string_lossy().trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => true,
-        "0" | "false" | "no" | "off" => false,
-        other => bail!("MAHBOT_LANGUAGE `{other}` is not a boolean (0/1, off/on)"),
-    };
-    Ok((enabled, true))
+    crate::device::boolean_of("MAHBOT_LANGUAGE", std::env::var_os("MAHBOT_LANGUAGE"))
 }
 
 fn recording_language(readings: &[(usize, Reading)]) -> Language<'_> {

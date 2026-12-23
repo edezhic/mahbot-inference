@@ -104,14 +104,20 @@ unsafe extern "C" {
     fn getrusage(who: i32, usage: *mut libc_rusage) -> i32;
 }
 
+pub(crate) fn stdout_of(program: &str, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new(program)
+        .args(args)
+        .output()
+        .ok()?;
+    String::from_utf8(out.stdout).ok()
+}
+
 pub fn resident_rss() -> Option<u64> {
     let pid = std::process::id().to_string();
-    std::process::Command::new("ps")
-        .args(["-o", "rss=", "-p", &pid])
-        .output()
+    stdout_of("ps", &["-o", "rss=", "-p", &pid])?
+        .trim()
+        .parse::<u64>()
         .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .and_then(|s| s.trim().parse::<u64>().ok())
         .map(|kb| kb * 1024)
 }
 

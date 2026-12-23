@@ -411,28 +411,25 @@ fn system_figures() -> bool {
     cfg!(any(target_os = "macos", target_os = "linux"))
 }
 
+#[cfg(target_os = "linux")]
+fn proc_meminfo_kb(text: &str, name: &str) -> Option<u64> {
+    text.lines()
+        .find(|line| line.starts_with(name))
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|value| value.parse::<u64>().ok())
+}
+
 fn system_swap_used() -> Option<u64> {
     #[cfg(target_os = "macos")]
     {
-        let out = std::process::Command::new("sysctl")
-            .args(["-n", "vm.swapusage"])
-            .output()
-            .ok()?;
-        let text = String::from_utf8(out.stdout).ok()?;
+        let text = report::stdout_of("sysctl", &["-n", "vm.swapusage"])?;
         used_swap_bytes(&text)
     }
     #[cfg(target_os = "linux")]
     {
         let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-        let field = |name: &str| -> Option<u64> {
-            text.lines()
-                .find(|line| line.starts_with(name))
-                .and_then(|line| line.split_whitespace().nth(1))
-                .and_then(|value| value.parse::<u64>().ok())
-                .map(|kb| kb * 1024)
-        };
-        let total = field("SwapTotal:")?;
-        let free = field("SwapFree:")?;
+        let total = proc_meminfo_kb(&text, "SwapTotal:")?.saturating_mul(1024);
+        let free = proc_meminfo_kb(&text, "SwapFree:")?.saturating_mul(1024);
         Some(total.saturating_sub(free))
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -465,10 +462,7 @@ pub fn has_room() -> bool {
 pub fn free_percent() -> Option<u64> {
     #[cfg(target_os = "macos")]
     {
-        let out = std::process::Command::new("memory_pressure")
-            .output()
-            .ok()?;
-        let text = String::from_utf8(out.stdout).ok()?;
+        let text = report::stdout_of("memory_pressure", &[])?;
         text.lines()
             .find(|line| line.contains("memory free percentage"))?
             .rsplit(':')
@@ -481,14 +475,8 @@ pub fn free_percent() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-        let field = |name: &str| -> Option<u64> {
-            text.lines()
-                .find(|line| line.starts_with(name))
-                .and_then(|line| line.split_whitespace().nth(1))
-                .and_then(|value| value.parse::<u64>().ok())
-        };
-        let total = field("MemTotal:")?;
-        let available = field("MemAvailable:")?;
+        let total = proc_meminfo_kb(&text, "MemTotal:")?;
+        let available = proc_meminfo_kb(&text, "MemAvailable:")?;
         Some(available.saturating_mul(100) / total.max(1))
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]

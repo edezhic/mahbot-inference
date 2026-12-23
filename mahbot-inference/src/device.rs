@@ -273,6 +273,20 @@ impl Cache {
 /// element. Naming it at all selects an arm, so the take writes no record.
 const KV_WIDTH: &str = "MAHBOT_KV_WIDTH";
 
+/// A strict boolean environment variable: `1/true/yes/on` or `0/false/no/off`, absent meaning on,
+/// and whether the variable was given at all.
+pub(crate) fn boolean_of(var: &str, value: Option<OsString>) -> Result<(bool, bool)> {
+    let Some(value) = value else {
+        return Ok((true, false));
+    };
+    let enabled = match value.to_string_lossy().trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => true,
+        "0" | "false" | "no" | "off" => false,
+        other => bail!("{var} `{other}` is not a boolean (0/1, off/on)"),
+    };
+    Ok((enabled, true))
+}
+
 /// The representation the variable selected, and whether it named one at all.
 pub(crate) fn kv_width_resolved() -> Result<(Cache, bool)> {
     kv_width_of(std::env::var_os(KV_WIDTH))

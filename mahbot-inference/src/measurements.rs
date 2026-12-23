@@ -2,12 +2,13 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The four record files: taken before measuring, written whole at the end, and only by a complete unscreened run.
+//! The five record files: taken before measuring, written whole at the end, and only by a complete unscreened run.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
+use crate::report::stdout_of;
 use crate::source::rust_code;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -238,33 +239,19 @@ fn running(pid: u32) -> bool {
 
 #[must_use]
 fn now() -> String {
-    std::process::Command::new("date")
-        .args(["-u", "+%Y-%m-%d %H:%M UTC"])
-        .output()
-        .ok()
-        .and_then(|out| String::from_utf8(out.stdout).ok())
-        .map_or_else(
-            || "unknown date".to_string(),
-            |text| text.trim().to_string(),
-        )
+    stdout_of("date", &["-u", "+%Y-%m-%d %H:%M UTC"]).map_or_else(
+        || "unknown date".to_string(),
+        |text| text.trim().to_string(),
+    )
 }
 
 #[must_use]
 fn machine() -> String {
-    let arch = std::process::Command::new("uname")
-        .arg("-m")
-        .output()
-        .ok()
-        .and_then(|out| String::from_utf8(out.stdout).ok())
-        .map_or_else(
-            || "unknown arch".to_string(),
-            |text| text.trim().to_string(),
-        );
-    let cpu = std::process::Command::new("sysctl")
-        .args(["-n", "machdep.cpu.brand_string"])
-        .output()
-        .ok()
-        .and_then(|out| String::from_utf8(out.stdout).ok())
+    let arch = stdout_of("uname", &["-m"]).map_or_else(
+        || "unknown arch".to_string(),
+        |text| text.trim().to_string(),
+    );
+    let cpu = stdout_of("sysctl", &["-n", "machdep.cpu.brand_string"])
         .map(|text| text.trim().to_string())
         .filter(|text| !text.is_empty())
         .or_else(|| {
@@ -308,11 +295,7 @@ fn profile() -> String {
 
 #[must_use]
 pub fn load() -> String {
-    let raw = std::process::Command::new("sysctl")
-        .args(["-n", "vm.loadavg"])
-        .output()
-        .ok()
-        .and_then(|out| String::from_utf8(out.stdout).ok())
+    let raw = stdout_of("sysctl", &["-n", "vm.loadavg"])
         .filter(|text| !text.is_empty())
         .or_else(|| std::fs::read_to_string("/proc/loadavg").ok());
     let figures: Vec<&str> = raw

@@ -5,7 +5,6 @@
 //! Widening half-precision weights as they are written to the device; `MAHBOT_HOST_F16=0` keeps the f32 image.
 
 use std::cell::Cell;
-use std::ffi::OsString;
 
 use anyhow::{Result, bail};
 use half::slice::HalfFloatSliceExt;
@@ -24,19 +23,7 @@ pub(crate) enum Layout {
 const PIECE_ELEMS: usize = 512 << 10;
 
 pub(crate) fn resolved() -> Result<(bool, bool)> {
-    resolved_of(std::env::var_os("MAHBOT_HOST_F16"))
-}
-
-pub(crate) fn resolved_of(value: Option<OsString>) -> Result<(bool, bool)> {
-    let Some(value) = value else {
-        return Ok((true, false));
-    };
-    let enabled = match value.to_string_lossy().trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => true,
-        "0" | "false" | "no" | "off" => false,
-        other => bail!("MAHBOT_HOST_F16 `{other}` is not a boolean (0/1, off/on)"),
-    };
-    Ok((enabled, true))
+    crate::device::boolean_of("MAHBOT_HOST_F16", std::env::var_os("MAHBOT_HOST_F16"))
 }
 
 pub(crate) fn keep() -> Result<bool> {
