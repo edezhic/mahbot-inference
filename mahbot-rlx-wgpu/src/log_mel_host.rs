@@ -20,12 +20,7 @@ pub fn run_log_mel(
     n_bins: usize,
     n_mels: usize,
 ) {
-    let mut a = WgpuArena {
-        arena,
-        device,
-        queue,
-        size_bytes: 0,
-    };
+    let mut a = WgpuArena::new(arena, device, queue);
     mahbot_rlx_gpu_host::run_log_mel(
         &mut a,
         spec_byte_off,

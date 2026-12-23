@@ -7,15 +7,6 @@
 use crate::buffer::Arena;
 use crate::host_stage::WgpuArena;
 
-fn full<'a>(arena: &'a Arena, device: &'a wgpu::Device, queue: &'a wgpu::Queue) -> WgpuArena<'a> {
-    WgpuArena {
-        arena,
-        device,
-        queue,
-        size_bytes: arena.size,
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn run_group_norm(
     arena: &Arena,
@@ -32,7 +23,7 @@ pub fn run_group_norm(
     num_groups: usize,
     eps: f32,
 ) {
-    let mut a = full(arena, device, queue);
+    let mut a = WgpuArena::new(arena, device, queue);
     mahbot_rlx_gpu_host::run_group_norm_nchw(
         &mut a, src, gamma, beta, dst, n, c, h, w, num_groups, eps,
     );
@@ -53,7 +44,7 @@ pub fn run_layer_norm2d(
     w: usize,
     eps: f32,
 ) {
-    let mut a = full(arena, device, queue);
+    let mut a = WgpuArena::new(arena, device, queue);
     mahbot_rlx_gpu_host::run_layer_norm2d_nchw(&mut a, src, gamma, beta, dst, n, c, h, w, eps);
 }
 
@@ -67,7 +58,7 @@ pub fn run_reverse(
     rev_mask: &[bool],
     elem_bytes: usize,
 ) {
-    let mut a = full(arena, device, queue);
+    let mut a = WgpuArena::new(arena, device, queue);
     mahbot_rlx_gpu_host::run_reverse(&mut a, src, dst, dims, rev_mask, elem_bytes);
 }
 
@@ -91,7 +82,7 @@ pub fn run_gru(
     bidirectional: bool,
     carry: bool,
 ) {
-    let mut a = full(arena, device, queue);
+    let mut a = WgpuArena::new(arena, device, queue);
     mahbot_rlx_gpu_host::run_gru(
         &mut a,
         x,
@@ -131,7 +122,7 @@ pub fn run_rnn(
     carry: bool,
     relu: bool,
 ) {
-    let mut a = full(arena, device, queue);
+    let mut a = WgpuArena::new(arena, device, queue);
     mahbot_rlx_gpu_host::run_rnn(
         &mut a,
         x,
@@ -163,7 +154,7 @@ pub fn run_argreduce(
     inner: usize,
     is_max: bool,
 ) {
-    let mut a = full(arena, device, queue);
+    let mut a = WgpuArena::new(arena, device, queue);
     mahbot_rlx_gpu_host::run_argreduce(&mut a, src, dst, outer, reduced, inner, is_max);
 }
 
@@ -184,7 +175,7 @@ pub fn run_axial_rope2d(
     theta: f32,
     repeat_factor: usize,
 ) {
-    let mut a = full(arena, device, queue);
+    let mut a = WgpuArena::new(arena, device, queue);
     mahbot_rlx_gpu_host::run_axial_rope2d(
         &mut a,
         src,
@@ -213,6 +204,6 @@ pub fn run_resize_nearest_2x(
     h: usize,
     w: usize,
 ) {
-    let mut a = full(arena, device, queue);
+    let mut a = WgpuArena::new(arena, device, queue);
     mahbot_rlx_gpu_host::run_resize_nearest_2x(&mut a, src, dst, n, c, h, w);
 }

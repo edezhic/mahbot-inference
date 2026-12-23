@@ -19,12 +19,7 @@ pub fn run_rng_normal(
     op_seed: Option<f32>,
     opts: mahbot_rlx_ir::RngOptions,
 ) {
-    let mut a = WgpuArena {
-        arena,
-        device,
-        queue,
-        size_bytes: 0,
-    };
+    let mut a = WgpuArena::new(arena, device, queue);
     mahbot_rlx_gpu_host::run_rng_normal(&mut a, dst_byte_off, len, mean, scale, key, op_seed, opts);
 }
 
@@ -40,11 +35,6 @@ pub fn run_rng_uniform(
     op_seed: Option<f32>,
     opts: mahbot_rlx_ir::RngOptions,
 ) {
-    let mut a = WgpuArena {
-        arena,
-        device,
-        queue,
-        size_bytes: 0,
-    };
+    let mut a = WgpuArena::new(arena, device, queue);
     mahbot_rlx_gpu_host::run_rng_uniform(&mut a, dst_byte_off, len, low, high, key, op_seed, opts);
 }

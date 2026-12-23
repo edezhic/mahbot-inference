@@ -38,12 +38,7 @@ pub fn run_conv_transpose3d(
     dw: usize,
     groups: usize,
 ) {
-    let mut a = WgpuArena {
-        arena,
-        device,
-        queue,
-        size_bytes: arena.size,
-    };
+    let mut a = WgpuArena::new(arena, device, queue);
     mahbot_rlx_gpu_host::run_conv_transpose3d_ncdhw(
         &mut a, src, weight, dst, n, c_in, d, h, w_in, c_out, d_out, h_out, w_out, kd, kh, kw, sd,
         sh, sw, pd, ph, pw, dd, dh, dw, groups,

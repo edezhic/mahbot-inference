@@ -18,12 +18,7 @@ pub fn run_welch_peaks(
     n_segments: usize,
     k: usize,
 ) {
-    let mut a = WgpuArena {
-        arena,
-        device,
-        queue,
-        size_bytes: 0,
-    };
+    let mut a = WgpuArena::new(arena, device, queue);
     mahbot_rlx_gpu_host::run_welch_peaks(
         &mut a,
         spec_byte_off,

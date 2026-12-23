@@ -11,23 +11,8 @@ use mahbot_rlx_gpu_host::{DeviceArena, HostTensorCache};
 use std::sync::Arc;
 
 pub fn run_scan(arena: &Arena, device: &wgpu::Device, queue: &wgpu::Queue, desc: &ScanHostDesc) {
-    let mut a = WgpuArena {
-        arena,
-        device,
-        queue,
-        size_bytes: 0,
-    };
+    let mut a = WgpuArena::new(arena, device, queue);
     mahbot_rlx_gpu_host::run_scan_span(&mut a, desc.clone());
-}
-
-pub fn run_host_op(
-    arena: &Arena,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    desc: &HostOpDesc,
-    param_operands: &[bool],
-) {
-    run_host_op_with_cache(arena, device, queue, desc, param_operands, None);
 }
 
 /// The bound every operand read of the generic host route is checked against, at the one runner the
@@ -103,12 +88,7 @@ pub fn run_host_op_with_cache(
     cache: Option<&mut HostTensorCache>,
 ) {
     assert_host_reads_fit(arena, desc.op.kind(), &desc.inputs, param_operands);
-    let mut a = WgpuArena {
-        arena,
-        device,
-        queue,
-        size_bytes: 0,
-    };
+    let mut a = WgpuArena::new(arena, device, queue);
     // Packed staging: sharded Kitten arenas would otherwise D2H multi-GiB contiguous spans between
     // far-apart operands on every HostOp.
     mahbot_rlx_gpu_host::run_host_op_packed_cached(&mut a, desc, cache);
@@ -121,12 +101,7 @@ pub fn run_indexing(
     thunk: &mahbot_rlx_cpu::thunk::IndexingThunk,
 ) {
     let max_buf = device.limits().max_buffer_size as usize;
-    let mut a = WgpuArena {
-        arena,
-        device,
-        queue,
-        size_bytes: 0,
-    };
+    let mut a = WgpuArena::new(arena, device, queue);
     mahbot_rlx_gpu_host::run_indexing(&mut a, 0, thunk, max_buf);
 }
 
@@ -177,31 +152,6 @@ fn store_f32_out(
     if let Some(c) = cache {
         c.insert(byte_off, data, defer);
     }
-}
-
-pub fn run_concat_host(
-    arena: &Arena,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    dst_byte_off: usize,
-    outer: u32,
-    inner: u32,
-    total_axis: u32,
-    inputs: &[(usize, u32, u32)],
-    param_operands: &[bool],
-) {
-    run_concat_host_cached(
-        arena,
-        device,
-        queue,
-        dst_byte_off,
-        outer,
-        inner,
-        total_axis,
-        inputs,
-        param_operands,
-        None,
-    );
 }
 
 pub fn run_concat_host_cached(
@@ -293,12 +243,7 @@ pub fn run_concat_host_pieces_cached(
     let out_elems = outer.saturating_mul(row_stride);
     // Partial GPU+host concat must see device columns — no deferred mirror.
     let use_cache = clear;
-    let mut a = WgpuArena {
-        arena,
-        device,
-        queue,
-        size_bytes: 0,
-    };
+    let mut a = WgpuArena::new(arena, device, queue);
     let mut out = if use_cache {
         vec![0f32; out_elems]
     } else {
@@ -371,29 +316,6 @@ fn write_bytes_range_chunked(arena: &Arena, queue: &wgpu::Queue, byte_off: usize
     }
 }
 
-pub fn run_expand_host(
-    arena: &Arena,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    in_byte_off: usize,
-    out_byte_off: usize,
-    in_dims: &[u32],
-    out_dims: &[u32],
-    param_operand: bool,
-) {
-    run_expand_host_cached(
-        arena,
-        device,
-        queue,
-        in_byte_off,
-        out_byte_off,
-        in_dims,
-        out_dims,
-        param_operand,
-        None,
-    );
-}
-
 pub fn run_expand_host_cached(
     arena: &Arena,
     device: &wgpu::Device,
@@ -429,12 +351,7 @@ pub fn run_expand_host_cached(
         in_elems,
         param_operand,
     );
-    let mut a = WgpuArena {
-        arena,
-        device,
-        queue,
-        size_bytes: 0,
-    };
+    let mut a = WgpuArena::new(arena, device, queue);
     let src = load_f32(&mut a, in_byte_off, in_elems, cache.as_deref_mut());
     let mut in_strides = vec![1usize; rank];
     for i in (0..rank.saturating_sub(1)).rev() {
@@ -458,31 +375,6 @@ pub fn run_expand_host_cached(
         out[i] = src[src_idx.min(src.len().saturating_sub(1))];
     }
     store_f32_out(arena, device, queue, out_byte_off, out, cache.take());
-}
-
-pub fn run_transpose_host(
-    arena: &Arena,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    in_byte_off: usize,
-    out_byte_off: usize,
-    in_dims: &[u32],
-    out_dims: &[u32],
-    in_strides: &[usize],
-    param_operand: bool,
-) {
-    run_transpose_host_cached(
-        arena,
-        device,
-        queue,
-        in_byte_off,
-        out_byte_off,
-        in_dims,
-        out_dims,
-        in_strides,
-        param_operand,
-        None,
-    );
 }
 
 pub fn run_transpose_host_cached(
@@ -513,12 +405,7 @@ pub fn run_transpose_host_cached(
         in_elems,
         param_operand,
     );
-    let mut a = WgpuArena {
-        arena,
-        device,
-        queue,
-        size_bytes: 0,
-    };
+    let mut a = WgpuArena::new(arena, device, queue);
     let src = load_f32(&mut a, in_byte_off, in_elems, cache.as_deref_mut());
     let mut out = vec![0f32; out_elems];
     for (out_idx, dst) in out.iter_mut().enumerate() {
@@ -533,36 +420,6 @@ pub fn run_transpose_host_cached(
         *dst = src[src_idx];
     }
     store_f32_out(arena, device, queue, out_byte_off, out, cache.take());
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn run_narrow_host(
-    arena: &Arena,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    in_byte_off: usize,
-    out_byte_off: usize,
-    outer: u32,
-    inner: u32,
-    axis_in_size: u32,
-    start: u32,
-    axis_out_size: u32,
-    param_operand: bool,
-) {
-    run_narrow_host_cached(
-        arena,
-        device,
-        queue,
-        in_byte_off,
-        out_byte_off,
-        outer,
-        inner,
-        axis_in_size,
-        start,
-        axis_out_size,
-        param_operand,
-        None,
-    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -595,12 +452,7 @@ pub fn run_narrow_host_cached(
         outer.saturating_mul(in_row),
         param_operand,
     );
-    let mut a = WgpuArena {
-        arena,
-        device,
-        queue,
-        size_bytes: 0,
-    };
+    let mut a = WgpuArena::new(arena, device, queue);
     let src = load_f32(
         &mut a,
         in_byte_off,

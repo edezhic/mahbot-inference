@@ -11,12 +11,21 @@ pub struct WgpuArena<'a> {
     pub arena: &'a Arena,
     pub device: &'a wgpu::Device,
     pub queue: &'a wgpu::Queue,
-    pub size_bytes: usize,
+}
+
+impl<'a> WgpuArena<'a> {
+    pub fn new(arena: &'a Arena, device: &'a wgpu::Device, queue: &'a wgpu::Queue) -> Self {
+        Self {
+            arena,
+            device,
+            queue,
+        }
+    }
 }
 
 impl DeviceArena for WgpuArena<'_> {
     fn arena_bytes(&self) -> usize {
-        self.size_bytes
+        self.arena.size
     }
 
     fn sync(&mut self) {}

@@ -1419,12 +1419,8 @@ impl WgpuExecutable {
                 // deferred its row, the next section encoded the layer's attention against the old cache, and the
                 // row landed one host step too late (wrong decode on discrete NVIDIA, where every copy is hosted).
                 if host_cache.has_deferred_writes() {
-                    let mut a = crate::host_stage::WgpuArena {
-                        arena: &self.arena,
-                        device: &dev.device,
-                        queue: &dev.queue,
-                        size_bytes: 0,
-                    };
+                    let mut a =
+                        crate::host_stage::WgpuArena::new(&self.arena, &dev.device, &dev.queue);
                     host_cache.flush_to_device(&mut a);
                 }
                 let mut enc = match pending_enc.take() {
@@ -3787,12 +3783,11 @@ impl WgpuExecutable {
                         } else {
                             // Any deferred write inside the source range, not only one keyed at `src` (see `flush_range`).
                             if host_cache.has_deferred_writes() {
-                                let mut a = crate::host_stage::WgpuArena {
-                                    arena: &self.arena,
-                                    device: &dev.device,
-                                    queue: &dev.queue,
-                                    size_bytes: 0,
-                                };
+                                let mut a = crate::host_stage::WgpuArena::new(
+                                    &self.arena,
+                                    &dev.device,
+                                    &dev.queue,
+                                );
                                 host_cache.flush_range(&mut a, src_u, nbytes as usize);
                             }
                             let bytes_host = self.arena.read_bytes_range(
@@ -4959,12 +4954,7 @@ fn deliver_deferred(
     arena: &crate::buffer::Arena,
     dev: &crate::device::WgpuDevice,
 ) {
-    let mut a = crate::host_stage::WgpuArena {
-        arena,
-        device: &dev.device,
-        queue: &dev.queue,
-        size_bytes: 0,
-    };
+    let mut a = crate::host_stage::WgpuArena::new(arena, &dev.device, &dev.queue);
     host_cache.flush_to_device(&mut a);
 }
 

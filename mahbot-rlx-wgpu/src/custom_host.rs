@@ -22,12 +22,7 @@ pub fn run_custom_host(
     out_shape: &Shape,
     attrs: &[u8],
 ) {
-    let mut a = WgpuArena {
-        arena,
-        device,
-        queue,
-        size_bytes: 0,
-    };
+    let mut a = WgpuArena::new(arena, device, queue);
     mahbot_rlx_gpu_host::run_custom_host_bytes(
         &mut a,
         name,

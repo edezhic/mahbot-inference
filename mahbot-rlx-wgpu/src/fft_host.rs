@@ -20,12 +20,7 @@ pub fn run_fft1d(
     norm_tag: u32,
     dtype: DType,
 ) {
-    let mut a = WgpuArena {
-        arena,
-        device,
-        queue,
-        size_bytes: 0,
-    };
+    let mut a = WgpuArena::new(arena, device, queue);
     mahbot_rlx_gpu_host::run_fft1d(
         &mut a,
         src_byte_off,
@@ -51,12 +46,7 @@ pub fn run_fft1d_q(
     norm_tag: u32,
     scale_tag: u32,
 ) {
-    let mut a = WgpuArena {
-        arena,
-        device,
-        queue,
-        size_bytes: 0,
-    };
+    let mut a = WgpuArena::new(arena, device, queue);
     mahbot_rlx_gpu_host::run_fft1d_q_valued(
         &mut a,
         src_byte_off,

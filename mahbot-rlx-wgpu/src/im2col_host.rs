@@ -29,12 +29,7 @@ pub fn run_im2col(
     dh: u32,
     dw_dil: u32,
 ) {
-    let mut a = WgpuArena {
-        arena,
-        device,
-        queue,
-        size_bytes: 0,
-    };
+    let mut a = WgpuArena::new(arena, device, queue);
     mahbot_rlx_gpu_host::run_im2col(
         &mut a,
         x_byte_off,

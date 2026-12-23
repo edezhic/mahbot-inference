@@ -26,12 +26,7 @@ pub fn run_lstm(
     bidirectional: bool,
     carry: bool,
 ) {
-    let mut a = WgpuArena {
-        arena,
-        device,
-        queue,
-        size_bytes: arena.size,
-    };
+    let mut a = WgpuArena::new(arena, device, queue);
     mahbot_rlx_gpu_host::run_lstm(
         &mut a,
         x_byte_off,

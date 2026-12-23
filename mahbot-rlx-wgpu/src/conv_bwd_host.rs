@@ -32,12 +32,7 @@ pub fn run_conv2d_backward_input(
     dw_dil: u32,
     groups: u32,
 ) {
-    let mut a = WgpuArena {
-        arena,
-        device,
-        queue,
-        size_bytes: 0,
-    };
+    let mut a = WgpuArena::new(arena, device, queue);
     mahbot_rlx_gpu_host::run_conv2d_backward_input(
         &mut a,
         dy_byte_off as usize / 4,

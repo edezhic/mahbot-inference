@@ -28,59 +28,7 @@ fn dtoh_f32_cached(
     dtoh_f32(a, byte_off, n)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn run_conv2d(
-    arena: &Arena,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    n: usize,
-    c_in: usize,
-    c_out: usize,
-    h: usize,
-    w: usize,
-    h_out: usize,
-    w_out: usize,
-    kh: usize,
-    kw: usize,
-    sh: usize,
-    sw: usize,
-    ph: usize,
-    pw: usize,
-    dh: usize,
-    dw: usize,
-    groups: usize,
-    in_byte_off: usize,
-    w_byte_off: usize,
-    out_byte_off: usize,
-) {
-    run_conv2d_cached(
-        arena,
-        device,
-        queue,
-        n,
-        c_in,
-        c_out,
-        h,
-        w,
-        h_out,
-        w_out,
-        kh,
-        kw,
-        sh,
-        sw,
-        ph,
-        pw,
-        dh,
-        dw,
-        groups,
-        in_byte_off,
-        w_byte_off,
-        out_byte_off,
-        None,
-    );
-}
-
-/// Like [`run_conv2d`], with an optional activation [`HostTensorCache`].
+/// Host-side NCHW Conv2d with an optional activation [`HostTensorCache`].
 #[allow(clippy::too_many_arguments)]
 pub fn run_conv2d_cached(
     arena: &Arena,
@@ -107,12 +55,7 @@ pub fn run_conv2d_cached(
     out_byte_off: usize,
     mut act_cache: Option<&mut HostTensorCache>,
 ) {
-    let mut a = WgpuArena {
-        arena,
-        device,
-        queue,
-        size_bytes: 0,
-    };
+    let mut a = WgpuArena::new(arena, device, queue);
     let c_in_per_g = c_in / groups.max(1);
     let inp = dtoh_f32_cached(
         &mut a,

@@ -39,12 +39,7 @@ pub fn run_dequant_matmul_int8(
     zp_byte_off: usize,
     out_byte_off: usize,
 ) {
-    let mut a = WgpuArena {
-        arena,
-        device,
-        queue,
-        size_bytes: 0,
-    };
+    let mut a = WgpuArena::new(arena, device, queue);
     let blocks = k.div_ceil(block_size);
     let scale_elems = blocks * n;
 
