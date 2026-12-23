@@ -4,7 +4,7 @@
 
 //! Fuse DiT gated residual `x + gate·y` into [`Op::GatedResidual`].
 
-use crate::analysis::{AnalysisManager, LazyUseCounts, OpKindIndex, UseCounts};
+use crate::analysis::{AnalysisManager, LazyUseCounts, UseCounts};
 use crate::graph_rewrite::Rewriter;
 use crate::pass::{Pass, PassResult};
 use mahbot_rlx_ir::op::*;
@@ -74,15 +74,9 @@ impl Pass for FuseGatedResidual {
         self.fuse_with(graph, None)
     }
 
-    fn run_with_analyses(&self, graph: Graph, analyses: &mut AnalysisManager) -> PassResult {
-        // Answer the trigger check from the shared op-kind index first: a pass
-        // whose anchor op is absent must not even pay for the use relation.
-        let triggers = self.trigger_kinds();
-        if !triggers.is_empty() && !analyses.get::<OpKindIndex>(&graph).contains_any(triggers) {
-            return PassResult::unchanged(graph);
-        }
-        let shared = analyses.get::<UseCounts>(&graph);
-        self.fuse_with(graph, Some(shared))
+    fn run_after_gate(&self, graph: Graph, analyses: &mut AnalysisManager) -> PassResult {
+        let uses = analyses.get::<UseCounts>(&graph);
+        self.fuse_with(graph, Some(uses))
     }
 }
 

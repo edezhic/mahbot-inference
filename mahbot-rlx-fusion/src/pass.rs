@@ -152,16 +152,25 @@ pub trait Pass {
     /// [`run_with_status`](Self::run_with_status) with access to cached
     /// analyses.
     ///
-    /// The default answers the trigger check from a cached [`OpKindIndex`]
-    /// rather than walking the graph. That turns ~20 independent `O(n)` scans
-    /// per pipeline into one index build plus `O(1)` lookups — and because a
-    /// pass that does not fire preserves every analysis, the index survives to
-    /// answer the next pass too.
+    /// The trigger check is answered from a cached [`OpKindIndex`] rather than
+    /// walking the graph. That turns ~20 independent `O(n)` scans per pipeline
+    /// into one index build plus `O(1)` lookups — and because a pass that does
+    /// not fire preserves every analysis, the index survives to answer the
+    /// next pass too.
     fn run_with_analyses(&self, graph: Graph, analyses: &mut AnalysisManager) -> PassResult {
         let triggers = self.trigger_kinds();
         if !triggers.is_empty() && !analyses.get::<OpKindIndex>(&graph).contains_any(triggers) {
             return PassResult::unchanged(graph);
         }
+        self.run_after_gate(graph, analyses)
+    }
+
+    /// [`run_with_analyses`](Self::run_with_analyses) after the trigger gate.
+    ///
+    /// Passes that need cached analyses — such as
+    /// [`UseCounts`](crate::analysis::UseCounts) — fetch them here; the default
+    /// builds none and runs [`run_with_status`](Self::run_with_status).
+    fn run_after_gate(&self, graph: Graph, _analyses: &mut AnalysisManager) -> PassResult {
         self.run_with_status(graph)
     }
 
