@@ -697,16 +697,22 @@ impl CpuExecutable {
         }
     }
 
-    fn read_output(&self, id: NodeId) -> Vec<f32> {
-        let dtype = self.storage_dtype(id);
-        let off = self.arena.byte_offset(id);
-        let buf = self.arena.raw_buf();
-        let n_elems = self.graph.node(id).shape.num_elements().unwrap_or(0);
+    /// A U8 slot is a packed plane (raw quantized bytes, e.g. KV cache rows), not element-wise
+    /// numbers, so it has no f32 readback.
+    fn check_f32_readback(&self, id: NodeId, dtype: DType) {
         assert!(
             dtype != DType::U8,
             "mahbot-rlx-cpu: node {id:?} holds {} bytes of u8, which have no f32 readback",
             self.arena.byte_size(id)
         );
+    }
+
+    fn read_output(&self, id: NodeId) -> Vec<f32> {
+        let dtype = self.storage_dtype(id);
+        let off = self.arena.byte_offset(id);
+        let buf = self.arena.raw_buf();
+        let n_elems = self.graph.node(id).shape.num_elements().unwrap_or(0);
+        self.check_f32_readback(id, dtype);
         unsafe { read_typed_to_f32(buf.as_ptr().add(off), dtype, n_elems) }
     }
 
@@ -740,11 +746,7 @@ impl CpuExecutable {
 
     fn read_node_elems(&self, id: NodeId, start: usize, len: usize) -> Option<Vec<f32>> {
         let (off, _, dtype) = self.node_span(id, start, len)?;
-        assert!(
-            dtype != DType::U8,
-            "mahbot-rlx-cpu: node {id:?} holds {} bytes of u8, which have no f32 readback",
-            self.arena.byte_size(id)
-        );
+        self.check_f32_readback(id, dtype);
         let buf = self.arena.raw_buf();
         Some(unsafe { read_typed_to_f32(buf.as_ptr().add(off), dtype, len) })
     }
@@ -1465,7 +1467,7 @@ impl ExecutableGraph for CpuExecutable {
                     return (bytes, declared);
                 }
                 let f32_vals = self.read_output(id);
-                if declared != exec_dtype || matches!(declared, DType::F16 | DType::BF16) {
+                if declared != DType::F32 {
                     return (super::narrow_f32_to_bytes(&f32_vals, declared), declared);
                 }
                 let bytes = f32_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -2074,6 +2076,44 @@ mod tests {
             Some(want),
             "a resident one-element half input reads the widened f32 slot"
         );
+    }
+
+    #[test]
+    fn narrow_outputs_are_encoded_at_their_declared_width() {
+        let xs = [0.0f32, 1.0, -2.0, 300.0, -300.0, f32::NAN];
+        let cases: &[(DType, &[f32])] = &[
+            (DType::Bool, &[0.0, 1.0, 1.0, 1.0, 1.0, 1.0]),
+            (DType::I8, &[0.0, 1.0, -2.0, 127.0, -128.0, 0.0]),
+            (DType::I16, &[0.0, 1.0, -2.0, 300.0, -300.0, 0.0]),
+        ];
+        for &(dt, want) in cases {
+            let mut g = Graph::new("narrow_out");
+            let x = g.input("x", Shape::new(&[xs.len()], DType::F32));
+            let y = g.add_node(Op::Cast { to: dt }, vec![x], Shape::new(&[xs.len()], dt));
+            g.set_outputs(vec![y]);
+            let mut c = Session::new(Device::Cpu).compile(g);
+            let input: Vec<u8> = xs.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let outs = c.run_typed(&[("x", &input, DType::F32)]);
+            let (bytes, out_dt) = &outs[0];
+            assert_eq!(*out_dt, dt);
+            assert_eq!(
+                bytes.len(),
+                xs.len() * dt.size_bytes(),
+                "{dt:?} output must be encoded at its declared width"
+            );
+            let got: Vec<f32> = match dt {
+                DType::Bool => bytes.iter().map(|&b| u8::from(b != 0) as f32).collect(),
+                DType::I8 => bytes.iter().map(|&b| b as i8 as f32).collect(),
+                DType::I16 => bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| i16::from_le_bytes(*c) as f32)
+                    .collect(),
+                _ => unreachable!(),
+            };
+            assert_eq!(got, want, "{dt:?}");
+        }
     }
 
     #[test]

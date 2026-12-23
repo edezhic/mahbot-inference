@@ -8,9 +8,9 @@ use mahbot_rlx_ir::DType;
 
 /// Helper: cast f32 input to bytes of `dtype` and write to `dst_ptr`.
 ///
-/// `max_elems` counts `dtype` ELEMENTS, so every arm must write
-/// `dtype.size_bytes()` per element; the F32 fall-through is only sound for
-/// 4-byte slots and would overrun a narrower slot.
+/// `max_elems` counts `dtype` ELEMENTS, so every arm writes `dtype.size_bytes()`
+/// per element. Float→integer casts saturate (NaN → 0); float→Bool is
+/// truthiness (`x != 0.0`, so NaN → 1).
 pub unsafe fn write_typed_from_f32(dst_ptr: *mut u8, dtype: DType, src: &[f32], max_elems: usize) {
     let n = src.len().min(max_elems);
     match dtype {
@@ -47,28 +47,28 @@ pub unsafe fn write_typed_from_f32(dst_ptr: *mut u8, dtype: DType, src: &[f32], 
                 *dst.add(i) = src[i] as f64;
             }
         },
-        // 1-byte slots. `as` casts on floats saturate (NaN → 0), never UB.
+        // 1-byte slots.
         DType::U8 => unsafe {
             for i in 0..n {
-                *dst_ptr.add(i) = src[i] as u8;
+                dst_ptr.add(i).write_unaligned(src[i] as u8);
             }
         },
         DType::Bool => unsafe {
             for i in 0..n {
-                *dst_ptr.add(i) = u8::from(src[i] != 0.0);
+                dst_ptr.add(i).write_unaligned(u8::from(src[i] != 0.0));
             }
         },
         DType::I8 => unsafe {
             let dst = dst_ptr as *mut i8;
             for i in 0..n {
-                *dst.add(i) = src[i] as i8;
+                dst.add(i).write_unaligned(src[i] as i8);
             }
         },
         // 2-byte slot.
         DType::I16 => unsafe {
             let dst = dst_ptr as *mut i16;
             for i in 0..n {
-                *dst.add(i) = src[i] as i16;
+                dst.add(i).write_unaligned(src[i] as i16);
             }
         },
         DType::I32 => unsafe {
@@ -89,8 +89,7 @@ pub unsafe fn write_typed_from_f32(dst_ptr: *mut u8, dtype: DType, src: &[f32], 
                 dst.add(i).write_unaligned(*v as i64);
             }
         },
-        // F32: 4 B/elem, so the width matches.
-        _ => unsafe {
+        DType::F32 => unsafe {
             let dst = dst_ptr as *mut f32;
             std::ptr::copy_nonoverlapping(src.as_ptr(), dst, n);
         },
@@ -98,6 +97,10 @@ pub unsafe fn write_typed_from_f32(dst_ptr: *mut u8, dtype: DType, src: &[f32], 
 }
 
 /// Helper: read `n_elems` of `dtype` from `src_ptr`, returning `Vec<f32>`.
+///
+/// `dtype` is the slot's storage dtype (a slot the planner widened to f32 must
+/// be passed as F32). Integers cast numerically; Bool is truthiness (any nonzero
+/// byte → 1.0), so a non-canonical bool byte reads 1.0, not its numeric value.
 pub unsafe fn read_typed_to_f32(src_ptr: *const u8, dtype: DType, n_elems: usize) -> Vec<f32> {
     match dtype {
         DType::F64 => {
@@ -176,13 +179,96 @@ pub unsafe fn read_typed_to_f32(src_ptr: *const u8, dtype: DType, n_elems: usize
             }
             out
         }
-        // Trap: narrow slots deliberately keep the f32 read. Under
-        // `ArenaWidthPolicy::Native` an integer/bool activation is written as
-        // f32 ("widen at compute"), so this read runs past a natively-sized
-        // slot — the write path above has no such slack.
-        _ => unsafe {
+        DType::U8 => {
+            let mut out = Vec::with_capacity(n_elems);
+            unsafe {
+                for i in 0..n_elems {
+                    out.push(src_ptr.add(i).read() as f32);
+                }
+            }
+            out
+        }
+        DType::I8 => {
+            let mut out = Vec::with_capacity(n_elems);
+            unsafe {
+                let src = src_ptr as *const i8;
+                for i in 0..n_elems {
+                    out.push(src.add(i).read_unaligned() as f32);
+                }
+            }
+            out
+        }
+        DType::I16 => {
+            let mut out = Vec::with_capacity(n_elems);
+            unsafe {
+                let src = src_ptr as *const i16;
+                for i in 0..n_elems {
+                    out.push(src.add(i).read_unaligned() as f32);
+                }
+            }
+            out
+        }
+        DType::Bool => {
+            let mut out = Vec::with_capacity(n_elems);
+            unsafe {
+                for i in 0..n_elems {
+                    out.push(if src_ptr.add(i).read() != 0 { 1.0 } else { 0.0 });
+                }
+            }
+            out
+        }
+        DType::F32 => unsafe {
             let src = src_ptr as *const f32;
             std::slice::from_raw_parts(src, n_elems).to_vec()
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{read_typed_to_f32, write_typed_from_f32};
+    use mahbot_rlx_ir::DType;
+
+    const SENTINEL: u8 = 0x5A;
+    const PAD: usize = 16;
+
+    /// Write `src` into a padded slot at `skew`, check the write stayed inside the
+    /// slot, then read it back. The padding keeps an overread in-bounds so the
+    /// value assertions fail instead of the test being UB.
+    fn round_trip(dtype: DType, src: &[f32], skew: usize) -> Vec<f32> {
+        let slot = src.len() * dtype.size_bytes();
+        let mut buf = vec![SENTINEL; skew + slot + PAD];
+        unsafe {
+            write_typed_from_f32(buf.as_mut_ptr().add(skew), dtype, src, src.len());
+        }
+        assert!(
+            buf[..skew].iter().all(|&b| b == SENTINEL),
+            "{dtype:?}: write touched bytes before the slot"
+        );
+        assert!(
+            buf[skew + slot..].iter().all(|&b| b == SENTINEL),
+            "{dtype:?}: write overran its {slot}-byte slot"
+        );
+        unsafe { read_typed_to_f32(buf.as_ptr().add(skew), dtype, src.len()) }
+    }
+
+    #[test]
+    fn narrow_dtypes_round_trip_at_their_own_width() {
+        let src = [0.0, 1.0, -2.0, 300.0, -300.0, f32::NAN];
+        let cases: &[(DType, &[f32])] = &[
+            (DType::U8, &[0.0, 1.0, 0.0, 255.0, 0.0, 0.0]),
+            (DType::I8, &[0.0, 1.0, -2.0, 127.0, -128.0, 0.0]),
+            (DType::I16, &[0.0, 1.0, -2.0, 300.0, -300.0, 0.0]),
+            (DType::Bool, &[0.0, 1.0, 1.0, 1.0, 1.0, 1.0]),
+        ];
+        for &(dtype, want) in cases {
+            for skew in [0usize, 1, 3] {
+                assert_eq!(
+                    round_trip(dtype, &src, skew),
+                    want,
+                    "{dtype:?} at skew {skew}"
+                );
+            }
+        }
     }
 }
