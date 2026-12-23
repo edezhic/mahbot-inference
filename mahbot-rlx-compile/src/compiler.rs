@@ -16,7 +16,7 @@ use mahbot_rlx_ir::{Graph, GraphModule, GraphStage};
 
 use crate::debug_assert_graph;
 use crate::fusion_pipeline::{
-    FusionOptions, FusionTarget, fusion_passes_for_supported, supported_for_target,
+    DEFAULT_SUPPORTED, FusionOptions, FusionTarget, fusion_passes_for_supported,
 };
 use crate::fusion_target::with_fusion_context;
 use crate::legalize::{format_legalize_error, legalize_for_backend};
@@ -141,8 +141,7 @@ impl CompilePipeline {
     }
 
     fn effective_supported(&self) -> &'static [OpKind] {
-        self.supported_ops
-            .unwrap_or_else(|| supported_for_target(self.target))
+        self.supported_ops.unwrap_or(DEFAULT_SUPPORTED)
     }
 
     fn backend_name(&self) -> &'static str {

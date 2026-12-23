@@ -6,7 +6,7 @@
 //!
 //! [`fusion_passes_for_supported`] selects passes from a backend's
 //! [`mahbot_rlx_ir::OpKind`] claim set so fusion never emits fused ops the target
-//! cannot lower; [`fusion_passes`] is the legacy [`FusionTarget`] entry.
+//! cannot lower.
 
 use mahbot_rlx_ir::OpKind;
 
@@ -332,43 +332,7 @@ pub fn io_fusion_gate_for_target(target: FusionTarget) -> crate::fusion_benefit:
     }
 }
 
-/// Return the ordered fusion passes for `target`.
-pub fn fusion_passes(target: FusionTarget, opts: FusionOptions) -> Vec<&'static dyn Pass> {
-    let mut opts = opts;
-    if !opts.keep_elementwise_regions
-        && matches!(target, FusionTarget::Cpu)
-        && !opts.unfuse_elementwise_regions
-    {
-        opts.unfuse_elementwise_regions = true;
-    }
-    if opts.fusion_limits == FusionLimits::default() {
-        opts.fusion_limits = fusion_limits_for_target(target);
-    }
-    opts = opts.apply_native_fk_defaults(target);
-    fusion_passes_for_supported(supported_for_target(target), opts, target)
-}
-
-pub const FUSION_GATING_KINDS: &[OpKind] = &[
-    OpKind::MatMul,
-    OpKind::ElementwiseRegion,
-    OpKind::TransformRegion,
-    OpKind::BatchElementwiseRegion,
-    OpKind::FusedSwiGLU,
-    OpKind::FusedMatMulBiasAct,
-    OpKind::FusedMatMulResidual,
-    OpKind::FusedConvBiasAct,
-    OpKind::FusedResidualLN,
-    OpKind::FusedResidualRmsNorm,
-    OpKind::FusedAttentionBlock,
-    OpKind::FusedTransformerLayer,
-    OpKind::AdaLayerNorm,
-    OpKind::GatedResidual,
-    OpKind::Fft,
-    OpKind::WelchPeaks,
-    OpKind::While,
-];
-
-pub fn supported_for_target(_target: FusionTarget) -> &'static [OpKind] {
+pub(crate) const DEFAULT_SUPPORTED: &[OpKind] = {
     use OpKind::*;
     // `FusedMatMulResidual` is deliberately absent: no backend claims it.
     &[
@@ -390,7 +354,7 @@ pub fn supported_for_target(_target: FusionTarget) -> &'static [OpKind] {
         WelchPeaks,
         While,
     ]
-}
+};
 
 fn finish_pipeline(mut passes: Vec<&'static dyn Pass>) -> Vec<&'static dyn Pass> {
     passes.push(&DeadCodeElimination);
@@ -425,64 +389,6 @@ impl FusionOptions {
             FusionTarget::Cpu => Self::for_cpu(),
             FusionTarget::Wgpu => Self::for_wgpu(),
         }
-    }
-}
-
-pub fn fuse(graph: Graph, target: FusionTarget) -> Graph {
-    Fuse::new(target).run(graph)
-}
-
-#[derive(Debug, Clone)]
-pub struct Fuse {
-    target: FusionTarget,
-    options: FusionOptions,
-}
-
-impl Fuse {
-    pub fn new(target: FusionTarget) -> Self {
-        Self {
-            target,
-            options: FusionOptions::for_target(target),
-        }
-    }
-
-    pub fn options(mut self, options: FusionOptions) -> Self {
-        self.options = options;
-        self
-    }
-
-    pub fn limits(mut self, limits: FusionLimits) -> Self {
-        self.options.fusion_limits = limits;
-        self
-    }
-
-    pub fn skip_fusion(mut self, skip: bool) -> Self {
-        self.options.skip_fusion = skip;
-        self
-    }
-
-    pub fn merge_env(mut self) -> Self {
-        self.options = self.options.merge_env();
-        self
-    }
-
-    pub fn run(self, graph: Graph) -> Graph {
-        run_fusion_pipeline(
-            graph,
-            self.target,
-            supported_for_target(self.target),
-            self.options,
-        )
-    }
-
-    pub fn run_with_report(
-        self,
-        graph: Graph,
-    ) -> (Graph, mahbot_rlx_fusion::fusion_report::FusionReport) {
-        let before = graph.clone();
-        let after = self.run(graph);
-        let report = mahbot_rlx_fusion::fusion_report::FusionReport::analyze(&before, &after);
-        (after, report)
     }
 }
 
@@ -532,7 +438,7 @@ mod tests {
                     8,
                 ),
                 FusionTarget::Wgpu,
-                supported_for_target(FusionTarget::Wgpu),
+                DEFAULT_SUPPORTED,
                 FusionOptions {
                     region_kernel_activation_subs: subs,
                     ..FusionOptions::for_target(FusionTarget::Wgpu)

@@ -52,9 +52,8 @@ pub use fusion_benefit::{
     profile_graph_io as profile_fusion_graph_io, profile_graph_io_outputs,
 };
 pub use fusion_pipeline::{
-    FusionOptions, FusionTarget, fusion_limits_for_target, fusion_passes,
-    fusion_passes_for_supported, io_fusion_gate_for_target, run_fusion_pipeline,
-    should_fuse_with_target, supported_for_target, supports_op,
+    FusionOptions, FusionTarget, fusion_limits_for_target, fusion_passes_for_supported,
+    io_fusion_gate_for_target, run_fusion_pipeline, should_fuse_with_target, supports_op,
 };
 pub use fusion_target::{active_fusion_target, with_fusion_target};
 pub use inline::inline_into;
