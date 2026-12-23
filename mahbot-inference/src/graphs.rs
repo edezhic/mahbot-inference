@@ -80,7 +80,6 @@ pub fn block(
     } else {
         emit::qkv(
             ctx,
-            model,
             h,
             m,
             b.d,
@@ -2825,7 +2824,6 @@ fn emit_predictor_blocks(
         } else {
             emit::qkv(
                 ctx,
-                model,
                 h,
                 m,
                 d_pred,
@@ -3243,7 +3241,6 @@ fn wave_block(
     let h = emit::rms_norm(ctx, x, gamma, eps, &[m, d]);
     let [q, k, v] = emit::qkv(
         ctx,
-        model,
         h,
         m,
         d,

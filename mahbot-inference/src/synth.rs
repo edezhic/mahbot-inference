@@ -9,7 +9,7 @@ use std::sync::Arc;
 use anyhow::{Result, anyhow, bail};
 
 use crate::graphs::{Compiled, DAC_MARGIN, DAC_WINDOW, FRONT_WINDOW, windows};
-use crate::loader::{Config, Head, Pair};
+use crate::loader::{Config, Pair};
 use crate::report::Stopwatch;
 use crate::tokenizer::Encoder;
 use crate::{graphs, host};
@@ -253,9 +253,7 @@ impl Synthesis {
         }
 
         let context = pair.body.context_length()?;
-        let body_vocab = match cfg.head {
-            Head::Separate { vocab, .. } | Head::Tied { vocab, .. } => vocab,
-        };
+        let body_vocab = cfg.head.vocab();
         let hkv = cfg.kv_heads * cfg.head_dim;
         let (top_k, top_p, temperature) = pair.body.sampling();
         let steps = graphs::code_predictor_steps(&pair.sound)?;

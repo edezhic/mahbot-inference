@@ -82,8 +82,8 @@ mahbot-rlx-runtime = { workspace = true, features = ["gpu", "cpu"] }
 # (`src/packed.rs`): the model's own op lives with the model code rather than in
 # upstream's crate. Already in the build through `mahbot-rlx-runtime`'s `cpu` feature.
 mahbot-rlx-cpu = { workspace = true }
-# The wgpu backend itself: the device and adapter name, the shared weight pool's
-# scope and release, and the f16 cooperative-matmul admission the loader asks.
+# The wgpu backend itself: the device and adapter name and the shared weight pool's
+# scope and release.
 mahbot-rlx-wgpu = { workspace = true }
 anyhow = "1"
 # Report serialisation.

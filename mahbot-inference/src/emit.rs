@@ -613,7 +613,7 @@ pub fn f32_param(
     let want: usize = dims.iter().product();
     if let Some(widened) = file_width(model, name, model.plan(name)?, Layout::FileOrder)? {
         note_host_width(name, widened);
-        return Ok(synth_param(ctx, name, Vec::new(), dims));
+        return Ok(ctx.synth_param(name, Vec::new(), shape));
     }
     let (vals, file_dims) = model.f32_file_order(name)?;
     if vals.len() != want {
@@ -622,7 +622,7 @@ pub fn f32_param(
             vals.len()
         );
     }
-    Ok(synth_param(ctx, name, vals, dims))
+    Ok(ctx.synth_param(name, vals, shape))
 }
 
 fn file_width(
@@ -652,7 +652,8 @@ pub fn prefix_param(
     count: usize,
 ) -> Result<HirNodeId> {
     note_origin(name, model);
-    if let Some(id) = declared_param(ctx, name, &Shape::new(dims, DType::F32)) {
+    let shape = Shape::new(dims, DType::F32);
+    if let Some(id) = declared_param(ctx, name, &shape) {
         return Ok(id);
     }
     let (vals, _) = model.f32_file_order(name)?;
@@ -665,11 +666,10 @@ pub fn prefix_param(
     if dims.iter().product::<usize>() != count {
         bail!("`{name}`: prefix {count} does not fill {dims:?}");
     }
-    Ok(synth_param(ctx, name, vals[..count].to_vec(), dims))
+    Ok(ctx.synth_param(name, vals[..count].to_vec(), shape))
 }
 
 pub fn conv_param(ctx: &mut FlowCtx<'_>, model: &Arc<Model>, name: &str) -> Result<HirNodeId> {
-    note_origin(name, model);
     let p = model.plan(name)?.clone();
     let dims = match p.dims.len() {
         4 => p.dims.clone(),
@@ -736,32 +736,6 @@ pub fn linear(
     ctx.linear(x, key, false)
 }
 
-pub fn linear_encoder(
-    ctx: &mut FlowCtx<'_>,
-    model: &Model,
-    x: &mahbot_rlx_flow::FlowValue,
-    key: &str,
-) -> Result<mahbot_rlx_flow::FlowValue> {
-    let p = model.plan(key)?;
-    if p.store != Store::F16Linear {
-        return linear(ctx, x, key);
-    }
-    note_origin(key, model);
-    let rank = x.shape.rank();
-    let m = x.shape.dims()[rank - 2].unwrap_static();
-    let (k, n) = p.in_out();
-    if !loader::f16_multiply_admits(m, n, k) {
-        bail!(
-            "`{key}`: the f16 route was taken for another row count, but this multiply is \
-             {m}×{k}×{n}, which does not admit the cooperative f16 kernel's tile \
-             (m % 64, k % 32, n % 64); take the packed route for this graph"
-        );
-    }
-    let shape = Shape::new(&[k, n], DType::F16);
-    let w = ctx.hir().param(key, shape.clone());
-    Ok(ctx.matmul(x, &mahbot_rlx_flow::FlowValue::new(w, shape)))
-}
-
 pub fn linear_fused<const N: usize>(
     ctx: &mut FlowCtx<'_>,
     x: &mahbot_rlx_flow::FlowValue,
@@ -790,7 +764,6 @@ pub fn qkv_fused(
 
 pub fn qkv(
     ctx: &mut FlowCtx<'_>,
-    model: &Model,
     x: HirNodeId,
     m: usize,
     d: usize,
@@ -799,7 +772,7 @@ pub fn qkv(
     let value = mahbot_rlx_flow::FlowValue::new(x, Shape::new(&[m, d], DType::F32));
     let mut out = [x; 3];
     for (i, key) in keys.iter().enumerate() {
-        out[i] = linear_encoder(ctx, model, &value, key)?.hir_id();
+        out[i] = linear(ctx, &value, key)?.hir_id();
     }
     Ok(out)
 }

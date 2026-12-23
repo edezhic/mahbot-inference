@@ -13,7 +13,7 @@
 
 use mahbot_inference::ced::{CED_MODEL, Tagger};
 use mahbot_inference::graphs;
-use mahbot_inference::loader::{Head, Role};
+use mahbot_inference::loader::Role;
 use mahbot_inference::synth::{SAMPLE_RATE, Synthesis};
 use mahbot_inference::transcribe::Transcriber;
 use mahbot_inference::{host, lanes, listen, reference, report, stand};
@@ -261,9 +261,7 @@ fn a_prompt_pass_carries_several_pieces_without_moving_a_row() {
     };
     let pair = support::open_pair(&dir, body, sound);
     let cfg = pair.body.config().clone();
-    let vocab = match cfg.head {
-        Head::Separate { vocab, .. } | Head::Tied { vocab, .. } => vocab,
-    };
+    let vocab = cfg.head.vocab();
     // A block per piece, each different: the same rows for every piece would hide a piece's keys
     // landing at another piece's offset, and the same last row would hide the head's narrow picking
     // the wrong piece.

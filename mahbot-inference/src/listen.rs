@@ -14,7 +14,7 @@ use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use crate::graphs::{self, Compiled};
 use crate::host;
 use crate::lanes;
-use crate::loader::{Class, Config, Head, Pair, Store};
+use crate::loader::{Class, Config, Pair, Store};
 use crate::report;
 use crate::tokenizer::Decoder;
 
@@ -1048,9 +1048,7 @@ impl<'a> Clip<'a> {
         real: usize,
     ) -> Result<Vec<Prefill>> {
         let group = pieces.len();
-        let vocab = match self.cfg.head {
-            Head::Separate { vocab, .. } | Head::Tied { vocab, .. } => vocab,
-        };
+        let vocab = self.cfg.head.vocab();
         let rows = prompt_len(self.tokens, self.declaration.len());
         let mut build_ms = std::mem::take(&mut self.owed_ms);
         build_ms += build;
@@ -1188,9 +1186,7 @@ impl<'a> Clip<'a> {
         let frames = self.frames;
         let cfg = self.cfg.clone();
         let hkv = self.hkv;
-        let vocab = match cfg.head {
-            Head::Separate { vocab, .. } | Head::Tied { vocab, .. } => vocab,
-        };
+        let vocab = cfg.head.vocab();
         let Start {
             mut next,
             rows: prompt_rows,
@@ -1335,9 +1331,7 @@ impl Lanes {
     pub(crate) fn new(pair: &Arc<Pair>, capacity: usize) -> Result<Self> {
         let cfg = pair.body.config().clone();
         let hkv = cfg.kv_heads * cfg.head_dim;
-        let vocab = match cfg.head {
-            Head::Separate { vocab, .. } | Head::Tied { vocab, .. } => vocab,
-        };
+        let vocab = cfg.head.vocab();
         let t = report::Stopwatch::start();
         let mut graph = report::compiled("lanes", || {
             graphs::body_lanes_chain_planes(pair.body.clone(), capacity, lanes::LANES)

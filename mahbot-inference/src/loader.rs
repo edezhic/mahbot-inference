@@ -182,11 +182,6 @@ pub fn quant_of(dt: GgmlType) -> Option<QuantScheme> {
     })
 }
 
-#[must_use]
-pub fn f16_multiply_admits(m: usize, n: usize, k: usize) -> bool {
-    mahbot_rlx_wgpu::coop_f16_f32acc_admits(m as u64, n as u64, k as u64)
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Head {
     Separate { name: &'static str, vocab: usize },
