@@ -528,12 +528,14 @@ pub(crate) fn sha256_file(path: &Path) -> Result<String> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
     loop {
-        let n = file
-            .read(&mut buf)
-            .with_context(|| format!("cannot read {}", path.display()))?;
-        if n == 0 {
-            break;
-        }
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("cannot read {}", path.display()));
+            }
+        };
         hasher.update(&buf[..n]);
     }
     Ok(hex(&hasher.finalize()))
@@ -552,7 +554,7 @@ pub(crate) fn check_pin(path: &Path, what: &str, bytes: u64, sha256: &str) -> Re
     let actual = sha256_file(path)?;
     if actual != sha256 {
         bail!(
-            "{what} {} hashes {actual}, the pin says {sha256}",
+            "{what} {} does not match its SHA-256 pin ({actual}, expected {sha256})",
             path.display()
         );
     }

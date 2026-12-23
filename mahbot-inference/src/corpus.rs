@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result};
 use serde_json::json;
 
 use crate::guard::{Bounds, Deadline};
@@ -40,23 +40,7 @@ pub fn pinned(name: &str) -> Result<PathBuf> {
 
 pub fn verify_file(path: &Path, name: &str) -> Result<()> {
     let (_, sha256, bytes) = *entry(name)?;
-    let len = std::fs::metadata(path)
-        .with_context(|| format!("cannot read the pinned corpus file {}", path.display()))?
-        .len();
-    if len != bytes {
-        bail!(
-            "the pinned corpus file {} is {len} bytes, not the pinned {bytes}",
-            path.display()
-        );
-    }
-    let actual = crate::measurements::sha256_file(path)?;
-    if actual != sha256 {
-        bail!(
-            "the pinned corpus file {} hashes {actual}, the pin says {sha256}",
-            path.display()
-        );
-    }
-    Ok(())
+    measurements::check_pin(path, "the pinned corpus file", bytes, sha256)
 }
 
 pub fn main_entry() {

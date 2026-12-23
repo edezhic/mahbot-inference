@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result};
 
 pub struct Clip {
     pub path: &'static str,
@@ -82,24 +82,9 @@ pub fn verify() -> Result<Vec<PathBuf>> {
     let mut paths = Vec::with_capacity(CLIPS.len());
     for clip in CLIPS {
         let path = dir.join(clip.path);
-        let len = std::fs::metadata(&path)
-            .with_context(|| format!("{} is missing from {}", clip.path, dir.display()))?
-            .len();
-        if len != clip.bytes {
-            bail!(
-                "{} is {len} bytes, the pin says {}",
-                path.display(),
-                clip.bytes
-            );
-        }
-        let actual = crate::measurements::sha256_file(&path)?;
-        if actual != clip.sha256 {
-            bail!(
-                "{} hashes {actual}, the pin says {}",
-                path.display(),
-                clip.sha256
-            );
-        }
+        std::fs::metadata(&path)
+            .with_context(|| format!("{} is missing from {}", clip.path, dir.display()))?;
+        crate::measurements::check_pin(&path, "the music clip", clip.bytes, clip.sha256)?;
         paths.push(path);
     }
     Ok(paths)

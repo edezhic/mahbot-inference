@@ -175,24 +175,8 @@ pub(crate) fn run(
 pub(crate) fn verify(corpus: &Path, subset: &[(&str, &str, u64)]) -> Result<(), Refused> {
     for (path, sha256, pinned) in subset {
         let file = corpus.join(path);
-        let bytes = std::fs::metadata(&file)
-            .with_context(|| format!("cannot stat the pinned corpus file {}", file.display()))
-            .map_err(Refused::new)?
-            .len();
-        if bytes != *pinned {
-            return Err(Refused::new(anyhow!(
-                "the pinned corpus file {} is {bytes} bytes, not the pinned {pinned} bytes",
-                file.display()
-            )));
-        }
-        let actual = crate::measurements::sha256_file(&file).map_err(Refused::new)?;
-        if actual != *sha256 {
-            return Err(Refused::new(anyhow!(
-                "the pinned corpus file {} does not match its SHA-256 pin ({actual}, expected \
-                 {sha256})",
-                file.display()
-            )));
-        }
+        crate::measurements::check_pin(&file, "the pinned corpus file", *pinned, sha256)
+            .map_err(Refused::new)?;
     }
     Ok(())
 }
@@ -333,7 +317,7 @@ mod tests {
         assert!(format!("{error:#}").contains("SHA-256"), "{error:#}");
         assert_eq!(crate::bench::exit_code(&error), 2, "{error:#}");
         let missing = verify(&dir, &[("b.wav", "", 0)]).expect_err("no file");
-        assert!(missing.to_string().contains("cannot stat"), "{missing}");
+        assert!(missing.to_string().contains("cannot read"), "{missing}");
         std::fs::remove_dir_all(&dir).ok();
     }
 }
