@@ -36,8 +36,9 @@ fn way_out(pinned: bool) -> &'static str {
 // reason to switch devices mid-run.
 static ASKED: OnceLock<Asked> = OnceLock::new();
 static CHOSEN: OnceLock<Device> = OnceLock::new();
-/// A switch made after the planned device refused a graph on the automatic path; it wins over
-/// `CHOSEN` so the fallback is announced rather than a silent error.
+/// A switch to the processor made after the automatic choice settled, by a graphics graph refusal
+/// or a call that only fits the processor; it wins over `CHOSEN` so the fallback is announced
+/// rather than a silent error.
 static SWITCHED: OnceLock<Device> = OnceLock::new();
 static SWITCHING: Mutex<()> = Mutex::new(());
 static CACHE: Mutex<Option<(Device, Cache)>> = Mutex::new(None);
@@ -196,8 +197,9 @@ pub(crate) fn vector_level_of(value: Option<OsString>) -> Result<Option<Level>> 
     mahbot_rlx_ir::cpu_features::level_of_knob(VECTOR_LEVEL, value).map_err(|error| anyhow!(error))
 }
 
-/// Apply `MAHBOT_VECTOR_LEVEL` to the engine's knob before any kernel asks the processor what it may use,
-/// and refuse a malformed engine-level value here rather than letting the process run uncapped.
+/// Apply `MAHBOT_VECTOR_LEVEL` to the engine's knob and refuse a malformed engine-level value here
+/// rather than letting the process run uncapped. Runs lazily on the first `asked()` call; the shipped
+/// call order reaches device selection before any kernel asks the processor what it may use.
 fn apply_vector_level() -> std::result::Result<(), String> {
     let mahbot = vector_level_resolved().map_err(|error| format!("{error:#}"))?;
     mahbot_rlx_ir::cpu_features::requested_level().map_err(|error| format!("rlx: {error}"))?;
@@ -312,7 +314,8 @@ pub fn cache() -> Result<Cache> {
 }
 
 /// Whether `device` can hold the generation cache at eight bits an element (a packed row's scales
-/// are halves, so the plane needs half storage).
+/// are halves, so the plane needs half storage). `asked == Asked::Cpu` is reachable before
+/// settlement, when `of()` still defaults to the graphics device but the processor was asked for.
 fn cache_capable(device: Device, asked: Asked) -> bool {
     asked == Asked::Cpu
         || device == Device::Cpu
@@ -328,16 +331,12 @@ pub(crate) fn cache_for(device: Device, asked: Asked) -> Result<Cache> {
 }
 
 fn cache_choice(named: Cache, given: bool, capable: bool) -> Cache {
-    if given {
-        if capable || named == Cache::Wide {
-            named
-        } else {
-            Cache::Wide
-        }
-    } else if capable {
-        Cache::Packed
-    } else {
+    if !capable {
         Cache::Wide
+    } else if given {
+        named
+    } else {
+        Cache::Packed
     }
 }
 
@@ -392,8 +391,8 @@ pub(crate) fn settle_gpu_auto() {
 /// pass compiles first — so the representation is decided here: eight bits where the device can
 /// unpack a half, because the plane's scales are halves and the codes are read beside them, and the
 /// 32-bit cache otherwise. A named arm the device cannot unpack falls back the same way. Both
-/// fallbacks are announced with the device and the reason, because a take that fell back is not a
-/// take of the shipped path.
+/// fallbacks are announced, the named arm's with the variable and the reason, the automatic one
+/// with the device and the reason, because a take that fell back is not a take of the shipped path.
 fn decide_cache() -> Result<Cache> {
     let (named, given) = kv_width_resolved()?;
     let capable = cache_capable(of(), asked().map_err(|message| anyhow!("{message}"))?);
@@ -421,8 +420,8 @@ fn decide_cache() -> Result<Cache> {
         }
         return Ok(chosen);
     }
-    if capable {
-        return Ok(Cache::Packed);
+    if chosen == Cache::Packed {
+        return Ok(chosen);
     }
     // The switch and the adapter are two different reasons for the same wide cache; naming the
     // wrong one would send a reader looking for a capability the device has.
@@ -583,11 +582,7 @@ pub(crate) fn reading_device() -> Option<Device> {
 #[doc(hidden)]
 #[must_use]
 pub fn settled() -> &'static str {
-    if chosen().is_some() {
-        label()
-    } else {
-        "undecided"
-    }
+    chosen().map_or("undecided", name)
 }
 
 pub(crate) fn on_gpu() -> bool {
@@ -610,9 +605,11 @@ fn settle(device: Device, reason: Option<&str>, arrival: Option<Arrival>) {
     }
 }
 
-/// Switches the processor's dequantised-weight cache off before the first graph runs: the f32
-/// image of a 1.7 B model is ~6.8 GB, over the 6144 MiB ceiling, and the cached route also
-/// changes the arithmetic (cold and warm answers drift apart).
+/// Turns the processor's dequantised-weight cache off unless `RLX_DEQUANT_CACHE` or
+/// `RLX_DEQUANT_CACHE_MAX_BYTES` names a choice: the f32 image of a 1.7 B model is ~6.8 GB, over
+/// the 6144 MiB ceiling, and the cached route also changes the arithmetic (cold and warm answers
+/// drift apart). Called when the processor is settled and when a run switches to it mid-run after a
+/// graphics compile attempt or run.
 fn disable_dequant_cache() {
     let off = !dequant_cache_named();
     if off {
@@ -675,13 +672,14 @@ impl Refusal {
         };
         match self {
             Self::Absent => anyhow!("no usable {name} backend on this host{suffix}"),
-            Self::Refused(message) => {
-                anyhow!("the {name} backend could not compile this graph: {message}{suffix}")
-            }
-            Self::Capacity(message) => {
-                anyhow::Error::new(mahbot_rlx_runtime::CapacityRefusal::new(format!(
-                    "the {name} backend could not compile this graph: {message}{suffix}"
-                )))
+            Self::Refused(message) | Self::Capacity(message) => {
+                let message =
+                    format!("the {name} backend could not compile this graph: {message}{suffix}");
+                if matches!(self, Self::Capacity(_)) {
+                    anyhow::Error::new(mahbot_rlx_runtime::CapacityRefusal::new(message))
+                } else {
+                    anyhow::Error::msg(message)
+                }
             }
         }
     }
@@ -737,7 +735,7 @@ pub(crate) fn stopped(payload: &(dyn Any + Send)) -> anyhow::Error {
     }
 }
 
-fn panic_message(payload: &(dyn Any + Send)) -> String {
+pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> String {
     payload
         .downcast_ref::<String>()
         .cloned()

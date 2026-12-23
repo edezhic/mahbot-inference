@@ -1736,11 +1736,7 @@ impl Generator {
         let forecast = match computed {
             Ok(result) => result?,
             Err(payload) => {
-                let message = payload
-                    .downcast_ref::<String>()
-                    .cloned()
-                    .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
-                    .unwrap_or_else(|| "no message".to_string());
+                let message = device::panic_message(payload.as_ref());
                 return Err(anyhow!(
                     "the call's planned figures could not be computed at a {}-row prompt: \
                      {message} — this is a planning fault, not a capacity refusal",
