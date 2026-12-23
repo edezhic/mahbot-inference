@@ -2,7 +2,9 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Opening the model pair: mmap, metadata into `Config`, tensor classification, and the cross-checks that refuse a mismatched tree.
+//! Opening model files, paired or single-file: mmap, metadata into `Config`/`ClipConfig`/
+//! `CedConfig`/`Lfm3Config`, tensor classification, cross-checks that refuse a mismatched tree,
+//! and the raw, parallel, mmap-windowed and readahead reads that serve the weights.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -78,7 +80,9 @@ pub struct Plan {
 #[derive(Clone, Copy)]
 enum PlanStyle {
     Body,
-    /// The mmproj file: non-2D quantized tensors are host-dequantized.
+    /// The mmproj file: non-2D quantized tensors take the host-dequant linear route, except rank-3
+    /// Q8_0 code tables, whose packed rows `row_route` counts and `table_rows_f32` dequantizes one
+    /// picked row at a time.
     Sound,
     /// The audio tagger: 2D F16 linears stay in the file.
     Tagger,
@@ -291,9 +295,9 @@ pub enum Lfm3Layer {
 }
 
 /// The generation family's declarations: one file, no projector, a head tied to its embedding
-/// table, and a per-layer array in place of one head count for the whole stack. `lfm3.block_count`
-/// is required and must agree with both per-layer arrays; `kinds.len()` is only the in-memory
-/// count.
+/// table, and two per-layer arrays (head counts and sliding-window flags) in place of one head
+/// count for the whole stack. `lfm3.block_count` is required and must agree with both per-layer
+/// arrays; `check_lfm3_tensors` uses `kinds.len()` as the layer count.
 #[derive(Clone, Debug)]
 pub struct Lfm3Config {
     /// `lfm3.context_length`: the longest sequence the file declares it is served over. The
@@ -308,14 +312,15 @@ pub struct Lfm3Config {
     pub rope_base: f32,
     pub rope_base_swa: f32,
     pub rope_dim: usize,
-    /// The width `sliding_window_pattern` marks layers with.
+    /// `lfm3.attention.sliding_window`: the width the layers `windowed` marks attend over.
     pub window: usize,
     /// `shortconv.l_cache`: the short convolution's kernel width.
     pub conv_width: usize,
     pub head: Head,
     pub kinds: Vec<Lfm3Layer>,
-    /// `rope_freqs.weight`: the divisors the rotation's angles are divided by, one per half-head
-    /// dimension. Empty when the file carries no table, which is every dimension rotating.
+    /// `rope_freqs.weight`: the divisors the rotation's angles are divided by, one per half of
+    /// `rope_dim` (`rope_dim / 2`), which may be narrower than `head_dim`. Empty when the file
+    /// carries no table, which is every dimension rotating.
     pub rope_freqs: Vec<f32>,
     /// `general.sampling.*`, each `None` for a key the file does not state.
     pub sampling: Sampling,
@@ -1129,31 +1134,30 @@ fn request_readahead(file: &File, start: u64, len: u64) {
 fn request_readahead(_file: &File, _start: u64, _len: u64) {}
 
 fn merge_config(file: &GgufFile, arch: &str) -> Result<Config> {
-    let need = |suffix: &str| -> Result<String> {
-        let key = format!("{arch}.{suffix}");
-        if !file.metadata.contains_key(&key) {
-            bail!("metadata key `{key}` is missing");
-        }
-        Ok(key)
+    let u = |suffix: &str| need_u32(file, &format!("{arch}.{suffix}"));
+    let f = |suffix: &str| need_f32(file, &format!("{arch}.{suffix}"));
+    let layers = u("block_count")?;
+    let d = u("embedding_length")?;
+    let ffn = u("feed_forward_length")?;
+    let heads = u("attention.head_count")?;
+    let kv_heads = u("attention.head_count_kv")?;
+    let eps = f("attention.layer_norm_rms_epsilon")?;
+    let rope_base = f("rope.freq_base")?;
+    let head_dim_key = format!("{arch}.attention.key_length");
+    let head_dim = if file.metadata.contains_key(&head_dim_key) {
+        need_u32(file, &head_dim_key)?
+    } else {
+        d / heads.max(1)
     };
-    let layers = meta_u32(file, &need("block_count")?).unwrap_or(0) as usize;
-    let d = meta_u32(file, &need("embedding_length")?).unwrap_or(0) as usize;
-    let ffn = meta_u32(file, &need("feed_forward_length")?).unwrap_or(0) as usize;
-    let heads = meta_u32(file, &need("attention.head_count")?).unwrap_or(0) as usize;
-    let kv_heads = meta_u32(file, &need("attention.head_count_kv")?).unwrap_or(0) as usize;
-    let eps = meta_f32(file, &need("attention.layer_norm_rms_epsilon")?).unwrap_or(1e-6);
-    let rope_base = meta_f32(file, &need("rope.freq_base")?).unwrap_or(10_000.0);
-    let head_dim = meta_u32(file, &format!("{arch}.attention.key_length"))
-        .map(|v| v as usize)
-        .unwrap_or_else(|| d / heads.max(1));
 
     let head = head_of(file)?;
     let vocab = head.vocab();
 
     let vocab_key = format!("{arch}.vocab_size");
-    if let Some(v) = meta_u32(file, &vocab_key) {
-        if v as usize != vocab {
-            bail!("`{arch}.vocab_size` = {v} but the head has {vocab} rows");
+    if file.metadata.contains_key(&vocab_key) {
+        let declared = need_u32(file, &vocab_key)?;
+        if declared != vocab {
+            bail!("`{vocab_key}` = {declared} but the head has {vocab} rows");
         }
     }
 
@@ -1428,7 +1432,11 @@ fn rope_freqs(file: &GgufFile) -> Result<Vec<f32>> {
     Ok(values)
 }
 
-/// Every declaration `merge_lfm3` read, held against the tensors the file actually carries.
+/// The tensor declarations `merge_lfm3` relies on, held against the tensors the file actually
+/// carries: the per-layer arrays' layer count, the tied head table, `output_norm.weight`,
+/// `rope_dim` (even and within `head_dim`), `rope_freqs.weight` length, `tokenizer.ggml.tokens`
+/// width, and each layer's tensors. Other scalar declarations (context length, eps, rope bases,
+/// window, sampling) are not checked here.
 fn check_lfm3_tensors(file: &GgufFile, c: &Lfm3Config) -> Result<()> {
     let layers = c.kinds.len();
     // Before the per-layer walk: a tensor on a layer the declarations do not cover is the
