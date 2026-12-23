@@ -132,7 +132,9 @@ pub fn run_im2col<A: DeviceArena>(
     dw_dil: u32,
 ) {
     let per_batch = (c_in as usize) * (h as usize) * (w as usize);
-    let n_eff = if n == 0 { 0 } else { n as usize };
+    // Mirrors `execute_im2col_rows_layout`: an empty batch stages one batch of input
+    // (divisor `per_batch.max(1)`) and the kernel writes the full `m * k` columns.
+    let n_eff = if n == 0 { 1 } else { n as usize };
     let m = n_eff * h_out as usize * w_out as usize;
     let k = (c_in as usize) * (kh as usize) * (kw as usize);
     let x_len = if n == 0 {
@@ -140,7 +142,7 @@ pub fn run_im2col<A: DeviceArena>(
     } else {
         n_eff * per_batch
     };
-    let col_len = if n == 0 { k.max(1) } else { m * k };
+    let col_len = m * k;
     let span_start = x_byte_off.min(col_byte_off);
     let span_end = (x_byte_off + x_len * 4).max(col_byte_off + col_len * 4);
     let span_len = span_end.saturating_sub(span_start);
@@ -561,6 +563,23 @@ mod tests {
             1.0, 2.0, 4.0, 5.0, 2.0, 3.0, 5.0, 6.0, 4.0, 5.0, 7.0, 8.0, 5.0, 6.0, 8.0, 9.0,
         ];
         assert_eq!(col, want);
+    }
+
+    #[test]
+    fn im2col_staged_zero_batch_matches_one_batch() {
+        let (x_off, col_off) = (0usize, 9 * 4usize);
+        let input: Vec<f32> = (1..=9).map(|i| i as f32).collect();
+        let staged = |n: u32| {
+            let mut arena = VecArena {
+                data: vec![0u8; col_off + 16 * 4],
+            };
+            arena.data[..col_off].copy_from_slice(&f32_bytes(&input));
+            run_im2col(
+                &mut arena, x_off, col_off, n, 1, 3, 3, 2, 2, 2, 2, 1, 1, 0, 0, 1, 1,
+            );
+            bytemuck::cast_slice::<u8, f32>(&arena.data[col_off..]).to_vec()
+        };
+        assert_eq!(staged(0), staged(1));
     }
 
     #[test]
