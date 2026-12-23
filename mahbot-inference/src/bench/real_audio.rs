@@ -263,35 +263,14 @@ mod tests {
     use crate::bench::sets;
     use crate::guard::{Deadline, MemoryCeiling};
     use crate::listen::Embedder;
-    use crate::{listen, wake};
+    use crate::{host, listen, wake};
 
     fn wav(path: &Path, secs: f64) {
         let frames = (secs * f64::from(listen::SAMPLE_RATE)) as usize;
         let samples: Vec<f32> = (0..frames)
             .map(|i| (i as f32 * 440.0 / listen::SAMPLE_RATE as f32 % 1.0) - 0.5)
             .collect();
-        write_wav(path, &samples, 16_000.0);
-    }
-
-    fn write_wav(path: &Path, samples: &[f32], gain: f32) {
-        let data = samples.len() as u32 * 2;
-        let mut bytes = Vec::with_capacity(44 + data as usize);
-        bytes.extend_from_slice(b"RIFF");
-        bytes.extend_from_slice(&(36 + data).to_le_bytes());
-        bytes.extend_from_slice(b"WAVEfmt ");
-        bytes.extend_from_slice(&16u32.to_le_bytes());
-        bytes.extend_from_slice(&1u16.to_le_bytes());
-        bytes.extend_from_slice(&1u16.to_le_bytes());
-        bytes.extend_from_slice(&listen::SAMPLE_RATE.to_le_bytes());
-        bytes.extend_from_slice(&(listen::SAMPLE_RATE * 2).to_le_bytes());
-        bytes.extend_from_slice(&2u16.to_le_bytes());
-        bytes.extend_from_slice(&16u16.to_le_bytes());
-        bytes.extend_from_slice(b"data");
-        bytes.extend_from_slice(&data.to_le_bytes());
-        for v in samples {
-            bytes.extend_from_slice(&((v.clamp(-1.0, 1.0) * gain) as i16).to_le_bytes());
-        }
-        std::fs::write(path, bytes).expect("write the synthetic clip");
+        host::write_wav16(path, &samples, listen::SAMPLE_RATE).expect("write the synthetic clip");
     }
 
     struct Fixed;
@@ -319,8 +298,7 @@ mod tests {
 
     #[test]
     fn a_stop_at_the_first_file_credits_nothing() {
-        let dir =
-            std::env::temp_dir().join(format!("mahbot-real-audio-stop-{}", std::process::id()));
+        let dir = crate::bench::temp_dir("mahbot-real-audio", "stop");
         std::fs::create_dir_all(dir.join("speech")).expect("temp corpus");
         wav(&dir.join("speech/a.wav"), 0.10);
         let subset = [("speech/a.wav", "", 0u64)];
@@ -343,8 +321,7 @@ mod tests {
 
     #[test]
     fn a_corpus_file_that_does_not_match_its_pin_is_refused() {
-        let dir =
-            std::env::temp_dir().join(format!("mahbot-real-audio-pin-{}", std::process::id()));
+        let dir = crate::bench::temp_dir("mahbot-real-audio", "pin");
         std::fs::create_dir_all(&dir).expect("temp corpus");
         wav(&dir.join("a.wav"), 0.05);
         let bytes = std::fs::metadata(dir.join("a.wav"))

@@ -171,7 +171,7 @@ impl DetectionStream {
                 self.resolve(embed)?;
             }
             self.close_segment_if_silent();
-            self.score(speech_seen)?;
+            self.score(speech_seen);
             if self.clip.pending.len() >= self.group {
                 self.resolve(embed)?;
             }
@@ -221,34 +221,27 @@ impl DetectionStream {
         if self.clip.segment_silence_hops < SEGMENT_TIMEOUT_HOPS {
             return;
         }
-        self.clip.score_window.clear();
         self.clip.adaptive.reset();
-        self.clip.segment_silence_hops = 0;
-        self.clip.segment_score_steps = 0;
-        self.clip.audio_buffer.clear();
-        self.clip.speech_window.clear();
-        self.clip.vad_cursor = 0;
-        self.clip.last_score_sample_count = 0;
+        self.soft_reset();
     }
 
-    fn score(&mut self, speech_seen: bool) -> Result<()> {
+    fn score(&mut self, speech_seen: bool) {
         if self.clip.last_score_sample_count < SCORE_STRIDE_SAMPLES {
-            return Ok(());
+            return;
         }
         if !speech_seen && self.clip.score_window.is_empty() {
-            return Ok(());
+            return;
         }
         self.clip.last_score_sample_count = 0;
 
         let speech = &self.clip.speech_window;
         let start = speech.len().saturating_sub(listen::WINDOW_SAMPLES);
         if start == speech.len() {
-            return Ok(());
+            return;
         }
         let window = speech[start..].to_vec();
         self.clip.pending.push(window);
         self.clip.pending_at.push(self.samples_fed);
-        Ok(())
     }
 
     fn resolve<E: Embedder>(&mut self, embed: &mut E) -> Result<()> {

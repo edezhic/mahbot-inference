@@ -4,6 +4,7 @@
 
 //! WAV writing and the RoPE memo.
 
+use std::path::Path;
 use std::sync::Mutex;
 
 use anyhow::Result;
@@ -240,7 +241,7 @@ pub fn draw(logits: &[f32], top_k: usize, top_p: f32, temperature: f32, seed: u6
     draw_margin(logits, top_k, top_p, temperature, seed).0
 }
 
-pub fn write_wav16(path: &str, samples: &[f32], rate: u32) -> Result<()> {
+pub fn write_wav16(path: impl AsRef<Path>, samples: &[f32], rate: u32) -> Result<()> {
     let mut bytes = Vec::with_capacity(44 + samples.len() * 2);
     let data_len = (samples.len() * 2) as u32;
     bytes.extend_from_slice(b"RIFF");

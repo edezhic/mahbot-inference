@@ -1132,18 +1132,18 @@ impl Report {
 }
 
 #[cfg(test)]
+pub(crate) fn temp_dir(prefix: &str, tag: &str) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!("{prefix}-{tag}-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    dir
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    fn temp_dir(tag: &str) -> std::path::PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir =
-            std::env::temp_dir().join(format!("mahbot-wake-{tag}-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        dir
-    }
 
     fn test_config() -> BenchConfig {
         BenchConfig {
@@ -1301,7 +1301,11 @@ mod tests {
     fn the_plan_is_the_whole_corpus_and_its_labels_are_unique() {
         let speakers = test_selection(sets::NUM_VERIFICATION_VOICES).speakers();
         let plan = audio::plan(&speakers, config::Phases::ALL);
-        assert_eq!(plan.len(), 1_956, "the corpus the module doc states");
+        assert_eq!(
+            plan.len(),
+            1_956,
+            "240 enrolment requests + 11 voices × 156 requests"
+        );
         let mut labels: Vec<String> = plan.iter().map(audio::Request::label).collect();
         let planned = labels.len();
         labels.sort();
@@ -1381,7 +1385,7 @@ mod tests {
 
     #[test]
     fn a_failed_write_does_not_spend_the_claim() {
-        let dir = temp_dir("report-retry");
+        let dir = temp_dir("mahbot-wake", "report-retry");
         let mut cfg = test_config();
         let progress = Mutex::new(Progress::default());
         let report = Report::default();

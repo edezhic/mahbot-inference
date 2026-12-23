@@ -404,7 +404,7 @@ fn cut_span(corpus: &Path, path: &Path, candidate: &sets::VoiceCandidate) -> Res
         );
     }
     crate::measurements::write_atomic(path, |tmp| {
-        host::write_wav16(&tmp.display().to_string(), &pcm, listen::SAMPLE_RATE)
+        host::write_wav16(tmp, &pcm, listen::SAMPLE_RATE)
     })
 }
 
@@ -499,16 +499,6 @@ pub(crate) fn span_label(offset_secs: f64, secs: f64) -> String {
 mod tests {
     use super::*;
 
-    fn temp_dir(tag: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir =
-            std::env::temp_dir().join(format!("mahbot-voice-{tag}-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        dir
-    }
-
     #[test]
     fn an_unfilled_pool_names_the_failures_and_the_shortfall() {
         let failed = vec![
@@ -537,7 +527,7 @@ mod tests {
 
     #[test]
     fn a_recording_that_no_longer_matches_its_pin_is_refused() {
-        let dir = temp_dir("pin");
+        let dir = crate::bench::temp_dir("mahbot-voice", "pin");
         let candidate = &sets::VERIFICATION_POOL[0];
         let source = dir.join(candidate.recording);
         std::fs::create_dir_all(source.parent().expect("a parent")).expect("temp dir");
@@ -551,7 +541,7 @@ mod tests {
 
     #[test]
     fn the_pre_flight_requires_the_span_cuts_the_record_claims() {
-        let dir = temp_dir("claims");
+        let dir = crate::bench::temp_dir("mahbot-voice", "claims");
         let candidate = &sets::VERIFICATION_POOL[0];
         let name = span_name(candidate);
         require_spans(&dir, None).expect("a cache without a record claims nothing");
@@ -564,12 +554,7 @@ mod tests {
         assert!(error.to_string().contains(candidate.recording), "{error}");
 
         let pcm = vec![0.0f32; span_samples(candidate)];
-        host::write_wav16(
-            &dir.join(&name).display().to_string(),
-            &pcm,
-            listen::SAMPLE_RATE,
-        )
-        .expect("a cut");
+        host::write_wav16(dir.join(&name), &pcm, listen::SAMPLE_RATE).expect("a cut");
         require_spans(&dir, Some(&claims)).expect("the whole cut the build writes");
         let cut = std::fs::read(dir.join(&name)).expect("the cut");
         std::fs::write(dir.join(&name), &cut[..cut.len() - 8]).expect("a torn cut");

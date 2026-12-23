@@ -1237,18 +1237,6 @@ mod tests {
         (0..n).map(|i| (i as f32 / n as f32) * 2.0 - 1.0).collect()
     }
 
-    fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "mahbot-wake-{tag}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        dir
-    }
-
     #[test]
     fn conditioning_is_deterministic_and_grouped_by_clip_index() {
         let pcm = ramp(4000);
@@ -1283,7 +1271,7 @@ mod tests {
 
     #[test]
     fn the_cache_round_trips_and_rejects_a_torn_file() {
-        let dir = temp_dir("cache");
+        let dir = crate::bench::temp_dir("mahbot-wake", "cache");
         let path = dir.join("entry");
         let samples = vec![0.0f32, 0.5, -0.25, 1.0];
         write_cache(&path, &samples).expect("write");
@@ -1308,7 +1296,7 @@ mod tests {
 
     #[test]
     fn a_record_that_cannot_be_interpreted_is_refused_whole() {
-        let dir = temp_dir("record");
+        let dir = crate::bench::temp_dir("mahbot-wake", "record");
         assert!(
             read_build_keys(&dir).expect("no record yet").is_empty(),
             "a cache with no record records nothing"

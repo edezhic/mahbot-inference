@@ -304,16 +304,6 @@ fn render(
 mod tests {
     use super::*;
 
-    fn temp_dir(tag: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir =
-            std::env::temp_dir().join(format!("mahbot-build-{tag}-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        dir
-    }
-
     fn stats(reads: usize, hits: usize) -> SynthStats {
         SynthStats {
             reads,
@@ -330,7 +320,7 @@ mod tests {
 
     #[test]
     fn a_stop_is_stated_once_and_a_whole_corpus_is_not_an_incomplete_build() {
-        let dir = temp_dir("stop");
+        let dir = crate::bench::temp_dir("mahbot-build", "stop");
         let account = account_for(&dir, 1_956);
         assert!(account.claim(), "the first caller states the stop");
         account.stop(stats(10, 5), "the `corpus build` phase exceeded");
