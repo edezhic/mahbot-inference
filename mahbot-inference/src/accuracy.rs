@@ -19,7 +19,8 @@ const LABEL: &str = "transcription-accuracy";
 
 pub fn main_entry() {
     Record::TranscriptionAccuracy.reclaim();
-    let forced_cpu = run::asked_or_exit(LABEL) == crate::device::Asked::Cpu;
+    let forced_cpu =
+        run::resolved_or_exit(LABEL, crate::device::asked()) == crate::device::Asked::Cpu;
     if std::env::args_os().nth(1).is_some() {
         eprintln!("{LABEL}: this mode takes no arguments — its sources are the manifest's");
         std::process::exit(2);

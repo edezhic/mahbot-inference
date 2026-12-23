@@ -86,7 +86,7 @@ pub(crate) fn asked() -> std::result::Result<Asked, String> {
     Ok(asked)
 }
 
-fn chosen() -> Option<Device> {
+pub(crate) fn chosen() -> Option<Device> {
     SWITCHED.get().copied().or_else(|| CHOSEN.get().copied())
 }
 
@@ -352,10 +352,6 @@ fn cache_choice(named: Cache, given: bool, capable: bool) -> Cache {
     } else {
         Cache::Packed
     }
-}
-
-pub(crate) fn chosen_device() -> Option<Device> {
-    chosen()
 }
 
 pub(crate) fn pinned() -> bool {

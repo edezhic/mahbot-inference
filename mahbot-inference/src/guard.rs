@@ -246,9 +246,9 @@ pub struct MemoryCeiling {
 
 impl MemoryCeiling {
     #[must_use]
-    pub fn with_swap_growth(mib: u64, swap_mib: u64) -> Self {
+    pub fn with_swap_growth(rss_mib: u64, swap_mib: u64) -> Self {
         Self {
-            rss_bytes: mib.saturating_mul(1024 * 1024),
+            rss_bytes: rss_mib.saturating_mul(1024 * 1024),
             swap_mib,
             swap_start: swap_reading(),
             system: system_figures(),

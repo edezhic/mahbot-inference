@@ -19,12 +19,6 @@ use crate::loader::{CedConfig, Model, Store};
 
 pub const CED_MODEL: &str = "ced-small-f16.gguf";
 
-pub const CED_MODEL_SOURCE: (&str, &str, &str) = (
-    "mudler/ced-gguf",
-    "b5e9a4aad6438763c8da16079d77563fbed35c65",
-    "c391ed8697a1b08d7c1a463e4940a5c3a2f670e0544ab0d8ee23b544583602a8",
-);
-
 pub struct Mel {
     pub values: Vec<f32>,
     pub frames: usize,

@@ -670,7 +670,7 @@ impl Synthesis {
                 ("sin", &sin),
                 ("left", &left),
             ];
-            if a > 0 && prefix > 0 {
+            if a > 0 {
                 inputs.push(("kpre", &kv_k));
                 inputs.push(("vpre", &kv_v));
             }
@@ -699,7 +699,7 @@ impl Synthesis {
             let knew = &run[2];
             let vnew = &run[3];
             let rows = knew.len() / (wave_layers * wave_hkv);
-            if prefix > 0 && rows > prefix {
+            if rows > prefix {
                 for l in 0..wave_layers {
                     let src = (l * rows + (rows - prefix)) * wave_hkv;
                     let dst = l * prefix * wave_hkv;

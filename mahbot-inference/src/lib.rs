@@ -48,8 +48,8 @@ pub(crate) fn release_graphics_memory() {
     listen::clear_graph_caches();
     mahbot_rlx_wgpu::buffer::clear_shared_weights();
 }
-// Every process-global cache this crate holds is cleared here, and the graphics-only caches also
-// when automatic fallback leaves the graphics device.
+/// Every process-global cache this crate holds is cleared here, and the graphics-only caches also
+/// when automatic fallback leaves the graphics device.
 pub fn release_process_memory() {
     release_graphics_memory();
     emit::clear_weight_caches();

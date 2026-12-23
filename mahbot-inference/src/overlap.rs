@@ -32,7 +32,12 @@ where
         let (out, opened) = match spawned {
             Ok(handle) => match handle.join() {
                 Ok(out) => out,
-                Err(payload) => return Err(panicked(name, payload)),
+                Err(payload) => {
+                    return Err(anyhow!(
+                        "the {name} thread panicked: {}",
+                        crate::device::panic_message(payload.as_ref())
+                    ));
+                }
             },
             Err(error) => {
                 eprintln!(
@@ -46,15 +51,6 @@ where
         }
         Ok((out?, alongside?))
     })
-}
-
-fn panicked(name: &str, payload: Box<dyn std::any::Any + Send>) -> anyhow::Error {
-    let what = payload
-        .downcast_ref::<&str>()
-        .copied()
-        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-        .unwrap_or("no message");
-    anyhow!("the {name} thread panicked: {what}")
 }
 
 #[cfg(test)]

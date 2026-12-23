@@ -1304,7 +1304,7 @@ impl Generator {
             // settled now. A non-capacity graphics compile failure may have switched the device
             // under automatic choice; discard every graph, admit the call again on the settled
             // device, and rebuild the whole set there.
-            let mut settled = device::chosen_device().unwrap_or(selection.device);
+            let mut settled = device::chosen().unwrap_or(selection.device);
             if settled != selection.device {
                 self.clear_graphs();
                 let asked = device::asked().map_err(|message| anyhow!(message))?;
@@ -1323,7 +1323,7 @@ impl Generator {
                         reuse,
                     )
                 })?;
-                settled = device::chosen_device().unwrap_or(selection.device);
+                settled = device::chosen().unwrap_or(selection.device);
             }
             let Selection {
                 device,
@@ -1387,7 +1387,7 @@ impl Generator {
             .take()
             .ok_or_else(|| anyhow!("the head graph is missing after the build"))?;
         let figures = {
-            let settled = device::chosen_device().unwrap_or_else(device::of);
+            let settled = device::chosen().unwrap_or_else(device::of);
             let (_, weights_in_arena) = weight_policy(settled);
             let retained = self.retained_prompt(&shape, bound, settled, prompt_cache, step_cache);
             let prompt_figures: Vec<GraphFigure> = chunk_graphs
@@ -1687,7 +1687,7 @@ impl Generator {
                 Ok(())
             }
             Err(error) => {
-                if device::chosen_device().is_some_and(|settled| settled != device) {
+                if device::chosen().is_some_and(|settled| settled != device) {
                     self.clear_graphs();
                 }
                 Err(error)
@@ -2211,7 +2211,7 @@ impl Generator {
 
     fn select_device(&mut self, shape: &CallShape<'_>, request: BoundRequest) -> Result<Selection> {
         let asked = device::asked().map_err(|message| anyhow!(message))?;
-        let forced = match (asked, device::chosen_device()) {
+        let forced = match (asked, device::chosen()) {
             (device::Asked::Cpu, _) => Some(mahbot_rlx_runtime::Device::Cpu),
             (device::Asked::Gpu, _) => Some(mahbot_rlx_runtime::Device::Gpu),
             (device::Asked::Auto, Some(mahbot_rlx_runtime::Device::Cpu)) => {
@@ -2358,7 +2358,7 @@ impl Generator {
     /// Settle the processor for a call the graphics device cannot hold whole, clearing this
     /// generator's graphics graphs before the old graphics pools are released.
     fn settle_cpu_fit(&mut self, reason: &str) {
-        if device::chosen_device() == Some(mahbot_rlx_runtime::Device::Gpu) {
+        if device::chosen() == Some(mahbot_rlx_runtime::Device::Gpu) {
             self.clear_graphs();
         }
         device::settle_cpu_for_fit(reason);

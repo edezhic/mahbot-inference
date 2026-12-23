@@ -2,7 +2,8 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! One stand row: measure cold and warm under the guards and print the `key=value` line.
+//! One stand row: measure cold and warm under the guards; the row child prints the reading as one
+//! JSON line, and the stand's table prints the row's `key=value` diagnostics.
 
 use std::io::Read;
 use std::path::Path;
@@ -413,7 +414,7 @@ pub(crate) fn record_run(mode: Mode) {
     } = mode;
     let row_child = std::env::var_os(marker).is_some();
     if !row_child {
-        let named = match asked_or_exit(label) {
+        let target_record = match resolved_or_exit(label, crate::device::asked()) {
             crate::device::Asked::Cpu => processor_record,
             crate::device::Asked::Gpu | crate::device::Asked::Auto => Some(record),
         };
@@ -421,7 +422,7 @@ pub(crate) fn record_run(mode: Mode) {
             let Err(error) = target.prepare() else {
                 continue;
             };
-            if Some(target) == named {
+            if Some(target) == target_record {
                 eprintln!("{label}: {error:#}");
                 std::process::exit(1);
             }
@@ -432,19 +433,19 @@ pub(crate) fn record_run(mode: Mode) {
             );
         }
     }
-    let named = match indices(total, label) {
-        Ok(named) => named,
+    let selected = match indices(total, label) {
+        Ok(selected) => selected,
         Err(error) => {
             eprintln!("{label}: {error:#}");
             std::process::exit(2);
         }
     };
-    let rows = ordered(named, total);
+    let rows = ordered(selected, total);
 
     if row_child {
-        let named: Vec<(usize, &'static str)> =
+        let rows_named: Vec<(usize, &'static str)> =
             rows.iter().map(|&index| (index, name(index))).collect();
-        child(label, &named, marker, measure);
+        child(label, &rows_named, marker, measure);
         return;
     }
 
@@ -799,7 +800,10 @@ pub(crate) fn screening(label: &str, bounds: Bounds) -> Vec<&'static str> {
     reasons
 }
 
-pub(crate) fn resolved_or_exit<T>(label: &str, resolved: Result<T>) -> T {
+pub(crate) fn resolved_or_exit<T, E: std::fmt::Display>(
+    label: &str,
+    resolved: std::result::Result<T, E>,
+) -> T {
     match resolved {
         Ok(value) => value,
         Err(error) => {
@@ -811,16 +815,6 @@ pub(crate) fn resolved_or_exit<T>(label: &str, resolved: Result<T>) -> T {
 
 pub(crate) fn bounds(label: &str) -> Bounds {
     resolved_or_exit(label, Bounds::from_env())
-}
-
-pub(crate) fn asked_or_exit(label: &str) -> crate::device::Asked {
-    match crate::device::asked() {
-        Ok(asked) => asked,
-        Err(message) => {
-            eprintln!("{label}: {message}");
-            std::process::exit(1);
-        }
-    }
 }
 
 pub(crate) fn refuse_record(label: &str, reasons: &[&str]) {
