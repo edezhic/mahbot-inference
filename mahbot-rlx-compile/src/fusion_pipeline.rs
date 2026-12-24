@@ -100,13 +100,13 @@ impl FusionOptions {
         if mahbot_rlx_ir::env::flag("RLX_NATIVE_FK_REGIONS") {
             self.native_fk_regions = true;
         }
-        if mahbot_rlx_ir::env_registry::flag("RLX_NO_NATIVE_FK_REGIONS") {
+        if mahbot_rlx_ir::env::flag("RLX_NO_NATIVE_FK_REGIONS") {
             self.native_fk_regions = false;
         }
-        if mahbot_rlx_ir::env_registry::flag("RLX_DISABLE_CONV_BIAS_ACT_FUSION") {
+        if mahbot_rlx_ir::env::flag("RLX_DISABLE_CONV_BIAS_ACT_FUSION") {
             self.disable_conv_bias_act_fusion = true;
         }
-        if mahbot_rlx_ir::env_registry::flag("RLX_NO_IO_PEAKS_OUTPUT") {
+        if mahbot_rlx_ir::env::flag("RLX_NO_IO_PEAKS_OUTPUT") {
             self.no_io_peaks_output = true;
         }
         self

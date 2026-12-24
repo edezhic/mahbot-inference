@@ -353,15 +353,8 @@ fn load_config(path: &str) -> std::sync::Arc<ConfigFile> {
         .clone()
 }
 
-/// [`env::var`].
-pub fn var(name: &str) -> Option<String> {
-    env::var(name)
-}
-
-/// [`env::flag`].
-pub fn flag(name: &str) -> bool {
-    env::flag(name)
-}
+/// Re-exported readers; resolution lives in [`env`].
+pub use crate::env::{flag, parse_or, var};
 
 /// [`env::flag`], else the registry's declared default (`BoolOr`), else
 /// `default`, when the key is unset.
@@ -373,11 +366,6 @@ pub fn flag_or(name: &str, default: bool) -> bool {
         Some(EnvKind::BoolOr { default: d }) => d,
         _ => default,
     }
-}
-
-/// [`env::parse_or`].
-pub fn parse_or<T: std::str::FromStr>(name: &str, default: T) -> T {
-    env::parse_or(name, default)
 }
 
 #[cfg(test)]
