@@ -640,6 +640,96 @@ pub fn mel_filters(bins: usize, n_freq: usize, sample_rate: f64, f_max: f64) -> 
     fb
 }
 
+pub(crate) struct Fft {
+    pub(crate) half: usize,
+    rev: Vec<u32>,
+    cos: Vec<f32>,
+    sin: Vec<f32>,
+    split_cos: Vec<f32>,
+    split_sin: Vec<f32>,
+}
+
+impl Fft {
+    pub(crate) fn new(n: usize) -> Result<Self> {
+        if n < 4 || !n.is_power_of_two() {
+            bail!("a radix-2 real FFT needs a power of two of at least four points and `n` is {n}");
+        }
+        let half = n / 2;
+        let bits = half.trailing_zeros();
+        let rev = (0..half)
+            .map(|i| (i as u32).reverse_bits() >> (32 - bits))
+            .collect();
+        let mut cos = vec![0f32; half / 2];
+        let mut sin = vec![0f32; half / 2];
+        for k in 0..half / 2 {
+            let a = -2.0 * std::f64::consts::PI * k as f64 / half as f64;
+            cos[k] = a.cos() as f32;
+            sin[k] = a.sin() as f32;
+        }
+        let mut split_cos = vec![0f32; half + 1];
+        let mut split_sin = vec![0f32; half + 1];
+        for k in 0..=half {
+            let a = -2.0 * std::f64::consts::PI * k as f64 / n as f64;
+            split_cos[k] = a.cos() as f32;
+            split_sin[k] = a.sin() as f32;
+        }
+        Ok(Self {
+            half,
+            rev,
+            cos,
+            sin,
+            split_cos,
+            split_sin,
+        })
+    }
+
+    pub(crate) fn power_into(
+        &self,
+        frame: &[f32],
+        out: &mut [f32],
+        re: &mut [f32],
+        im: &mut [f32],
+    ) {
+        let half = self.half;
+        for (i, &j) in self.rev.iter().enumerate() {
+            let j = j as usize;
+            re[j] = frame.get(2 * i).copied().unwrap_or(0.0);
+            im[j] = frame.get(2 * i + 1).copied().unwrap_or(0.0);
+        }
+        let mut len = 2;
+        while len <= half {
+            let (h, step) = (len / 2, half / len);
+            for start in (0..half).step_by(len) {
+                for k in 0..h {
+                    let (wr, wi) = (self.cos[k * step], self.sin[k * step]);
+                    let (ar, ai) = (re[start + k], im[start + k]);
+                    let (br, bi) = (re[start + k + h], im[start + k + h]);
+                    let tr = br * wr - bi * wi;
+                    let ti = br * wi + bi * wr;
+                    re[start + k] = ar + tr;
+                    im[start + k] = ai + ti;
+                    re[start + k + h] = ar - tr;
+                    im[start + k + h] = ai - ti;
+                }
+            }
+            len *= 2;
+        }
+        for (k, slot) in out.iter_mut().enumerate() {
+            let i = k % half;
+            let j = (half - i) % half;
+            let (zr, zi) = (re[i], im[i]);
+            let (cr, ci) = (re[j], -im[j]);
+            let (dr, di) = (zr - cr, zi - ci);
+            let (er, ei) = ((zr + cr) * 0.5, (zi + ci) * 0.5);
+            let (or_, oi) = (di * 0.5, -dr * 0.5);
+            let (wr, wi) = (self.split_cos[k], self.split_sin[k]);
+            let xr = er + wr * or_ - wi * oi;
+            let xi = ei + wr * oi + wi * or_;
+            *slot = xr * xr + xi * xi;
+        }
+    }
+}
+
 pub fn mel_24k(samples: &[f32]) -> Result<(Vec<f32>, usize)> {
     const N: usize = 1024;
     const HOP: usize = 256;
@@ -671,25 +761,20 @@ pub fn mel_24k(samples: &[f32]) -> Result<(Vec<f32>, usize)> {
     let n_freq = N / 2 + 1;
     let fb = mel_filters(BINS, n_freq, 24_000.0, 12_000.0);
     let mut out = vec![0f32; BINS * frames];
+    let fft = Fft::new(N)?;
+    let mut frame = vec![0f32; N];
+    let mut power = vec![0f32; n_freq];
+    let mut re = vec![0f32; fft.half];
+    let mut im = vec![0f32; fft.half];
     for t in 0..frames {
-        let mut re = vec![0f32; n_freq];
-        let mut im = vec![0f32; n_freq];
-        for k in 0..n_freq {
-            let mut sr = 0f32;
-            let mut si = 0f32;
-            for i in 0..N {
-                let a = 2.0 * std::f64::consts::PI * k as f64 * i as f64 / N as f64;
-                let x = padded[t * HOP + i] * window[i];
-                sr += x * a.cos() as f32;
-                si -= x * a.sin() as f32;
-            }
-            re[k] = sr;
-            im[k] = si;
+        for (i, slot) in frame.iter_mut().enumerate() {
+            *slot = padded[t * HOP + i] * window[i];
         }
+        fft.power_into(&frame, &mut power, &mut re, &mut im);
         for m in 0..BINS {
             let mut sum = 0f32;
             for k in 0..n_freq {
-                sum += (re[k] * re[k] + im[k] * im[k] + 1e-9).sqrt() * fb[k * BINS + m];
+                sum += (power[k] + 1e-9).sqrt() * fb[k * BINS + m];
             }
             out[m * frames + t] = sum.max(1e-5).ln();
         }
@@ -878,6 +963,120 @@ mod tests {
             "a shorter request is the entry's own first rows"
         );
         super::clear_rope_memo();
+    }
+
+    fn naive_power(frame: &[f32], n_freqs: usize) -> Vec<f64> {
+        let n = frame.len();
+        (0..n_freqs)
+            .map(|k| {
+                let (mut re, mut im) = (0f64, 0f64);
+                for (i, &x) in frame.iter().enumerate() {
+                    let a = -2.0 * std::f64::consts::PI * (k * i) as f64 / n as f64;
+                    re += x as f64 * a.cos();
+                    im += x as f64 * a.sin();
+                }
+                re * re + im * im
+            })
+            .collect()
+    }
+
+    fn probe_signal(n: usize) -> Vec<f32> {
+        (0..n)
+            .map(|i| {
+                let t = i as f32;
+                let mut state = (i as u32)
+                    .wrapping_mul(1_664_525)
+                    .wrapping_add(1_013_904_223);
+                state ^= state >> 13;
+                0.5 * (2.0 * std::f32::consts::PI * 440.0 * t / 16_000.0).sin()
+                    + 0.3 * (2.0 * std::f32::consts::PI * 3_100.0 * t / 16_000.0).cos()
+                    + 0.2 * (t / n as f32)
+                    + 0.05 * (state >> 24) as f32 / 255.0
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_radix_two_fft_matches_a_naive_dft() {
+        let n = 512;
+        let signal = probe_signal(n);
+        let fft = super::Fft::new(n).expect("512 is a power of two");
+        let mut got = vec![0f32; n / 2 + 1];
+        let (mut re, mut im) = (vec![0f32; fft.half], vec![0f32; fft.half]);
+        fft.power_into(&signal, &mut got, &mut re, &mut im);
+        let want = naive_power(&signal, n / 2 + 1);
+        let mut worst = 0f64;
+        let mut worst_bin = 0usize;
+        for (k, (&g, &w)) in got.iter().zip(&want).enumerate() {
+            let scale = (g as f64).abs().max(w.abs()).max(1.0);
+            let rel = ((g as f64 - w).abs() / scale).max(1e-12);
+            if rel > worst {
+                worst = rel;
+                worst_bin = k;
+            }
+        }
+        println!("fft: worst relative error {worst:.3e} at bin {worst_bin}");
+        assert!(
+            worst < 1e-3,
+            "the FFT's bin {worst_bin} is off by {worst:.3e} relative to the DFT"
+        );
+        let peak = got
+            .iter()
+            .enumerate()
+            .fold((0usize, f32::NEG_INFINITY), |best, (k, &v)| {
+                if v > best.1 { (k, v) } else { best }
+            })
+            .0;
+        assert_eq!(peak, 14, "the 440 Hz tone's peak bin");
+    }
+
+    #[test]
+    fn the_twenty_four_kilohertz_mel_matches_a_direct_dft() {
+        const N: usize = 1024;
+        const HOP: usize = 256;
+        const BINS: usize = 128;
+        const PAD: usize = 384;
+        let samples = probe_signal(1_000);
+        let (got, frames) = super::mel_24k(&samples).expect("a signal past the pad");
+        let mut padded = vec![0f32; samples.len() + 2 * PAD];
+        for i in 0..padded.len() {
+            let src = i as isize - PAD as isize;
+            let j = if src < 0 {
+                (-src) as usize
+            } else if src as usize >= samples.len() {
+                2 * samples.len() - 2 - src as usize
+            } else {
+                src as usize
+            };
+            padded[i] = samples[j.min(samples.len() - 1)];
+        }
+        let window: Vec<f32> = (0..N)
+            .map(|i| (0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / N as f64).cos()) as f32)
+            .collect();
+        let n_freq = N / 2 + 1;
+        let fb = super::mel_filters(BINS, n_freq, 24_000.0, 12_000.0);
+        let mut want = vec![0f32; BINS * frames];
+        for t in 0..frames {
+            let frame: Vec<f32> = (0..N).map(|i| padded[t * HOP + i] * window[i]).collect();
+            let power = naive_power(&frame, n_freq);
+            for m in 0..BINS {
+                let mut sum = 0f64;
+                for k in 0..n_freq {
+                    sum += (power[k] + 1e-9).sqrt() * fb[k * BINS + m] as f64;
+                }
+                want[m * frames + t] = sum.max(1e-5).ln() as f32;
+            }
+        }
+        let worst = got
+            .iter()
+            .zip(&want)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        println!("mel_24k: worst absolute difference {worst:.3e}");
+        assert!(
+            worst < 1e-2,
+            "mel_24k differs from the direct DFT by {worst:.3e}"
+        );
     }
 
     #[test]

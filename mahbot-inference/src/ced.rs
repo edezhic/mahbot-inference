@@ -15,6 +15,7 @@ use mahbot_rlx_ir::{DType, HirNodeId, Shape};
 
 use crate::emit::{self, LoaderWeights};
 use crate::graphs;
+use crate::host::Fft;
 use crate::loader::{CedConfig, Model, Store};
 
 pub const CED_MODEL: &str = "ced-small-f16.gguf";
@@ -54,92 +55,6 @@ struct Job<'a> {
     from: usize,
     to: usize,
     rows: Vec<&'a mut [f32]>,
-}
-
-struct Fft {
-    half: usize,
-    rev: Vec<u32>,
-    cos: Vec<f32>,
-    sin: Vec<f32>,
-    split_cos: Vec<f32>,
-    split_sin: Vec<f32>,
-}
-
-impl Fft {
-    fn new(n: usize) -> Result<Self> {
-        if n < 4 || !n.is_power_of_two() {
-            bail!(
-                "the tagger's front end is a radix-2 FFT of at least four points and `n_fft` is {n}"
-            );
-        }
-        let half = n / 2;
-        let bits = half.trailing_zeros();
-        let rev = (0..half)
-            .map(|i| (i as u32).reverse_bits() >> (32 - bits))
-            .collect();
-        let mut cos = vec![0f32; half / 2];
-        let mut sin = vec![0f32; half / 2];
-        for k in 0..half / 2 {
-            let a = -2.0 * std::f64::consts::PI * k as f64 / half as f64;
-            cos[k] = a.cos() as f32;
-            sin[k] = a.sin() as f32;
-        }
-        let mut split_cos = vec![0f32; half + 1];
-        let mut split_sin = vec![0f32; half + 1];
-        for k in 0..=half {
-            let a = -2.0 * std::f64::consts::PI * k as f64 / n as f64;
-            split_cos[k] = a.cos() as f32;
-            split_sin[k] = a.sin() as f32;
-        }
-        Ok(Self {
-            half,
-            rev,
-            cos,
-            sin,
-            split_cos,
-            split_sin,
-        })
-    }
-
-    fn power_into(&self, frame: &[f32], out: &mut [f32], re: &mut [f32], im: &mut [f32]) {
-        let half = self.half;
-        for (i, &j) in self.rev.iter().enumerate() {
-            let j = j as usize;
-            re[j] = frame.get(2 * i).copied().unwrap_or(0.0);
-            im[j] = frame.get(2 * i + 1).copied().unwrap_or(0.0);
-        }
-        let mut len = 2;
-        while len <= half {
-            let (h, step) = (len / 2, half / len);
-            for start in (0..half).step_by(len) {
-                for k in 0..h {
-                    let (wr, wi) = (self.cos[k * step], self.sin[k * step]);
-                    let (ar, ai) = (re[start + k], im[start + k]);
-                    let (br, bi) = (re[start + k + h], im[start + k + h]);
-                    let tr = br * wr - bi * wi;
-                    let ti = br * wi + bi * wr;
-                    re[start + k] = ar + tr;
-                    im[start + k] = ai + ti;
-                    re[start + k + h] = ar - tr;
-                    im[start + k + h] = ai - ti;
-                }
-            }
-            len *= 2;
-        }
-        for (k, slot) in out.iter_mut().enumerate() {
-            let i = k % half;
-            let j = (half - i) % half;
-            let (zr, zi) = (re[i], im[i]);
-            let (cr, ci) = (re[j], -im[j]);
-            let (dr, di) = (zr - cr, zi - ci);
-            let (er, ei) = ((zr + cr) * 0.5, (zi + ci) * 0.5);
-            let (or_, oi) = (di * 0.5, -dr * 0.5);
-            let (wr, wi) = (self.split_cos[k], self.split_sin[k]);
-            let xr = er + wr * or_ - wi * oi;
-            let xi = ei + wr * oi + wi * or_;
-            *slot = xr * xr + xi * xi;
-        }
-    }
 }
 
 struct FrontEnd {
@@ -771,71 +686,6 @@ mod tests {
             a2db_ref: 1.0,
             labels: Vec::new(),
         }
-    }
-
-    fn naive_power(frame: &[f32], n_freqs: usize) -> Vec<f64> {
-        let n = frame.len();
-        (0..n_freqs)
-            .map(|k| {
-                let (mut re, mut im) = (0f64, 0f64);
-                for (i, &x) in frame.iter().enumerate() {
-                    let a = -2.0 * std::f64::consts::PI * (k * i) as f64 / n as f64;
-                    re += x as f64 * a.cos();
-                    im += x as f64 * a.sin();
-                }
-                re * re + im * im
-            })
-            .collect()
-    }
-
-    fn probe_signal(n: usize) -> Vec<f32> {
-        (0..n)
-            .map(|i| {
-                let t = i as f32;
-                let mut state = (i as u32)
-                    .wrapping_mul(1_664_525)
-                    .wrapping_add(1_013_904_223);
-                state ^= state >> 13;
-                0.5 * (2.0 * std::f32::consts::PI * 440.0 * t / 16_000.0).sin()
-                    + 0.3 * (2.0 * std::f32::consts::PI * 3_100.0 * t / 16_000.0).cos()
-                    + 0.2 * (t / n as f32)
-                    + 0.05 * (state >> 24) as f32 / 255.0
-            })
-            .collect()
-    }
-
-    #[test]
-    fn the_radix_two_fft_matches_a_naive_dft() {
-        let n = 512;
-        let signal = probe_signal(n);
-        let fft = Fft::new(n).expect("512 is a power of two");
-        let mut got = vec![0f32; n / 2 + 1];
-        let (mut re, mut im) = (vec![0f32; fft.half], vec![0f32; fft.half]);
-        fft.power_into(&signal, &mut got, &mut re, &mut im);
-        let want = naive_power(&signal, n / 2 + 1);
-        let mut worst = 0f64;
-        let mut worst_bin = 0usize;
-        for (k, (&g, &w)) in got.iter().zip(&want).enumerate() {
-            let scale = (g as f64).abs().max(w.abs()).max(1.0);
-            let rel = ((g as f64 - w).abs() / scale).max(1e-12);
-            if rel > worst {
-                worst = rel;
-                worst_bin = k;
-            }
-        }
-        println!("fft: worst relative error {worst:.3e} at bin {worst_bin}");
-        assert!(
-            worst < 1e-3,
-            "the FFT's bin {worst_bin} is off by {worst:.3e} relative to the DFT"
-        );
-        let peak = got
-            .iter()
-            .enumerate()
-            .fold((0usize, f32::NEG_INFINITY), |best, (k, &v)| {
-                if v > best.1 { (k, v) } else { best }
-            })
-            .0;
-        assert_eq!(peak, 14, "the 440 Hz tone's peak bin");
     }
 
     fn band_front_end() -> (CedConfig, FrontEnd) {
