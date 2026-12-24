@@ -95,15 +95,6 @@ static WEIGHT_GENERATION: AtomicU64 = AtomicU64::new(1);
 static SHARED_WEIGHT_SKIPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 static SHARED_WEIGHT_SKIPPED_WRITES: AtomicU64 = AtomicU64::new(0);
 
-pub fn shared_weight_bytes() -> usize {
-    shared_weights()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .values()
-        .map(SharedWeightBuffers::resident_bytes)
-        .sum()
-}
-
 /// The most a load may write into device buffers before a submission is forced. What a load leaves
 /// is one piece plus whatever was in flight when the last flush fired, which is the residue the
 /// load's settle retires.
@@ -1302,15 +1293,6 @@ pub fn plan_f32_uniform(graph: &Graph, align: usize) -> MemoryPlan {
     )
 }
 
-pub fn plan_native(graph: &Graph, align: usize) -> MemoryPlan {
-    note_structural_hosting();
-    plan_guarded(
-        graph,
-        align,
-        mahbot_rlx_compile::memory::GuardedPlanner::Native,
-    )
-}
-
 pub fn plan_hybrid(graph: &Graph, align: usize) -> MemoryPlan {
     note_structural_hosting();
     plan_guarded(
@@ -2093,14 +2075,6 @@ impl Arena {
         self.shard_size > 0
     }
 
-    pub fn shard_size_bytes(&self) -> usize {
-        self.shard_size.max(1)
-    }
-
-    pub fn logical_size(&self) -> usize {
-        self.size
-    }
-
     /// Can a kernel that addresses this arena by ABSOLUTE offset be dispatched? The arena is one
     /// logical address space presented to a shader as a single `arena` binding. A kernel that carries
     /// absolute offsets in its uniforms is correct only when the shared bind helpers bind the whole
@@ -2704,10 +2678,6 @@ impl Arena {
     #[inline]
     pub fn is_bf16_packed(&self, id: NodeId) -> bool {
         self.bf16_packed_nodes.contains(&id)
-    }
-
-    pub fn bf16_weight_buffer_bytes(&self) -> Option<u64> {
-        self.bf16_weight_buffer.as_ref().map(|b| b.size())
     }
 
     /// Record, per byte offset, what a *parameter's* storage holds from there on: the bytes

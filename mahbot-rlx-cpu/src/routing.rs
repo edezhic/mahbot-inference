@@ -46,29 +46,3 @@ pub fn multi_row_refusal(
 pub fn multi_row_batches() -> (u64, u64) {
     crate::gguf_mr::batches()
 }
-
-/// Why the multi-row tiled route does not take a shape on this host, or `None` when it does: a harness
-/// that means to exercise that route reads this first, so it says which route it measured instead of
-/// assuming one.
-pub fn tiled_refusal(m: usize, k: usize, n: usize, scheme: QuantScheme) -> Option<&'static str> {
-    crate::gguf_tiled::refusal(m, k, n, scheme)
-}
-
-/// The single-row multiplies this process has walked across the pool and one row after another —
-/// `(pooled, sequential)` — so a harness can prove which execution a call took at the width it ran at.
-pub fn single_row_routes() -> (u64, u64) {
-    crate::gguf_matmul::single_row_routes()
-}
-
-/// The same for the multi-row tiled route: the multiplies walked across the pool and one after another,
-/// `(pooled, sequential)`, one count per call.
-pub fn tiled_routes() -> (u64, u64) {
-    crate::gguf_tiled::tiled_routes()
-}
-
-/// Whether this host has the tiled route at all, whatever the shape: a harness comparing widths on a
-/// portable or no-vendor-BLAS build reads this to say that the multi-row route is not part of the
-/// comparison there.
-pub fn tiled_available() -> bool {
-    crate::gguf_tiled::available()
-}

@@ -3903,26 +3903,7 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                         crate::moe_residency::record_expert_tokens(moe_layer, e, count);
                         let in_start = offsets[e];
                         let in_slice = &packed_in[in_start * k_dim..(in_start + count) * k_dim];
-                        let w_slab: &[f32] =
-                            if !crate::moe_residency::expert_on_device_for_layer(moe_layer, e) {
-                                if let Some(ptr) =
-                                    crate::moe_residency::host_expert_weight_ptr(gmm_ord, e)
-                                {
-                                    // Residency hands over `[K, N]` slabs by construction.
-                                    assert!(
-                                        !w_transposed,
-                                        "mahbot-rlx-cpu: MoE host residency supplies [K, N] expert \
-                                         slabs, but this GroupedMatMul folded a bank transpose \
-                                         and reads [N, K]. The two are not composed; unbind \
-                                         residency or disable the fold."
-                                    );
-                                    std::slice::from_raw_parts(ptr, expert_stride)
-                                } else {
-                                    &wt[e * expert_stride..(e + 1) * expert_stride]
-                                }
-                            } else {
-                                &wt[e * expert_stride..(e + 1) * expert_stride]
-                            };
+                        let w_slab = &wt[e * expert_stride..(e + 1) * expert_stride];
                         let out_slice = &mut packed_out[in_start * n..(in_start + count) * n];
                         // `par_sgemm` here regresses decode: the plain GEMM stays.
                         if w_transposed {

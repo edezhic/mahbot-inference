@@ -1111,14 +1111,6 @@ pub fn body_capacity_chain_planes(model: Arc<Model>, capacity: usize) -> Result<
     body_planes_graph(model, capacity, 1, false)
 }
 
-pub fn body_capacity_chain_planes_rows(
-    model: Arc<Model>,
-    capacity: usize,
-    rows: usize,
-) -> Result<BuiltModel> {
-    body_planes_graph(model, capacity, rows, false)
-}
-
 pub fn body_lanes_chain_planes(
     model: Arc<Model>,
     capacity: usize,
@@ -1275,10 +1267,6 @@ pub fn plane_step_reads(layers: usize) -> [usize; 2] {
 
 pub fn plane_step_logits(layers: usize) -> usize {
     1 + plane_feed_moves(layers)
-}
-
-pub fn plane_step_outputs(layers: usize) -> usize {
-    plane_feed_moves(layers) + 2
 }
 
 pub fn plane_rows(capacity: usize, rows: usize) -> usize {
@@ -2760,18 +2748,6 @@ pub fn predictor_draw_seeds(
         return Vec::new();
     }
     (0..steps as u64).map(|k| seed + draw_index + k).collect()
-}
-
-pub fn code_predictor_cache(model: &Model) -> Result<(usize, usize, usize)> {
-    let c = model.clip();
-    let head_dim = model
-        .plan("a.gen.code.blk.0.attn_q_norm.weight")?
-        .ggml_shape[0];
-    Ok((
-        c.gen_layers.unwrap_or(0),
-        c.gen_kv_heads.unwrap_or(0) * head_dim,
-        head_dim,
-    ))
 }
 
 struct PredictorBlocks {

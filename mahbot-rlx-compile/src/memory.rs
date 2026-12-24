@@ -1152,7 +1152,6 @@ pub fn plan_memory_native_in_order_params(
 pub enum GuardedPlanner {
     F32Uniform,
     F32UniformNoParams,
-    Native,
     Hybrid,
     HybridNoParams,
 }
@@ -1167,7 +1166,6 @@ impl GuardedPlanner {
             pin_output_ancestors: match self {
                 GuardedPlanner::F32Uniform => f32_uniform_output_ancestor_pin(graph),
                 GuardedPlanner::F32UniformNoParams
-                | GuardedPlanner::Native
                 | GuardedPlanner::Hybrid
                 | GuardedPlanner::HybridNoParams => graph_has_host_indexing(graph),
             },
@@ -1181,7 +1179,6 @@ impl GuardedPlanner {
             GuardedPlanner::F32Uniform | GuardedPlanner::F32UniformNoParams => {
                 ArenaWidthPolicy::F32Uniform
             }
-            GuardedPlanner::Native => ArenaWidthPolicy::Native,
             GuardedPlanner::Hybrid | GuardedPlanner::HybridNoParams => ArenaWidthPolicy::Hybrid,
         }
     }

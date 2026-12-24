@@ -26,7 +26,6 @@ bytemuck = { version = "1", features = ["derive"] }
 anyhow = "1"
 rayon = "1.10"
 memmap2 = "0.9"
-libc = "0.2"
 # The GGML type → `mahbot_rlx_ir::quant::QuantScheme` mapping (`quant_scheme`).
 mahbot-rlx-ir = { workspace = true }
 

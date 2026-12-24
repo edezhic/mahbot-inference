@@ -7,29 +7,6 @@
 use std::cell::{Cell, RefCell};
 use std::sync::{Arc, RwLock};
 
-/// Per-expert host pointers for one MoE layer (gate/up/down).
-#[derive(Debug, Clone)]
-pub struct LayerHostBind {
-    pub gate: Vec<*const f32>,
-    pub up: Vec<*const f32>,
-    pub down: Vec<*const f32>,
-    pub stride: usize,
-}
-
-/// Host weight lookup installed before forward (TIDE CPU/GPU fallback path).
-#[derive(Debug, Clone)]
-pub struct MoeHostBind {
-    pub layers: Vec<LayerHostBind>,
-}
-
-// Host weight pointers are installed on the calling thread; safe to share across the RwLock used for
-// TIDE residency bookkeeping.
-unsafe impl Send for LayerHostBind {}
-unsafe impl Sync for LayerHostBind {}
-unsafe impl Send for MoeHostBind {}
-unsafe impl Sync for MoeHostBind {}
-
-static HOST_BIND: RwLock<Option<MoeHostBind>> = RwLock::new(None);
 static LAST_STATS: RwLock<Option<MoeResidencyStats>> = RwLock::new(None);
 
 thread_local! {
@@ -83,10 +60,6 @@ pub fn clear_mask() {
     CTX.with(|c| *c.borrow_mut() = None);
 }
 
-pub fn bind_host_weights(bind: Option<MoeHostBind>) {
-    *HOST_BIND.write().unwrap() = bind;
-}
-
 pub fn reset_gmm_counters() {
     GMM_ORD.with(|c| c.set(0));
 }
@@ -98,19 +71,6 @@ pub fn next_gmm_ord() -> usize {
         c.set(v + 1);
         v
     })
-}
-
-/// Host expert weight pointer for `ord` (gate/up/down = ord%3, layer = ord/3).
-pub fn host_expert_weight_ptr(ord: usize, expert: usize) -> Option<*const f32> {
-    let bind = HOST_BIND.read().unwrap();
-    let bind = bind.as_ref()?;
-    let layer = bind.layers.get(ord / 3)?;
-    let ptrs = match ord % 3 {
-        0 => &layer.gate,
-        1 => &layer.up,
-        _ => &layer.down,
-    };
-    ptrs.get(expert).copied()
 }
 
 /// Stats from the most recent forward on this thread (set when the residency guard drops).
@@ -146,11 +106,6 @@ pub fn expert_on_device_for_layer(layer: usize, e: usize) -> bool {
         };
         expert_on_device_inner(ctx, Some(layer), e)
     })
-}
-
-/// True when expert `e` is marked GPU-resident (merged mask if no per-layer table).
-pub fn expert_on_device(e: usize) -> bool {
-    expert_on_device_for_layer(0, e)
 }
 
 pub fn record_expert_tokens(layer: usize, e: usize, num_tokens: usize) {

@@ -474,29 +474,6 @@ pub struct GgufFile {
 }
 
 impl GgufFile {
-    /// Hint to the kernel that the mapped tensor data is no longer needed; call it
-    /// only once the bytes have been uploaded.
-    ///
-    /// **Linux only in practice**: on macOS `MADV_DONTNEED`, `MADV_FREE` and
-    /// `msync(MS_INVALIDATE)` are all no-ops for file mappings, and only `munmap`
-    /// frees the pages — do not read this call as making macOS RSS go down.
-    /// No-op for the owned-buffer backing and on platforms without `madvise`.
-    pub fn release_mapped_pages(&self) {
-        #[cfg(unix)]
-        if let GgufData::Mmap { map, .. } = &self.data {
-            if map.is_empty() {
-                return;
-            }
-            unsafe {
-                libc::madvise(
-                    map.as_ptr() as *mut libc::c_void,
-                    map.len(),
-                    libc::MADV_DONTNEED,
-                );
-            }
-        }
-    }
-
     /// A [`GgufTensor::offset`] is relative to this, so `data_offset() + t.offset`
     /// is the absolute file position a reader can `pread` from.
     pub fn data_offset(&self) -> u64 {
@@ -564,15 +541,6 @@ impl GgufFile {
 
     pub fn from_reader<R: Read + Seek>(r: &mut R) -> Result<Self> {
         Self::from_reader_inner(r, true, &[])
-    }
-
-    /// Parse only the header and skip the tensor-data slurp: the returned file has
-    /// an empty `data` segment, so `dequant_f32` / `tensor_bytes` error while
-    /// metadata and tensor shapes/dtypes are fully populated.
-    pub fn header_from_path<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let path = path.as_ref();
-        let mut f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
-        Self::header_from_reader(&mut f)
     }
 
     /// Header-only parse from any [`Read`] + [`Seek`]. Does not read tensor data.

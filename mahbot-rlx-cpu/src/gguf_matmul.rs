@@ -224,7 +224,6 @@ fn gguf_matmul_bt_ex(
             return;
         }
         if gguf_matmul_bt_m1_packed(x, w_bytes, out, k, n, scheme, block_elems, parallel) {
-            note_single_row_route(parallel);
             return;
         }
         gguf_matmul_bt_m1_generic(
@@ -443,24 +442,6 @@ pub(crate) fn m1_packed_takes(blocks: usize) -> bool {
     blocks >= M1_PACKED_MIN_BLOCKS
 }
 
-static M1_POOLED: AtomicU64 = AtomicU64::new(0);
-static M1_SERIAL: AtomicU64 = AtomicU64::new(0);
-
-/// The single-row multiplies this process has walked across the pool and one row after another —
-/// `(pooled, sequential)` — for a harness that has to prove which execution a call took.
-pub(crate) fn single_row_routes() -> (u64, u64) {
-    (
-        M1_POOLED.load(Ordering::Relaxed),
-        M1_SERIAL.load(Ordering::Relaxed),
-    )
-}
-
-/// Record one single-row multiply walked the way `parallel` names.
-fn note_single_row_route(parallel: bool) {
-    let counter = if parallel { &M1_POOLED } else { &M1_SERIAL };
-    counter.fetch_add(1, Ordering::Relaxed);
-}
-
 /// Whether an eight-bit single-row call of this shape is taken whatever the dequant cache holds, so its
 /// answer cannot depend on cache state and a harness's oracle is that arm's activation rather than the
 /// cached f32 route's.
@@ -649,59 +630,6 @@ pub fn gguf_grouped_matmul_bt(
     num_experts: usize,
     scheme: QuantScheme,
 ) {
-    gguf_grouped_matmul_bt_ex(
-        x,
-        w_bytes,
-        expert_idx,
-        out,
-        m,
-        k,
-        n,
-        num_experts,
-        scheme,
-        /*cache=*/ true,
-    );
-}
-
-/// Like [`gguf_grouped_matmul_bt`] but never materializes expert slabs into the process-wide F32
-/// dequant cache (required for large MoE packs).
-pub fn gguf_grouped_matmul_bt_fused(
-    x: &[f32],
-    w_bytes: &[u8],
-    expert_idx: &[f32],
-    out: &mut [f32],
-    m: usize,
-    k: usize,
-    n: usize,
-    num_experts: usize,
-    scheme: QuantScheme,
-) {
-    gguf_grouped_matmul_bt_ex(
-        x,
-        w_bytes,
-        expert_idx,
-        out,
-        m,
-        k,
-        n,
-        num_experts,
-        scheme,
-        /*cache=*/ false,
-    );
-}
-
-fn gguf_grouped_matmul_bt_ex(
-    x: &[f32],
-    w_bytes: &[u8],
-    expert_idx: &[f32],
-    out: &mut [f32],
-    m: usize,
-    k: usize,
-    n: usize,
-    num_experts: usize,
-    scheme: QuantScheme,
-    cache: bool,
-) {
     assert_eq!(x.len(), m * k);
     assert_eq!(expert_idx.len(), m);
     assert_eq!(out.len(), m * n);
@@ -723,40 +651,11 @@ fn gguf_grouped_matmul_bt_ex(
 
     let mut packed_out = vec![0f32; m * n];
 
-    if cache {
-        for &(e, start, count) in &jobs {
-            let in_slice = &packed_in[start * k..(start + count) * k];
-            let w_slice = &w_bytes[e * slab_bytes..(e + 1) * slab_bytes];
-            let out_slice = &mut packed_out[start * n..(start + count) * n];
-            gguf_matmul_bt_dispatch(in_slice, w_slice, out_slice, count, k, n, scheme);
-        }
-    } else if jobs.len() > 1 {
-        // Parallelize over unique experts; serial fused GEMM per group so Rayon is not nested.
-        {
-            use rayon::prelude::*;
-            let chunks: Vec<(usize, Vec<f32>)> = jobs
-                .par_iter()
-                .map(|&(e, start, count)| {
-                    let in_slice = &packed_in[start * k..(start + count) * k];
-                    let w_slice = &w_bytes[e * slab_bytes..(e + 1) * slab_bytes];
-                    let mut local = vec![0f32; count * n];
-                    gguf_matmul_bt_serial(in_slice, w_slice, &mut local, count, k, n, scheme);
-                    (start, local)
-                })
-                .collect();
-            for (start, local) in chunks {
-                let count = local.len() / n;
-                packed_out[start * n..(start + count) * n].copy_from_slice(&local);
-            }
-        }
-    } else {
-        // Single expert group: full-width parallel fused GEMM.
-        for &(e, start, count) in &jobs {
-            let in_slice = &packed_in[start * k..(start + count) * k];
-            let w_slice = &w_bytes[e * slab_bytes..(e + 1) * slab_bytes];
-            let out_slice = &mut packed_out[start * n..(start + count) * n];
-            gguf_matmul_bt(in_slice, w_slice, out_slice, count, k, n, scheme);
-        }
+    for &(e, start, count) in &jobs {
+        let in_slice = &packed_in[start * k..(start + count) * k];
+        let w_slice = &w_bytes[e * slab_bytes..(e + 1) * slab_bytes];
+        let out_slice = &mut packed_out[start * n..(start + count) * n];
+        gguf_matmul_bt_dispatch(in_slice, w_slice, out_slice, count, k, n, scheme);
     }
 
     grouped_moe_unpermute_out(&packed_out, &original_pos, out, m, n);

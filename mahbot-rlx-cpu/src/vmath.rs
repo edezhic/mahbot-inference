@@ -319,16 +319,6 @@ pub fn vvexpf_fast_inplace(y: &mut [f32]) {
     in_place(y, vvexpf_fast);
 }
 
-/// `exp` selected for CPU activation hot paths.
-#[inline]
-pub fn vvexpf_hot(y: &mut [f32], x: &[f32]) {
-    if vmath_accurate() {
-        vvexpf(y, x);
-    } else {
-        vvexpf_fast(y, x);
-    }
-}
-
 /// In-place `exp` selected for CPU activation hot paths.
 #[inline]
 pub fn vvexpf_hot_inplace(y: &mut [f32]) {
@@ -535,42 +525,6 @@ pub fn vvatanf_fast_inplace(y: &mut [f32]) {
     }
 }
 
-/// Fast `ln` (~1 ULP). Prefer [`vvlogf`] when ULPs matter.
-pub fn vvlogf_fast(y: &mut [f32], x: &[f32]) {
-    assert_eq!(y.len(), x.len());
-    for (yi, &xi) in y.iter_mut().zip(x.iter()) {
-        *yi = log_poly(xi);
-    }
-}
-
-/// In-place fast `ln`.
-#[inline]
-pub fn vvlogf_fast_inplace(y: &mut [f32]) {
-    for yi in y.iter_mut() {
-        *yi = log_poly(*yi);
-    }
-}
-
-/// `ln` selected for CPU activation hot paths: fast by default, accurate under `RLX_VMATH_ACCURATE=1`.
-#[inline]
-pub fn vvlogf_hot(y: &mut [f32], x: &[f32]) {
-    if vmath_accurate() {
-        vvlogf(y, x);
-    } else {
-        vvlogf_fast(y, x);
-    }
-}
-
-/// In-place `ln` for CPU activation hot paths.
-#[inline]
-pub fn vvlogf_hot_inplace(y: &mut [f32]) {
-    if vmath_accurate() {
-        vvlogf_inplace(y);
-    } else {
-        vvlogf_fast_inplace(y);
-    }
-}
-
 /// `y[i] = tanh(x[i])`. Lengths must match. Aliasing OK.
 pub fn vvtanhf(y: &mut [f32], x: &[f32]) {
     assert_eq!(y.len(), x.len());
@@ -624,16 +578,6 @@ pub fn vvtanhf_fast(y: &mut [f32], x: &[f32]) {
 #[inline]
 pub fn vvtanhf_fast_inplace(y: &mut [f32]) {
     in_place(y, vvtanhf_fast);
-}
-
-/// `tanh` selected for CPU activation hot paths.
-#[inline]
-pub fn vvtanhf_hot(y: &mut [f32], x: &[f32]) {
-    if vmath_accurate() {
-        vvtanhf(y, x);
-    } else {
-        vvtanhf_fast(y, x);
-    }
 }
 
 /// In-place `tanh` selected for CPU activation hot paths.

@@ -2905,10 +2905,6 @@ pub fn matmul_coop_f16_vulkan_widen_kernel(device: &wgpu::Device) -> Option<&'st
         .as_ref()
 }
 
-pub fn coop_f16_vk_f32acc_available(device: &wgpu::Device) -> bool {
-    matmul_coop_f16_vulkan_f32acc_kernel(device).is_some()
-}
-
 pub fn matmul_coop_f32_active_kernel(device: &wgpu::Device) -> Option<&'static Kernel> {
     match crate::device::wgpu_device().map(|d| d.backend) {
         Some(wgpu::Backend::Metal) => matmul_coop_f32_kernel(device),

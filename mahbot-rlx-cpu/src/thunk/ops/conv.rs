@@ -989,54 +989,6 @@ pub(crate) fn exec_im2_col(t: &Thunk, base: *mut u8) {
     }
 }
 
-pub unsafe fn execute_conv2d_forward_f32(
-    src: usize,
-    weight: usize,
-    dst: usize,
-    n: u32,
-    c_in: u32,
-    h: u32,
-    w: u32,
-    c_out: u32,
-    h_out: u32,
-    w_out: u32,
-    kh: u32,
-    kw: u32,
-    sh: u32,
-    sw: u32,
-    ph: u32,
-    pw: u32,
-    dh: u32,
-    dw: u32,
-    groups: u32,
-    base: *mut u8,
-) {
-    let n = n as usize;
-    let c_in = c_in as usize;
-    let h = h as usize;
-    let w = w as usize;
-    let c_out = c_out as usize;
-    let h_out = h_out as usize;
-    let w_out = w_out as usize;
-    let kh = kh as usize;
-    let kw = kw as usize;
-    let sh = sh as usize;
-    let sw = sw as usize;
-    let ph = ph as usize;
-    let pw = pw as usize;
-    let dh = dh as usize;
-    let dw = dw as usize;
-    let groups = groups as usize;
-    let c_in_per_g = c_in / groups;
-    let inp = sl(src, base, n * c_in * h * w);
-    let wt = sl(weight, base, c_out * c_in_per_g * kh * kw);
-    let out = sl_mut(dst, base, n * c_out * h_out * w_out);
-    crate::conv_fwd::conv2d_forward_nchw_f32(
-        inp, wt, out, n, c_in, h, w, c_out, h_out, w_out, kh, kw, sh, sw, ph, pw, dh, dw, groups,
-    );
-}
-
-/// Host / interpreter kernel for NCDHW `Thunk::Conv3d`.
 pub unsafe fn execute_conv3d_forward_f32(
     src: usize,
     weight: usize,

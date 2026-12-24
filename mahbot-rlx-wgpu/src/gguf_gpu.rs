@@ -1882,42 +1882,6 @@ fn encode_dequant_matmul_gguf_gemm_tiled(
     ok
 }
 
-/// Fused decode GEMV: `x`, `weight` and `y` are 256 B-aligned **windows of the buffer each lives
-/// in** — `x` and `y` of the arena, `weight` of the arena or of the separate weight buffer when the
-/// plan parks it there — all declared read_write for the dispatch: the one-row arm stores the row
-/// straight into the output node's own window (`gemv_in_place_out_window`).
-pub fn run_dequant_matmul_gguf_gemv(
-    arena: &Arena,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    k: usize,
-    n: usize,
-    scheme_id: u32,
-    x_byte_off: usize,
-    w_byte_off: usize,
-    out_byte_off: usize,
-    marks: &mut PassMarks<'_>,
-) {
-    let handled = run_dequant_matmul_gguf_gemv_rows(
-        arena,
-        device,
-        queue,
-        1,
-        k,
-        n,
-        scheme_id,
-        x_byte_off,
-        w_byte_off,
-        out_byte_off,
-        marks,
-        !mahbot_rlx_ir::env::flag("RLX_WGPU_GEMM_COOP_DISABLE"),
-    );
-    debug_assert!(
-        handled,
-        "the caller guarantees a scheme this ladder carries"
-    );
-}
-
 /// The arena window a one-row multiply can store its whole output row through, when the row
 /// resolves to one window: the buffer holding the row's [`STORAGE_ALIGN`]-aligned base, that base's
 /// byte offset in it, the window's size, and the row's f32 index within that window.

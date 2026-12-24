@@ -613,7 +613,6 @@ dependencies = [
  "anyhow",
  "bytemuck",
  "half",
- "libc",
  "mahbot-rlx-ir",
  "memmap2",
  "rayon",

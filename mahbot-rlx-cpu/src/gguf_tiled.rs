@@ -17,8 +17,6 @@
 //! route is more than twenty times faster per multiply than the one-row route and the widening is
 //! amortised, which is why it stays.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use mahbot_rlx_gguf::QK_K;
 use mahbot_rlx_ir::quant::QuantScheme;
 
@@ -113,25 +111,6 @@ fn host_refusal() -> Option<&'static str> {
     } else {
         None
     }
-}
-
-/// Whether this host has the tiled route at all, whatever the shape — what a harness asks before it
-/// holds a width comparison to the route.
-pub(crate) fn available() -> bool {
-    host_refusal().is_none()
-}
-
-static TILED_POOLED: AtomicU64 = AtomicU64::new(0);
-static TILED_SERIAL: AtomicU64 = AtomicU64::new(0);
-
-/// The tiled multiplies this process has walked across the pool and one after another — `(pooled,
-/// sequential)`, one count per call whatever its stripe count — the instrument that pins a width claim
-/// for the multi-row route, as [`crate::gguf_matmul::single_row_routes`] does for the single-row one.
-pub(crate) fn tiled_routes() -> (u64, u64) {
-    (
-        TILED_POOLED.load(Ordering::Relaxed),
-        TILED_SERIAL.load(Ordering::Relaxed),
-    )
 }
 
 /// `C[m,n] = A[m,k] @ B^T` with `B` packed `[n,k]`, dequantised a tile at a time and multiplied by the
@@ -231,14 +210,12 @@ fn matmul_bt_striped(
     // The pool walks the stripes at once; one worker walks them one after another with the same tiles and
     // the same answer.
     if stripes > 1 {
-        TILED_POOLED.fetch_add(1, Ordering::Relaxed);
         weights
             .par_chunks_mut(rows * k)
             .zip(cols.par_chunks_mut(m * rows))
             .enumerate()
             .for_each(|(s, (wbuf, obuf))| stripe_pass(s, wbuf, obuf));
     } else {
-        TILED_SERIAL.fetch_add(1, Ordering::Relaxed);
         for (s, (wbuf, obuf)) in weights
             .chunks_mut(rows * k)
             .zip(cols.chunks_mut(m * rows))

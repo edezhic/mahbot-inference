@@ -806,20 +806,6 @@ pub unsafe fn execute_fft1d_c64(
     }
 }
 
-/// Dtype-dispatching host entry for `Op::LogMel` (shared by GPU host fallbacks).
-pub unsafe fn execute_log_mel(
-    spec: usize,
-    filters: usize,
-    dst: usize,
-    outer: usize,
-    n_fft: usize,
-    n_bins: usize,
-    n_mels: usize,
-    base: *mut u8,
-) {
-    execute_log_mel_f32(spec, filters, dst, outer, n_fft, n_bins, n_mels, base);
-}
-
 pub unsafe fn execute_log_mel_f32(
     spec: usize,
     filters: usize,
