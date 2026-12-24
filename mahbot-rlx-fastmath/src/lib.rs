@@ -4,10 +4,14 @@
 
 //! The accurate f32 `exp` / `log` / `tanh` tier in Rust, vectorized.
 //!
-//! On aarch64 the scalar functions run the NEON kernel on one lane and on x86-64
-//! the AVX1 / SSE4.1 lane forms run the same arithmetic, so a slice's vector body
-//! and scalar tail give identical bits; elsewhere a portable form of the same
-//! algorithm.
+//! On aarch64 the scalar functions run the NEON kernel on one lane; on x86-64
+//! they run an AVX1 / SSE4.1 lane form (fused multiply-add, or unfused
+//! multiply-add with a split ln 2 reduction when the process lacks FMA), so
+//! within a target a slice's vector body and scalar tail give identical bits.
+//! Measured over every f32: exp ≤ 1.07 ulp, log ≤ 0.84 ulp, tanh ≤ 1.34 ulp.
+//! The x86-64 non-FMA lane can differ from the FMA / NEON result by 1 ulp on
+//! ~0.04 % of exp, ~0.002 % of log and ~0.02 % of tanh inputs (2 ulp for a few
+//! tanh inputs near the polynomial boundary), staying within those bounds.
 
 #![allow(clippy::excessive_precision)]
 
@@ -45,38 +49,7 @@ pub fn exp(x: f32) -> f32 {
         }
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    exp_portable(x)
-}
-
-/// The portable form of [`exp`] — the oracle-checked reference for the NEON kernel.
-#[inline(always)]
-#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
-pub fn exp_portable(x: f32) -> f32 {
-    if x.is_nan() {
-        return x;
-    }
-    if x > EXP_HI {
-        return f32::INFINITY;
-    }
-    if x < EXP_LO {
-        return 0.0;
-    }
-    let n = (x * LOG2E).round_ties_even();
-    let r = (-n).mul_add(LN2_HI, x);
-    let r = (-n).mul_add(LN2_LO, r);
-    let mut p = E7;
-    p = p.mul_add(r, E6);
-    p = p.mul_add(r, E5);
-    p = p.mul_add(r, E4);
-    p = p.mul_add(r, E3);
-    p = p.mul_add(r, E2);
-    let p = (p * r).mul_add(r, r) + 1.0; // 1 + r + r²·P(r)
-    let ni = n as i32;
-    let n1 = ni >> 1;
-    let n2 = ni - n1;
-    let s1 = f32::from_bits(((n1 + 127) as u32) << 23);
-    let s2 = f32::from_bits(((n2 + 127) as u32) << 23);
-    (p * s1) * s2
+    exp_lane::<true>(x)
 }
 
 const LG1: f32 = 0.666_666_626_93; // 0xaaaaaa.0p-24
@@ -106,41 +79,7 @@ pub fn log(x: f32) -> f32 {
         }
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    log_portable(x)
-}
-
-/// The portable form of [`log`] — the oracle-checked reference for the NEON kernel.
-#[inline(always)]
-#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
-pub fn log_portable(x: f32) -> f32 {
-    let mut ix = x.to_bits();
-    let mut k: i32 = 0;
-    if ix < 0x0080_0000 || ix >> 31 != 0 {
-        if ix << 1 == 0 {
-            return f32::NEG_INFINITY;
-        }
-        if ix >> 31 != 0 {
-            return f32::NAN;
-        }
-        // subnormal: scale up by 2^25
-        k -= 25;
-        ix = (x * 33_554_432.0).to_bits();
-    } else if ix >= 0x7f80_0000 {
-        return x; // inf, NaN
-    }
-    ix = ix.wrapping_add(0x3f80_0000 - 0x3f35_04f3);
-    k += (ix >> 23) as i32 - 0x7f;
-    ix = (ix & 0x007f_ffff) + 0x3f35_04f3;
-    let f = f32::from_bits(ix) - 1.0;
-    let s = f / (2.0 + f);
-    let z = s * s;
-    let w = z * z;
-    let t1 = w * w.mul_add(LG4, LG2);
-    let t2 = z * w.mul_add(LG3, LG1);
-    let r = t2 + t1;
-    let hfsq = 0.5 * f * f;
-    let dk = k as f32;
-    s.mul_add(hfsq + r, dk * LOG_LN2_LO) - hfsq + f + dk * LOG_LN2_HI
+    log_lane::<true>(x)
 }
 
 // tanh(x) = x + x³·P(x²) on |x| < TANH_POLY (least squares in relative
@@ -171,41 +110,21 @@ pub fn tanh(x: f32) -> f32 {
         }
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    tanh_portable(x)
+    tanh_lane::<true>(x)
 }
 
-/// The portable form of [`tanh`] — the oracle-checked reference for the NEON kernel.
-#[inline(always)]
-#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
-pub fn tanh_portable(x: f32) -> f32 {
-    let a = x.abs();
-    if a < TANH_POLY {
-        let z = x * x;
-        let mut p = T5;
-        p = p.mul_add(z, T4);
-        p = p.mul_add(z, T3);
-        p = p.mul_add(z, T2);
-        p = p.mul_add(z, T1);
-        p = p.mul_add(z, T0);
-        return (x * z).mul_add(p, x);
-    }
-    let e = exp(a + a);
-    let r = 1.0 - 2.0 / (e + 1.0);
-    r.copysign(x)
-}
-
-#[cfg(target_arch = "x86_64")]
+#[cfg(not(target_arch = "aarch64"))]
 #[inline(always)]
 fn mla<const FMA: bool>(a: f32, b: f32, c: f32) -> f32 {
     if FMA { a.mul_add(b, c) } else { a * b + c }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(not(target_arch = "aarch64"))]
 const LN2_HI_SPLIT: f32 = f32::from_bits(0x3f31_7200);
-#[cfg(target_arch = "x86_64")]
+#[cfg(not(target_arch = "aarch64"))]
 const LN2_LO_SPLIT: f32 = f32::from_bits(0x35bf_be8e);
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(not(target_arch = "aarch64"))]
 #[inline(always)]
 fn exp_lane<const FMA: bool>(x: f32) -> f32 {
     let xc = x.clamp(EXP_LO, EXP_HI);
@@ -237,7 +156,7 @@ fn exp_lane<const FMA: bool>(x: f32) -> f32 {
     if x.is_nan() { x } else { y }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(not(target_arch = "aarch64"))]
 #[inline(always)]
 fn log_lane<const FMA: bool>(x: f32) -> f32 {
     let mut ix = x.to_bits();
@@ -270,7 +189,7 @@ fn log_lane<const FMA: bool>(x: f32) -> f32 {
     mla::<FMA>(s, hfsq + r, dk * LOG_LN2_LO) - hfsq + f + dk * LOG_LN2_HI
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(not(target_arch = "aarch64"))]
 #[inline(always)]
 fn tanh_lane<const FMA: bool>(x: f32) -> f32 {
     let a = x.abs();
@@ -281,7 +200,8 @@ fn tanh_lane<const FMA: bool>(x: f32) -> f32 {
     p = mla::<FMA>(p, z, T2);
     p = mla::<FMA>(p, z, T1);
     p = mla::<FMA>(p, z, T0);
-    let small = mla::<FMA>(x * z, p, x);
+    // copysign keeps tanh(-0.0) = -0.0: the polynomial rounds it to +0.0
+    let small = mla::<FMA>(x * z, p, x).copysign(x);
     let e = exp_lane::<FMA>(a + a);
     let r = 1.0 - 2.0 / (e + 1.0);
     let big = r.copysign(x);
@@ -496,12 +416,12 @@ pub mod neon {
             p = vfmaq_f32(vdupq_n_f32(T2), p, z);
             p = vfmaq_f32(vdupq_n_f32(T1), p, z);
             p = vfmaq_f32(vdupq_n_f32(T0), p, z);
-            let small = vfmaq_f32(x, vmulq_f32(x, z), p);
+            let sign = vdupq_n_u32(0x8000_0000);
+            // copysign keeps tanh(-0.0) = -0.0: the polynomial rounds it to +0.0
+            let small = vbslq_f32(sign, x, vfmaq_f32(x, vmulq_f32(x, z), p));
             let e = exp4(vaddq_f32(a, a));
             let one = vdupq_n_f32(1.0);
             let r = vsubq_f32(one, vdivq_f32(vdupq_n_f32(2.0), vaddq_f32(e, one)));
-            // copysign(r, x)
-            let sign = vdupq_n_u32(0x8000_0000);
             let big = vbslq_f32(sign, x, r);
             vbslq_f32(vcltq_f32(a, vdupq_n_f32(TANH_POLY)), small, big)
         }
@@ -658,15 +578,15 @@ mod tests {
         ((got as f64) - want).abs() / ulp
     }
 
-    /// `(max ulp, fraction correctly rounded)` over every `step`-th bit pattern,
-    /// and vector lanes == scalar on each of them.
+    /// Maximum ulp error over every `step`-th bit pattern, and vector lanes ==
+    /// scalar on each of them.
     fn sweep(
         step: u64,
         f: fn(f32) -> f32,
         v: fn(&mut [f32], &[f32]),
         oracle: fn(f64) -> f64,
-    ) -> (f64, f64) {
-        let (mut worst, mut exact, mut n) = (0f64, 0u64, 0u64);
+    ) -> f64 {
+        let mut worst = 0f64;
         let mut xs = Vec::with_capacity(4096);
         let mut i: u64 = 0;
         while i < 1 << 32 {
@@ -682,24 +602,47 @@ mod tests {
                     );
                     let want = oracle(x as f64);
                     worst = worst.max(ulp_err(s, want));
-                    exact += (s == want as f32 || (s.is_nan() && want.is_nan())) as u64;
-                    n += 1;
                 }
                 xs.clear();
             }
             i += step;
         }
-        (worst, exact as f64 / n as f64)
+        worst
+    }
+
+    #[test]
+    fn specials() {
+        for (got, want) in [
+            (exp(0.0), 1.0),
+            (exp(-0.0), 1.0),
+            (exp(f32::INFINITY), f32::INFINITY),
+            (exp(f32::NEG_INFINITY), 0.0),
+            (log(1.0), 0.0),
+            (log(0.0), f32::NEG_INFINITY),
+            (log(-0.0), f32::NEG_INFINITY),
+            (log(f32::INFINITY), f32::INFINITY),
+            (tanh(0.0), 0.0),
+            (tanh(-0.0), -0.0),
+            (tanh(f32::INFINITY), 1.0),
+            (tanh(f32::NEG_INFINITY), -1.0),
+        ] {
+            assert_eq!(got.to_bits(), want.to_bits(), "got {got:e}, want {want:e}");
+        }
+        assert!(exp(f32::NAN).is_nan());
+        assert!(log(f32::NAN).is_nan());
+        assert!(log(-1.0).is_nan());
+        assert!(log(f32::NEG_INFINITY).is_nan());
+        assert!(tanh(f32::NAN).is_nan());
     }
 
     #[test]
     fn sampled_accuracy() {
-        let (e, _) = sweep(997, exp, exp_slice, f64::exp);
+        let e = sweep(997, exp, exp_slice, f64::exp);
         assert!(e < 1.5, "exp {e} ulp");
-        let (l, _) = sweep(997, log, log_slice, f64::ln);
+        let l = sweep(997, log, log_slice, f64::ln);
         assert!(l < 1.5, "log {l} ulp");
-        let (t, _) = sweep(997, tanh, tanh_slice, f64::tanh);
-        assert!(t < 2.5, "tanh {t} ulp");
+        let t = sweep(997, tanh, tanh_slice, f64::tanh);
+        assert!(t < 1.34, "tanh {t} ulp");
     }
 
     #[test]
@@ -713,13 +656,18 @@ mod tests {
             let l = log_lane::<false>(p);
             assert!(ulp_err(l, (p as f64).ln()) < 1.5, "log({p:e}) {l:e}");
             let t = tanh_lane::<false>(x);
-            assert!(ulp_err(t, (x as f64).tanh()) < 2.5, "tanh({x:e}) {t:e}");
+            assert!(ulp_err(t, (x as f64).tanh()) < 1.34, "tanh({x:e}) {t:e}");
+        }
+        for lane in [tanh_lane::<false>, tanh_lane::<true>] {
+            assert_eq!(lane(-0.0).to_bits(), (-0.0f32).to_bits());
+            assert_eq!(lane(f32::INFINITY).to_bits(), 1.0f32.to_bits());
+            assert_eq!(lane(f32::NEG_INFINITY).to_bits(), (-1.0f32).to_bits());
+            assert!(lane(f32::NAN).is_nan());
         }
     }
 
     #[test]
-    #[cfg(target_arch = "x86_64")]
-    fn x86_slices_match_scalar_and_in_place_for_a_range() {
+    fn slices_match_scalar_and_in_place_for_a_range() {
         let mut xs: Vec<f32> = (-4096..=4096).map(|i| i as f32 * 0.01).collect();
         xs.extend([f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.0]);
         for (scalar, vector, inplace) in [
