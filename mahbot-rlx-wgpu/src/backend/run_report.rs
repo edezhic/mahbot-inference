@@ -12,12 +12,9 @@ const PREFIX: &str = "[wgpu-run-report]";
 
 const MAX_PASSES: u32 = 2048;
 
-/// The intervals a run may have, with the reason printed when one never happened. `compile` is the
-/// in-call compile a deferred (dynamic-shape) graph performs, which a graph compiled outside the
-/// bracket never has — and says so.
+/// The intervals a run may have, with the reason printed when one never happened.
 const REQUIRED: &[(Phase, &str)] = &[
     (Phase::Stage, "no_staging_edge"),
-    (Phase::Compile, "no_deferred_compile_in_this_path"),
     (Phase::Encode, "no_device_work_in_this_schedule"),
     (Phase::Wait, "no_fence_edge_in_this_path"),
     (Phase::Readback, "no_readback_in_this_path"),
@@ -82,7 +79,6 @@ const EXTRA_WORK: &[(&str, &str, fn(&str) -> bool)] = &[
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Phase {
     Stage,
-    Compile,
     Encode,
     Wait,
     Readback,
@@ -94,7 +90,6 @@ impl Phase {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Phase::Stage => "stage",
-            Phase::Compile => "compile",
             Phase::Encode => "encode",
             Phase::Wait => "wait",
             Phase::Readback => "readback",

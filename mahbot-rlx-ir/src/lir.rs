@@ -66,8 +66,6 @@ pub struct LirBufferPlan {
     pub io: LirIoManifest,
     /// Arena alignment used when planning (bytes).
     pub alignment: usize,
-    /// Dynamic symbols referenced by the graph at plan time.
-    pub dynamic_symbols: Vec<u32>,
 }
 
 impl Default for LirBufferPlan {
@@ -80,7 +78,6 @@ impl Default for LirBufferPlan {
             phases: PhaseSchedule::new(),
             io: LirIoManifest::default(),
             alignment: 64,
-            dynamic_symbols: Vec::new(),
         }
     }
 }
@@ -138,17 +135,5 @@ impl LirModule {
 
     pub fn as_graph(&self) -> &Graph {
         self.mir.as_graph()
-    }
-
-    pub fn has_dynamic_dims(&self) -> bool {
-        crate::dynamic::has_dynamic_dims(self.as_graph())
-    }
-
-    pub fn is_fully_static(&self) -> bool {
-        !self.has_dynamic_dims()
-    }
-
-    pub fn dynamic_symbols(&self) -> &[u32] {
-        &self.buffers.dynamic_symbols
     }
 }

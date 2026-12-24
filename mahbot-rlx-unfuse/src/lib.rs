@@ -161,7 +161,7 @@ pub fn elide_layout_preserving_transposes(mut graph: Graph) -> Graph {
             continue;
         }
         let in_shape = &graph.node(node.inputs[0]).shape;
-        if !in_shape.is_static() || perm.len() != in_shape.rank() {
+        if perm.len() != in_shape.rank() {
             continue;
         }
         let in_dims: Vec<usize> = in_shape.static_dims();

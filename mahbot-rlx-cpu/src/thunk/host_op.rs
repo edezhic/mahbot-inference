@@ -114,9 +114,6 @@ fn operand_index(
     if src_len <= 1 {
         return Some((1, 1));
     }
-    if !out.is_static() || !src.is_static() {
-        return None;
-    }
     let (rep, len) = mahbot_rlx_unfuse::simple_broadcast(out, src)?;
     (len as usize == src_len).then_some((rep as usize, len as usize))
 }
@@ -127,7 +124,7 @@ fn eval_elementwise_fast(
     n: usize,
     inputs: &[(mahbot_rlx_ir::Shape, &[f32])],
 ) -> Option<Vec<f32>> {
-    use crate::thunk::{apply_activation_inplace, region_binary_scalar};
+    use crate::thunk::{apply_activation_inplace, binary_op_scalar};
     use rayon::prelude::*;
     if n == 0 {
         return Some(Vec::new());
@@ -142,44 +139,44 @@ fn eval_elementwise_fast(
             if n < 4096 {
                 if a_n == n && b_n == n {
                     for i in 0..n {
-                        y[i] = region_binary_scalar(*bop, a[i], b[i]);
+                        y[i] = binary_op_scalar(*bop, a[i], b[i]);
                     }
                 } else if a_n == 1 && b_n == n {
                     let av = a[0];
                     for i in 0..n {
-                        y[i] = region_binary_scalar(*bop, av, b[i]);
+                        y[i] = binary_op_scalar(*bop, av, b[i]);
                     }
                 } else if a_n == n && b_n == 1 {
                     let bv = b[0];
                     for i in 0..n {
-                        y[i] = region_binary_scalar(*bop, a[i], bv);
+                        y[i] = binary_op_scalar(*bop, a[i], bv);
                     }
                 } else {
                     let (ar, al) = operand_index(out_shape, &inputs[0].0, a_n, n)?;
                     let (br, bl) = operand_index(out_shape, &inputs[1].0, b_n, n)?;
                     for i in 0..n {
-                        y[i] = region_binary_scalar(*bop, a[(i / ar) % al], b[(i / br) % bl]);
+                        y[i] = binary_op_scalar(*bop, a[(i / ar) % al], b[(i / br) % bl]);
                     }
                 }
             } else if a_n == n && b_n == n {
                 y.par_iter_mut().enumerate().for_each(|(i, out)| {
-                    *out = region_binary_scalar(*bop, a[i], b[i]);
+                    *out = binary_op_scalar(*bop, a[i], b[i]);
                 });
             } else if a_n == 1 && b_n == n {
                 let av = a[0];
                 y.par_iter_mut().enumerate().for_each(|(i, out)| {
-                    *out = region_binary_scalar(*bop, av, b[i]);
+                    *out = binary_op_scalar(*bop, av, b[i]);
                 });
             } else if a_n == n && b_n == 1 {
                 let bv = b[0];
                 y.par_iter_mut().enumerate().for_each(|(i, out)| {
-                    *out = region_binary_scalar(*bop, a[i], bv);
+                    *out = binary_op_scalar(*bop, a[i], bv);
                 });
             } else {
                 let (ar, al) = operand_index(out_shape, &inputs[0].0, a_n, n)?;
                 let (br, bl) = operand_index(out_shape, &inputs[1].0, b_n, n)?;
                 y.par_iter_mut().enumerate().for_each(|(i, out)| {
-                    *out = region_binary_scalar(*bop, a[(i / ar) % al], b[(i / br) % bl]);
+                    *out = binary_op_scalar(*bop, a[(i / ar) % al], b[(i / br) % bl]);
                 });
             }
             Some(y)

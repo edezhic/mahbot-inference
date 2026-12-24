@@ -7,7 +7,6 @@
 //! Backends consume [`CompileResult`] / [`LirModule`]: optimized MIR + buffer
 //! plan + fusion report.
 
-use mahbot_rlx_ir::dynamic::collect_dynamic_symbols;
 use mahbot_rlx_ir::hir::HirModule;
 use mahbot_rlx_ir::lir::{LirBufferPlan, LirBufferSlot, LirIoManifest, LirModule, LirViewAlias};
 use mahbot_rlx_ir::mir::MirModule;
@@ -15,15 +14,12 @@ use mahbot_rlx_ir::phase::derive_phases;
 use mahbot_rlx_ir::{Graph, GraphModule, GraphStage};
 
 use crate::debug_assert_graph;
-use crate::fusion_pipeline::{
-    DEFAULT_SUPPORTED, FusionOptions, FusionTarget, fusion_passes_for_supported,
-};
+use crate::fusion_pipeline::{DEFAULT_SUPPORTED, FusionOptions, fusion_passes_for_supported};
 use crate::legalize::{format_legalize_error, legalize_for_backend};
 use crate::memory::{self, MemoryPlan};
 use crate::rewrite::rewrite_for_backend;
 use mahbot_rlx_fusion::fusion_report::FusionReport;
 use mahbot_rlx_fusion::pass::run_passes;
-use mahbot_rlx_fusion::{clip_elementwise_regions, with_fusion_limits};
 use mahbot_rlx_ir::OpKind;
 
 #[derive(Debug, Clone)]
@@ -32,49 +28,24 @@ pub struct CompileResult {
     pub fusion: FusionReport,
 }
 
-impl CompileResult {
-    pub fn has_dynamic_dims(&self) -> bool {
-        self.lir.has_dynamic_dims()
-    }
-
-    pub fn dynamic_symbols(&self) -> &[u32] {
-        self.lir.dynamic_symbols()
-    }
-
-    pub fn specialize(
-        &self,
-        pipeline: &CompilePipeline,
-        binding: &mahbot_rlx_ir::DimBinding,
-    ) -> Self {
-        Self {
-            lir: pipeline.specialize_lir(&self.lir, binding),
-            fusion: self.fusion.clone(),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct CompilePipeline {
-    pub target: FusionTarget,
     pub opts: FusionOptions,
     pub arena_alignment: usize,
     pub assert_fusion_clean: bool,
     pub supported_ops: Option<&'static [OpKind]>,
     pub backend_label: Option<&'static str>,
-    pub lint_numerics: bool,
     pub fusion_report: bool,
 }
 
 impl Default for CompilePipeline {
     fn default() -> Self {
         Self {
-            target: FusionTarget::Cpu,
-            opts: FusionOptions::for_cpu(),
+            opts: FusionOptions::default(),
             arena_alignment: 64,
             assert_fusion_clean: false,
             supported_ops: None,
             backend_label: None,
-            lint_numerics: mahbot_rlx_ir::env_registry::flag("RLX_LINT_NUMERICS"),
             fusion_report: mahbot_rlx_ir::env_registry::flag("RLX_FUSION_REPORT"),
         }
     }
@@ -102,15 +73,6 @@ fn timed<T>(on: bool, label: &str, f: impl FnOnce() -> T) -> T {
 }
 
 impl CompilePipeline {
-    pub fn new(target: FusionTarget) -> Self {
-        let opts = FusionOptions::for_target(target);
-        Self {
-            target,
-            opts,
-            ..Self::default()
-        }
-    }
-
     pub fn lower_hir(hir: HirModule) -> Result<MirModule, mahbot_rlx_ir::hir::LowerError> {
         let name = hir.name.clone();
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Self::lower_hir_inner(hir)))
@@ -124,7 +86,7 @@ impl CompilePipeline {
 
     fn lower_hir_inner(hir: HirModule) -> Result<MirModule, mahbot_rlx_ir::hir::LowerError> {
         let mut mir = hir.lower_to_mir()?;
-        mahbot_rlx_ir::dynamic::sync_graph_shapes(mir.as_graph_mut());
+        mahbot_rlx_ir::infer_shape::sync_graph_shapes(mir.as_graph_mut());
         // Validate the lowered graph. This used to be `debug_assert_graph!`, which
         // can't unwind (`__rust_start_panic` fails → hard process abort, which even
         // `catch_unwind` can't intercept). Return the verifier failure as an error
@@ -151,13 +113,7 @@ impl CompilePipeline {
     }
 
     fn backend_name(&self) -> &'static str {
-        if let Some(label) = self.backend_label {
-            return label;
-        }
-        match self.target {
-            FusionTarget::Cpu => "cpu",
-            FusionTarget::Wgpu => "wgpu",
-        }
+        self.backend_label.unwrap_or("unknown backend")
     }
 
     /// Refuses duplicate leaf names first, before any pass can prune them.
@@ -166,24 +122,14 @@ impl CompilePipeline {
         let need_fusion_diff = self.assert_fusion_clean || self.fusion_report;
         let before = need_fusion_diff.then(|| mir.as_graph().clone());
         let opts = self.opts;
-        let passes = fusion_passes_for_supported(self.effective_supported(), opts, self.target);
-        let limits = self.opts.fusion_limits;
-        let graph = mahbot_rlx_fusion::with_region_kernel_activation_subs(
-            self.opts.region_kernel_activation_subs,
-            || with_fusion_limits(limits, || run_passes(mir.into_graph(), &passes, false)),
-        );
-        let graph = clip_elementwise_regions(graph, limits);
+        let passes = fusion_passes_for_supported(self.effective_supported(), opts);
+        let graph = run_passes(mir.into_graph(), &passes, false);
         debug_assert_graph!(&graph, "fusion");
         let graph = mahbot_rlx_fusion::pass::run_registered_ir_passes(graph);
         let mut graph = self.legalize_after_fusion(graph);
-        mahbot_rlx_ir::dynamic::sync_graph_shapes(&mut graph);
+        mahbot_rlx_ir::infer_shape::sync_graph_shapes(&mut graph);
         debug_assert_graph!(&graph, "legalize");
         let mir = MirModule::from_graph(graph);
-        if self.lint_numerics {
-            for lint in crate::numeric_lint::lint_numerics(mir.as_graph()) {
-                eprintln!("rlx numeric-lint: {lint}");
-            }
-        }
         let fusion = if let Some(ref before) = before {
             mahbot_rlx_fusion::FusionReport::analyze(before, mir.as_graph())
         } else {
@@ -223,25 +169,6 @@ impl CompilePipeline {
         let plan = memory::plan_memory_with_options(graph, self.arena_alignment, opts);
         let buffers = lir_buffer_plan_from_memory(graph, &plan, self.arena_alignment);
         LirModule::new(mir, buffers)
-    }
-
-    pub fn specialize_lir(
-        &self,
-        lir: &LirModule,
-        binding: &mahbot_rlx_ir::DimBinding,
-    ) -> LirModule {
-        use mahbot_rlx_ir::dynamic::{
-            bind_graph, sync_concat_shapes, sync_expand_ops, sync_graph_shapes, sync_narrow_ops,
-            sync_reshape_ops,
-        };
-        let mut bound = bind_graph(lir.as_graph(), binding);
-        sync_reshape_ops(&mut bound);
-        sync_concat_shapes(&mut bound);
-        sync_narrow_ops(&mut bound);
-        sync_expand_ops(&mut bound);
-        sync_graph_shapes(&mut bound);
-        debug_assert_graph!(&bound, "specialize");
-        self.plan_lir(MirModule::from_graph(bound))
     }
 
     /// Refuse a graph whose leaf names are not unique: `set_param` / `run` bind by
@@ -299,11 +226,6 @@ impl CompilePipeline {
         &self,
         hir: HirModule,
     ) -> Result<CompileResult, mahbot_rlx_ir::hir::LowerError> {
-        if mahbot_rlx_ir::env::var("RLX_IR_DUMP").is_some() {
-            let name = hir.name.clone();
-            let dump = crate::inspect::inspect_pipeline(self, hir.clone())?;
-            crate::inspect::maybe_dump_pipeline(&dump, &name);
-        }
         let dbg = mahbot_rlx_ir::env::flag("RLX_PHASE_TIMING");
         let mir = timed(dbg, "lower_hir", || Self::lower_hir(hir))?;
         let (mir, fusion) = timed(dbg, "optimize", || self.optimize_with_report(mir));
@@ -399,7 +321,6 @@ pub(crate) fn lir_buffer_plan_from_memory(
     out.phases = derive_phases(graph);
     out.io = LirIoManifest::collect(graph);
     out.alignment = alignment;
-    out.dynamic_symbols = collect_dynamic_symbols(graph);
     out
 }
 
@@ -426,7 +347,7 @@ mod tests {
             hir.outputs = vec![out];
             hir
         };
-        let pipe = CompilePipeline::new(FusionTarget::Cpu);
+        let pipe = CompilePipeline::default();
         let result = pipe
             .compile_hir(ffn(FusionPolicy::Direct))
             .expect("compile");
@@ -449,27 +370,5 @@ mod tests {
                 .any(|n| matches!(n.op, Op::MatMul))
         );
         assert!(pipe.compile_mir(mir).fusion.fused_swiglu >= 1);
-    }
-
-    #[test]
-    fn dynamic_graph_compiles_and_specializes() {
-        use mahbot_rlx_ir::DimBinding;
-        use mahbot_rlx_ir::infer::GraphExt as _;
-        use mahbot_rlx_ir::sym;
-
-        let mut g = Graph::new("dyn");
-        let x = g.input("x", Shape::batch_seq_2d(sym::BATCH, sym::SEQ, DType::F32));
-        let w = g.param("w", Shape::new(&[16, 8], DType::F32));
-        let y = g.mm(x, w);
-        g.set_outputs(vec![y]);
-
-        let pipe = CompilePipeline::new(FusionTarget::Cpu);
-        let result = pipe.compile_graph(g);
-        assert!(result.has_dynamic_dims());
-        assert!(result.lir.buffers.dynamic_symbols.contains(&sym::SEQ));
-
-        let bound = result.specialize(&pipe, &DimBinding::batch_seq(2, 16));
-        assert!(bound.lir.is_fully_static());
-        assert!(bound.lir.arena_size() > 0);
     }
 }

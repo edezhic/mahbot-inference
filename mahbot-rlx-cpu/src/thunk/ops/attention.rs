@@ -15,8 +15,7 @@
 //! is bounded by the block rather than by the query's square — a whole-context prompt that reads
 //! every key would otherwise be the largest term on the processor. A `Bias` mask keeps its
 //! `q_s × k_s` matrix — its branch adds the whole bias in one piece — and so does a window at least
-//! as wide as the query, which the window bounds. One path also reads every key: the f64 reference
-//! kernels (`src/f64_kernels.rs`, the reproducible path) — not a route a windowed layer takes.
+//! as wide as the query, which the window bounds.
 //!
 //! A bound changes how a row's summation groups — a block's span is one gemm and one softmax — but
 //! every key it leaves out is one the mask hides, and a hidden key's weight is exactly zero, so the
@@ -153,9 +152,7 @@ pub(crate) fn compile_attention(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>)
             // historical reading.
             let heads_first =
                 mahbot_rlx_ir::rank4_layout(graph, node.inputs[0], *num_heads, *head_dim)
-                    .map_or(true, |layout| {
-                        layout == mahbot_rlx_ir::Rank4Layout::HeadsFirst
-                    });
+                    .is_none_or(|layout| layout == mahbot_rlx_ir::Rank4Layout::HeadsFirst);
             if heads_first {
                 // [B, H, S, D]
                 (
@@ -268,12 +265,14 @@ pub(crate) fn compile_attention(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>)
             assert!(
                 pack.head_dim == *head_dim
                     && (*num_heads).is_multiple_of(pack.kv_heads)
-                    && k_shape.dims().last().is_some_and(|d| {
-                        d.is_static() && d.unwrap_static() == pack.row_bytes()
-                    })
-                    && v_shape.dims().last().is_some_and(|d| {
-                        d.is_static() && d.unwrap_static() == pack.row_bytes()
-                    })
+                    && k_shape
+                        .dims()
+                        .last()
+                        .is_some_and(|d| d.unwrap_static() == pack.row_bytes())
+                    && v_shape
+                        .dims()
+                        .last()
+                        .is_some_and(|d| d.unwrap_static() == pack.row_bytes())
                     && !bhsd,
                 "attention node {}: a pack of {}-element blocks at head width {} and {} KV heads \
                  does not hold a {}-head query row in the row-major layout the packed strides state",

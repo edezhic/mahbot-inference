@@ -3,15 +3,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use crate::kernels::{
-    ArgmaxParams, AttentionMaskParams, AttentionParams, BatchElementwiseRegionParams, BinaryParams,
-    CastParams, ConcatManyParams, Conv1dImplicitParams, Conv1dParams, Conv2dParams,
-    ConvTranspose2dParams, DequantMatmulMlxParams, DequantMatmulParams, ElementwiseRegionParams,
-    ExpandParams, FusedConvBiasActParams, FusedResidualLnParams, FusedResidualLnTeeParams,
-    FusedResidualRmsNormParams, FusedSwiGLUParams, GatedResidualParams, GatherAxisParams,
-    GatherPackedParams, GatherParams, Im2Col2dParams, KvPackParams, KvRead, KvUnpackParams,
-    LayerNorm2dParams, LayerNormParams, MatmulQkvParams, MatmulStridedParams, NarrowConcatParams,
-    NarrowSplitParams, NormRopeParams, QuantI8Params, ReduceParams, ReverseParams, RopeParams,
-    RoundToFormatParams, SampleParams, ScaledLowpParams, SnakeBetaParams, SoftmaxParams,
+    ArgmaxParams, AttentionMaskParams, AttentionParams, BinaryParams, CastParams, ConcatManyParams,
+    Conv1dImplicitParams, Conv1dParams, Conv2dParams, ConvTranspose2dParams,
+    DequantMatmulMlxParams, DequantMatmulParams, ExpandParams, FusedConvBiasActParams,
+    FusedResidualLnParams, FusedResidualLnTeeParams, FusedResidualRmsNormParams, FusedSwiGLUParams,
+    GatedResidualParams, GatherAxisParams, GatherPackedParams, GatherParams, Im2Col2dParams,
+    KvPackParams, KvRead, KvUnpackParams, LayerNorm2dParams, LayerNormParams, MatmulQkvParams,
+    MatmulStridedParams, NarrowConcatParams, NarrowSplitParams, NormRopeParams, QuantI8Params,
+    ReduceParams, ReverseParams, RopeParams, SampleParams, SnakeBetaParams, SoftmaxParams,
     TransposeParams, UnaryParams,
 };
 
@@ -40,13 +39,6 @@ unsafe impl bytemuck::Zeroable for CastF32ToF16Params {}
 pub(crate) enum QuantI8Kernel {
     Quantize,
     Dequantize,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ScaledLowpKernel {
-    QuantScale,
-    Quantize,
-    MatmulDecode,
 }
 
 pub(crate) enum Step {
@@ -114,11 +106,6 @@ pub(crate) enum Step {
         /// to judge (`crate::buffer::first_unstageable_operand`).
         param_operands: Vec<bool>,
     },
-    ScaledLowp {
-        params: ScaledLowpParams,
-        kernel: ScaledLowpKernel,
-        threads: u32,
-    },
     QuantI8 {
         params: QuantI8Params,
         kernel: QuantI8Kernel,
@@ -147,12 +134,6 @@ pub(crate) enum Step {
     },
     Cast {
         params: CastParams,
-    },
-    ElementwiseRegion {
-        params: ElementwiseRegionParams,
-    },
-    BatchElementwiseRegion {
-        params: BatchElementwiseRegionParams,
     },
     Transpose {
         params: TransposeParams,
@@ -411,12 +392,6 @@ pub(crate) enum Step {
         reduced: u32,
         inner: u32,
     },
-    RoundToFormat {
-        params: RoundToFormatParams,
-    },
-    DoubleSingle {
-        params: crate::kernels::DoubleSingleParams,
-    },
     WgpuGpuKernel {
         name: String,
         workgroups: (u32, u32, u32),
@@ -552,8 +527,6 @@ impl Step {
             | Step::FusedConvBiasAct { .. }
             | Step::GatedResidual { .. }
             | Step::Cast { .. }
-            | Step::ElementwiseRegion { .. }
-            | Step::BatchElementwiseRegion { .. }
             | Step::Argmax { .. }
             | Step::Sample { .. }
             | Step::Gather { .. }
@@ -574,8 +547,6 @@ impl Step {
             | Step::Conv2dTiled { .. }
             | Step::ConvTranspose2d { .. }
             | Step::ConvTranspose2dTiled { .. }
-            | Step::RoundToFormat { .. }
-            | Step::DoubleSingle { .. }
             | Step::BufferCopy { .. }
             | Step::BufferCopyRows { .. } => true,
             Step::HostOp { .. }
@@ -628,7 +599,6 @@ impl Step {
             Step::GatherPacked { .. } => true,
             // The `meta` strides are baked from the full shape, so shrinking the thread count alone would
             // decompose flat positions against the wrong extents, so these steps skip `scale()`.
-            Step::ScaledLowp { .. } => false,
             Step::QuantI8 { .. } => false,
             Step::AttentionMask { .. } => false,
         }
@@ -694,19 +664,12 @@ pub(crate) fn step_name(step: &Step) -> &'static str {
         Step::LayerNorm2dHost { .. } => "layer_norm2d_host",
         Step::ReverseHost { .. } => "reverse_host",
         Step::ArgReduceHost { .. } => "argreduce_host",
-        Step::RoundToFormat { .. } => "round_to_format",
-        Step::DoubleSingle { .. } => "double_single",
         Step::WgpuGpuKernel { .. } => "wgpu_gpu_kernel",
         Step::CustomHost { .. } => "custom_host",
         Step::HostOp { .. } => "host_op",
         Step::QuantI8 { kernel, .. } => match kernel {
             QuantI8Kernel::Quantize => "quantize_i8",
             QuantI8Kernel::Dequantize => "dequantize_i8",
-        },
-        Step::ScaledLowp { kernel, .. } => match kernel {
-            ScaledLowpKernel::QuantScale => "scaled_quant_scale",
-            ScaledLowpKernel::Quantize => "scaled_quantize",
-            ScaledLowpKernel::MatmulDecode => "scaled_matmul_decode",
         },
         Step::FusedResidualLn { .. } => "fused_residual_ln",
         Step::FusedResidualLnTee { .. } => "fused_residual_ln_tee",
@@ -716,8 +679,6 @@ pub(crate) fn step_name(step: &Step) -> &'static str {
         Step::GatedResidual { .. } => "gated_residual",
         Step::MatmulQkv { .. } => "matmul_qkv",
         Step::MatmulStrided { .. } => "matmul_strided",
-        Step::ElementwiseRegion { .. } => "elementwise_region",
-        Step::BatchElementwiseRegion { .. } => "batch_elementwise_region",
     }
 }
 

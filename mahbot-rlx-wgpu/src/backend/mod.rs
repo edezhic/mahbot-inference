@@ -8,9 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::num::{NonZeroU64, NonZeroUsize};
 
-use mahbot_rlx_ir::dynamic::{bind_graph, infer_bindings_from_f32_inputs, same_binding};
 use mahbot_rlx_ir::op::Activation;
-use mahbot_rlx_ir::shape::DimBinding;
 use mahbot_rlx_ir::{Graph, NodeId, Op};
 
 use crate::buffer::{Arena, ReadbackStaging, TinyReadbackStaging};
@@ -30,14 +28,11 @@ pub(crate) fn compute_scratch_bytes(graph: &mahbot_rlx_ir::Graph) -> usize {
             mahbot_rlx_ir::Op::LayerNorm { .. } | mahbot_rlx_ir::Op::RmsNorm { .. }
         ) {
             let x_shape = &graph.node(node.inputs[0]).shape;
-            let h_dim = x_shape.dim(x_shape.rank() - 1);
-            if h_dim.is_static() {
-                let h = h_dim.unwrap_static();
-                // gamma + beta, 256B-aligned for binding offsets.
-                let bytes = ((h * 4).div_ceil(256) * 256) * 2;
-                if bytes > max_bytes {
-                    max_bytes = bytes;
-                }
+            let h = x_shape.dim(x_shape.rank() - 1).unwrap_static();
+            // gamma + beta, 256B-aligned for binding offsets.
+            let bytes = ((h * 4).div_ceil(256) * 256) * 2;
+            if bytes > max_bytes {
+                max_bytes = bytes;
             }
         }
         // The sampling kernel needs a per-row working area and must not write its logits, so its
@@ -314,22 +309,6 @@ fn conv_im2col_panel(
     {
         return None;
     }
-    for d in [
-        in_shape.dim(0),
-        in_shape.dim(1),
-        in_shape.dim(2),
-        in_shape.dim(3),
-    ] {
-        if !d.is_static() {
-            return None;
-        }
-    }
-    if !out_shape.dim(2).is_static() || !out_shape.dim(3).is_static() {
-        return None;
-    }
-    if !out_shape.dim(1).is_static() {
-        return None;
-    }
     let n = in_shape.dim(0).unwrap_static() as u64;
     let c_in = in_shape.dim(1).unwrap_static() as u64;
     let c_out = out_shape.dim(1).unwrap_static() as u64;
@@ -473,25 +452,6 @@ pub struct WgpuExecutable {
     /// so run() just writes new bytes per step.
     uniforms: Vec<wgpu::Buffer>,
     bind_groups: Vec<wgpu::BindGroup>,
-    // ── Lazy dynamic-shape state ─────────────────────────────────
-    /// The originally-supplied graph (pre-resolution). Only set when
-    /// the input graph contained `Dim::Dynamic` entries — otherwise
-    /// `None` and the compiled fields above are authoritative. On each
-    /// `run()` we infer a `DimBinding` from the live input data, and
-    /// if it differs from `last_binding` we re-resolve + recompile.
-    unresolved: Option<Graph>,
-    last_binding: Option<DimBinding>,
-    /// Buffered params written via `set_param` / `set_param_bytes`
-    /// before the first `run()`. Replayed against the freshly compiled
-    /// arena once shapes resolve, and kept as the record every later
-    /// rebind replays from.
-    pending_params: HashMap<String, Vec<f32>>,
-    pending_param_bytes: HashMap<String, Vec<u8>>,
-    /// A param was written since the pending set was last replayed into the
-    /// arena this executable holds. `set_param` only buffers while a graph is
-    /// unresolved, so a write at an unchanged binding would never reach the
-    /// device without this mark.
-    pending_params_dirty: bool,
     /// The parameters a caller has handed over to this executable, by node — what says a
     /// graph's load is over, since nothing else marks its end. See
     /// [`WgpuExecutable::note_param_written`].
@@ -803,170 +763,6 @@ impl WgpuExecutable {
         let mut staging = self.staging();
         self.arena
             .read_f32_with_staging(device, queue, id, &mut staging)
-    }
-
-    pub(crate) fn lazy_compile_for_inputs(&mut self, inputs: &[(&str, &[f32])]) {
-        let unresolved = self
-            .unresolved
-            .as_ref()
-            .expect("lazy_compile_for_inputs called without an unresolved graph");
-        let binding = infer_bindings_from_f32_inputs(unresolved, inputs)
-            .expect("mahbot-rlx-wgpu lazy compile: could not infer DimBinding from inputs");
-
-        // No-op if shapes haven't changed since the last compile — apart from a param written since the
-        // last replay, which is buffered rather than written and would otherwise never reach this arena.
-        if let Some(prev) = &self.last_binding
-            && same_binding(prev, &binding)
-        {
-            if self.pending_params_dirty {
-                self.replay_pending_params();
-            }
-            return;
-        }
-
-        let resolved = bind_graph(unresolved, &binding);
-        let original = self.unresolved.take();
-
-        let fresh = Self::compile_static_inner(resolved, self.gemm_coop);
-
-        self.graph = fresh.graph;
-        self.arena = fresh.arena;
-        self.dequant_slab = fresh.dequant_slab;
-        self.schedule = fresh.schedule;
-        self.ceiling_hosted = fresh.ceiling_hosted;
-        self.im2col_fallbacks = fresh.im2col_fallbacks;
-        self.conv1d_implicit_declines = fresh.conv1d_implicit_declines;
-        self.attention_window_declines = fresh.attention_window_declines;
-        self.attention_band_declines = fresh.attention_band_declines;
-        self.attention_dense_coop_declines = fresh.attention_dense_coop_declines;
-        self.input_offsets = fresh.input_offsets;
-        // The arena is this compile's, and a resident handle's host mirror was emptied when its rows
-        // became resident — so this executable no longer holds those rows, and must not answer as if it
-        // did.
-        self.gpu_handle_resident.clear();
-        self.gpu_handles.retain(|_, rows| !rows.is_empty());
-        self.param_offsets = fresh.param_offsets;
-        self.uniforms = fresh.uniforms;
-        self.bind_groups = fresh.bind_groups;
-        self.last_binding = Some(binding);
-        self.uniforms_active_extent = None;
-        self.gemm_coop = fresh.gemm_coop;
-        self.coop_f16_vk = fresh.coop_f16_vk;
-        self.coop_f16_b_param = fresh.coop_f16_b_param;
-        self.coop_f16_vk_wide_bind_groups = fresh.coop_f16_vk_wide_bind_groups;
-        self.coop_f16_vk_a_off = fresh.coop_f16_vk_a_off;
-        self.coop_f16_host_activations = fresh.coop_f16_host_activations;
-        let mirrored: HashSet<&str> = self
-            .coop_f16_host_activations
-            .iter()
-            .map(|(_, _, src)| src.as_str())
-            .collect();
-        self.stashed_params
-            .retain(|name, _| mirrored.contains(name.as_str()));
-        self.gemv_setup = fresh.gemv_setup;
-
-        self.replay_pending_params();
-        self.unresolved = original;
-    }
-
-    fn replay_pending_params(&mut self) {
-        let original = self.unresolved.take();
-        let params = std::mem::take(&mut self.pending_params);
-        let bytes = std::mem::take(&mut self.pending_param_bytes);
-        for (name, data) in &params {
-            self.set_param(name, data);
-        }
-        for (name, data) in &bytes {
-            self.set_param_bytes(name, data);
-        }
-        self.pending_params = params;
-        self.pending_param_bytes = bytes;
-        self.pending_params_dirty = false;
-        self.unresolved = original;
-    }
-
-    pub(crate) fn deferred(graph: Graph, gemm_coop: bool) -> Self {
-        let dev = wgpu_device().expect("mahbot-rlx-wgpu: no compatible adapter found");
-        let placeholder = dev.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("mahbot-rlx-wgpu deferred placeholder"),
-            size: 16,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let arena = Arena {
-            buffer: placeholder,
-            extra_shards: Vec::new(),
-            shard_size: 0,
-            f16_mirror: crate::buffer::F16Mirror::refused(),
-            half: std::collections::HashSet::new(),
-            packed: std::collections::HashSet::new(),
-            offsets: HashMap::new(),
-            lens: HashMap::new(),
-            size: 0,
-            scratch_off: 0,
-            scratch_bytes: 0,
-            weight_buffer: None,
-            weight_extra_shards: Vec::new(),
-            weight_shard_size: 0,
-            weight_offsets: HashMap::new(),
-            weight_share: None,
-            weight_written: std::sync::Mutex::new(HashSet::new()),
-            plan_slots: HashMap::new(),
-            in_place: None,
-            param_slots: HashMap::new(),
-        };
-        Self {
-            graph: graph.clone(),
-            arena,
-            dequant_slab: crate::gguf_gpu::DequantSlab::None,
-            schedule: Vec::new(),
-            step_nodes: Vec::new(),
-            in_snapshot: false,
-            snapshot_stop: None,
-            input_offsets: HashMap::new(),
-            param_offsets: HashMap::new(),
-            uniforms: Vec::new(),
-            bind_groups: Vec::new(),
-            unresolved: Some(graph),
-            last_binding: None,
-            pending_params: HashMap::new(),
-            pending_param_bytes: HashMap::new(),
-            pending_params_dirty: false,
-            written_params: HashSet::new(),
-            range_coverage: HashMap::new(),
-            active_extent: None,
-            uniforms_active_extent: None,
-            gemm_coop,
-            coop_f16_vk: false,
-            coop_f16_b_param: HashMap::new(),
-            coop_f16_vk_wide_b: HashSet::new(),
-            coop_f16_vk_wide_bind_groups: HashMap::new(),
-            coop_f16_vk_a_off: HashMap::new(),
-            coop_f16_host_activations: Vec::new(),
-            stashed_params: HashMap::new(),
-            readback_staging: std::sync::Mutex::new(None),
-            tiny_readback: None,
-            dispatch_only: false,
-            gpu_handles: HashMap::new(),
-            gpu_handle_feeds: HashMap::new(),
-            saved_inputs: None,
-            gpu_handle_resident: HashSet::new(),
-            kv_row_feeds: HashMap::new(),
-            state_feeds: Vec::new(),
-            copy_staging: None,
-            pending_read_indices: None,
-            static_once_steps: HashSet::new(),
-            gemv_setup: crate::gguf_gpu::GemvSetupCache::default(),
-            static_once_done: false,
-            ceiling_hosted: 0,
-            im2col_fallbacks: 0,
-            conv1d_implicit_declines: 0,
-            attention_window_declines: 0,
-            attention_band_declines: 0,
-            attention_dense_coop_declines: 0,
-        }
     }
 
     pub(crate) fn all_safe_for_active(&self) -> bool {
@@ -1478,8 +1274,7 @@ impl WgpuExecutable {
     }
 
     /// The extent the node behind `id` declares, in the slot's own elements, never more than `held` —
-    /// the slot or mirror that carries its rows: an unresolved shape leaves the carrier itself as the
-    /// extent.
+    /// the slot or mirror that carries its rows.
     fn extent_elems(&self, id: NodeId) -> usize {
         let slot = if self.arena.has(id) {
             self.arena.len_of(id) / self.arena.elem_bytes(id)
@@ -1490,17 +1285,7 @@ impl WgpuExecutable {
     }
 
     pub fn clone_for_cache(&self) -> Self {
-        let graph = self
-            .unresolved
-            .clone()
-            .unwrap_or_else(|| self.graph.clone());
-        let mut exe = Self::compile_with_gemm_coop(graph, self.gemm_coop);
-        for (k, v) in &self.pending_params {
-            exe.set_param(k, v);
-        }
-        for (k, v) in &self.pending_param_bytes {
-            exe.set_param_bytes(k, v);
-        }
+        let mut exe = Self::compile_with_gemm_coop(self.graph.clone(), self.gemm_coop);
         exe.copy_params_from(self);
         for (k, v) in &self.gpu_handles {
             // An emptied mirror is not a handle: its rows became resident and the arena stayed with the
@@ -3160,8 +2945,7 @@ fn derive_matmul_compute_default(
     // each kernel assumes, and two known-bad-kernel guards.
 
     // Coop16 has an f16 accumulator (Naga 29 can't compile the mixed f32-acc / f16-operand form). Sums
-    // of 3072 BERT-FFN activations overflow f16, so we only enter on F16/BF16 IR tags — AutoMixed
-    // users have already opted into the precision tradeoff.
+    // of 3072 BERT-FFN activations overflow f16, so we only enter on F16/BF16 IR tags.
     let coop16_ok = any_low
         && !any_bf16
         && has_coop
@@ -3585,7 +3369,7 @@ impl<'a> FoldGraph<'a> {
         if n.shape.dtype() != mahbot_rlx_ir::DType::F32 {
             return None;
         }
-        let d = n.shape.try_static_dims()?;
+        let d = n.shape.static_dims();
         match d.as_slice() {
             [c] | [1, c, 1, 1] if *c > 0 => Some(*c),
             _ => None,
@@ -3600,9 +3384,8 @@ impl<'a> FoldGraph<'a> {
 }
 
 /// Detects the DAC snake, `out = x + beta·sin²(alpha·x)`, written as the five nodes the sound
-/// operands walk the channel with the time axis on the way out of a `[1, C, 1, L]` output, which is
-/// the mid-axis singleton `region_input_modulus` refuses, so the chain stays five dispatches over
-/// the same tensor today.
+/// operands walk the channel with the time axis on the way out of a `[1, C, 1, L]` output, so the
+/// chain would otherwise stay five dispatches over the same tensor.
 fn detect_snake_beta_pattern(
     fold: &FoldGraph<'_>,
     arena: &Arena,
@@ -3621,9 +3404,7 @@ fn detect_snake_beta_pattern(
         if node.shape.dtype() != mahbot_rlx_ir::DType::F32 {
             continue;
         }
-        let Some(out_dims) = node.shape.try_static_dims() else {
-            continue;
-        };
+        let out_dims = node.shape.static_dims();
         if out_dims.len() != 4 || out_dims[0] != 1 || out_dims[2] != 1 {
             continue;
         }
@@ -3752,13 +3533,8 @@ fn detect_gather_index_bias(
     use mahbot_rlx_ir::op::BinaryOp;
 
     let graph = fold.graph;
-    let one_element = |id: NodeId| -> bool {
-        graph
-            .node(id)
-            .shape
-            .try_static_dims()
-            .is_some_and(|d| d.iter().product::<usize>() == 1)
-    };
+    let one_element =
+        |id: NodeId| -> bool { graph.node(id).shape.static_dims().iter().product::<usize>() == 1 };
 
     let mut plans: HashMap<NodeId, GatherIndexBias> = HashMap::new();
     let mut skip: HashSet<NodeId> = HashSet::new();
@@ -4033,12 +3809,10 @@ pub(crate) fn detect_norm_rope_pattern(
             norm_node.inputs[1],
             norm_node.inputs[2],
         );
-        let (Some(in_dims), Some(x_dims)) = (
-            graph.node(input).shape.try_static_dims(),
-            node.shape.try_static_dims(),
-        ) else {
-            continue;
-        };
+        let (in_dims, x_dims) = (
+            graph.node(input).shape.static_dims(),
+            node.shape.static_dims(),
+        );
         if in_dims.len() != 2 || x_dims.len() < 2 {
             continue;
         }
@@ -4059,9 +3833,7 @@ pub(crate) fn detect_norm_rope_pattern(
             continue;
         }
         let (cos, sin) = (node.inputs[1], node.inputs[2]);
-        let Some(cos_dims) = graph.node(cos).shape.try_static_dims() else {
-            continue;
-        };
+        let cos_dims = graph.node(cos).shape.static_dims();
         let cos_row_stride = mahbot_rlx_ir::shape::rope_table_stride(&graph.node(cos).shape, n_rot);
         if cos_dims.len() != 2
             || cos_dims[0] != seq
@@ -4436,9 +4208,7 @@ pub(crate) fn detect_narrow_split_pattern(
         if cs.len() < 2 || cs.len() > 3 || node.shape.dtype().is_complex() {
             continue;
         }
-        let Some(dims) = node.shape.try_static_dims() else {
-            continue;
-        };
+        let dims = node.shape.static_dims();
         if dims.is_empty() {
             continue;
         }
@@ -5221,14 +4991,6 @@ mod dispatch_dims_tests {
             covered >= wanted && covered - wanted < gx as u64 * wg as u64,
             "the grid must cover the workload in whole workgroup rows and no more: covered \
              {covered}"
-        );
-        let linearization: String = crate::kernels::DOUBLE_SINGLE_WGSL
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert!(
-            linearization.contains("gid3.x + gid3.y * nwg.x * 64u"),
-            "the shader's linearization must be the one this grid assumes"
         );
     }
 }

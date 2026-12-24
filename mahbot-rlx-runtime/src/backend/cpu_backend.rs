@@ -55,10 +55,6 @@ impl Backend for CpuBackend {
         let alignment = lir.buffers.alignment.max(options.arena_alignment);
         let graph = mahbot_rlx_cpu::prepare_graph_for_thunks(lir.into_graph());
         let graph = mahbot_rlx_compile::LegalizeBroadcast.run(graph);
-        let graph = match options.policy.clone() {
-            Some(p) => mahbot_rlx_compile::AutoMixedPrecision::new(p).run(graph),
-            None => graph,
-        };
         let io_manifest = cpu_low_precision::IoDtypeManifest::from_graph(&graph);
         let exec_graph = if cpu_low_precision::needs_f32_exec(&graph) {
             cpu_low_precision::promote_to_f32_keeping_half_weights(graph)
@@ -312,7 +308,6 @@ fn reads_weight_only(op: &Op) -> bool {
             | Op::FusedConvBiasAct { .. }
             | Op::FusedMatMulBiasAct { .. }
             | Op::FusedSwiGLU { .. }
-            | Op::ScaledMatMul { .. }
     )
 }
 
@@ -547,10 +542,7 @@ impl CpuExecutable {
                 .shape
                 .dims()
                 .last()
-                .and_then(|d| match d {
-                    mahbot_rlx_ir::Dim::Static(n) => Some(*n),
-                    mahbot_rlx_ir::Dim::Dynamic(_) => None,
-                })
+                .map(|d| d.unwrap_static())
                 .unwrap_or(data.len())
                 .max(1);
             let tail = data

@@ -5,9 +5,8 @@
 mod common;
 
 use common::{Q8_0_BISECT, max_abs_diff};
-use mahbot_rlx_ir::op::Activation;
 use mahbot_rlx_ir::quant::QuantScheme;
-use mahbot_rlx_ir::{DType, Dim, Graph, GraphExt, Op, Shape};
+use mahbot_rlx_ir::{DType, Graph, GraphExt, Op, Shape};
 use mahbot_rlx_runtime::{Device, Session};
 use mahbot_rlx_wgpu::backend::WgpuExecutable;
 use mahbot_rlx_wgpu::gguf_gpu::{DequantSlab, reset_route_counts, route_counts};
@@ -43,27 +42,6 @@ fn feed(n: usize, step: f32) -> Vec<f32> {
 
 fn at(offset: usize) -> DequantSlab {
     DequantSlab::At(std::num::NonZeroUsize::new(offset).unwrap())
-}
-
-fn dynamic_row_packed_multiply(k: usize, n: usize) -> (Graph, Vec<u8>) {
-    let packed = packed_q8_0(k, n);
-    let mut g = Graph::new("wgpu_gguf_dynamic_row_rebind");
-    let x = g.input(
-        "x",
-        Shape::from_dims(&[Dim::Dynamic(0), Dim::Static(k)], DType::F32),
-    );
-    let w = g.param("w", Shape::new(&[packed.len()], DType::U8));
-    let out_shape = Shape::from_dims(&[Dim::Dynamic(0), Dim::Static(n)], DType::F32);
-    let y = g.add_node(
-        Op::DequantMatMul {
-            scheme: QuantScheme::GgufQ8_0,
-        },
-        vec![x, w],
-        out_shape.clone(),
-    );
-    let out = g.activation(Activation::Relu, y, out_shape);
-    g.set_outputs(vec![out]);
-    (g, packed)
 }
 
 #[allow(clippy::type_complexity)]
@@ -848,77 +826,4 @@ fn a_packed_multiply_shares_the_enclosing_batch_and_the_host_leg_still_reads_bac
              {c_submits} submission(s), {c_waits} wait(s)"
         );
     }
-}
-
-#[test]
-fn a_packed_multiply_survives_rebinding_the_dynamic_row_axis() {
-    if common::no_gpu_device() {
-        return;
-    }
-    let _route = common::route_lock();
-    common::pin_tuning_cache_off("gguf-batch-join");
-    const K: usize = 1024;
-    const N: usize = 1024;
-    let (graph, w_bytes) = dynamic_row_packed_multiply(K, N);
-    let packed = vec![("w", w_bytes)];
-    let mut cpu = build(Device::Cpu, &graph, &packed, &[]);
-    let mut exe = WgpuExecutable::compile(graph);
-    exe.set_param_bytes("w", &packed[0].1);
-    let cases: [(usize, Vec<f32>, &str); 3] = [
-        (1, feed(K, 0.023), "A"),
-        (4, feed(4 * K, 0.017), "B"),
-        (1, feed(K, 0.031), "C"),
-    ];
-    for (i, (m, row, label)) in cases.iter().enumerate() {
-        if i == 0 {
-            reset_route_counts();
-        }
-        let got = exe.run(&[("x", row)]).remove(0);
-        if i == 0 {
-            let routes = route_counts();
-            assert_eq!(
-                (routes.per_row, routes.host),
-                (1, 0),
-                "the one-row multiply must take the tiled arm's per-row route: {routes:?}"
-            );
-        }
-        let want = if common::needs_f32_row_reference(*m) {
-            common::f32_row_reference_relu(mahbot_rlx_gguf::GgmlType::Q8_0, &packed[0].1, row, K, N)
-        } else {
-            cpu.run(&[("x", row)]).remove(0)
-        };
-        let abs = max_abs_diff(&got, &want);
-        assert!(
-            abs <= TOL,
-            "rebind run {label} at {m} row(s): max_abs {abs} > {TOL} — the packed \
-             multiply did not read the arena this rebind compiled"
-        );
-        assert!(
-            got.iter().fold(0.0f32, |v, e| v.max(e.abs())) > 0.0,
-            "rebind run {label} at {m} row(s) is all zeros — its output slot was \
-             never written"
-        );
-    }
-    let (last_m, last_row, _) = &cases[2];
-    let before = exe.run(&[("x", last_row)]).remove(0);
-    let mut w2 = packed[0].1.clone();
-    for b in w2.iter_mut().skip(2).step_by(34) {
-        *b = b.wrapping_add(1);
-    }
-    exe.set_param_bytes("w", &w2);
-    let after = exe.run(&[("x", last_row)]).remove(0);
-    let want2 =
-        common::f32_row_reference_relu(mahbot_rlx_gguf::GgmlType::Q8_0, &w2, last_row, K, N);
-    let moved = max_abs_diff(&before, &after);
-    let abs = max_abs_diff(&after, &want2);
-    assert!(
-        moved > 1e-3,
-        "a weight written at an unchanged binding left the output bit-identical \
-         (moved {moved:.6e}) — the buffered param never reached the arena"
-    );
-    assert!(
-        abs <= TOL,
-        "same-binding weight write at m={last_m}: max_abs {abs} > {TOL} — the run \
-         used the weight the executable was compiled with, not the one written since"
-    );
 }

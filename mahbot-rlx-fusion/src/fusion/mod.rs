@@ -7,11 +7,8 @@
 use mahbot_rlx_ir::op::*;
 use mahbot_rlx_ir::*;
 
-use crate::graph_rewrite::Rewriter;
-
 mod conv_bias_act;
 mod gated_residual;
-mod mark_elementwise;
 mod matmul_bias_act;
 mod residual_ln;
 mod residual_rmsnorm;
@@ -19,11 +16,9 @@ mod rmsnorm_reshape;
 mod shared_input_matmul;
 mod swiglu;
 mod swiglu_dual;
-mod unfuse_elementwise;
 
 pub use conv_bias_act::*;
 pub use gated_residual::*;
-pub use mark_elementwise::*;
 pub use matmul_bias_act::*;
 pub use residual_ln::*;
 pub use residual_rmsnorm::*;
@@ -31,7 +26,6 @@ pub use rmsnorm_reshape::*;
 pub use shared_input_matmul::*;
 pub use swiglu::*;
 pub use swiglu_dual::*;
-pub use unfuse_elementwise::*;
 
 fn fusible_mm_bias_epilogue_activation(act: Activation) -> bool {
     matches!(act, Activation::Gelu | Activation::Silu)
@@ -49,116 +43,6 @@ fn sole_consumer(graph: &Graph, id: NodeId) -> Option<NodeId> {
         .map(|n| n.id)
 }
 
-pub fn clip_elementwise_regions(graph: Graph, limits: crate::limits::FusionLimits) -> Graph {
-    let oversize = |n: &mahbot_rlx_ir::Node| -> bool {
-        matches!(
-            &n.op,
-            Op::ElementwiseRegion {
-                chain,
-                num_inputs,
-                ..
-            } if *num_inputs > limits.max_elementwise_inputs
-                || chain.len() as u32 > limits.max_elementwise_steps
-        )
-    };
-    if !graph.nodes().iter().any(oversize) {
-        return graph;
-    }
-
-    let mut rw = Rewriter::new(&graph.name);
-    for node in graph.nodes() {
-        if !oversize(node) {
-            rw.copy_node(node);
-            continue;
-        }
-
-        let Op::ElementwiseRegion {
-            chain,
-            num_inputs: _,
-            scalar_input_mask: _,
-            input_modulus: _,
-        } = &node.op
-        else {
-            unreachable!();
-        };
-
-        let region_inputs: Vec<NodeId> = node.inputs.iter().map(|id| rw.map(*id)).collect();
-        let mut step_ids: Vec<NodeId> = Vec::with_capacity(chain.len());
-        let mut step_dtypes: Vec<mahbot_rlx_ir::DType> = Vec::with_capacity(chain.len());
-        let dtype_of = |op: &ChainOperand,
-                        ins: &[NodeId],
-                        step_dt: &[mahbot_rlx_ir::DType],
-                        rw: &Rewriter|
-         -> mahbot_rlx_ir::DType {
-            match *op {
-                ChainOperand::Input(i) => rw.new_graph.node(ins[i as usize]).shape.dtype(),
-                ChainOperand::Step(i) => step_dt[i as usize],
-            }
-        };
-        let shape_of =
-            |op: &ChainOperand, ins: &[NodeId], step_ids: &[NodeId], rw: &Rewriter| -> Shape {
-                match *op {
-                    ChainOperand::Input(i) => rw.new_graph.node(ins[i as usize]).shape.clone(),
-                    ChainOperand::Step(i) => rw.new_graph.node(step_ids[i as usize]).shape.clone(),
-                }
-            };
-        for step in chain {
-            let resolve = |op: &ChainOperand| -> NodeId {
-                match *op {
-                    ChainOperand::Input(i) => region_inputs[i as usize],
-                    ChainOperand::Step(i) => step_ids[i as usize],
-                }
-            };
-            let (new_id, dt) = match step {
-                ChainStep::Activation(a, src) => {
-                    let s = resolve(src);
-                    let dt = dtype_of(src, &region_inputs, &step_dtypes, &rw);
-                    let src_shape = shape_of(src, &region_inputs, &step_ids, &rw);
-                    let dims: Vec<_> = src_shape.dims().to_vec();
-                    let shape = Shape::from_dims(&dims, dt);
-                    (
-                        rw.new_graph.add_node(Op::Activation(*a), vec![s], shape),
-                        dt,
-                    )
-                }
-                ChainStep::Cast(to, src) => {
-                    let s = resolve(src);
-                    let src_shape = shape_of(src, &region_inputs, &step_ids, &rw);
-                    let dims: Vec<_> = src_shape.dims().to_vec();
-                    let shape = Shape::from_dims(&dims, *to);
-                    (
-                        rw.new_graph.add_node(Op::Cast { to: *to }, vec![s], shape),
-                        *to,
-                    )
-                }
-                ChainStep::Binary(op, lhs, rhs) => {
-                    let l = resolve(lhs);
-                    let r = resolve(rhs);
-                    let dt = dtype_of(lhs, &region_inputs, &step_dtypes, &rw);
-                    let l_shape = shape_of(lhs, &region_inputs, &step_ids, &rw);
-                    let r_shape = shape_of(rhs, &region_inputs, &step_ids, &rw);
-                    let bcast = l_shape
-                        .broadcast_with(&r_shape)
-                        .unwrap_or_else(|e| panic!("clip_elementwise_regions: {e}"));
-                    let dims: Vec<_> = bcast.dims().to_vec();
-                    let shape = Shape::from_dims(&dims, dt);
-                    (
-                        rw.new_graph.add_node(Op::Binary(*op), vec![l, r], shape),
-                        dt,
-                    )
-                }
-            };
-            step_ids.push(new_id);
-            step_dtypes.push(dt);
-        }
-        let last = *step_ids
-            .last()
-            .expect("oversize region has non-empty chain");
-        rw.replace(node.id, last);
-    }
-    rw.finish(&graph.outputs)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,10 +55,6 @@ mod tests {
 
     fn count(g: &Graph, f: impl Fn(&Op) -> bool) -> usize {
         g.nodes().iter().filter(|n| f(&n.op)).count()
-    }
-
-    fn regions(g: &Graph) -> usize {
-        count(g, |op| matches!(op, Op::ElementwiseRegion { .. }))
     }
 
     fn narrows(g: &Graph) -> usize {
@@ -427,108 +307,5 @@ mod tests {
         let fused = FuseSwiGLU.run(g);
         assert_eq!(fused.len(), before);
         assert_eq!(count(&fused, |op| matches!(op, Op::FusedSwiGLU { .. })), 0);
-    }
-
-    fn elementwise_chain() -> Graph {
-        let mut g = Graph::new("ew");
-        let a = g.input("a", f32_shape(&[8]));
-        let b = g.input("b", f32_shape(&[8]));
-        let c = g.input("c", f32_shape(&[8]));
-        let add = g.add(a, b);
-        let mul = g.mul(add, c);
-        let out = g.relu(mul);
-        g.set_outputs(vec![out]);
-        g
-    }
-
-    #[test]
-    fn a_region_collapses_an_elementwise_chain() {
-        let g = elementwise_chain();
-        let before = g.len();
-        let fused = MarkElementwiseRegions.run(g);
-
-        assert_eq!(regions(&fused), 1);
-        let region = fused.node(fused.outputs[0]);
-        assert_eq!(region.inputs.len(), 3);
-        let Op::ElementwiseRegion {
-            chain, num_inputs, ..
-        } = &region.op
-        else {
-            unreachable!();
-        };
-        assert_eq!(*num_inputs, 3);
-        assert_eq!(chain.len(), 3);
-        assert!(
-            matches!(
-                &chain[0],
-                ChainStep::Binary(
-                    BinaryOp::Add,
-                    ChainOperand::Input(0),
-                    ChainOperand::Input(1)
-                )
-            ),
-            "{:?}",
-            chain[0]
-        );
-        assert!(
-            matches!(
-                &chain[1],
-                ChainStep::Binary(BinaryOp::Mul, ChainOperand::Step(0), ChainOperand::Input(2))
-            ),
-            "{:?}",
-            chain[1]
-        );
-        assert!(
-            matches!(
-                &chain[2],
-                ChainStep::Activation(Activation::Relu, ChainOperand::Step(1))
-            ),
-            "{:?}",
-            chain[2]
-        );
-        assert!(fused.len() < before);
-
-        let unfused = UnfuseElementwiseRegions::FOR_CPU.run(fused);
-        assert_eq!(regions(&unfused), 0);
-        assert_eq!(count(&unfused, |op| matches!(op, Op::Binary(_))), 2);
-        assert_eq!(count(&unfused, |op| matches!(op, Op::Activation(_))), 1);
-    }
-
-    #[test]
-    fn a_region_admits_only_modulus_expressible_broadcasts() {
-        // A region reads a broadcast input at `gid % len`, which is the right
-        // element only for a trailing slice.
-        let full = f32_shape(&[2, 3, 4, 5]);
-        let regions = |b_dims: &[usize]| {
-            let mut g = Graph::new("bcast");
-            let x = g.input("x", full.clone());
-            let b = g.input("b", f32_shape(b_dims));
-            let m = g.mul(x, b);
-            let y = g.relu(m);
-            g.set_outputs(vec![y]);
-            regions(&MarkElementwiseRegions.run(g))
-        };
-        assert_eq!(regions(&[1, 3, 1, 1]), 0, "per-channel is not a modulus");
-        assert_eq!(regions(&[2, 1, 4, 5]), 0, "mid-batch is not a modulus");
-        assert_eq!(regions(&[4, 5]), 1, "trailing slice");
-        assert_eq!(regions(&[1, 1, 4, 5]), 1, "trailing slice with leading 1s");
-        assert_eq!(regions(&[1]), 1, "scalar");
-        assert_eq!(regions(&[2, 3, 4, 5]), 1, "dense");
-    }
-
-    #[test]
-    fn a_forking_chain_is_not_a_region() {
-        let mut g = Graph::new("ew");
-        let a = g.input("a", f32_shape(&[4]));
-        let b = g.input("b", f32_shape(&[4]));
-        let add = g.add(a, b);
-        let relu = g.relu(add);
-        let sig = g.sigmoid(add);
-        g.set_outputs(vec![relu, sig]);
-
-        let before = g.len();
-        let fused = MarkElementwiseRegions.run(g);
-        assert_eq!(regions(&fused), 0);
-        assert_eq!(fused.len(), before);
     }
 }

@@ -10,11 +10,9 @@
 //! `cargo test -p mahbot-rlx-compile --features hand-run --test elementwise_in_place_plan`
 
 use mahbot_rlx_compile::memory::{
-    ArenaWidthPolicy, BufferSlot, GuardedPlanner, MemoryPlan, MemoryPlanOptions,
+    ArenaWidthPolicy, GuardedPlanner, MemoryPlan, MemoryPlanOptions,
     plan_memory_with_dequant_guard, plan_memory_with_options_policy,
 };
-use mahbot_rlx_compile::plan_check::{PlanFindingKind, check_plan};
-use mahbot_rlx_ir::op::{Activation, ChainOperand, ChainStep};
 use mahbot_rlx_ir::{DType, Graph, GraphExt, NodeId, Op, Shape};
 
 const F: DType = DType::F32;
@@ -61,32 +59,6 @@ fn the_chain_shares_one_block_and_the_plan_is_clean() {
         plain.total_unshared_bytes() - in_place.total_unshared_bytes(),
         2 * 8 * 64 * 4,
         "a shared block is counted once, not once per member"
-    );
-    let report = check_plan(&g, &in_place);
-    assert!(
-        report.is_clean(),
-        "the plan gate must resolve a deliberate in-place write:\n{}",
-        report.render()
-    );
-}
-
-#[test]
-fn the_gate_catches_a_member_that_is_not_on_its_roots_block() {
-    let (g, mm, add, _) = chain();
-    let mut plan = in_place(&g);
-    let slot = &plan.assignments[&mm];
-    let off = slot.offset + slot.size;
-    let size = slot.size;
-    plan.assignments
-        .insert(add, BufferSlot { offset: off, size });
-    let report = check_plan(&g, &plan);
-    assert!(
-        report
-            .findings
-            .iter()
-            .any(|f| f.kind == PlanFindingKind::InPlaceSlotMismatch),
-        "a member off its root's block is a finding:\n{}",
-        report.render()
     );
 }
 
@@ -167,38 +139,12 @@ fn every_unprovable_operand_is_refused() {
         g.set_outputs(vec![act]);
         (g, act)
     };
-    let fused_modulus = || {
-        let mut g = Graph::new("region_modulus");
-        let shape = Shape::new(&[8, 64], F);
-        let x = g.input("x", shape.clone());
-        let w = g.param("w", shape.clone());
-        let mm = g.matmul(x, w, shape.clone());
-        let mut input_modulus = [0; 16];
-        input_modulus[0] = 4;
-        let region = g.add_node(
-            Op::ElementwiseRegion {
-                chain: vec![ChainStep::Activation(
-                    Activation::Relu,
-                    ChainOperand::Input(0),
-                )],
-                num_inputs: 1,
-                scalar_input_mask: 0,
-                input_modulus,
-            },
-            vec![mm],
-            shape.clone(),
-        );
-        g.set_outputs(vec![region]);
-        (g, region)
-    };
-
-    let cases: [(&str, fn() -> (Graph, NodeId)); 6] = [
+    let cases: [(&str, fn() -> (Graph, NodeId)); 5] = [
         ("repeated", repeated),
         ("second_reader", second_reader),
         ("output_root", output_root),
         ("boundary_root", boundary_root),
         ("narrow_view", narrow_view),
-        ("fused_modulus", fused_modulus),
     ];
     for (name, build) in cases {
         let (g, node) = build();
@@ -251,5 +197,4 @@ fn a_graph_the_rule_cannot_help_is_planned_as_before() {
     let plan = in_place(&g);
     assert!(plan.in_place.is_empty());
     assert_eq!(plan.arena_size, plain(&g).arena_size);
-    assert!(check_plan(&g, &plan).is_clean());
 }

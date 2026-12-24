@@ -33,6 +33,5 @@ pub fn rebuild(
     let outputs = graph.outputs.iter().map(|o| map[o]).collect();
     out.set_outputs(outputs);
     out.set_vars(graph.vars().iter().map(|(i, o)| (map[i], *o)).collect());
-    out.set_sym_defs(graph.sym_defs().to_vec());
     Ok(out)
 }

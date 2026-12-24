@@ -4,7 +4,7 @@
 
 #![cfg(feature = "cpu")]
 
-use mahbot_rlx_ir::op::{Activation, BinaryOp, ChainStep, Op};
+use mahbot_rlx_ir::op::{Activation, BinaryOp, Op};
 use mahbot_rlx_ir::{DType, Graph, GraphExt, OpKind, Shape};
 use mahbot_rlx_runtime::device_ext::available_devices;
 use mahbot_rlx_runtime::{CompileError, Device, IoError, Session};
@@ -29,7 +29,7 @@ fn mistakes_are_named_on_every_device() {
     for dev in available_devices() {
         let mut c = Session::new(dev).try_compile(mlp()).expect("compile");
         assert_eq!(c.inputs()[0].name, "tokens");
-        assert_eq!(c.params()[0].shape, Some(vec![4, 3]));
+        assert_eq!(c.params()[0].shape, vec![4, 3]);
 
         let e = c.try_run(&[("token", &X)]).unwrap_err();
         assert_eq!(
@@ -139,7 +139,7 @@ fn outputs_are_found_by_name_on_every_device() {
         let mut c = Session::new(dev).try_compile(g.clone()).expect("compile");
         let outs = c.outputs();
         assert_eq!(outs[1].name, "hidden", "{dev:?}");
-        assert_eq!(outs[0].shape, Some(vec![2, 3]));
+        assert_eq!(outs[0].shape, vec![2, 3]);
         c.set_param("w", &w_data);
         let r = c.run(&[("tokens", &X)]);
         let hidden = &r[c.output_index("hidden").unwrap()];
@@ -237,12 +237,6 @@ fn representative(kind: OpKind) -> Op {
             groups: 1,
             activation: Some(Activation::Relu),
             has_residual: false,
-        },
-        OpKind::BatchElementwiseRegion => Op::BatchElementwiseRegion {
-            chain: Vec::<ChainStep>::new(),
-            num_batch_inputs: 1,
-            scalar_input_mask: 0,
-            input_modulus: [0; 16],
         },
         other => {
             panic!("mahbot_rlx_cpu::NO_THUNK_ARM grew {other:?} with no representative Op here")

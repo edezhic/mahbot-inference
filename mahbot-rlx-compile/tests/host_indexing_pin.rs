@@ -55,9 +55,4 @@ fn a_plain_gather_makes_the_planner_pin() {
         without.bytes_saved() > 0,
         "the planner stopped reusing slots for a plain elementwise chain"
     );
-    for g in [with_gather(), without_gather()] {
-        let plan = plan_memory_f32_uniform(&g, 16);
-        let report = mahbot_rlx_compile::plan_check::check_plan(&g, &plan);
-        assert!(report.is_clean(), "{}", report.render());
-    }
 }

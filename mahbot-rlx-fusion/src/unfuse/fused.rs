@@ -28,10 +28,7 @@ pub(super) fn unfuse_fused_mat_mul_bias_act(
                 target_shape: y_shape
                     .dims()
                     .iter()
-                    .map(|d| match d {
-                        Dim::Static(n) => *n as i64,
-                        _ => -1,
-                    })
+                    .map(|d| d.unwrap_static() as i64)
                     .collect(),
             },
             vec![in_b],
@@ -81,10 +78,7 @@ pub(super) fn unfuse_fused_conv_bias_act(
             *groups,
         );
 
-        let c_out = match y_shape.dim(1) {
-            Dim::Static(n) => n,
-            _ => panic!("FusedConvBiasAct unfuse: dynamic channel dim"),
-        };
+        let c_out = y_shape.dim(1).unwrap_static();
         let mut b_dims = vec![Dim::Static(1), Dim::Static(c_out)];
         b_dims.extend(std::iter::repeat_n(Dim::Static(1), spatial));
         let b4_shape = IrShape::from_dims(&b_dims, dtype);
@@ -97,10 +91,7 @@ pub(super) fn unfuse_fused_conv_bias_act(
                 target_shape: y_shape
                     .dims()
                     .iter()
-                    .map(|d| match d {
-                        Dim::Static(n) => *n as i64,
-                        _ => -1,
-                    })
+                    .map(|d| d.unwrap_static() as i64)
                     .collect(),
             },
             vec![b4],
@@ -148,10 +139,7 @@ pub(super) fn unfuse_fused_residual_l_n(
                     target_shape: y_shape
                         .dims()
                         .iter()
-                        .map(|d| match d {
-                            Dim::Static(n) => *n as i64,
-                            _ => -1,
-                        })
+                        .map(|d| d.unwrap_static() as i64)
                         .collect(),
                 },
                 vec![b],
@@ -189,10 +177,7 @@ pub(super) fn unfuse_fused_residual_rms_norm(
                     target_shape: y_shape
                         .dims()
                         .iter()
-                        .map(|d| match d {
-                            Dim::Static(n) => *n as i64,
-                            _ => -1,
-                        })
+                        .map(|d| d.unwrap_static() as i64)
                         .collect(),
                 },
                 vec![b],
@@ -225,10 +210,7 @@ pub(super) fn unfuse_fused_swi_g_l_u(
         let dtype = in_shape.dtype();
         let rank = in_shape.rank();
         let last = rank - 1;
-        let total = match in_shape.dim(last) {
-            Dim::Static(n) => n,
-            _ => panic!("FusedSwiGLU unfuse: dynamic last dim"),
-        };
+        let total = in_shape.dim(last).unwrap_static();
         let half = total / 2;
         let mut half_dims: Vec<Dim> = in_shape.dims().to_vec();
         half_dims[last] = Dim::Static(half);

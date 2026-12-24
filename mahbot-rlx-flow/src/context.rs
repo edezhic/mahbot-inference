@@ -129,7 +129,7 @@ impl FlowCtx<'_> {
         self.emit_dequant(input, weight_key, wq_id, out_dim, scheme)
     }
 
-    /// Emit a fused `DequantMatMul` for a registered packed weight: the last dim becomes `out_dim`, leading dims (including a dynamic `m`) are preserved.
+    /// Emit a fused `DequantMatMul` for a registered packed weight: the last dim becomes `out_dim`, leading dims are preserved.
     fn emit_dequant(
         &mut self,
         input: &FlowValue,

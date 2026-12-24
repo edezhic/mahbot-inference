@@ -944,21 +944,6 @@ pub enum ArenaWidthPolicy {
     NativeBf16Widened,
 }
 
-/// The arena width policy a backend actually plans with: one fact, read by both the
-/// analysis in `mahbot_rlx_runtime::check` and the backend that does the planning, so
-/// the two cannot disagree about what a graph will cost. wgpu plans an f32-uniform
-/// arena and keeps a node out of it only where the op owns the layout
-/// ([`native_width_nodes`]): a plane a graph declares half holds two bytes per element
-/// there, and everything beside it stays four.
-pub const fn arena_width_policy(target: crate::fusion_pipeline::FusionTarget) -> ArenaWidthPolicy {
-    use crate::fusion_pipeline::FusionTarget as T;
-    match target {
-        T::Cpu => ArenaWidthPolicy::NativeHalfWidened,
-        // f32-uniform arena; see the note above.
-        T::Wgpu => ArenaWidthPolicy::F32Uniform,
-    }
-}
-
 /// Nodes that must keep their native packed width even under a widening policy, because the op —
 /// not the planner — owns the layout: `Op::Custom` kernels execute at the declared dtype, and
 /// `Op::KvAppend`'s dtype fixes the cache row stride. A resident plane keeps its own width, whether
@@ -1093,10 +1078,6 @@ fn node_slot_bytes(
     }
 }
 
-thread_local! {
-    static VERIFY_PLAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 /// Elementwise steps that may write their result into the buffer they read: the
 /// operand is not broadcast (same dims, dtype AND slot size — the shape test
 /// misses the width policy splitting them), is read exactly once in the graph,
@@ -1124,11 +1105,11 @@ fn elementwise_in_place_chains(
 
     let mut in_place: HashMap<NodeId, NodeId> = HashMap::new();
     for node in graph.nodes() {
-        if is_pure_view(graph, node) || !writes_one_element_per_read(&node.op) {
+        if is_pure_view(graph, node) || !node.op.is_elementwise() {
             continue;
         }
         let node_size = node_slot_bytes(node, width, keep_native.contains(&node.id));
-        let candidate = node.inputs.iter().enumerate().find_map(|(slot, &input)| {
+        let candidate = node.inputs.iter().find_map(|&input| {
             let (root, _) = resolve_view_root(graph, input);
             let root_node = graph.node(root);
             let size = node_slot_bytes(root_node, width, keep_native.contains(&root));
@@ -1142,7 +1123,6 @@ fn elementwise_in_place_chains(
                     Op::Param { .. } | Op::Input { .. } | Op::Constant { .. }
                 )
                 && !outputs.contains(&root)
-                && operand_is_dense(node, slot)
                 && reads_same_element(graph, input, root))
             .then_some(root)
         });
@@ -1150,25 +1130,6 @@ fn elementwise_in_place_chains(
         in_place.insert(node.id, in_place.get(&root).copied().unwrap_or(root));
     }
     in_place
-}
-
-fn writes_one_element_per_read(op: &Op) -> bool {
-    match op {
-        Op::ElementwiseRegion { .. } => true,
-        Op::BatchElementwiseRegion { .. } => false,
-        _ => op.is_elementwise(),
-    }
-}
-
-fn operand_is_dense(node: &mahbot_rlx_ir::Node, slot: usize) -> bool {
-    match &node.op {
-        Op::ElementwiseRegion {
-            input_modulus,
-            num_inputs,
-            ..
-        } => slot < *num_inputs as usize && input_modulus.get(slot).copied() == Some(0),
-        _ => true,
-    }
 }
 
 fn reads_same_element(graph: &Graph, input: NodeId, root: NodeId) -> bool {
@@ -1240,7 +1201,7 @@ fn plan_memory_aligned_inner(
     } else {
         (plan, "on")
     };
-    if mahbot_rlx_ir::env::flag("RLX_ARENA_REPORT") || mahbot_rlx_ir::env::flag("RLX_MEM_VERIFY") {
+    if mahbot_rlx_ir::env::flag("RLX_ARENA_REPORT") {
         eprintln!(
             "[arena-plan] in force: rule={rule} arena_size={}",
             chosen.arena_size
@@ -1340,40 +1301,6 @@ fn plan_memory_aligned_once(
         if best_offset.is_none() {
             // Past every time-overlapping buffer.
             best_offset = Some((cursor + align - 1) & !(align - 1));
-        }
-
-        if VERIFY_PLAN.with(|v| v.get()) || mahbot_rlx_ir::env::flag("RLX_PLAN_VERIFY") {
-            let mut candidates = vec![0usize];
-            for &(p_off, p_size, _, _) in &placed {
-                candidates.push(p_off + p_size);
-            }
-            candidates.sort_unstable();
-            candidates.dedup();
-            let mut want: Option<usize> = None;
-            for &cand in &candidates {
-                let a = (cand + align - 1) & !(align - 1);
-                let end = a + placement_size;
-                let conflict = placed.iter().any(|&(p_off, p_size, p_birth, p_death)| {
-                    a < p_off + p_size
-                        && end > p_off
-                        && buf.birth <= p_death
-                        && buf.death >= p_birth
-                });
-                if !conflict && want.is_none_or(|w| a < w) {
-                    want = Some(a);
-                }
-            }
-            let want = want.unwrap_or_else(|| (arena_size + align - 1) & !(align - 1));
-            assert_eq!(
-                best_offset,
-                Some(want),
-                "plan sweep disagrees with the candidate scan for buffer {:?} \
-                 (size {}, live {}..{})",
-                buf.id,
-                buf.size,
-                buf.birth,
-                buf.death
-            );
         }
 
         let aligned = if opts.arena_no_reuse {
@@ -1512,92 +1439,6 @@ fn plan_memory_aligned_once(
         }
     }
 
-    // ── Optional invariant self-check (RLX_MEM_VERIFY) ───────
-    if mahbot_rlx_ir::env::flag("RLX_MEM_VERIFY") {
-        let mut violations = 0usize;
-        for (i, a) in buffers.iter().enumerate() {
-            let Some(sa) = assignments.get(&a.id) else {
-                continue;
-            };
-            let a_end = sa.offset + a.size.max(1);
-            for b in &buffers[i + 1..] {
-                let Some(sb) = assignments.get(&b.id) else {
-                    continue;
-                };
-                let b_end = sb.offset + b.size.max(1);
-                // `.max(1)`'d, so a zero-size buffer still conflicts.
-                let mem = sa.offset < b_end && a_end > sb.offset;
-                let time = a.birth <= b.death && a.death >= b.birth;
-                if mem && time {
-                    violations += 1;
-                    if violations <= 20 {
-                        eprintln!(
-                            "[mem-verify] OVERLAP {:?} off={}..{} live[{},{}] <> {:?} off={}..{} live[{},{}]",
-                            a.id,
-                            sa.offset,
-                            a_end,
-                            a.birth,
-                            a.death,
-                            b.id,
-                            sb.offset,
-                            b_end,
-                            b.birth,
-                            b.death,
-                        );
-                    }
-                }
-            }
-        }
-        eprintln!(
-            "[mem-verify] {violations} live+memory overlaps among {} real buffers",
-            buffers.len()
-        );
-
-        let mut read_after_death = 0usize;
-        for (step, node) in graph.nodes().iter().enumerate() {
-            for &input in &node.inputs {
-                let (root, _off) = resolve_view_root(graph, input);
-                if let Some(&(_b, d)) = ranges.get(&root) {
-                    if d < step {
-                        read_after_death += 1;
-                        if read_after_death <= 20 {
-                            eprintln!(
-                                "[mem-verify] READ-AFTER-DEATH node {:?} step={step} reads {:?} (via {:?}) whose death={d}",
-                                node.id, root, input,
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        eprintln!("[mem-verify] {read_after_death} reads-after-death");
-
-        // Third check: a VIEW must fit inside its root's slot, or it reads past
-        // the root into a neighbouring buffer — corruption the checks above miss,
-        // since views are not in `buffers`.
-        let mut view_ovf = 0usize;
-        for node in graph.nodes() {
-            if pure_view_offset(graph, node).is_none() {
-                continue;
-            }
-            let (root, off) = resolve_view_root(graph, node.id);
-            let view_size = node_slot_bytes(node, width, keep_native.contains(&node.id));
-            let root_size = node_slot_bytes(graph.node(root), width, keep_native.contains(&root));
-            if off + view_size > root_size {
-                view_ovf += 1;
-                if view_ovf <= 20 {
-                    eprintln!(
-                        "[mem-verify] VIEW-OVERFLOW node {:?} off={off}+size={view_size} > root {:?} size={root_size} (by {})",
-                        node.id,
-                        root,
-                        (off + view_size) - root_size,
-                    );
-                }
-            }
-        }
-        eprintln!("[mem-verify] {view_ovf} view-past-root overflows");
-    }
-
     let schedule = graph.topo_order().collect();
 
     MemoryPlan {
@@ -1606,14 +1447,6 @@ fn plan_memory_aligned_once(
         schedule,
         in_place,
     }
-}
-
-#[cfg(test)]
-fn with_plan_verify<R>(f: impl FnOnce() -> R) -> R {
-    VERIFY_PLAN.with(|v| v.set(true));
-    let r = f();
-    VERIFY_PLAN.with(|v| v.set(false));
-    r
 }
 
 #[cfg(test)]
@@ -1776,96 +1609,6 @@ mod tests {
                 ne * 4,
                 "f32 input {p:?}"
             );
-        }
-    }
-
-    /// The sweep must place every buffer exactly where the cubic candidate scan
-    /// did, and the answer must be sound.
-    #[test]
-    fn plan_sweep_matches_candidate_scan() {
-        use mahbot_rlx_ir::infer::GraphExt;
-        let opts = MemoryPlanOptions {
-            pin_output_ancestors: false,
-            ..MemoryPlanOptions::inference()
-        };
-
-        let mut g = Graph::new("deep");
-        let mut x = g.input("x", Shape::new(&[32, 64], DType::F32));
-        for i in 0..200 {
-            let w = 32 + (i % 7) * 16;
-            let p = g.param(format!("w{i}"), Shape::new(&[64, w], DType::F32));
-            let m = g.mm(x, p);
-            let r = g.relu(m);
-            let p2 = g.param(format!("v{i}"), Shape::new(&[w, 64], DType::F32));
-            x = g.mm(r, p2);
-        }
-        g.set_outputs(vec![x]);
-        let plan = with_plan_verify(|| plan_memory_with_options(&g, 128, opts));
-        assert!(
-            plan.assignments.len() > 400,
-            "expected a large plan, got {}",
-            plan.assignments.len()
-        );
-
-        let ranges = compute_live_ranges_opts(&g, false);
-        let placed: Vec<_> = plan
-            .assignments
-            .iter()
-            .filter_map(|(id, slot)| ranges.get(id).map(|&(b, d)| (slot.offset, slot.size, b, d)))
-            .collect();
-        for (i, &(o1, s1, b1, d1)) in placed.iter().enumerate() {
-            for &(o2, s2, b2, d2) in &placed[i + 1..] {
-                let mem = o1 < o2 + s2 && o2 < o1 + s1;
-                let time = b1 <= d2 && b2 <= d1;
-                assert!(
-                    !(mem && time),
-                    "overlap: [{o1},{s1}) {b1}..{d1} vs [{o2},{s2}) {b2}..{d2}"
-                );
-            }
-        }
-
-        for seed in 0..6u64 {
-            let mut rng = seed
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            let mut next = |m: u64| {
-                rng = rng
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(1442695040888963407);
-                (rng >> 33) % m
-            };
-            let mut g = Graph::new("branchy");
-            let mut x = g.input("x", Shape::new(&[16, 32], DType::F32));
-            let mut pending: Vec<(usize, NodeId, usize)> = Vec::new();
-            for i in 0..60 {
-                let p = g.param(format!("p{i}"), Shape::new(&[32, 32], DType::F32));
-                let m = g.mm(x, p);
-                x = g.relu(m);
-                if next(3) == 0 {
-                    let w = 8 + 8 * next(12) as usize;
-                    let ps = g.param(format!("s{i}"), Shape::new(&[32, w], DType::F32));
-                    let side = g.mm(x, ps);
-                    pending.push((i + 1 + next(20) as usize, side, w));
-                }
-                let (due, rest): (Vec<_>, Vec<_>) =
-                    pending.into_iter().partition(|&(at, _, _)| at <= i);
-                pending = rest;
-                for (_, side, w) in due {
-                    let q = g.param(
-                        format!("q{i}_{w}_{}", side.0),
-                        Shape::new(&[w, 32], DType::F32),
-                    );
-                    let back = g.mm(side, q);
-                    x = g.add(x, back);
-                }
-            }
-            for (k, (_, side, w)) in pending.into_iter().enumerate() {
-                let q = g.param(format!("tail{k}"), Shape::new(&[w, 32], DType::F32));
-                let back = g.mm(side, q);
-                x = g.add(x, back);
-            }
-            g.set_outputs(vec![x]);
-            let _ = with_plan_verify(|| plan_memory_with_options(&g, 64, opts));
         }
     }
 

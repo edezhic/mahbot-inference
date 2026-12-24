@@ -2,38 +2,22 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Tensor shapes with static and dynamic dimensions.
+//! Tensor shapes.
 
 use crate::DType;
 use smallvec::SmallVec;
 
-/// A single dimension — either a concrete size or a symbolic dynamic dim.
+/// A single dimension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Dim {
-    /// Known at graph construction time.
+    /// A concrete size.
     Static(usize),
-    /// Unknown until runtime. Identified by a symbol index so that
-    /// `Dim::Dynamic(0)` in two shapes means "same unknown size".
-    Dynamic(u32),
 }
 
 impl Dim {
     pub fn unwrap_static(self) -> usize {
-        match self {
-            Self::Static(n) => n,
-            Self::Dynamic(s) => panic!("expected static dim, got dynamic symbol {s}"),
-        }
-    }
-
-    pub fn is_static(self) -> bool {
-        matches!(self, Self::Static(_))
-    }
-
-    pub fn static_value(self) -> Option<usize> {
-        match self {
-            Self::Static(n) => Some(n),
-            Self::Dynamic(_) => None,
-        }
+        let Self::Static(n) = self;
+        n
     }
 }
 
@@ -45,10 +29,8 @@ impl From<usize> for Dim {
 
 impl core::fmt::Display for Dim {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::Static(n) => write!(f, "{n}"),
-            Self::Dynamic(s) => write!(f, "?{s}"),
-        }
+        let Self::Static(n) = self;
+        write!(f, "{n}")
     }
 }
 
@@ -67,7 +49,7 @@ impl Shape {
         }
     }
 
-    /// Create a shape with mixed static/dynamic dimensions.
+    /// Create a shape from dimensions.
     pub fn from_dims(dims: &[Dim], dtype: DType) -> Self {
         Self {
             dims: dims.into(),
@@ -102,75 +84,24 @@ impl Shape {
         })
     }
 
-    /// Static dimensions as `usize`, panicking if any dim is dynamic.
-    ///
-    /// # Panics
-    ///
-    /// Panics on a dynamic dim; use [`Shape::try_static_dims`] when a dynamic
-    /// dim should yield `None` instead.
+    /// Dimensions as `usize`.
     pub fn static_dims(&self) -> Vec<usize> {
         self.dims.iter().map(|d| d.unwrap_static()).collect()
     }
 
-    /// Static dimensions as `usize`, or `None` if any dim is dynamic.
-    pub fn try_static_dims(&self) -> Option<Vec<usize>> {
-        self.dims.iter().map(|d| d.static_value()).collect()
-    }
-
-    /// Set of dynamic dim symbols this shape references. Useful for
-    /// "what bindings does this graph need?" queries on inputs.
-    pub fn dynamic_symbols(&self) -> Vec<u32> {
-        let mut syms: Vec<u32> = self
-            .dims
-            .iter()
-            .filter_map(|d| match d {
-                Dim::Dynamic(s) => Some(*s),
-                _ => None,
-            })
-            .collect();
-        syms.sort();
-        syms.dedup();
-        syms
-    }
-
-    pub fn bind(&self, bindings: &DimBinding) -> Self {
-        let dims = self
-            .dims
-            .iter()
-            .map(|d| match d {
-                Dim::Dynamic(s) => match bindings.get(*s) {
-                    Some(n) => Dim::Static(n),
-                    None => *d,
-                },
-                _ => *d,
-            })
-            .collect();
-        Self {
-            dims,
-            dtype: self.dtype,
-        }
-    }
-
-    /// Total number of elements (only if all dims are static).
+    /// Total number of elements.
     pub fn num_elements(&self) -> Option<usize> {
         let mut total = 1usize;
         for d in &self.dims {
-            match d {
-                Dim::Static(n) => total = total.checked_mul(*n)?,
-                Dim::Dynamic(_) => return None,
-            }
+            let Dim::Static(n) = d;
+            total = total.checked_mul(*n)?;
         }
         Some(total)
     }
 
-    /// Total size in bytes (only if all dims are static).
+    /// Total size in bytes.
     pub fn size_bytes(&self) -> Option<usize> {
         self.num_elements().map(|n| n * self.dtype.size_bytes())
-    }
-
-    /// True if all dimensions are statically known.
-    pub fn is_static(&self) -> bool {
-        self.dims.iter().all(|d| d.is_static())
     }
 
     /// Replace a dimension.
@@ -259,12 +190,12 @@ pub fn broadcast(a: &Shape, b: &Shape) -> Result<Shape, String> {
 }
 
 fn broadcast_dim(a: Dim, b: Dim) -> Result<Dim, String> {
-    match (a, b) {
-        (Dim::Static(1), d) | (d, Dim::Static(1)) => Ok(d),
-        (Dim::Static(x), Dim::Static(y)) if x == y => Ok(Dim::Static(x)),
-        (Dim::Static(x), Dim::Static(y)) => Err(format!("cannot broadcast {x} with {y}")),
-        (Dim::Dynamic(s), Dim::Dynamic(t)) if s == t => Ok(Dim::Dynamic(s)),
-        (Dim::Dynamic(_), _) | (_, Dim::Dynamic(_)) => Ok(a), // keep first dynamic
+    let (Dim::Static(x), Dim::Static(y)) = (a, b);
+    match (x, y) {
+        (1, y) => Ok(Dim::Static(y)),
+        (x, 1) => Ok(Dim::Static(x)),
+        (x, y) if x == y => Ok(Dim::Static(x)),
+        (x, y) => Err(format!("cannot broadcast {x} with {y}")),
     }
 }
 
@@ -283,14 +214,9 @@ pub fn matmul_shape(lhs: &Shape, rhs: &Shape) -> Result<Shape, String> {
     let n = rhs.dims[rhs.rank() - 1];
 
     // Verify K dimensions match
-    match (k1, k2) {
-        (Dim::Static(a), Dim::Static(b)) if a != b => {
-            return Err(format!("matmul K mismatch: {a} vs {b}"));
-        }
-        (Dim::Dynamic(s), Dim::Dynamic(t)) if s != t => {
-            return Err(format!("matmul K mismatch: ?{s} vs ?{t}"));
-        }
-        _ => {}
+    let (Dim::Static(a), Dim::Static(b)) = (k1, k2);
+    if a != b {
+        return Err(format!("matmul K mismatch: {a} vs {b}"));
     }
 
     // Broadcast batch dimensions
@@ -336,17 +262,12 @@ pub fn dequant_matmul_shape(lhs: &Shape, rhs: &Shape) -> Result<Shape, String> {
     let n = rhs.dims[0];
     let k_rhs = rhs.dims[1];
 
-    match (k_lhs, k_rhs) {
-        (Dim::Static(a), Dim::Static(b)) if a != b => {
-            return Err(format!(
-                "dequant matmul K mismatch: {a} vs {b} — the GGUF weight is \
-                 `[n, k]`, so K is its last axis, not its first"
-            ));
-        }
-        (Dim::Dynamic(s), Dim::Dynamic(t)) if s != t => {
-            return Err(format!("dequant matmul K mismatch: ?{s} vs ?{t}"));
-        }
-        _ => {}
+    let (Dim::Static(a), Dim::Static(b)) = (k_lhs, k_rhs);
+    if a != b {
+        return Err(format!(
+            "dequant matmul K mismatch: {a} vs {b} — the GGUF weight is \
+             `[n, k]`, so K is its last axis, not its first"
+        ));
     }
 
     let mut dims: SmallVec<[Dim; 4]> = lhs.dims[..lhs.rank() - 2].into();
@@ -434,13 +355,11 @@ pub fn narrow_shape_at(
     if axis >= input.rank() {
         return Err(format!("axis {axis} >= rank {}", input.rank()));
     }
-    // A dynamic axis has no bound to check against at build time.
-    if let Dim::Static(extent) = input.dim(axis) {
-        if start + len > extent {
-            return Err(format!(
-                "narrow: window start {start} + len {len} exceeds axis {axis} extent {extent}"
-            ));
-        }
+    let extent = input.dim(axis).unwrap_static();
+    if start + len > extent {
+        return Err(format!(
+            "narrow: window start {start} + len {len} exceeds axis {axis} extent {extent}"
+        ));
     }
     Ok(input.clone().with_dim(axis, Dim::Static(len)))
 }
@@ -458,14 +377,8 @@ pub fn pad_shape(input: &Shape, pads: &[[usize; 2]]) -> Result<Shape, String> {
         if before == 0 && after == 0 {
             continue;
         }
-        match input.dims[axis] {
-            Dim::Static(n) => out = out.with_dim(axis, Dim::Static(n + before + after)),
-            Dim::Dynamic(_) => {
-                return Err(format!(
-                    "pad: cannot pad dynamic axis {axis} by ({before},{after})"
-                ));
-            }
-        }
+        let n = input.dims[axis].unwrap_static();
+        out = out.with_dim(axis, Dim::Static(n + before + after));
     }
     Ok(out)
 }
@@ -476,8 +389,7 @@ pub fn concat_shape(inputs: &[&Shape], axis: usize) -> Result<Shape, String> {
         return Err("concat: no inputs".into());
     }
     let base = inputs[0];
-    let mut static_sum = 0usize;
-    let mut dyn_sym: Option<u32> = None;
+    let mut sum = 0usize;
     for s in inputs {
         if s.rank() == 0 {
             return Err("concat: input has rank 0".into());
@@ -494,40 +406,17 @@ pub fn concat_shape(inputs: &[&Shape], axis: usize) -> Result<Shape, String> {
             if d == ax {
                 continue;
             }
-            if let (Dim::Static(a), Dim::Static(b)) = (s.dims[d], base.dims[d])
-                && a != b
-            {
+            let (a, b) = (s.dims[d].unwrap_static(), base.dims[d].unwrap_static());
+            if a != b {
                 return Err(format!(
                     "concat: axis {d} mismatch {a} vs {b} (concat axis is {axis});                      all axes but the concat axis must match"
                 ));
             }
         }
-        match s.dims[ax] {
-            Dim::Static(n) => static_sum += n,
-            Dim::Dynamic(sym) => {
-                if let Some(prev) = dyn_sym {
-                    if prev != sym {
-                        return Err(format!(
-                            "concat: mismatched dynamic symbols {prev} vs {sym} on axis {axis}"
-                        ));
-                    }
-                }
-                dyn_sym = Some(sym);
-            }
-        }
+        sum += s.dims[ax].unwrap_static();
     }
-    let out_dim = match dyn_sym {
-        None => Dim::Static(static_sum),
-        Some(sym) if static_sum == 0 => Dim::Dynamic(sym),
-        Some(sym) => {
-            // Mixed static + dynamic (e.g. conv_state || qkv). After `bind_graph`,
-            // `sync_concat_shapes` recomputes from concrete input shapes.
-            let _ = static_sum;
-            Dim::Dynamic(sym)
-        }
-    };
     let out_axis = axis.min(base.rank().saturating_sub(1));
-    Ok(base.clone().with_dim(out_axis, out_dim))
+    Ok(base.clone().with_dim(out_axis, Dim::Static(sum)))
 }
 
 /// Gather (embedding lookup): table\[V,D\] + indices\[B,S\] → \[B,S,D\].
@@ -553,69 +442,38 @@ pub fn reshape_shape(input: &Shape, new_shape: &[i64]) -> Result<Shape, String> 
         return Err("reshape: at most one -1".into());
     }
 
-    if input.is_static() {
-        let known_product: i64 = new_shape.iter().filter(|&&d| d != -1).product();
-        let mut dims = SmallVec::new();
-        for &d in new_shape {
-            if d == -1 {
-                let total = input
-                    .num_elements()
-                    .ok_or_else(|| "reshape: input has dynamic dims".to_string())?;
-                let inferred = total as i64 / known_product.max(1);
-                dims.push(Dim::Static(inferred as usize));
-            } else if d < 0 {
-                return Err(format!("reshape: invalid dim {d}"));
-            } else {
-                dims.push(Dim::Static(d as usize));
-            }
-        }
-        if let Some(total) = input.num_elements() {
-            let out_total: usize = dims
-                .iter()
-                .map(|d: &Dim| d.unwrap_static())
-                .try_fold(1usize, |a, d| a.checked_mul(d))
-                .unwrap_or(usize::MAX);
-            if out_total != total {
-                return Err(format!(
-                    "reshape: {:?} ({total} elements) -> {new_shape:?} ({out_total} elements); \
-                     a reshape must preserve the element count",
-                    input.dims()
-                ));
-            }
-        }
-
-        return Ok(Shape {
-            dims,
-            dtype: input.dtype,
-        });
-    }
-
-    // Symbolic input: map `-1` to the sole dynamic symbol when unambiguous
-    // (qwen35 prefill with batch=1 and `sym::SEQ`), otherwise keep dynamic.
-    let dyn_syms = input.dynamic_symbols();
-    let neg_idx = new_shape.iter().position(|&d| d == -1);
-    let mut out_dims: SmallVec<[Dim; 4]> = SmallVec::new();
-    for (i, &d) in new_shape.iter().enumerate() {
-        if Some(i) == neg_idx {
-            continue;
-        }
-        if d < 0 {
+    let known_product: i64 = new_shape.iter().filter(|&&d| d != -1).product();
+    let mut dims = SmallVec::new();
+    for &d in new_shape {
+        if d == -1 {
+            let total = input
+                .num_elements()
+                .ok_or_else(|| "reshape: input element count overflows".to_string())?;
+            let inferred = total as i64 / known_product.max(1);
+            dims.push(Dim::Static(inferred as usize));
+        } else if d < 0 {
             return Err(format!("reshape: invalid dim {d}"));
-        }
-        out_dims.push(Dim::Static(d as usize));
-    }
-    if let Some(ni) = neg_idx {
-        let inferred = if dyn_syms.len() == 1 {
-            Dim::Dynamic(dyn_syms[0])
-        } else if dyn_syms.is_empty() {
-            return Err("reshape: cannot infer -1 on static input".into());
         } else {
-            Dim::Dynamic(crate::dynamic::sym::ROWS)
-        };
-        out_dims.insert(ni, inferred);
+            dims.push(Dim::Static(d as usize));
+        }
     }
+    if let Some(total) = input.num_elements() {
+        let out_total: usize = dims
+            .iter()
+            .map(|d: &Dim| d.unwrap_static())
+            .try_fold(1usize, |a, d| a.checked_mul(d))
+            .unwrap_or(usize::MAX);
+        if out_total != total {
+            return Err(format!(
+                "reshape: {:?} ({total} elements) -> {new_shape:?} ({out_total} elements); \
+                 a reshape must preserve the element count",
+                input.dims()
+            ));
+        }
+    }
+
     Ok(Shape {
-        dims: out_dims,
+        dims,
         dtype: input.dtype,
     })
 }
@@ -625,29 +483,13 @@ pub fn leading_flatten_fused_shape(input: &Shape) -> Option<Shape> {
     if input.rank() < 2 {
         return None;
     }
-    let Dim::Static(h) = input.dim(input.rank() - 1) else {
-        return None;
-    };
+    let h = input.dim(input.rank() - 1).unwrap_static();
     let leading = &input.dims()[..input.rank() - 1];
-    let lead_dim = if leading.iter().all(|d| d.is_static()) {
-        Dim::Static(leading.iter().map(|d| d.unwrap_static()).product::<usize>())
-    } else {
-        let mut syms: Vec<u32> = leading
-            .iter()
-            .filter_map(|d| match d {
-                Dim::Dynamic(s) => Some(*s),
-                _ => None,
-            })
-            .collect();
-        syms.sort();
-        syms.dedup();
-        match syms.len() {
-            0 => Dim::Static(leading.iter().map(|d| d.unwrap_static()).product::<usize>()),
-            1 => Dim::Dynamic(syms[0]),
-            _ => Dim::Dynamic(crate::dynamic::sym::ROWS),
-        }
-    };
-    Some(Shape::from_dims(&[lead_dim, Dim::Static(h)], input.dtype()))
+    let lead = leading.iter().map(|d| d.unwrap_static()).product::<usize>();
+    Some(Shape::from_dims(
+        &[Dim::Static(lead), Dim::Static(h)],
+        input.dtype(),
+    ))
 }
 
 /// Match `Reshape { new_shape }` after RmsNorm when fusing to a single op.
@@ -656,17 +498,11 @@ pub fn leading_flatten_shape(input: &Shape, new_shape: &[i64]) -> Option<Shape> 
         return None;
     }
     let flat = leading_flatten_fused_shape(input)?;
-    let Dim::Static(h) = input.dim(input.rank() - 1) else {
-        return None;
-    };
+    let h = input.dim(input.rank() - 1).unwrap_static();
     if new_shape[1] as usize != h {
         return None;
     }
-    match flat.dim(0) {
-        Dim::Static(lead) if new_shape[0] as usize == lead => Some(flat),
-        Dim::Dynamic(_) if new_shape[0] == -1 => Some(flat),
-        _ => None,
-    }
+    (new_shape[0] as usize == flat.dim(0).unwrap_static()).then_some(flat)
 }
 
 /// Attention: output shape = Q shape.
@@ -796,7 +632,7 @@ pub fn conv_transpose2d_output_shape(
     if input.rank() != 4 || weight.rank() != 4 {
         return Err("conv_transpose2d requires NCHW input and 4-D weight".into());
     }
-    // Preserve the batch dim (it may be dynamic) — mirror `conv2d_output_shape`.
+    // Preserve the batch dim — mirror `conv2d_output_shape`.
     let n = input.dim(0);
     let c_in = input.dim(1).unwrap_static();
     let h = input.dim(2).unwrap_static();
@@ -863,18 +699,16 @@ pub fn kv_append_shape(
             cache.dtype()
         ));
     }
-    if let Dim::Static(cap) = cache.dim(axis)
-        && pos >= cap
-    {
+    let cap = cache.dim(axis).unwrap_static();
+    if pos >= cap {
         return Err(format!(
             "kv_append: pos {pos} is past the cache's axis-{axis} capacity {cap} — \
              the cache must be sized to the CAPACITY it will grow to, not to the \
              number of rows it currently holds"
         ));
     }
-    if let Dim::Static(n) = row.dim(axis)
-        && n != 1
-    {
+    let n = row.dim(axis).unwrap_static();
+    if n != 1 {
         return Err(format!(
             "kv_append: row axis-{axis} extent is {n}, must be 1 (one step)"
         ));
@@ -883,9 +717,8 @@ pub fn kv_append_shape(
         if i == axis {
             continue;
         }
-        if let (Dim::Static(c), Dim::Static(r)) = (cache.dim(i), row.dim(i))
-            && c != r
-        {
+        let (c, r) = (cache.dim(i).unwrap_static(), row.dim(i).unwrap_static());
+        if c != r {
             return Err(format!(
                 "kv_append: row dim {i} is {r}, cache dim {i} is {c} — every axis but \
                  {axis} must match or the copy walks off the row"
@@ -904,32 +737,12 @@ mod tests {
     }
 
     #[test]
-    fn static_and_dynamic_shapes_report_their_extents() {
+    fn shapes_report_their_extents() {
         let s = f32s(&[4, 15, 384]);
         assert_eq!(s.rank(), 3);
         assert_eq!(s.num_elements(), Some(4 * 15 * 384));
         assert_eq!(s.size_bytes(), Some(4 * 15 * 384 * 4));
-        assert!(s.is_static());
         assert_eq!(format!("{s}"), "[4, 15, 384] f32");
-
-        let d = Shape::from_dims(
-            &[Dim::Dynamic(0), Dim::Dynamic(1), Dim::Static(384)],
-            DType::F32,
-        );
-        assert_eq!(d.rank(), 3);
-        assert_eq!(d.num_elements(), None);
-        assert!(!d.is_static());
-        assert_eq!(format!("{d}"), "[?0, ?1, 384] f32");
-        let s = Shape::from_dims(
-            &[
-                Dim::Dynamic(1),
-                Dim::Static(384),
-                Dim::Dynamic(0),
-                Dim::Dynamic(1),
-            ],
-            DType::F32,
-        );
-        assert_eq!(s.dynamic_symbols(), vec![0, 1]);
     }
 
     #[test]
@@ -991,46 +804,5 @@ mod tests {
         assert_eq!(r, f32s(&[4, 6]));
         let r = gather_shape(&f32s(&[2, 5, 7]), &Shape::new(&[3, 4], DType::I64), 1).unwrap();
         assert_eq!(r, f32s(&[2, 3, 4, 7]));
-    }
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct DimBinding {
-    map: std::collections::HashMap<u32, usize>,
-}
-
-impl DimBinding {
-    pub fn new() -> Self {
-        Self::default()
-    }
-    pub fn set(&mut self, symbol: u32, size: usize) -> Option<usize> {
-        self.map.insert(symbol, size)
-    }
-    pub fn get(&self, symbol: u32) -> Option<usize> {
-        self.map.get(&symbol).copied()
-    }
-    pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
-    }
-    pub fn len(&self) -> usize {
-        self.map.len()
-    }
-    pub fn iter(&self) -> impl Iterator<Item = (u32, usize)> + '_ {
-        self.map.iter().map(|(&s, &n)| (s, n))
-    }
-
-    pub fn with(mut self, symbol: u32, size: usize) -> Self {
-        self.set(symbol, size);
-        self
-    }
-}
-
-impl FromIterator<(u32, usize)> for DimBinding {
-    fn from_iter<I: IntoIterator<Item = (u32, usize)>>(iter: I) -> Self {
-        let mut b = Self::new();
-        for (s, n) in iter {
-            b.set(s, n);
-        }
-        b
     }
 }

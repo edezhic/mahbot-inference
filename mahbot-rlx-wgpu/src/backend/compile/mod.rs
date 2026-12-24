@@ -3,29 +3,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use mahbot_rlx_ir::Graph;
-use mahbot_rlx_ir::dynamic::has_dynamic_dims;
-use mahbot_rlx_ir::shape::DimBinding;
 
 use super::*;
 
 mod lower;
 
 impl WgpuExecutable {
-    /// Compile against an explicit `DimBinding`. Symbols not in the binding stay dynamic — and then
-    /// `compile` will panic with the usual diagnostic.
-    pub fn compile_with_bindings(graph: Graph, bindings: &DimBinding) -> Self {
-        if bindings.is_empty() {
-            return Self::compile(graph);
-        }
-        let mut fresh = Graph::new(&graph.name);
-        for node in graph.nodes() {
-            let bound = node.shape.bind(bindings);
-            fresh.add_node(node.op.clone(), node.inputs.clone(), bound);
-        }
-        fresh.set_outputs(graph.outputs.clone());
-        Self::compile(fresh)
-    }
-
     pub fn compile(graph: Graph) -> Self {
         Self::compile_with_gemm_coop(
             graph,
@@ -34,13 +17,6 @@ impl WgpuExecutable {
     }
 
     pub fn compile_with_gemm_coop(graph: Graph, gemm_coop: bool) -> Self {
-        if has_dynamic_dims(&graph) {
-            return Self::deferred(graph, gemm_coop);
-        }
-        Self::compile_static_inner(graph, gemm_coop)
-    }
-
-    pub(crate) fn compile_static_inner(graph: Graph, gemm_coop: bool) -> Self {
-        lower::compile_static_inner(graph, gemm_coop)
+        lower::compile_with_gemm_coop(graph, gemm_coop)
     }
 }

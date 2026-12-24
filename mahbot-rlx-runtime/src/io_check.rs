@@ -125,15 +125,13 @@ pub struct TensorInfo {
     /// Empty for an output the graph does not name.
     pub name: String,
     pub dtype: DType,
-    /// Static shape; `None` when a dim is symbolic.
-    pub shape: Option<Vec<usize>>,
+    pub shape: Vec<usize>,
 }
 
 #[derive(Debug, Clone)]
 struct Tensor {
     dtype: DType,
-    /// Static shape; `None` when any dim is symbolic.
-    shape: Option<Vec<usize>>,
+    shape: Vec<usize>,
     row: Option<usize>,
 }
 
@@ -156,19 +154,19 @@ impl IoSpec {
         let mut s = Self::default();
         let tensor = |shape: &mahbot_rlx_ir::Shape| Tensor {
             dtype: shape.dtype(),
-            shape: shape.try_static_dims(),
+            shape: shape.static_dims(),
             row: None,
         };
         let mut rows: HashMap<mahbot_rlx_ir::NodeId, usize> = HashMap::new();
         for n in graph.nodes() {
             if let (Op::KvAppend { axis, .. }, Some(&cache)) = (&n.op, n.inputs.first()) {
                 let dims = graph.shape(cache).dims();
-                let row = dims.iter().skip(axis + 1).try_fold(1usize, |acc, d| {
-                    d.is_static().then(|| acc * d.unwrap_static())
-                });
-                if let Some(row) = row {
-                    rows.insert(cache, row);
-                }
+                let row: usize = dims
+                    .iter()
+                    .skip(axis + 1)
+                    .map(|d| d.unwrap_static())
+                    .product();
+                rows.insert(cache, row);
             }
         }
         s.outputs = graph
@@ -270,17 +268,15 @@ impl IoSpec {
     }
 
     pub(crate) fn note_param(&mut self, name: &str, elems: Option<usize>) -> Result<(), IoError> {
-        if let (Some(t), Some(got)) = (self.params.get(name), elems)
-            && let Some(shape) = &t.shape
-        {
-            let want: usize = shape.iter().product();
+        if let (Some(t), Some(got)) = (self.params.get(name), elems) {
+            let want: usize = t.shape.iter().product();
             if got != want {
                 return Err(IoError::WrongLength {
                     name: name.to_string(),
                     kind: "param",
                     got,
                     want,
-                    shape: shape.clone(),
+                    shape: t.shape.clone(),
                 });
             }
         }
@@ -303,8 +299,8 @@ impl IoSpec {
                     closest: closest(name, self.inputs.keys()),
                 });
             };
-            if let (Some(shape), Some(got)) = (&t.shape, elems) {
-                let want: usize = shape.iter().product();
+            if let Some(got) = elems {
+                let want: usize = t.shape.iter().product();
                 let filled_rows = t
                     .row
                     .is_some_and(|row| row > 0 && got <= want && got % row == 0);
@@ -314,7 +310,7 @@ impl IoSpec {
                         kind: "input",
                         got,
                         want,
-                        shape: shape.clone(),
+                        shape: t.shape.clone(),
                     });
                 }
             }
@@ -376,15 +372,12 @@ impl IoSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mahbot_rlx_ir::{Dim, Shape};
+    use mahbot_rlx_ir::Shape;
 
     fn spec() -> IoSpec {
         let mut g = Graph::new("t");
         g.input("tokens", Shape::new(&[2, 4], DType::F32));
-        g.input(
-            "x",
-            Shape::from_dims(&[Dim::Dynamic(1), Dim::Static(3)], DType::F32),
-        );
+        g.input("x", Shape::new(&[1, 3], DType::F32));
         g.param("w", Shape::new(&[4, 3], DType::F32));
         IoSpec::from_graph(&g)
     }
@@ -428,9 +421,9 @@ mod tests {
     }
 
     #[test]
-    fn symbolic_inputs_and_params_by_name_pass() {
+    fn inputs_and_params_by_name_pass() {
         let s = spec();
-        assert!(s.check_inputs([("x", Some(999)), ("w", Some(12))]).is_ok());
+        assert!(s.check_inputs([("x", Some(3)), ("w", Some(12))]).is_ok());
     }
 
     #[test]
@@ -447,8 +440,8 @@ mod tests {
         let names: Vec<String> = s.input_infos().into_iter().map(|t| t.name).collect();
         assert_eq!(names, ["tokens", "x"]);
         let x = &s.input_infos()[1];
-        assert_eq!(x.shape, None, "symbolic");
-        assert_eq!(s.param_infos()[0].shape, Some(vec![4, 3]));
+        assert_eq!(x.shape, vec![1, 3]);
+        assert_eq!(s.param_infos()[0].shape, vec![4, 3]);
     }
 
     #[test]

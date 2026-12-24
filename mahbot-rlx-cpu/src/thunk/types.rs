@@ -3,80 +3,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::thunk::*;
-/// Storage width of one lane of a fused region operand.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LaneKind {
-    F32,
-    F16,
-    Bf16,
-    F64,
-}
-
-impl LaneKind {
-    /// Pick the lane from the width the memory plan actually assigned.
-    pub fn resolve(dtype: mahbot_rlx_ir::DType, elem_bytes: usize) -> Self {
-        match (dtype, elem_bytes) {
-            (mahbot_rlx_ir::DType::F16, 2) => LaneKind::F16,
-            (mahbot_rlx_ir::DType::BF16, 2) => LaneKind::Bf16,
-            (mahbot_rlx_ir::DType::F64, 8) => LaneKind::F64,
-            _ => LaneKind::F32,
-        }
-    }
-
-    /// Read one lane and widen it to the region's `f32` working precision.
-    ///
-    /// # Safety
-    /// `base + off` must point at a slot of at least `(idx + 1)` lanes.
-    #[inline(always)]
-    pub unsafe fn load(self, base: *const u8, off: usize, idx: usize) -> f32 {
-        unsafe {
-            let p = base.add(off);
-            match self {
-                LaneKind::F32 => *(p as *const f32).add(idx),
-                LaneKind::F16 => half::f16::from_bits(*(p as *const u16).add(idx)).to_f32(),
-                LaneKind::Bf16 => half::bf16::from_bits(*(p as *const u16).add(idx)).to_f32(),
-                LaneKind::F64 => *(p as *const f64).add(idx) as f32,
-            }
-        }
-    }
-
-    /// Narrow the region's `f32` result back into one lane.
-    ///
-    /// # Safety
-    /// `base + off` must point at a writable slot of at least `(idx + 1)` lanes.
-    #[inline(always)]
-    pub unsafe fn store(self, base: *mut u8, off: usize, idx: usize, v: f32) {
-        unsafe {
-            let p = base.add(off);
-            match self {
-                LaneKind::F32 => *(p as *mut f32).add(idx) = v,
-                LaneKind::F16 => *(p as *mut u16).add(idx) = half::f16::from_f32(v).to_bits(),
-                LaneKind::Bf16 => *(p as *mut u16).add(idx) = half::bf16::from_f32(v).to_bits(),
-                LaneKind::F64 => *(p as *mut f64).add(idx) = v as f64,
-            }
-        }
-    }
-}
-
 /// A pre-compiled kernel call with all args resolved to arena offsets.
 #[derive(Clone, strum_macros::IntoStaticStr)]
 pub enum Thunk {
     /// Skip (Input/Param already in arena)
     Nop,
-    /// Fused element-wise region: ONE pass applies the whole `chain` of scalar steps per output element
-    /// (bias-add → relu → … collapse into a single kernel, no intermediate tensors).
-    ElementwiseRegion {
-        dst: usize,
-        len: u32,
-        input_offs: Vec<usize>,
-        chain: Vec<mahbot_rlx_ir::op::ChainStep>,
-        scalar_input_mask: u32,
-        input_modulus: [u32; 16],
-        /// Storage lane of each input, parallel to `input_offs`.
-        in_lanes: Vec<LaneKind>,
-        /// Storage lane of `dst`.
-        out_lane: LaneKind,
-    },
     /// C = A @ B (BLAS sgemm)
     Sgemm {
         a: usize,
@@ -677,42 +608,6 @@ pub enum Thunk {
         scheme: mahbot_rlx_ir::quant::QuantScheme,
     },
 
-    /// Native low-precision scaled GEMM (FP8/FP6/FP4) — CPU reference oracle.
-    ScaledMatMul {
-        lhs: usize,
-        rhs: usize,
-        lhs_scale: usize,
-        rhs_scale: usize,
-        dst: usize,
-        m: u32,
-        k: u32,
-        n: u32,
-        lhs_fmt: mahbot_rlx_ir::ScaledFormat,
-        rhs_fmt: mahbot_rlx_ir::ScaledFormat,
-        layout: mahbot_rlx_ir::ScaleLayout,
-    },
-
-    /// Quantize f32 → packed low-precision codes (reads the scale tensor).
-    ScaledQuantize {
-        x: usize,
-        scale: usize,
-        dst: usize,
-        rows: u32,
-        cols: u32,
-        fmt: mahbot_rlx_ir::ScaledFormat,
-        layout: mahbot_rlx_ir::ScaleLayout,
-    },
-
-    /// Compute the per-tensor / per-block scale tensor for `Op::ScaledQuantize`.
-    ScaledQuantScale {
-        x: usize,
-        dst: usize,
-        rows: u32,
-        cols: u32,
-        fmt: mahbot_rlx_ir::ScaledFormat,
-        layout: mahbot_rlx_ir::ScaleLayout,
-    },
-
     /// Fused sample: logits [batch, vocab] → token ids \[batch\].
     Sample {
         logits: usize,
@@ -941,30 +836,6 @@ pub enum Thunk {
         zero_points: Vec<i32>,
     },
 
-    /// `Op::DoubleSingle`: f64 emulated as `(hi, lo)` f32 pairs.
-    DoubleSingle {
-        op: mahbot_rlx_ir::double_single::DfOp,
-        plan: mahbot_rlx_ir::double_single::DfPlan,
-        a: usize,
-        a_len: usize,
-        b: usize,
-        b_len: usize,
-        out: usize,
-        out_len: usize,
-    },
-
-    /// `Op::RoundToFormat`: round to a float format emulated on f32, with an optional power-of-two scale
-    /// (see `mahbot_rlx_ir::FloatFormat`).
-    RoundToFormat {
-        x: usize,
-        out: usize,
-        len: u32,
-        last_dim: u32,
-        amax: Option<usize>,
-        format: mahbot_rlx_ir::FloatFormat,
-        scaling: mahbot_rlx_ir::FormatScaling,
-    },
-
     /// User-registered custom op (CPU side).
     CustomOp {
         kernel: Arc<dyn CpuKernel>,
@@ -1016,7 +887,6 @@ pub(crate) fn thunk_read_offsets(t: &Thunk) -> Vec<usize> {
         Thunk::BatchedDgemmF64 { a, b, .. } => vec![*a, *b],
         Thunk::BatchedSgemm { a, b, .. } => vec![*a, *b],
         Thunk::FusedMmBiasAct { a, w, bias, .. } => vec![*a, *w, *bias],
-        Thunk::ElementwiseRegion { input_offs, .. } => input_offs.clone(),
         Thunk::BiasAdd { src, bias, .. } => vec![*src, *bias],
         Thunk::BinaryFull { lhs, rhs, .. } => vec![*lhs, *rhs],
         Thunk::BinaryFullF64 { lhs, rhs, .. } => vec![*lhs, *rhs],
@@ -1051,15 +921,6 @@ pub(crate) fn thunk_read_offsets(t: &Thunk) -> Vec<usize> {
         Thunk::DequantMatMulMlx {
             x, w_q, scale, zp, ..
         } => vec![*x, *w_q, *scale, *zp],
-        Thunk::ScaledMatMul {
-            lhs,
-            rhs,
-            lhs_scale,
-            rhs_scale,
-            ..
-        } => vec![*lhs, *rhs, *lhs_scale, *rhs_scale],
-        Thunk::ScaledQuantize { x, scale, .. } => vec![*x, *scale],
-        Thunk::ScaledQuantScale { x, .. } => vec![*x],
         Thunk::Conv2D1x1 { src, weight, .. } => vec![*src, *weight],
         Thunk::KvPack { src, .. } => vec![*src],
         Thunk::KvUnpack { src, .. } => vec![*src],

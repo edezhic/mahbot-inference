@@ -132,7 +132,7 @@ pub(crate) fn evaluate(
             Some(out)
         }
         Op::Binary(op) => {
-            let out_dims = node.shape.try_static_dims()?;
+            let out_dims = node.shape.static_dims();
             let lhs = broadcast_to(inputs[0], &in_dims[0], &out_dims)?;
             let rhs = broadcast_to(inputs[1], &in_dims[1], &out_dims)?;
             for i in 0..total {
@@ -166,7 +166,7 @@ pub(crate) fn evaluate(
                 None
             }
         }
-        Op::Expand { .. } => broadcast_to(inputs[0], &in_dims[0], &node.shape.try_static_dims()?),
+        Op::Expand { .. } => broadcast_to(inputs[0], &in_dims[0], &node.shape.static_dims()),
         Op::Cast { to } if *to == DType::F32 => {
             let src = inputs[0];
             if src.len() == total {
@@ -217,14 +217,12 @@ impl Pass for ConstantFolding {
             }
             if is_foldable(node.id, &graph, &folded) {
                 let inputs: Vec<&Vec<f32>> = node.inputs.iter().map(|i| &values[i]).collect();
-                let in_dims: Option<Vec<Vec<usize>>> = node
+                let in_dims: Vec<Vec<usize>> = node
                     .inputs
                     .iter()
-                    .map(|i| graph.node(*i).shape.try_static_dims())
+                    .map(|i| graph.node(*i).shape.static_dims())
                     .collect();
-                if let Some(in_dims) = in_dims
-                    && let Some(result) = evaluate(node, &inputs, &in_dims)
-                {
+                if let Some(result) = evaluate(node, &inputs, &in_dims) {
                     folded.insert(node.id);
                     values.insert(node.id, result);
                 }

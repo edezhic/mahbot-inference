@@ -24,13 +24,12 @@ pub fn host_slot_bytes(dtype: DType) -> usize {
         DType::F32
         | DType::F16
         | DType::BF16
-        | DType::F64
         | DType::I64
         | DType::I32
         | DType::I16
         | DType::U32
         | DType::Bool => 4,
-        DType::C64 | DType::C128 => unsupported(dtype),
+        DType::F64 | DType::C64 | DType::C128 => unsupported(dtype),
     }
 }
 
@@ -49,7 +48,6 @@ pub fn f32_slots_to_dtype(f: &[f32], dtype: DType) -> Vec<u8> {
             .iter()
             .flat_map(|&x| half::bf16::from_f32(x).to_le_bytes())
             .collect(),
-        DType::F64 => f.iter().flat_map(|&x| (x as f64).to_le_bytes()).collect(),
         DType::I64 => f.iter().flat_map(|&x| (x as i64).to_le_bytes()).collect(),
         DType::I32 => f.iter().flat_map(|&x| (x as i32).to_le_bytes()).collect(),
         DType::I16 => f.iter().flat_map(|&x| (x as i16).to_le_bytes()).collect(),
@@ -57,7 +55,7 @@ pub fn f32_slots_to_dtype(f: &[f32], dtype: DType) -> Vec<u8> {
         DType::U32 => f.iter().flat_map(|&x| (x as u32).to_le_bytes()).collect(),
         DType::U8 => f.iter().map(|&x| x as u8).collect(),
         DType::Bool => f.iter().map(|&x| u8::from(x != 0.0)).collect(),
-        DType::C64 | DType::C128 => unsupported(dtype),
+        DType::F64 | DType::C64 | DType::C128 => unsupported(dtype),
     }
 }
 
@@ -80,12 +78,6 @@ pub fn dtype_bytes_to_f32(b: &[u8], dtype: DType) -> Vec<f32> {
             .0
             .iter()
             .map(|c| half::bf16::from_le_bytes(*c).to_f32())
-            .collect(),
-        DType::F64 => b
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|c| f64::from_le_bytes(*c) as f32)
             .collect(),
         DType::I64 => b
             .as_chunks::<8>()
@@ -113,7 +105,7 @@ pub fn dtype_bytes_to_f32(b: &[u8], dtype: DType) -> Vec<f32> {
             .map(|c| u32::from_le_bytes(*c) as f32)
             .collect(),
         DType::U8 | DType::Bool => b.iter().map(|&x| x as f32).collect(),
-        DType::C64 | DType::C128 => unsupported(dtype),
+        DType::F64 | DType::C64 | DType::C128 => unsupported(dtype),
     }
 }
 

@@ -494,7 +494,6 @@ dependencies = [
  "mahbot-rlx-libm",
  "mahbot-rlx-mlx-io",
  "mahbot-rlx-unfuse",
- "mahbot-rlxsl",
  "rayon",
  "strum_macros",
 ]

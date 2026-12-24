@@ -25,10 +25,6 @@ impl WgpuExecutable {
         if self.coop_f16_vk {
             crate::coop_f16_vk::refresh_wide_b_flag(&mut self.coop_f16_vk_wide_b, name, data);
         }
-        if self.unresolved.is_some() {
-            self.buffer_pending_param(name, data);
-            return;
-        }
         let dev = wgpu_device().expect("mahbot-rlx-wgpu: device gone");
         if let Some(&id) = self.param_offsets.get(name)
             && self.arena.has(id)
@@ -126,23 +122,8 @@ impl WgpuExecutable {
             .clone_from(&other.coop_f16_vk_wide_b);
     }
 
-    fn buffer_pending_param(&mut self, name: &str, data: &[f32]) {
-        self.pending_params.insert(name.to_string(), data.to_vec());
-        self.pending_params_dirty = true;
-    }
-
-    fn buffer_pending_param_bytes(&mut self, name: &str, data: &[u8]) {
-        self.pending_param_bytes
-            .insert(name.to_string(), data.to_vec());
-        self.pending_params_dirty = true;
-    }
-
     pub fn set_param_bytes(&mut self, name: &str, data: &[u8]) {
         self.invalidate_static_weight_packs();
-        if self.unresolved.is_some() {
-            self.buffer_pending_param_bytes(name, data);
-            return;
-        }
         let dev = wgpu_device().expect("mahbot-rlx-wgpu: device gone");
         if let Some(&id) = self.param_offsets.get(name)
             && self.arena.has(id)
@@ -154,9 +135,6 @@ impl WgpuExecutable {
     }
 
     fn param_storage(&self, name: &str) -> Option<(usize, crate::buffer::ParamStorage)> {
-        if self.unresolved.is_some() {
-            return None;
-        }
         let &id = self.param_offsets.get(name)?;
         if !self.arena.has(id) {
             return None;
@@ -246,9 +224,6 @@ impl WgpuExecutable {
     /// weights then backs both executables (decode rungs, prefill and decode). `other` must already
     /// hold its weights.
     pub fn share_weights_from(&mut self, other: &Self) -> bool {
-        if self.unresolved.is_some() || other.unresolved.is_some() {
-            return false;
-        }
         let (dst, src) = (&self.arena, &other.arena);
         let (Some(dst_buf), Some(src_buf)) =
             (dst.weight_buffer.as_ref(), src.weight_buffer.as_ref())
@@ -292,7 +267,7 @@ impl WgpuExecutable {
     }
 
     pub fn save_inputs(&mut self, names: &[&str]) -> bool {
-        if self.unresolved.is_some() || self.arena.is_sharded() {
+        if self.arena.is_sharded() {
             return false;
         }
         let mut spans = Vec::with_capacity(names.len());

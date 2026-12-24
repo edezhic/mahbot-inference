@@ -7,7 +7,7 @@
 use crate::{DType, Graph, NodeId};
 
 /// The extent a node declares, in elements, never more than `held` — the slot or mirror carrying
-/// its rows; an unresolved shape leaves the carrier itself as the extent.
+/// its rows.
 pub fn declared_extent_elems(graph: &Graph, id: NodeId, held: usize) -> usize {
     graph
         .node(id)

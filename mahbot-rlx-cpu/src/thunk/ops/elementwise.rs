@@ -761,50 +761,13 @@ pub(crate) fn compile_concat(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) ->
     }
 }
 
-pub(crate) fn compile_elementwise_region(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
-    let CompileCtx { graph, arena, .. } = *cx;
-    let Op::ElementwiseRegion {
-        chain,
-        scalar_input_mask,
-        input_modulus,
-        ..
-    } = &node.op
-    else {
-        unreachable!()
-    };
-    let input_offs: Vec<usize> = node
-        .inputs
-        .iter()
-        .map(|&id| node_offset(arena, id))
-        .collect();
-    // Resolve each operand's storage lane from the width the memory plan gave it.
-    let lane_of = |id: NodeId| {
-        let n = graph.node(id).shape.num_elements().unwrap_or(0);
-        let bytes = arena.byte_size(id);
-        let elem = bytes.checked_div(n).unwrap_or(4);
-        crate::thunk::types::LaneKind::resolve(graph.node(id).shape.dtype(), elem)
-    };
-    let in_lanes: Vec<crate::thunk::types::LaneKind> =
-        node.inputs.iter().map(|&id| lane_of(id)).collect();
-    Thunk::ElementwiseRegion {
-        dst: node_offset(arena, node.id),
-        len: node.shape.num_elements().unwrap_or(0) as u32,
-        input_offs,
-        chain: chain.clone(),
-        scalar_input_mask: *scalar_input_mask,
-        input_modulus: *input_modulus,
-        in_lanes,
-        out_lane: lane_of(node.id),
-    }
-}
-
 pub(crate) fn get_len(graph: &Graph, id: NodeId) -> usize {
     graph.node(id).shape.num_elements().unwrap_or(0)
 }
 
-/// Static `usize` dims of a node's shape, or empty if any dim is dynamic.
+/// Static `usize` dims of a node's shape.
 pub(crate) fn get_static_dims(graph: &Graph, id: NodeId) -> Vec<usize> {
-    graph.node(id).shape.try_static_dims().unwrap_or_default()
+    graph.node(id).shape.static_dims()
 }
 
 /// Extent along `axis` for a concat input, treating leading implicit 1s when `input.rank() <
@@ -900,14 +863,8 @@ pub(crate) fn is_trailing_bias_broadcast(
     }
     let off = out_dims.len() - rhs_dims.len();
     for i in 0..rhs_dims.len() {
-        let r = match rhs_dims[i] {
-            mahbot_rlx_ir::Dim::Static(n) => n,
-            _ => return false,
-        };
-        let o = match out_dims[off + i] {
-            mahbot_rlx_ir::Dim::Static(n) => n,
-            _ => return false,
-        };
+        let r = rhs_dims[i].unwrap_static();
+        let o = out_dims[off + i].unwrap_static();
         if r != o {
             return false;
         }
@@ -940,60 +897,6 @@ pub(crate) fn broadcast_strides(in_dims: &[usize], out_dims: &[usize]) -> Vec<u3
         }
     }
     strides
-}
-
-#[inline(always)]
-pub(crate) fn exec_elementwise_region(t: &Thunk, base: *mut u8) {
-    let Thunk::ElementwiseRegion {
-        dst,
-        len,
-        input_offs,
-        chain,
-        scalar_input_mask,
-        input_modulus,
-        in_lanes,
-        out_lane,
-    } = t
-    else {
-        unreachable!()
-    };
-    {
-        let len = *len as usize;
-        if !chain.is_empty() && len > 0 {
-            let base_addr = base as usize;
-            let dst = *dst;
-            let scalar_mask = *scalar_input_mask;
-            // Each output element is independent → fan over the range.
-            let out_lane = *out_lane;
-            let eval = |gid: usize| {
-                let v = region_eval_elem(
-                    gid,
-                    base_addr as *const u8,
-                    input_offs,
-                    in_lanes,
-                    chain,
-                    scalar_mask,
-                    input_modulus,
-                );
-                // Narrow back into the destination's real lane width: an f32 store into a packed F16 slot would write
-                // two lanes.
-                unsafe {
-                    out_lane.store(base_addr as *mut u8, dst, gid, v);
-                }
-            };
-            if fast_conv_enabled() && crate::pool::should_parallelize(len) {
-                crate::pool::par_for(len, crate::pool::chunk_floor(len), &|off, cnt| {
-                    for gid in off..off + cnt {
-                        eval(gid);
-                    }
-                });
-            } else {
-                for gid in 0..len {
-                    eval(gid);
-                }
-            }
-        }
-    }
 }
 
 #[inline(always)]
@@ -1087,8 +990,8 @@ pub(crate) fn exec_binary_full_f64(t: &Thunk, base: *mut u8) {
                     d[i] = binary_op_f64(*op, l[li], r[ri]);
                 }
             } else {
-                // Fallback: legacy modulo path (preserved for dynamic-shape graphs where strides can't be
-                // precomputed).
+                // Fallback: legacy modulo path when no broadcast strides were precomputed (scalar
+                // shapes).
                 for i in 0..len {
                     d[i] = binary_op_f64(*op, l[i % lhs_len], r[i % rhs_len]);
                 }
@@ -1761,59 +1664,8 @@ pub unsafe fn execute_reverse(
     }
 }
 
-/// Scalar activation for the fused-region interpreter.
 #[inline]
-pub(crate) fn region_activation_scalar(act: mahbot_rlx_ir::op::Activation, x: f32) -> f32 {
-    use mahbot_rlx_ir::op::Activation as A;
-    const GC: f32 = 0.797_884_6; // sqrt(2/pi)
-    match act {
-        A::Relu => x.max(0.0),
-        A::Gelu | A::GeluApprox => 0.5 * x * (1.0 + (GC * (x + 0.044715 * x * x * x)).tanh()),
-        A::Silu => x / (1.0 + (-x).exp()),
-        A::Sigmoid => 1.0 / (1.0 + (-x).exp()),
-        A::Tanh => x.tanh(),
-        A::Exp => x.exp(),
-        A::Log => x.ln(),
-        A::Sqrt => x.sqrt(),
-        A::Rsqrt => 1.0 / x.sqrt(),
-        A::Neg => -x,
-        A::Abs => x.abs(),
-        A::Sin => x.sin(),
-        A::Cos => x.cos(),
-        A::Tan => x.tan(),
-        A::Atan => x.atan(),
-        A::Recip => 1.0 / x,
-        A::Round => x.round_ties_even(),
-        A::Floor => x.floor(),
-        A::Ceil => x.ceil(),
-        A::Sign => {
-            if x > 0.0 {
-                1.0
-            } else if x < 0.0 {
-                -1.0
-            } else {
-                0.0
-            }
-        }
-        A::Softplus => x.max(0.0) + (-(x.abs())).exp().ln_1p(),
-        A::Elu => {
-            if x > 0.0 {
-                x
-            } else {
-                x.exp() - 1.0
-            }
-        }
-        A::Erf => erf_f32(x),
-        A::HardSwish => x * (x + 3.0).clamp(0.0, 6.0) / 6.0,
-        A::HardSigmoid => (x / 6.0 + 0.5).clamp(0.0, 1.0),
-        A::Mish => x * (x.max(0.0) + (-(x.abs())).exp().ln_1p()).tanh(),
-        A::Softsign => x / (1.0 + x.abs()),
-        A::LogSigmoid => x.min(0.0) - (-(x.abs())).exp().ln_1p(),
-    }
-}
-
-#[inline]
-pub(crate) fn region_binary_scalar(op: mahbot_rlx_ir::op::BinaryOp, l: f32, r: f32) -> f32 {
+pub(crate) fn binary_op_scalar(op: mahbot_rlx_ir::op::BinaryOp, l: f32, r: f32) -> f32 {
     use mahbot_rlx_ir::op::BinaryOp as B;
     match op {
         B::Add => l + r,
@@ -1831,86 +1683,6 @@ pub(crate) fn region_binary_scalar(op: mahbot_rlx_ir::op::BinaryOp, l: f32, r: f
         B::Shl => (l as i64).wrapping_shl(r as u32) as f32,
         B::Shr => (l as i64).wrapping_shr(r as u32) as f32,
     }
-}
-
-/// Value semantics of a fused `ChainStep::Cast` on the f32-uniform region arena.
-pub(crate) fn region_cast_scalar(to: mahbot_rlx_ir::DType, v: f32) -> f32 {
-    use mahbot_rlx_ir::DType as DT;
-    match to {
-        DT::F32 | DT::F64 | DT::C64 | DT::C128 => v,
-        DT::F16 => half::f16::from_f32(v).to_f32(),
-        DT::BF16 => half::bf16::from_f32(v).to_f32(),
-        DT::I8 => v as i8 as f32,
-        DT::I16 => v as i16 as f32,
-        DT::I32 => v as i32 as f32,
-        DT::I64 => v as i64 as f32,
-        DT::U8 => v as u8 as f32,
-        DT::U32 => v as u32 as f32,
-        DT::Bool => f32::from(u8::from(v != 0.0)),
-    }
-}
-
-/// Resolve one chain operand for output element `gid`: a previous step result (`scratch[s]`) or an
-/// external input read with broadcast (`input[gid % mod]`, scalar inputs read element 0).
-#[inline]
-pub(crate) fn region_resolve_operand(
-    op: &mahbot_rlx_ir::op::ChainOperand,
-    gid: usize,
-    base: *const u8,
-    input_offs: &[usize],
-    in_lanes: &[crate::thunk::types::LaneKind],
-    scalar_mask: u32,
-    modulus: &[u32; 16],
-    scratch: &[f32; 32],
-) -> f32 {
-    use mahbot_rlx_ir::op::ChainOperand as O;
-    match op {
-        O::Step(s) => scratch[*s as usize],
-        O::Input(i) => {
-            let i = *i as usize;
-            let row = if (scalar_mask >> i) & 1 == 1 {
-                0
-            } else if modulus[i] != 0 {
-                gid % modulus[i] as usize
-            } else {
-                gid
-            };
-            // Lane-aware: a packed F16/BF16 operand is 2 bytes wide and an F64 one is 8, so a fixed f32 stride
-            // would read the wrong bytes.
-            let lane = in_lanes
-                .get(i)
-                .copied()
-                .unwrap_or(crate::thunk::types::LaneKind::F32);
-            unsafe { lane.load(base, input_offs[i], row) }
-        }
-    }
-}
-
-/// Evaluate a fused element-wise chain for output element `gid`, returning the final step's value (what
-/// gets written to `dst[gid]`).
-#[inline]
-pub(crate) fn region_eval_elem(
-    gid: usize,
-    base: *const u8,
-    input_offs: &[usize],
-    in_lanes: &[crate::thunk::types::LaneKind],
-    chain: &[mahbot_rlx_ir::op::ChainStep],
-    scalar_mask: u32,
-    modulus: &[u32; 16],
-) -> f32 {
-    use mahbot_rlx_ir::op::ChainStep as S;
-    let mut scratch = [0f32; 32];
-    let r = |o: &mahbot_rlx_ir::op::ChainOperand, sc: &[f32; 32]| {
-        region_resolve_operand(o, gid, base, input_offs, in_lanes, scalar_mask, modulus, sc)
-    };
-    for (k, step) in chain.iter().enumerate() {
-        scratch[k] = match step {
-            S::Activation(a, x) => region_activation_scalar(*a, r(x, &scratch)),
-            S::Cast(to, x) => region_cast_scalar(*to, r(x, &scratch)),
-            S::Binary(op, l, rr) => region_binary_scalar(*op, r(l, &scratch), r(rr, &scratch)),
-        };
-    }
-    scratch[chain.len() - 1]
 }
 
 // Unsafe helpers to create slices from arena base + offset

@@ -677,12 +677,7 @@ fn prepare_fused_graph(
             mahbot_rlx_compile::format_legalize_error(backend_name, &errors)
         );
     }
-    let mut graph = crate::precompile::post_fusion_cleanup(graph, options);
-    if let Some(p) = options.policy.clone() {
-        use mahbot_rlx_fusion::Pass as _;
-        graph = mahbot_rlx_compile::AutoMixedPrecision::new(p).run(graph);
-    }
-    graph
+    crate::precompile::post_fusion_cleanup(graph, options)
 }
 
 #[allow(dead_code)]

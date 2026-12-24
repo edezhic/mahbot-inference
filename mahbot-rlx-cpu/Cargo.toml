@@ -30,8 +30,6 @@ mahbot-rlx-fastmath = { workspace = true }
 # glibc 2.43's libm in pure Rust: `erf` and `tanhf`, so a result does not
 # depend on the host's libm.
 mahbot-rlx-libm = { workspace = true }
-# Double-single (df) host arithmetic — the reference every df kernel matches.
-mahbot-rlxsl = { workspace = true }
 # `simple_broadcast` — the per-operand `(rep, len)` a broadcast reads through.
 # The host route (`thunk::eval_single_op_f32`) needs it to compute the same
 # index a GPU backend's elementwise kernel does; single source for the form.

@@ -46,8 +46,6 @@ pub struct FusionReport {
     pub fused_swiglu: usize,
     pub fused_residual_ln: usize,
     pub fused_residual_rms_norm: usize,
-    pub elementwise_region: usize,
-    pub batch_elementwise_region: usize,
     pub missed: Vec<MissedFusion>,
 }
 
@@ -70,8 +68,6 @@ impl FusionReport {
             fused_swiglu: after_stats.fused_swiglu,
             fused_residual_ln: after_stats.fused_residual_ln,
             fused_residual_rms_norm: after_stats.fused_residual_rms_norm,
-            elementwise_region: after_stats.elementwise_region,
-            batch_elementwise_region: after_stats.batch_elementwise_region,
             missed,
         }
     }
@@ -93,8 +89,6 @@ impl FusionReport {
             fused_swiglu: stats.fused_swiglu,
             fused_residual_ln: stats.fused_residual_ln,
             fused_residual_rms_norm: stats.fused_residual_rms_norm,
-            elementwise_region: stats.elementwise_region,
-            batch_elementwise_region: stats.batch_elementwise_region,
             missed,
         }
     }
@@ -120,7 +114,6 @@ impl FusionReport {
     pub fn summary_line(&self) -> String {
         format!(
             "nodes={}→{} matmul={}→{} fused_mm_act={} fused_swiglu={} \
-             elementwise_region={} batch_region={} \
              missed_mm_act={} missed_swiglu={} missed_shared_mm={}",
             self.nodes_before,
             self.nodes_after,
@@ -128,8 +121,6 @@ impl FusionReport {
             self.matmul_after,
             self.fused_matmul_bias_act,
             self.fused_swiglu,
-            self.elementwise_region,
-            self.batch_elementwise_region,
             self.missed_matmul_bias_act(),
             self.missed_swiglu(),
             self.missed_shared_matmul(),
@@ -171,8 +162,6 @@ struct OpCounts {
     fused_swiglu: usize,
     fused_residual_ln: usize,
     fused_residual_rms_norm: usize,
-    elementwise_region: usize,
-    batch_elementwise_region: usize,
 }
 
 fn count_ops(graph: &Graph) -> OpCounts {
@@ -189,8 +178,6 @@ fn count_ops(graph: &Graph) -> OpCounts {
             Op::FusedSwiGLU { .. } => s.fused_swiglu += 1,
             Op::FusedResidualLN { .. } => s.fused_residual_ln += 1,
             Op::FusedResidualRmsNorm { .. } => s.fused_residual_rms_norm += 1,
-            Op::ElementwiseRegion { .. } => s.elementwise_region += 1,
-            Op::BatchElementwiseRegion { .. } => s.batch_elementwise_region += 1,
             _ => {}
         }
     }
@@ -229,7 +216,7 @@ fn fusion_hint(reason: &MissReason) -> String {
         MissReason::SharedMatmulCount { .. } => "use shared_linear_pair or HirOp::SwiGLU".into(),
         MissReason::SwigluGateBeforeUp => "pass up_w before gate_w in swiglu_ffn".into(),
         MissReason::SwigluNotSharedInput => "gate and up must share the same input".into(),
-        MissReason::NotFused => "check inspect_pipeline / RLX_FUSION_REPORT=1".into(),
+        MissReason::NotFused => "check RLX_FUSION_REPORT=1".into(),
     }
 }
 

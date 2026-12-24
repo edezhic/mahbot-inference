@@ -123,7 +123,7 @@ fn f32_only_encoder_agrees_with_the_f64_oracle() {
         0,
         "the f32-only encoder is NOT a faithful port — {disagreements} disagreements.\n\
          First: {}\n\
-         Consequence: a native ScaledQuantize on wgpu / Vulkan (neither has f64) \
+         Consequence: a native low-precision quantize on wgpu / Vulkan (neither has f64) \
          would quantize differently from the CPU oracle. Keep the encoder on the \
          host for those backends, or widen the search to a compensated form.",
         first.unwrap_or_default()

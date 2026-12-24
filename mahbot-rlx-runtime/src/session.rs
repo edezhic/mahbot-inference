@@ -7,25 +7,17 @@
 use crate::Device;
 use crate::backend::Backend;
 use crate::compiled::CompiledGraph;
-use crate::precision::Precision;
 use mahbot_rlx_ir::Graph;
 use mahbot_rlx_ir::GraphModule;
 
 /// A session manages graph compilation and execution on a device.
 pub struct Session {
     device: Device,
-    precision: Precision,
 }
 
 impl Session {
-    /// Create a session for the given device at default (F32) precision.
+    /// Create a session for the given device.
     pub fn new(device: Device) -> Self {
-        Self::new_with_precision(device, Precision::F32)
-    }
-
-    /// Create a session targeting a specific numeric precision.
-    /// Backends fall back to F32 if the requested precision isn't supported.
-    pub fn new_with_precision(device: Device, precision: Precision) -> Self {
         assert!(
             crate::device_ext::is_available(device),
             "device {} is not available — {}",
@@ -39,44 +31,27 @@ impl Session {
                 format!("enable the `{}` Cargo feature", device.as_arg())
             }
         );
-        Self { device, precision }
+        Self { device }
     }
 
     pub fn device(&self) -> Device {
         self.device
     }
-    pub fn precision(&self) -> Precision {
-        self.precision
-    }
 
     /// Compile a MIR graph through the fusion-first pipeline (`GraphModule` → LIR).
     pub fn compile(&self, graph: Graph) -> CompiledGraph {
-        self.compile_untapped(graph)
+        self.compile_with(graph, &self.default_options())
     }
 
-    fn compile_untapped(&self, graph: Graph) -> CompiledGraph {
-        if mahbot_rlx_ir::dynamic::has_dynamic_dims(&graph) {
-            return self.compile_deferred(graph, self.default_options());
-        }
-        let opts = self.default_options();
-        if opts
-            .number_format
-            .is_some_and(|f| f != mahbot_rlx_ir::NumberFormat::F32)
-            || opts.half_casts == crate::HalfCasts::Round
+    /// Compile with explicit options (full control over the pipeline).
+    pub fn compile_with(&self, graph: Graph, options: &crate::CompileOptions) -> CompiledGraph {
+        if options.cache_param_invariant
+            && let Some(staged) = self.try_hoist_param_invariant(&graph, options)
         {
-            return self.compile_with(graph, &opts);
+            return staged;
         }
-        let (graph, df) = self.lower_f64(graph, &opts);
-        let mut compiled = if opts.cache_param_invariant
-            && let Some(staged) = self.try_hoist_param_invariant(&graph, &opts)
-        {
-            staged
-        } else {
-            self.compile_module(GraphModule::from_graph(graph))
-                .expect("compile MIR graph through fusion pipeline")
-        };
-        compiled.set_df_boundary(df);
-        compiled
+        self.compile_module_with(GraphModule::from_graph(graph), options)
+            .expect("compile MIR graph through fusion pipeline")
     }
 
     fn try_hoist_param_invariant(
@@ -95,168 +70,6 @@ impl Session {
             split.prepare_params,
             split.main_params,
         ))
-    }
-
-    /// Wrap a dynamic-shape graph so it specializes + recompiles per input shape.
-    fn compile_deferred(&self, graph: Graph, options: crate::CompileOptions) -> CompiledGraph {
-        let backend = self.create_backend();
-        let io_dtypes: Vec<(String, mahbot_rlx_ir::DType)> = graph
-            .nodes()
-            .iter()
-            .filter_map(|n| match &n.op {
-                mahbot_rlx_ir::Op::Input { name } | mahbot_rlx_ir::Op::Param { name } => {
-                    Some((name.clone(), n.shape.dtype()))
-                }
-                _ => None,
-            })
-            .collect();
-        let inner = Box::new(crate::deferred::DeferredExecutable::new(
-            graph,
-            backend,
-            options,
-            self.device,
-        ));
-        let mut compiled = CompiledGraph::new(inner, self.device);
-        compiled.set_io_dtypes(io_dtypes);
-        compiled
-    }
-
-    /// Compile with explicit options (full control over the pipeline).
-    pub fn compile_with(&self, graph: Graph, options: &crate::CompileOptions) -> CompiledGraph {
-        self.compile_with_untapped(graph, options)
-    }
-
-    fn compile_with_untapped(
-        &self,
-        graph: Graph,
-        options: &crate::CompileOptions,
-    ) -> CompiledGraph {
-        let graph = match options.scaled_quant {
-            Some(cfg) => mahbot_rlx_compile::scaled_quant_insert::insert_scaled_matmul(graph, cfg),
-            None => graph,
-        };
-        let graph = if options.half_casts == crate::HalfCasts::Round {
-            crate::cpu_low_precision::round_half_casts(graph)
-        } else {
-            graph
-        };
-        let upload_rounding = upload_rounding(&graph, options);
-        let (graph, widened) = apply_number_format(graph, options);
-        self.check_native_f64(&graph, options);
-        let unfused;
-        let options = if self.device == Device::Cpu && !widened.is_empty() {
-            let mut o = options.clone();
-            o.fusion_opts.skip_fusion = true;
-            unfused = o;
-            &unfused
-        } else {
-            options
-        };
-        let (graph, df) = self.lower_f64(graph, options);
-        let mut compiled = self.compile_graph_stage(graph, options);
-        compiled.set_upload_rounding(upload_rounding);
-        compiled.set_widened_params(widened);
-        compiled.set_df_boundary(df);
-        compiled
-    }
-
-    #[cfg_attr(not(feature = "cpu"), allow(unused_variables))]
-    fn check_native_f64(&self, graph: &Graph, options: &crate::CompileOptions) {
-        if self.device != Device::Cpu
-            || options.number_format != Some(mahbot_rlx_ir::NumberFormat::F64)
-        {
-            return;
-        }
-        #[cfg(feature = "cpu")]
-        {
-            let f64_at = |id: &mahbot_rlx_ir::NodeId| {
-                graph.node(*id).shape.dtype() == mahbot_rlx_ir::DType::F64
-            };
-            let bad = graph.nodes().iter().find(|n| {
-                (f64_at(&n.id) || n.inputs.iter().any(f64_at))
-                    && !mahbot_rlx_cpu::f64_kernels::native_f64(&n.op)
-            });
-            if let Some(n) = bad {
-                panic!(
-                    "number format f64: the CPU has no f64 kernel for {} (node {:?} in `{}`)",
-                    n.op, n.id, graph.name
-                );
-            }
-        }
-    }
-
-    fn lower_f64(
-        &self,
-        graph: Graph,
-        options: &crate::CompileOptions,
-    ) -> (Graph, Option<crate::compiled::DfBoundary>) {
-        use mahbot_rlx_compile::lower_f64;
-        let forced = match options.number_format {
-            Some(mahbot_rlx_ir::NumberFormat::F64x2) => true,
-            Some(mahbot_rlx_ir::NumberFormat::F64) => self.device != Device::Cpu,
-            _ => false,
-        };
-        if !lower_f64::has_f64(&graph) || (self.device == Device::Cpu && !forced) {
-            return (graph, None);
-        }
-        let decomposed = if forced {
-            match mahbot_rlx_compile::decompose_f64::decompose_f64(&graph) {
-                Ok(d) => Some(d),
-                Err(e) => panic!(
-                    "{e}: number format {} on {:?}",
-                    options.number_format.expect("forced implies a format"),
-                    self.device
-                ),
-            }
-        } else {
-            None
-        };
-        let l = match lower_f64::lower_f64(decomposed.as_ref().unwrap_or(&graph)) {
-            Ok(l) => l,
-            Err(e) if forced => panic!(
-                "{e}: number format {} needs double-single kernels on {:?}{}",
-                options.number_format.expect("forced implies a format"),
-                self.device,
-                match options.number_format {
-                    Some(mahbot_rlx_ir::NumberFormat::F64) => " (use --device cpu for native f64)",
-                    _ => "",
-                }
-            ),
-            Err(e) => {
-                if mahbot_rlx_ir::env::flag("RLX_LOG_F64_LOWERING") {
-                    eprintln!("rlx: F64 graph left as is on {:?}: {e}", self.device);
-                }
-                return (graph, None);
-            }
-        };
-        if let Some((_, op)) = crate::device_ext::first_unsupported_op(self.device, &l.graph) {
-            if forced {
-                panic!(
-                    "number format f64x2: {:?} has no kernel for {op}",
-                    self.device
-                );
-            }
-            return (graph, None);
-        }
-        let df = crate::compiled::DfBoundary {
-            inputs: l.df_inputs.into_iter().collect(),
-            params: l.df_params.into_iter().collect(),
-            outputs: l.df_outputs,
-        };
-        (l.graph, Some(df))
-    }
-
-    fn compile_graph_stage(&self, graph: Graph, options: &crate::CompileOptions) -> CompiledGraph {
-        if mahbot_rlx_ir::dynamic::has_dynamic_dims(&graph) {
-            return self.compile_deferred(graph, options.clone());
-        }
-        if options.cache_param_invariant
-            && let Some(staged) = self.try_hoist_param_invariant(&graph, options)
-        {
-            return staged;
-        }
-        self.compile_module_with(GraphModule::from_graph(graph), options)
-            .expect("compile MIR graph through fusion pipeline")
     }
 
     /// Compile a [`GraphModule`] (HIR or MIR stage) through the pipeline.
@@ -292,7 +105,7 @@ impl Session {
     }
 
     fn default_options(&self) -> crate::CompileOptions {
-        crate::CompileOptions::new().precision(self.precision)
+        crate::CompileOptions::new()
     }
 
     fn create_backend(&self) -> Box<dyn Backend> {
@@ -304,67 +117,5 @@ impl Session {
                 self.device.as_arg()
             )
         })
-    }
-}
-
-fn upload_rounding(
-    graph: &Graph,
-    options: &crate::CompileOptions,
-) -> Option<crate::compiled::UploadRounding> {
-    let (format, scaling) = options.number_format.and_then(|f| f.weights())?;
-    let o = &options.number_format_options;
-    if o.params_in_graph || o.params_prerounded {
-        return None;
-    }
-    let tables = mahbot_rlx_compile::emulate_format::position_table_params(graph);
-    let row_len = graph
-        .nodes()
-        .iter()
-        .filter_map(|n| match &n.op {
-            mahbot_rlx_ir::Op::Param { name }
-                if n.shape.dtype().is_float()
-                    && !tables.contains(name)
-                    && mahbot_rlx_compile::emulate_format::rounds_param_shape(format, &n.shape)
-                    && !o.keep_params.iter().any(|k| name.contains(k.as_str())) =>
-            {
-                let row = match n.shape.dims().last() {
-                    Some(mahbot_rlx_ir::Dim::Static(r)) => *r,
-                    _ => 1,
-                };
-                Some((name.clone(), row.max(1)))
-            }
-            _ => None,
-        })
-        .collect();
-    Some(crate::compiled::UploadRounding {
-        format,
-        scaling,
-        row_len,
-    })
-}
-
-/// Apply [`CompileOptions::number_format`](crate::CompileOptions::number_format).
-fn apply_number_format(graph: Graph, options: &crate::CompileOptions) -> (Graph, Vec<String>) {
-    use mahbot_rlx_ir::NumberFormat;
-    match options.number_format {
-        None | Some(NumberFormat::F32) => (graph, Vec::new()),
-        Some(f @ (NumberFormat::Float { .. } | NumberFormat::Mixed { .. })) => (
-            mahbot_rlx_compile::emulate_format::emulate_number_format(
-                graph,
-                f.weights(),
-                f.activations(),
-                &options.number_format_options,
-            ),
-            Vec::new(),
-        ),
-        Some(NumberFormat::F64 | NumberFormat::F64x2)
-            if mahbot_rlx_compile::lower_f64::has_f64(&graph) =>
-        {
-            (graph, Vec::new())
-        }
-        Some(NumberFormat::F64 | NumberFormat::F64x2) => {
-            let p = mahbot_rlx_compile::promote_f64::promote_to_f64(&graph);
-            (p.graph, p.widened_params)
-        }
     }
 }

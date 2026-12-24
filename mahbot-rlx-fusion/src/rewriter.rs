@@ -108,7 +108,6 @@ fn sweep<M: MatchRewrite + ?Sized>(rewrite: &M, graph: &Graph) -> (Graph, bool) 
             .filter_map(|(i, o)| id_map.get(i).map(|m| (*m, *o)))
             .collect(),
     );
-    out.set_sym_defs(graph.sym_defs().to_vec());
     (out, fired)
 }
 

@@ -42,10 +42,6 @@ rustdoc-args   = ["--cfg", "docsrs"]
 all-features   = false
 
 [[test]]
-name = "region_limits_decline"
-required-features = ["hand-run"]
-
-[[test]]
 name = "rewriter_no_duplicate_leaves"
 required-features = ["hand-run"]
 

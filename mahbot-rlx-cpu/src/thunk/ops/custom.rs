@@ -37,37 +37,6 @@ pub(crate) fn compile_custom(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) ->
     }
 }
 
-/// Lower an F64 composite op to a `Thunk::CustomOp` carrying a directly-instantiated F64 kernel (see
-/// [`crate::f64_kernels`]).
-pub(crate) fn compile_f64_custom(
-    node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    kernel: std::sync::Arc<dyn crate::op_registry::CpuKernel>,
-) -> Thunk {
-    let inputs_v: Vec<(usize, u32, Shape)> = node
-        .inputs
-        .iter()
-        .map(|&in_id| {
-            let s = graph.node(in_id).shape.clone();
-            let len = s
-                .num_elements()
-                .expect("F64 op requires statically-shaped inputs") as u32;
-            (node_offset(arena, in_id), len, s)
-        })
-        .collect();
-    let out_len = node
-        .shape
-        .num_elements()
-        .expect("F64 op requires a statically-shaped output") as u32;
-    Thunk::CustomOp {
-        kernel,
-        inputs: inputs_v,
-        output: (node_offset(arena, node.id), out_len, node.shape.clone()),
-        attrs: Vec::new(),
-    }
-}
-
 #[inline(always)]
 pub(crate) fn exec_sgd_momentum(t: &Thunk, base: *mut u8) {
     let Thunk::SgdMomentum {
@@ -192,7 +161,6 @@ pub(crate) unsafe fn dispatch_custom_op(
             let off = *off;
             match shape.dtype() {
                 DType::F32 => build_in_view!(shape, off, n, F32, f32),
-                DType::F64 => build_in_view!(shape, off, n, F64, f64),
                 DType::F16 => build_in_view!(shape, off, n, F16, half::f16),
                 DType::BF16 => build_in_view!(shape, off, n, BF16, half::bf16),
                 DType::I8 => build_in_view!(shape, off, n, I8, i8),
@@ -202,13 +170,10 @@ pub(crate) unsafe fn dispatch_custom_op(
                 DType::U8 => build_in_view!(shape, off, n, U8, u8),
                 DType::U32 => build_in_view!(shape, off, n, U32, u32),
                 DType::Bool => build_in_view!(shape, off, n, Bool, u8),
-                // C64 isn't a CpuTensor variant today; the user-registered op_registry path doesn't see complex inputs
-                // (those are handled by built-in ops with dedicated kernels).
-                DType::C64 => panic!(
-                    "Op::Custom kernel input has DType::C64 — built-in \
-                 complex ops handle their own kernels; user-registered \
-                 ops don't yet see complex tensors"
-                ),
+                // Neither F64 nor C64 is a CpuTensorRef variant.
+                DType::F64 | DType::C64 => {
+                    panic!("Op::Custom kernel input DType::F64/C64 not supported")
+                }
                 DType::C128 => panic!(
                     "Op::Custom kernel input has DType::C128 — built-in \
                  complex ops handle their own kernels; user-registered \
@@ -220,7 +185,6 @@ pub(crate) unsafe fn dispatch_custom_op(
 
     let result = match out_shape.dtype() {
         DType::F32 => kernel.execute(&in_views, build_out_view!(F32, f32), attrs),
-        DType::F64 => kernel.execute(&in_views, build_out_view!(F64, f64), attrs),
         DType::F16 => kernel.execute(&in_views, build_out_view!(F16, half::f16), attrs),
         DType::BF16 => kernel.execute(&in_views, build_out_view!(BF16, half::bf16), attrs),
         DType::I8 => kernel.execute(&in_views, build_out_view!(I8, i8), attrs),
@@ -230,7 +194,7 @@ pub(crate) unsafe fn dispatch_custom_op(
         DType::U8 => kernel.execute(&in_views, build_out_view!(U8, u8), attrs),
         DType::U32 => kernel.execute(&in_views, build_out_view!(U32, u32), attrs),
         DType::Bool => kernel.execute(&in_views, build_out_view!(Bool, u8), attrs),
-        DType::C64 => panic!("Op::Custom output DType::C64 not supported"),
+        DType::F64 | DType::C64 => panic!("Op::Custom output DType::F64/C64 not supported"),
         DType::C128 => panic!("Op::Custom output DType::C128 not supported"),
     };
     if let Err(e) = result {

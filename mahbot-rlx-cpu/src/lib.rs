@@ -28,7 +28,6 @@ pub mod conv_fwd;
 pub mod cost;
 pub mod dequant_cache;
 pub mod expand;
-pub mod f64_kernels;
 pub use expand::{NO_THUNK_ARM, expand_cpu_nop_fused, prepare_graph_for_thunks};
 mod gguf_activation;
 mod gguf_m1;

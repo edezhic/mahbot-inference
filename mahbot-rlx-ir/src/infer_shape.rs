@@ -6,7 +6,6 @@
 
 use crate::op::*;
 use crate::shape;
-use crate::shape::Dim;
 use crate::{DType, Graph, Node, Shape};
 
 trait SinkErr {
@@ -71,15 +70,9 @@ fn infer_output_shape_inner(
                 return None;
             }
             let row = in_shape(0);
-            // The packed row keeps the row's outer dims: a dynamic one has no static shape to state.
-            let mut dims: Vec<usize> = Vec::with_capacity(row.rank());
-            for i in 0..row.rank().saturating_sub(1) {
-                let dim = row.dim(i);
-                if !dim.is_static() {
-                    return None;
-                }
-                dims.push(dim.unwrap_static());
-            }
+            // The packed row keeps the row's outer dims.
+            let mut dims = row.static_dims();
+            dims.pop();
             dims.push(pack.row_bytes());
             Some(Shape::new(&dims, DType::U8))
         }
@@ -150,98 +143,36 @@ fn infer_output_shape_inner(
             }
             shape::matmul_shape(in_shape(0), in_shape(1)).sink(rejected)
         }
-        Op::ScaledMatMul { .. } => {
-            let lhs = in_shape(0);
-            let rhs = in_shape(1);
-            if lhs.rank() < 2 || rhs.rank() < 2 {
-                None
-            } else {
-                let m = lhs.dims()[lhs.rank() - 2];
-                let n = rhs.dims()[rhs.rank() - 2];
-                Some(Shape::from_dims(&[m, n], DType::F32))
-            }
-        }
-        Op::ScaledQuantize { .. } => Some(shape::unary_shape(in_shape(0)).with_dtype(DType::U8)),
-        Op::ScaledQuantScale {
-            scale_layout,
-            format,
-        } => {
-            let _ = format;
-            let sd = scale_layout.scale_dtype();
-            match scale_layout {
-                crate::ScaleLayout::PerTensor => Some(Shape::new(&[1], sd)),
-                crate::ScaleLayout::BlockMxE8M0 { block }
-                | crate::ScaleLayout::Nvfp4 { group: block } => {
-                    let x = in_shape(0);
-                    let dims = x.dims();
-                    match dims.last() {
-                        Some(Dim::Static(k)) => {
-                            let mut out: Vec<usize> = dims[..dims.len() - 1]
-                                .iter()
-                                .map(|d| d.unwrap_static())
-                                .collect();
-                            out.push((*k).div_ceil(*block as usize));
-                            Some(Shape::new(&out, sd))
-                        }
-                        // Dynamic K: builder must supply the shape explicitly.
-                        _ => None,
-                    }
-                }
-            }
-        }
-        Op::ElementwiseRegion { chain, .. } => {
-            let mut in_s = in_shape(0).clone();
-            for i in 1..node.inputs.len() {
-                if let Ok(b) = shape::binary_shape(&in_s, in_shape(i)) {
-                    in_s = b;
-                }
-            }
-            // Output dtype = dtype of the chain's final step, NOT input 0's.
-            if let Some(dt) = chain_output_dtype(chain, &|i| in_shape(i).dtype()) {
-                in_s = in_s.with_dtype(dt);
-            }
-            Some(in_s)
-        }
-        Op::BatchElementwiseRegion {
-            num_batch_inputs, ..
-        } => {
-            let n = *num_batch_inputs as usize;
-            let mut out_s = in_shape(0).clone();
-            if out_s.rank() >= 1 && n > 1 {
-                let mut batch_dim = 0usize;
-                for i in 0..n.min(node.inputs.len()) {
-                    batch_dim += in_shape(i).dim(0).unwrap_static();
-                }
-                if batch_dim > 0 {
-                    out_s = out_s.with_dim(0, shape::Dim::Static(batch_dim));
-                }
-            }
-            Some(out_s)
-        }
         Op::Custom { .. } | Op::Conv { .. } | Op::ConvTranspose2d { .. } => None,
         _ => None,
     }
 }
 
-/// Output dtype of a fused elementwise `chain` — the final step's dtype.
-fn chain_output_dtype(
-    chain: &[ChainStep],
-    input_dtype: &dyn Fn(usize) -> crate::DType,
-) -> Option<crate::DType> {
-    let operand = |o: &ChainOperand, step_dt: &[crate::DType]| -> crate::DType {
-        match o {
-            ChainOperand::Input(i) => input_dtype(*i as usize),
-            ChainOperand::Step(j) => step_dt[*j as usize],
-        }
-    };
-    let mut step_dt: Vec<crate::DType> = Vec::with_capacity(chain.len());
-    for step in chain {
-        let dt = match step {
-            ChainStep::Cast(d, _) => *d,
-            ChainStep::Activation(_, o) => operand(o, &step_dt),
-            ChainStep::Binary(_, l, _) => operand(l, &step_dt),
-        };
-        step_dt.push(dt);
+/// Re-derive every node's output shape from its operands, refusing a declaration
+/// that disagrees with them.
+pub fn sync_graph_shapes(graph: &mut Graph) {
+    // Extents that actually address memory — unit axes carry no elements, so
+    // they cannot be the difference between a correct and an overrunning kernel.
+    fn extents(s: &Shape) -> Vec<usize> {
+        s.dims()
+            .iter()
+            .map(|d| d.unwrap_static())
+            .filter(|&v| v != 1)
+            .collect()
     }
-    step_dt.last().copied()
+    let nodes = graph.nodes().to_vec();
+    for node in &nodes {
+        if let Some(shape) = infer_output_shape(graph, node) {
+            if extents(&node.shape) != extents(&shape) {
+                panic!(
+                    "mahbot-rlx-ir: node {:?} ({:?}) output shape mismatch: declares {} but its \
+                     operands give {}. These disagree, so this is a malformed graph — the arena \
+                     is sized from the declaration while kernels read their extents from the \
+                     operands, so letting it through under- or over-writes the output slot",
+                    node.id, node.op, node.shape, shape
+                );
+            }
+            graph.node_mut(node.id).shape = shape;
+        }
+    }
 }

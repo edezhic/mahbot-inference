@@ -72,7 +72,7 @@ fn permuted_shape(s: &Shape, perm: &[usize]) -> Shape {
 }
 
 fn permute_bytes(data: &[u8], shape: &Shape, perm: &[usize]) -> Option<Vec<u8>> {
-    let dims: Vec<usize> = shape.try_static_dims()?;
+    let dims = shape.static_dims();
     let n: usize = dims.iter().product();
     let esz = shape.dtype().size_bytes();
     if n == 0 || data.len() != n * esz {

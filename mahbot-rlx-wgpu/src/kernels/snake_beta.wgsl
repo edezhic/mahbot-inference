@@ -5,12 +5,10 @@
 // One DAC snake, `y = x + beta·sin²(alpha·x)`, as a single dispatch.
 //
 // The sound half's activation is written as five graph nodes — `arg = alpha·x`,
-// `s = sin(arg)`, `s2 = s·s`, `scale = beta·s2`, `out = x + scale` — and the
-// elementwise REGION kernel cannot carry it: `alpha`/`beta` are `[1, C, 1, 1]`
-// against a `[1, C, 1, L]` output, and a flat `i % C` modulus walks the channel
-// with the time axis on the way out (`region_input_modulus` refuses that
-// mid-axis singleton), so the chain stays five dispatches over the same tensor.
-// A DAC block has seven snakes.
+// `s = sin(arg)`, `s2 = s·s`, `scale = beta·s2`, `out = x + scale` — with
+// `alpha`/`beta` shaped `[1, C, 1, 1]` against a `[1, C, 1, L]` output, so the
+// chain would otherwise stay five dispatches over the same tensor. A DAC block
+// has seven snakes.
 //
 // The layout this kernel relies on is the flattened one: element `(row c,
 // column l)` sits at `base + c*inner + l`, which is exact for the contiguous

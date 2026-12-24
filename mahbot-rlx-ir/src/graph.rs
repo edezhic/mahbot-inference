@@ -41,7 +41,6 @@ pub struct Graph {
     /// Output node IDs (the graph's results).
     pub outputs: Vec<NodeId>,
     vars: Vec<(NodeId, usize)>,
-    sym_defs: Vec<crate::dynamic::SymDef>,
     output_names: Vec<(usize, String)>,
 }
 
@@ -60,19 +59,8 @@ impl Graph {
             nodes: Vec::new(),
             outputs: Vec::new(),
             vars: Vec::new(),
-            sym_defs: Vec::new(),
             output_names: Vec::new(),
         }
-    }
-
-    /// Symbols derived from others ([`crate::dynamic::SymDef`]).
-    pub fn sym_defs(&self) -> &[crate::dynamic::SymDef] {
-        &self.sym_defs
-    }
-
-    /// Replace the derived symbols.
-    pub fn set_sym_defs(&mut self, defs: Vec<crate::dynamic::SymDef>) {
-        self.sym_defs = defs;
     }
 
     /// Variables: `(input node, output index)` pairs, the output being the
@@ -248,16 +236,6 @@ impl Graph {
     /// Topological order (already guaranteed by construction — just node indices).
     pub fn topo_order(&self) -> impl Iterator<Item = NodeId> + '_ {
         (0..self.nodes.len()).map(|i| NodeId(i as u32))
-    }
-
-    /// All dynamic symbols referenced in this graph.
-    pub fn dynamic_symbols(&self) -> Vec<u32> {
-        crate::dynamic::collect_dynamic_symbols(self)
-    }
-
-    /// Specialize symbolic dims to concrete sizes.
-    pub fn bind(&self, bindings: &crate::DimBinding) -> Self {
-        crate::dynamic::bind_graph(self, bindings)
     }
 }
 

@@ -7,7 +7,7 @@
 use crate::op::{Op, OpKind};
 
 /// Number of [`OpKind`] variants.
-pub const N_KINDS: usize = 47;
+pub const N_KINDS: usize = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OpCaps(u32);
@@ -77,11 +77,7 @@ impl OpKind {
         OpKind::Cast,
         OpKind::Quantize,
         OpKind::Dequantize,
-        OpKind::RoundToFormat,
-        OpKind::DoubleSingle,
         OpKind::Binary,
-        OpKind::ElementwiseRegion,
-        OpKind::BatchElementwiseRegion,
         OpKind::MatMul,
         OpKind::LayerNorm,
         OpKind::LayerNorm2d,
@@ -107,9 +103,6 @@ impl OpKind {
         OpKind::Conv,
         OpKind::ConvTranspose2d,
         OpKind::DequantMatMul,
-        OpKind::ScaledMatMul,
-        OpKind::ScaledQuantize,
-        OpKind::ScaledQuantScale,
         OpKind::FusedSwiGLU,
         OpKind::FusedMatMulBiasAct,
         OpKind::FusedConvBiasAct,
@@ -124,8 +117,7 @@ impl OpKind {
         match self {
             Input | Param | Constant => OpCaps::LEAF,
             Activation | Cast | Binary => OpCaps::ELEMENTWISE.union(OpCaps::CONST_FOLDABLE),
-            ElementwiseRegion | BatchElementwiseRegion => OpCaps::ELEMENTWISE,
-            MatMul | Conv | ConvTranspose2d | DequantMatMul | ScaledMatMul => {
+            MatMul | Conv | ConvTranspose2d | DequantMatMul => {
                 OpCaps::BLAS.union(OpCaps::FUSION_BOUNDARY)
             }
             Reshape | Expand => OpCaps::CONST_FOLDABLE,
@@ -135,10 +127,9 @@ impl OpKind {
                 OpCaps::BLAS.union(OpCaps::FUSION_BOUNDARY.union(OpCaps::FUSED))
             }
             FusedSwiGLU | FusedResidualLN | FusedResidualRmsNorm => OpCaps::FUSED,
-            Quantize | Dequantize | RoundToFormat | DoubleSingle | LayerNorm | LayerNorm2d
-            | RmsNorm | Attention | Rope | Transpose | Narrow | Concat | KvAppend | KvPack
-            | KvUnpack | Gather | Reverse | Pad | Clamp | ArgMax | ScaledQuantize
-            | ScaledQuantScale | Custom | GatedResidual => OpCaps::NONE,
+            Quantize | Dequantize | LayerNorm | LayerNorm2d | RmsNorm | Attention | Rope
+            | Transpose | Narrow | Concat | KvAppend | KvPack | KvUnpack | Gather | Reverse
+            | Pad | Clamp | ArgMax | Custom | GatedResidual => OpCaps::NONE,
         }
     }
 

@@ -4,9 +4,9 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::thunk::*;
 
-/// The row count a multi-row `KvPack` or `KvUnpack` operates on, from static output and input
-/// shapes. A symbolic shape, a zero-width row, an uneven division, or disagreeing operands is
-/// refused rather than silently treated as one row.
+/// The row count a multi-row `KvPack` or `KvUnpack` operates on, from its output and input
+/// shapes. An overflowing element count, a zero-width row, an uneven division, or disagreeing
+/// operands is refused rather than silently treated as one row.
 fn kv_rows(
     op: &str,
     output: &mahbot_rlx_ir::Shape,
@@ -16,7 +16,7 @@ fn kv_rows(
 ) -> usize {
     let elements = |shape: &mahbot_rlx_ir::Shape, which: &str| {
         shape.num_elements().unwrap_or_else(|| {
-            panic!("mahbot-rlx-cpu: {op} needs a static {which} row count; its shape is symbolic")
+            panic!("mahbot-rlx-cpu: {op} needs a {which} row count; its element count overflows")
         })
     };
     let output_total = elements(output, "output");
@@ -180,9 +180,7 @@ pub fn compile_thunks(graph: &Graph, arena: &Arena) -> ThunkSchedule {
     // `KvAppend`'s operands and output, and every view of either.
     let packed_u8 = mahbot_rlx_compile::memory::native_width_nodes(
         graph,
-        mahbot_rlx_compile::memory::arena_width_policy(
-            mahbot_rlx_compile::fusion_pipeline::FusionTarget::Cpu,
-        ),
+        mahbot_rlx_compile::ArenaWidthPolicy::NativeHalfWidened,
     );
     let cx = CompileCtx {
         graph,
@@ -252,16 +250,6 @@ pub fn compile_thunks(graph: &Graph, arena: &Arena) -> ThunkSchedule {
             thunks.push(Thunk::Nop);
             continue;
         }
-        // F64 composites (a graph promoted by `NumberFormat::F64`): the f32 kernels below would read the f64
-        // buffers as f32.
-        if node.shape.dtype() == mahbot_rlx_ir::DType::F64 {
-            let in_shapes: Vec<&Shape> =
-                node.inputs.iter().map(|i| &graph.node(*i).shape).collect();
-            if let Some(k) = crate::f64_kernels::kernel_for(&node.op, &in_shapes) {
-                thunks.push(compile_f64_custom(node, graph, arena, k));
-                continue;
-            }
-        }
         let t = match &node.op {
             Op::Input { .. } | Op::Param { .. } | Op::Constant { .. } => Thunk::Nop,
 
@@ -298,8 +286,7 @@ pub fn compile_thunks(graph: &Graph, arena: &Arena) -> ThunkSchedule {
                         let rhs_dims = get_static_dims(graph, node.inputs[1]);
                         let out_dims_v = get_static_dims(graph, node.id);
                         if lhs_dims.is_empty() || rhs_dims.is_empty() || out_dims_v.is_empty() {
-                            // Dynamic shape — fall back to the legacy modulo path (correct for scalar / last- axis broadcast,
-                            // which is the only dynamic case in practice).
+                            // Scalar shape — fall back to the legacy modulo path.
                             (Vec::new(), Vec::new(), Vec::new())
                         } else {
                             let ls = broadcast_strides(&lhs_dims, &out_dims_v);
@@ -462,39 +449,6 @@ pub fn compile_thunks(graph: &Graph, arena: &Arena) -> ThunkSchedule {
                 scales,
                 zero_points,
             } => compile_quantize(node, &cx),
-            Op::DoubleSingle(op) => {
-                use mahbot_rlx_ir::double_single::{DfPlan, logical_dims};
-                let ins: Vec<Vec<usize>> = node
-                    .inputs
-                    .iter()
-                    .map(|&i| logical_dims(&graph.node(i).shape.static_dims()).to_vec())
-                    .collect();
-                let refs: Vec<&[usize]> = ins.iter().map(|v| v.as_slice()).collect();
-                let out_dims = graph.node(node.id).shape.static_dims();
-                let out_logical = logical_dims(&out_dims);
-                let plan = DfPlan::new(op, &refs, out_logical)
-                    .unwrap_or_else(|e| panic!("mahbot-rlx-cpu: {e}"));
-                let numel = |v: &[usize]| v.iter().product::<usize>();
-                Thunk::DoubleSingle {
-                    op: op.clone(),
-                    plan,
-                    a: node_offset(arena, node.inputs[0]),
-                    a_len: numel(&ins[0]),
-                    b: node.inputs.get(1).map_or(0, |&b| node_offset(arena, b)),
-                    b_len: ins.get(1).map_or(0, |v| numel(v)),
-                    out: node_offset(arena, node.id),
-                    out_len: numel(out_logical),
-                }
-            }
-            Op::RoundToFormat { format, scaling } => Thunk::RoundToFormat {
-                x: node_offset(arena, node.inputs[0]),
-                out: node_offset(arena, node.id),
-                len: node.shape.num_elements().unwrap() as u32,
-                last_dim: node.shape.dims().last().map_or(1, |d| d.unwrap_static()) as u32,
-                amax: node.inputs.get(1).map(|&a| node_offset(arena, a)),
-                format: *format,
-                scaling: *scaling,
-            },
             Op::Dequantize {
                 axis,
                 scales,
@@ -545,19 +499,6 @@ pub fn compile_thunks(graph: &Graph, arena: &Arena) -> ThunkSchedule {
             }
 
             Op::DequantMatMul { scheme } => compile_dequant_mat_mul(node, &cx),
-            Op::ScaledMatMul {
-                lhs_format,
-                rhs_format,
-                scale_layout,
-            } => compile_scaled_mat_mul(node, &cx),
-            Op::ScaledQuantize {
-                format,
-                scale_layout,
-            } => compile_scaled_quantize(node, &cx),
-            Op::ScaledQuantScale {
-                format,
-                scale_layout,
-            } => compile_scaled_quant_scale(node, &cx),
             Op::Sample {
                 top_k,
                 top_p,
@@ -675,12 +616,6 @@ pub fn compile_thunks(graph: &Graph, arena: &Arena) -> ThunkSchedule {
                 }
             }
             Op::Custom { name, attrs, .. } => compile_custom(node, &cx),
-            Op::ElementwiseRegion {
-                chain,
-                scalar_input_mask,
-                input_modulus,
-                ..
-            } => compile_elementwise_region(node, &cx),
             _ => Thunk::Nop,
         };
         thunks.push(t);
@@ -1194,100 +1129,6 @@ pub fn compile_thunks(graph: &Graph, arena: &Arena) -> ThunkSchedule {
                         exec_dequant_mat_mul_mlx_inner(
                             base, x, w_q, scale, zp, dst, m, k, n, scheme,
                         );
-                    })
-                }
-
-                Thunk::ScaledMatMul {
-                    lhs,
-                    rhs,
-                    lhs_scale,
-                    rhs_scale,
-                    dst,
-                    m,
-                    k,
-                    n,
-                    lhs_fmt,
-                    rhs_fmt,
-                    layout,
-                } => {
-                    let (m, k, n) = (m as usize, k as usize, n as usize);
-                    let nblk = lowp_nblk(k, layout);
-                    let per_tensor = matches!(layout, mahbot_rlx_ir::ScaleLayout::PerTensor);
-                    let n_lscale = if per_tensor { 1 } else { m * nblk };
-                    let n_rscale = if per_tensor { 1 } else { n * nblk };
-                    Arc::new(move |base: *mut u8| unsafe {
-                        let lhs_b = std::slice::from_raw_parts(base.add(lhs) as *const u8, m * k);
-                        let rhs_b = std::slice::from_raw_parts(base.add(rhs) as *const u8, n * k);
-                        let ls = lowp_read_scales(layout, base, lhs_scale, n_lscale);
-                        let rs = lowp_read_scales(layout, base, rhs_scale, n_rscale);
-                        let out = sl_mut(dst, base, m * n);
-                        lowp_scaled_matmul(
-                            lhs_b, rhs_b, &ls, &rs, out, m, n, k, layout, lhs_fmt, rhs_fmt,
-                        );
-                    })
-                }
-
-                Thunk::ScaledQuantize {
-                    x,
-                    scale,
-                    dst,
-                    rows,
-                    cols,
-                    fmt,
-                    layout,
-                } => {
-                    let (rows, cols) = (rows as usize, cols as usize);
-                    let nblk = lowp_nblk(cols, layout);
-                    let n_scale = if matches!(layout, mahbot_rlx_ir::ScaleLayout::PerTensor) {
-                        1
-                    } else {
-                        rows * nblk
-                    };
-                    Arc::new(move |base: *mut u8| unsafe {
-                        let xs = sl(x, base, rows * cols);
-                        let scales = lowp_read_scales(layout, base, scale, n_scale);
-                        let out =
-                            std::slice::from_raw_parts_mut(base.add(dst), rows * cols);
-                        lowp_quantize(xs, &scales, fmt, layout, rows, cols, out);
-                    })
-                }
-
-                Thunk::ScaledQuantScale {
-                    x,
-                    dst,
-                    rows,
-                    cols,
-                    fmt,
-                    layout,
-                } => {
-                    let (rows, cols) = (rows as usize, cols as usize);
-                    let nblk = lowp_nblk(cols, layout);
-                    Arc::new(move |base: *mut u8| unsafe {
-                        let xs = sl(x, base, rows * cols);
-                        let scales = lowp_compute_scales(xs, fmt, layout, rows, cols);
-                        match layout {
-                            mahbot_rlx_ir::ScaleLayout::PerTensor => {
-                                sl_mut(dst, base, 1)[0] = scales[0];
-                            }
-                            mahbot_rlx_ir::ScaleLayout::BlockMxE8M0 { .. } => {
-                                let out = std::slice::from_raw_parts_mut(
-                                    base.add(dst),
-                                    rows * nblk,
-                                );
-                                for (o, &s) in out.iter_mut().zip(&scales) {
-                                    *o = mahbot_rlx_ir::lowp_codec::f32_to_e8m0(s);
-                                }
-                            }
-                            mahbot_rlx_ir::ScaleLayout::Nvfp4 { .. } => {
-                                let out = std::slice::from_raw_parts_mut(
-                                    base.add(dst),
-                                    rows * nblk,
-                                );
-                                for (o, &s) in out.iter_mut().zip(&scales) {
-                                    *o = mahbot_rlx_ir::lowp_codec::encode(mahbot_rlx_ir::ScaledFormat::F8E4M3, s);
-                                }
-                            }
-                        }
                     })
                 }
 

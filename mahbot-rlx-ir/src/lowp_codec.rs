@@ -96,26 +96,6 @@ pub fn max_finite(fmt: ScaledFormat) -> f32 {
         .fold(0.0f32, f32::max)
 }
 
-#[inline]
-pub fn f32_to_e8m0(scale: f32) -> u8 {
-    if !scale.is_finite() || scale <= 0.0 {
-        return 0; // degenerate block → smallest scale
-    }
-    // ceil(log2(scale)) as a biased E8M0 exponent.
-    let mut exp = scale.log2().ceil() as i32 + 127;
-    exp = exp.clamp(0, 254);
-    exp as u8
-}
-
-/// Decode an OCP E8M0 scale byte to f32 (`2^(byte-127)`).
-#[inline]
-pub fn e8m0_to_f32(byte: u8) -> f32 {
-    if byte == 0xFF {
-        return f32::NAN;
-    }
-    2f32.powi(byte as i32 - 127)
-}
-
 pub mod fp8_b128 {
     use super::decode;
     use crate::quant::{QuantScheme, ScaledFormat};

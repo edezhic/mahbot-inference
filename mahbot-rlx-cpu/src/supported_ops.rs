@@ -11,10 +11,6 @@ pub const SUPPORTED_OPS: &[mahbot_rlx_ir::OpKind] = {
         Activation,
         Cast,
         Binary,
-        ElementwiseRegion,
-        // Claimed for legalize / FK fusion; `expand::prepare_graph_for_thunks` runs `DecomposeFusionRegions`
-        // before thunks (CPU has no native FKL region executor beyond plain ElementwiseRegion).
-        BatchElementwiseRegion,
         MatMul,
         LayerNorm,
         LayerNorm2d,
@@ -38,9 +34,6 @@ pub const SUPPORTED_OPS: &[mahbot_rlx_ir::OpKind] = {
         Conv,
         ConvTranspose2d,
         DequantMatMul,
-        ScaledMatMul,
-        ScaledQuantize,
-        ScaledQuantScale,
         Quantize,
         Dequantize,
         FusedSwiGLU,
@@ -50,8 +43,6 @@ pub const SUPPORTED_OPS: &[mahbot_rlx_ir::OpKind] = {
         // Claimed then expanded by `expand::expand_cpu_nop_fused` (CPU thunk catch-all would Nop these).
         FusedConvBiasAct,
         GatedResidual,
-        RoundToFormat,
-        DoubleSingle,
         // User-registered custom ops dispatched through `mahbot_rlx_cpu::op_registry`.
         Custom,
     ]

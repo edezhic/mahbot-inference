@@ -104,10 +104,6 @@ name = "matmul_parity"
 required-features = ["hand-run"]
 
 [[test]]
-name = "number_format"
-required-features = ["hand-run"]
-
-[[test]]
 name = "reduce_softmax_parity"
 required-features = ["hand-run"]
 

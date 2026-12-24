@@ -150,17 +150,13 @@ pub const FAMILIES: &[(&str, &str, &str)] = &[
 pub const PROFILES: &[(&str, &str, &[(&str, &str)])] = &[
     (
         "debug",
-        "runtime logging, the GPU schedule, static NaN lint",
-        &[
-            ("RLX_VERBOSE", "1"),
-            ("RLX_WGPU_SCHEDULE", "1"),
-            ("RLX_LINT_NUMERICS", "1"),
-        ],
+        "runtime logging, the GPU schedule",
+        &[("RLX_VERBOSE", "1"), ("RLX_WGPU_SCHEDULE", "1")],
     ),
     (
         "nans",
-        "localize the first NaN/Inf at runtime (slow), plus the static lint",
-        &[("RLX_DEBUG_NANS", "1"), ("RLX_LINT_NUMERICS", "1")],
+        "localize the first NaN/Inf at runtime (slow)",
+        &[("RLX_DEBUG_NANS", "1")],
     ),
     (
         "deterministic",
@@ -169,8 +165,8 @@ pub const PROFILES: &[(&str, &str, &[(&str, &str)])] = &[
     ),
     (
         "ci",
-        "a missing GPU fails tests instead of skipping; memory-plan self-check",
-        &[("RLX_REQUIRE_DEVICE", "1"), ("RLX_MEM_VERIFY", "1")],
+        "a missing GPU fails tests instead of skipping",
+        &[("RLX_REQUIRE_DEVICE", "1")],
     ),
 ];
 
@@ -419,7 +415,7 @@ mod tests {
         assert_eq!(super::resolve("RLX_DEBUG_NANS", &raw).as_deref(), Some("1"));
         assert_eq!(super::resolve("RLX_VERBOSE", &raw).as_deref(), Some("1"));
         assert_eq!(
-            super::layered("RLX_LINT_NUMERICS", &raw),
+            super::layered("RLX_DEBUG_NANS", &raw),
             Some(("1".into(), super::Layer::Profile("nans".into())))
         );
     }

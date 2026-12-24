@@ -471,7 +471,7 @@ impl core::fmt::Display for QuantScheme {
     }
 }
 
-/// Element format for a **native low-precision tensor-core GEMM** operand (see [`crate::op::Op::ScaledMatMul`]).
+/// Element format for a low-precision tensor operand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ScaledFormat {
     /// OCP FP8 E4M3 — bias 7, no infinities, only `S.1111.111` is NaN. Max ±448.
@@ -631,34 +631,6 @@ impl ScaledFormat {
         v.dedup();
         v
     }
-
-    /// The GPU dispatch word passed to `scaled_lowp.wgsl` (`decode_lowp` ids).
-    pub const fn kernel_id(self) -> u32 {
-        match self {
-            Self::F8E4M3 => 0,
-            Self::F8E5M2 => 1,
-            Self::F8E4M3Fnuz => 2,
-            Self::F8E5M2Fnuz => 3,
-            Self::F6E2M3 => 4,
-            Self::F6E3M2 => 5,
-            Self::F4E2M1 => 6,
-            Self::Custom {
-                exp_bits,
-                mant_bits,
-                bias,
-            } => {
-                0x8000_0000
-                    | (exp_bits as u32 & 0xF)
-                    | ((mant_bits as u32 & 0xF) << 4)
-                    | (((bias as u8) as u32) << 8)
-            }
-        }
-    }
-
-    /// True for the OCP FP8 variants cublasLt / hipBLASLt accept (per-tensor only).
-    pub const fn is_native_fp8(self) -> bool {
-        matches!(self, Self::F8E4M3 | Self::F8E5M2)
-    }
 }
 
 impl core::fmt::Display for ScaledFormat {
@@ -726,91 +698,6 @@ fn take_leading_u32(s: &str) -> Option<(u32, &str)> {
         return None;
     }
     Some((s[..end].parse().ok()?, &s[end..]))
-}
-
-/// How scale factors are laid out for an [`crate::op::Op::ScaledMatMul`] operand.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ScaleLayout {
-    /// One f32 amax scale for the whole operand (classic per-tensor FP8 GEMM).
-    PerTensor,
-    /// OCP microscaling: one power-of-two **E8M0** scale per `block` elements along K.
-    BlockMxE8M0 { block: u32 },
-    /// NVFP4: one FP8 **E4M3** scale per `group` (16) elements along K, plus an optional per-tensor f32 global.
-    Nvfp4 { group: u32 },
-}
-
-impl ScaleLayout {
-    /// OCP microscaling default (32-element blocks).
-    pub const fn mx() -> Self {
-        Self::BlockMxE8M0 { block: 32 }
-    }
-    /// NVFP4 default (16-element groups).
-    pub fn nvfp4() -> Self {
-        Self::Nvfp4 {
-            group: crate::nvfp4::NVFP4_GROUP_SIZE as u32,
-        }
-    }
-    /// Element dtype of the scale tensor for this layout.
-    pub const fn scale_dtype(self) -> crate::DType {
-        match self {
-            Self::PerTensor => crate::DType::F32,
-            Self::BlockMxE8M0 { .. } | Self::Nvfp4 { .. } => crate::DType::U8,
-        }
-    }
-    /// Number of consecutive elements sharing one scale (1 for per-tensor).
-    pub const fn block(self) -> u32 {
-        match self {
-            Self::PerTensor => 1,
-            Self::BlockMxE8M0 { block } => block,
-            Self::Nvfp4 { group } => group,
-        }
-    }
-
-    /// `(scale_mode, block)` for GPU kernels (`scaled_lowp.wgsl`): per-tensor=0, block-E8M0=1, NVFP4-E4M3=2.
-    pub const fn mode_block(self) -> (u32, u32) {
-        match self {
-            Self::PerTensor => (0, 1),
-            Self::BlockMxE8M0 { block } => (1, block),
-            Self::Nvfp4 { group } => (2, group),
-        }
-    }
-}
-
-impl core::fmt::Display for ScaleLayout {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::PerTensor => write!(f, "per_tensor"),
-            Self::BlockMxE8M0 { block } => write!(f, "mx_e8m0/{block}"),
-            Self::Nvfp4 { group } => write!(f, "nvfp4/{group}"),
-        }
-    }
-}
-
-impl core::str::FromStr for ScaleLayout {
-    type Err = String;
-
-    /// Parse a scale-layout name: `"per_tensor"`, `"mx"`, `"nvfp4"`.
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "per_tensor" | "pertensor" => return Ok(Self::PerTensor),
-            "mx" | "mxfp8" | "block" => return Ok(Self::mx()),
-            "nvfp4" => return Ok(Self::nvfp4()),
-            _ => {}
-        }
-        if let Some(rest) = s.strip_prefix("mx/").or_else(|| s.strip_prefix("mx_e8m0/")) {
-            if let Ok(block) = rest.parse::<u32>() {
-                return Ok(Self::BlockMxE8M0 { block });
-            }
-        }
-        if let Some(rest) = s.strip_prefix("nvfp4/") {
-            if let Ok(group) = rest.parse::<u32>() {
-                return Ok(Self::Nvfp4 { group });
-            }
-        }
-        Err(format!(
-            "unknown scale layout {s:?} (expected \"per_tensor\", \"mx\", \"nvfp4\", or \"mx/<block>\")"
-        ))
-    }
 }
 
 /// Per-graph map of quantized tensors. Lookup is O(1).

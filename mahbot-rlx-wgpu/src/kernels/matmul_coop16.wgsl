@@ -11,7 +11,7 @@ enable wgpu_cooperative_matrix;
 // Hardware GEMM matmul via wgpu cooperative_matrix, f16 operands with an f16 accumulator
 // (`simdgroup_half8x8` on Apple Metal, `OpCooperativeMatrixMulAddKHR` against
 // `VK_KHR_cooperative_matrix` on Vulkan). The dispatcher routes Coop16 only when the IR has an
-// explicit f16 dtype tag (PrecisionPolicy::AutoMixed), so the default path is unchanged.
+// explicit f16 dtype tag, so the default path is unchanged.
 //
 // Algorithm (per workgroup):
 //   - One workgroup computes one 32×32 output tile of C as a 4×4 grid of 8×8

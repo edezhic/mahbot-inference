@@ -527,8 +527,6 @@ pub(crate) enum AttentionRefusal {
     Arity { inputs: usize },
     /// A zero head count or head width.
     ZeroWidth { num_heads: usize, head_dim: usize },
-    /// Q, K, V or the output shape is not fully static.
-    NonStatic,
     /// Q, K or V is neither rank-3 nor rank-4.
     Rank { rank: usize },
     /// Rank-3 `[B·H, S, D]` whose leading dim is not a multiple of the head count.
@@ -573,10 +571,6 @@ impl std::fmt::Display for AttentionRefusal {
             } => write!(
                 f,
                 "mahbot-rlx-wgpu Attention: zero num_heads or head_dim ({num_heads} heads of {head_dim})"
-            ),
-            Self::NonStatic => write!(
-                f,
-                "mahbot-rlx-wgpu Attention: Q, K, V and the output shape must be static"
             ),
             Self::Rank { rank } => write!(
                 f,
@@ -643,18 +637,12 @@ fn rank4_layout(
     heads: u32,
     head_dim: u32,
 ) -> Result<mahbot_rlx_ir::Rank4Layout, AttentionRefusal> {
-    match mahbot_rlx_ir::rank4_layout(graph, q_id, heads as usize, head_dim as usize) {
-        Ok(layout) => Ok(layout),
-        Err(mahbot_rlx_ir::Rank4Undecided::NonStatic) => Err(AttentionRefusal::NonStatic),
-        Err(mahbot_rlx_ir::Rank4Undecided::Undeclared) => {
-            Err(AttentionRefusal::AmbiguousRank4 { heads, head_dim })
-        }
-    }
+    mahbot_rlx_ir::rank4_layout(graph, q_id, heads as usize, head_dim as usize)
+        .ok_or(AttentionRefusal::AmbiguousRank4 { heads, head_dim })
 }
 
 /// `(batch, seq_q, seq_k)` and whether the layout is heads-first, for the rank-4 Q and K of one
-/// attention step. A dim it reads that the graph has not pinned is the enum's own
-/// [`AttentionRefusal::NonStatic`].
+/// attention step.
 pub(crate) fn rank4_geometry(
     graph: &mahbot_rlx_ir::Graph,
     q_id: mahbot_rlx_ir::NodeId,
@@ -662,22 +650,11 @@ pub(crate) fn rank4_geometry(
     heads: u32,
     head_dim: u32,
 ) -> Result<(u32, u32, u32, bool), AttentionRefusal> {
-    let dim = |id: mahbot_rlx_ir::NodeId, i: usize| -> Result<u32, AttentionRefusal> {
-        graph
-            .node(id)
-            .shape
-            .dim(i)
-            .static_value()
-            .map(|v| v as u32)
-            .ok_or(AttentionRefusal::NonStatic)
-    };
+    let dim =
+        |id: mahbot_rlx_ir::NodeId, i: usize| graph.node(id).shape.dim(i).unwrap_static() as u32;
     Ok(match rank4_layout(graph, q_id, heads, head_dim)? {
-        mahbot_rlx_ir::Rank4Layout::HeadsFirst => {
-            (dim(q_id, 0)?, dim(q_id, 2)?, dim(k_id, 2)?, true)
-        }
-        mahbot_rlx_ir::Rank4Layout::RowsFirst => {
-            (dim(q_id, 0)?, dim(q_id, 1)?, dim(k_id, 1)?, false)
-        }
+        mahbot_rlx_ir::Rank4Layout::HeadsFirst => (dim(q_id, 0), dim(q_id, 2), dim(k_id, 2), true),
+        mahbot_rlx_ir::Rank4Layout::RowsFirst => (dim(q_id, 0), dim(q_id, 1), dim(k_id, 1), false),
     })
 }
 
@@ -688,17 +665,10 @@ pub(crate) fn rank3_geometry(
     heads: u32,
     head_dim: u32,
 ) -> Result<(u32, u32, u32), AttentionRefusal> {
-    let dim = |id: mahbot_rlx_ir::NodeId, i: usize| -> Result<u32, AttentionRefusal> {
-        graph
-            .node(id)
-            .shape
-            .dim(i)
-            .static_value()
-            .map(|v| v as u32)
-            .ok_or(AttentionRefusal::NonStatic)
-    };
-    let (leading, seq_q, seq_k) = (dim(q_id, 0)?, dim(q_id, 1)?, dim(k_id, 1)?);
-    let last = dim(q_id, 2)?;
+    let dim =
+        |id: mahbot_rlx_ir::NodeId, i: usize| graph.node(id).shape.dim(i).unwrap_static() as u32;
+    let (leading, seq_q, seq_k) = (dim(q_id, 0), dim(q_id, 1), dim(k_id, 1));
+    let last = dim(q_id, 2);
     if last == heads * head_dim {
         return Ok((leading, seq_q, seq_k));
     }
@@ -754,12 +724,6 @@ pub(crate) fn plan_attention(
     {
         return Err(AttentionRefusal::Rank { rank });
     }
-    // A dim the derivation reads that the graph has not pinned means no route. The arm calls
-    // `unwrap_static` on these and panics; this must not, and a route with an unknown sequence or
-    // width could not be sized anyway.
-    if !(q_ir.is_static() && k_ir.is_static() && v_ir.is_static() && out_ir.is_static()) {
-        return Err(AttentionRefusal::NonStatic);
-    }
     let h = *num_heads as u32;
     let hd = *head_dim as u32;
     let hd_v = match *v_head_dim {
@@ -798,9 +762,6 @@ pub(crate) fn plan_attention(
             kind: mask_kind_id,
             inputs: node.inputs.len(),
         });
-    }
-    if mask_read && !graph.node(node.inputs[3]).shape.is_static() {
-        return Err(AttentionRefusal::NonStatic);
     }
     // Mask address strides, from the mask's own shape for the kinds that read one and the canonical
     // [B, H, S_q, S_k] form otherwise (the kernel's mask_partial computation is harmless when the mask
@@ -859,18 +820,17 @@ pub(crate) fn plan_attention(
                 return refuse("the pack's head width is not the step's on both sides".to_string());
             }
             let (head_bytes, row_bytes) = (pack.head_bytes() as u32, pack.row_bytes() as u32);
-            // `is_static()` above settled every dim, so the planes' element counts exist.
             let rows_per_batch = |shape: &mahbot_rlx_ir::Shape| -> u32 {
                 let elems = shape
                     .num_elements()
-                    .expect("the static check settled the plane's rows");
+                    .expect("the plane's element count overflows");
                 (elems / pack.row_bytes() / batch.max(1) as usize) as u32
             };
             for shape in [k_ir, v_ir] {
                 if shape
                     .dims()
                     .last()
-                    .is_none_or(|d| !d.is_static() || d.unwrap_static() != pack.row_bytes())
+                    .is_none_or(|d| d.unwrap_static() != pack.row_bytes())
                 {
                     return refuse(
                         "a packed plane's last dim is not the pack's row bytes".to_string(),
@@ -1081,7 +1041,7 @@ pub(crate) fn plan_attention(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mahbot_rlx_ir::{DType, Dim, Graph, Op, Shape};
+    use mahbot_rlx_ir::{DType, Graph, Op, Shape};
 
     fn geom(seq_q: u32, seq_k: u32) -> AttentionGeometry {
         let (batch, heads, head_dim, v_head_dim) = (1u32, 8u32, 64u32, 64u32);
@@ -1928,63 +1888,6 @@ mod tests {
                 (HD as u32, rows as u32 * HD as u32)
             );
         }
-    }
-
-    #[test]
-    fn a_dynamic_dim_on_the_way_into_a_rank4_operand_is_refused_by_name() {
-        let f = DType::F32;
-        let mut g = Graph::new("attention_dynamic_producer");
-        let packed = g.input(
-            "qp",
-            Shape::from_dims(&[Dim::Dynamic(0), Dim::Static(16), Dim::Static(1024)], f),
-        );
-        let q = g.add_node(
-            Op::Reshape {
-                new_shape: vec![1, 16, 16, 64],
-            },
-            vec![packed],
-            Shape::new(&[1, 16, 16, 64], f),
-        );
-        let k = g.input("k", Shape::new(&[1, 40, 16, 64], f));
-        let v = g.input("v", Shape::new(&[1, 40, 16, 64], f));
-        let node = g.add_node(
-            Op::Attention {
-                num_heads: 16,
-                head_dim: 64,
-                v_head_dim: None,
-                mask_kind: MaskKind::None,
-                score_scale: None,
-                attn_logit_softcap: None,
-                kv_pack: None,
-            },
-            vec![q, k, v],
-            Shape::new(&[1, 16, 16, 64], f),
-        );
-        assert_eq!(
-            plan_attention(&g, g.node(node)).unwrap_err(),
-            AttentionRefusal::NonStatic
-        );
-
-        let mut g = Graph::new("attention_dynamic_q");
-        let q = g.input(
-            "q",
-            Shape::from_dims(
-                &[
-                    Dim::Static(1),
-                    Dim::Dynamic(0),
-                    Dim::Static(16),
-                    Dim::Static(64),
-                ],
-                f,
-            ),
-        );
-        let k = g.input("k", Shape::new(&[1, 40, 16, 64], f));
-        assert_eq!(
-            rank4_geometry(&g, q, k, 16, 64).unwrap_err(),
-            AttentionRefusal::NonStatic,
-            "the arm reads the derivation directly, so the dim it cannot read is a refusal and \
-             not a panic"
-        );
     }
 
     #[test]

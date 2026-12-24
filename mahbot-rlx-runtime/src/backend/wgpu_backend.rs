@@ -35,10 +35,6 @@ impl Backend for WgpuBackend {
         );
         crate::stages::maybe_log_fusion(&compile_result.fusion);
         let graph = compile_result.lir.into_graph();
-        let graph = match options.policy.clone() {
-            Some(p) => mahbot_rlx_compile::AutoMixedPrecision::new(p).run(graph),
-            None => graph,
-        };
         let (graph, io_manifest) = cpu_low_precision::prepare_f32_exec_graph(graph);
         Box::new(WgpuExecutableWrapper {
             inner: WgpuExecutable::compile_with_gemm_coop(graph, options.wgpu_gemm_coop),

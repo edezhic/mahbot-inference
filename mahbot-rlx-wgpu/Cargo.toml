@@ -21,14 +21,13 @@ name = "mahbot_rlx_wgpu"
 hand-run = []
 
 [build-dependencies]
-# Generates the unary/binary/elementwise-region WGSL switches from the
-# shared scalar-expression manifest and supplies the numeric/activation helpers
-# prepended to the hand-written shader mains.
+# Generates the unary/binary WGSL switches from the shared scalar-expression
+# manifest and supplies the numeric/activation helpers prepended to the
+# hand-written shader mains.
 mahbot-rlxsl = { workspace = true }
 
 [dependencies]
 mahbot-rlx-ir = { workspace = true }
-# Double-single prelude for `Op::DoubleSingle` (same EFT library as Metal).
 mahbot-rlxsl = { workspace = true }
 # Shape-keyed kernel-variant dispatch table.
 mahbot-rlx-gpu-dispatch = { workspace = true }

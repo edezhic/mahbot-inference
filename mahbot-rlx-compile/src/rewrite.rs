@@ -9,7 +9,6 @@
 
 use std::collections::{HashMap, HashSet};
 
-use mahbot_rlx_fusion::fusion::UnfuseElementwiseRegions;
 use mahbot_rlx_fusion::lower_kv_append::LowerKvAppend;
 use mahbot_rlx_fusion::lower_pad::LowerPad;
 use mahbot_rlx_fusion::lower_reduce_axes::LowerNonLastAxisReduce;
@@ -107,9 +106,6 @@ pub fn rewrite_for_backend(mut graph: Graph, supported: &[OpKind]) -> Graph {
         }
         if bad.contains(&OpKind::Clamp) {
             apply(&mut graph, &mut changed, &LowerStructural);
-        }
-        if bad.contains(&OpKind::ElementwiseRegion) {
-            apply(&mut graph, &mut changed, &UnfuseElementwiseRegions::FOR_CPU);
         }
         if bad.contains(&OpKind::Reduce)
             || graph.nodes().iter().any(|n| {

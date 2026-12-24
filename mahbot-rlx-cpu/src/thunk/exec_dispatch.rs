@@ -752,7 +752,6 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
         }
         match thunk {
             Thunk::Nop => exec_nop(thunk),
-            Thunk::ElementwiseRegion { .. } => exec_elementwise_region(thunk, base),
             Thunk::Sgemm { .. } => exec_sgemm(thunk, base, arena_buf.len(), trace_thunks),
 
             Thunk::SgemmHalf {
@@ -2001,9 +2000,6 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
             Thunk::DequantMatMulNvfp4 { .. } => exec_dequant_mat_mul_nvfp4(thunk, base),
             Thunk::DequantMatMulMxFp4x2 { .. } => exec_dequant_mat_mul_mxfp4x2(thunk, base),
             Thunk::DequantMatMulMlx { .. } => exec_dequant_mat_mul_mlx(thunk, base),
-            Thunk::ScaledMatMul { .. } => exec_scaled_mat_mul(thunk, base),
-            Thunk::ScaledQuantize { .. } => exec_scaled_quantize(thunk, base),
-            Thunk::ScaledQuantScale { .. } => exec_scaled_quant_scale(thunk, base),
             Thunk::Attention {
                 q,
                 k,
@@ -2747,8 +2743,6 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
             Thunk::Conv2D { .. } => exec_conv2_d(thunk, base),
             Thunk::Quantize { .. } => exec_quantize(thunk, base),
             Thunk::Dequantize { .. } => exec_dequantize(thunk, base),
-            Thunk::RoundToFormat { .. } => exec_round_to_format(thunk, base),
-            Thunk::DoubleSingle { .. } => exec_double_single(thunk, base),
             Thunk::GatherAxis { .. } => exec_gather_axis(thunk, base),
             Thunk::Transpose {
                 src,

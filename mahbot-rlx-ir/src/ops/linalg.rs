@@ -5,74 +5,13 @@
 //! Linear-algebra builders: matmul, dequant, fused matmul+bias+activation.
 
 use crate::op::Activation;
-use crate::quant::{QuantScheme, ScaleLayout, ScaledFormat};
-use crate::{DType, Graph, NodeId, Op, Shape};
+use crate::quant::QuantScheme;
+use crate::{Graph, NodeId, Op, Shape};
 
 impl Graph {
     /// Matrix multiply.
     pub fn matmul(&mut self, lhs: NodeId, rhs: NodeId, out_shape: Shape) -> NodeId {
         self.push(Op::MatMul, vec![lhs, rhs], out_shape, None)
-    }
-
-    pub fn scaled_quantize(
-        &mut self,
-        x: NodeId,
-        fmt: ScaledFormat,
-        layout: ScaleLayout,
-    ) -> (NodeId, NodeId) {
-        let xs = self.node(x).shape.clone();
-        let cols = xs.dim(xs.rank() - 1).unwrap_static();
-        let rows = xs.num_elements().unwrap() / cols.max(1);
-        let scale_shape = match layout {
-            ScaleLayout::PerTensor => Shape::new(&[1], layout.scale_dtype()),
-            _ => Shape::new(
-                &[rows, cols.div_ceil(layout.block() as usize)],
-                layout.scale_dtype(),
-            ),
-        };
-        let scale = self.push(
-            Op::ScaledQuantScale {
-                format: fmt,
-                scale_layout: layout,
-            },
-            vec![x],
-            scale_shape,
-            None,
-        );
-        let codes = self.push(
-            Op::ScaledQuantize {
-                format: fmt,
-                scale_layout: layout,
-            },
-            vec![x, scale],
-            xs.with_dtype(DType::U8),
-            None,
-        );
-        (codes, scale)
-    }
-
-    /// Native low-precision GEMM (TN: `lhs [m,k] · rhs [n,k]ᵀ → [m,n]` f32).
-    pub fn scaled_matmul(
-        &mut self,
-        lhs: NodeId,
-        rhs: NodeId,
-        fmt: ScaledFormat,
-        layout: ScaleLayout,
-    ) -> NodeId {
-        let m = self.node(lhs).shape.dim(0).unwrap_static();
-        let n = self.node(rhs).shape.dim(0).unwrap_static();
-        let (lq, ls) = self.scaled_quantize(lhs, fmt, layout);
-        let (rq, rs) = self.scaled_quantize(rhs, fmt, layout);
-        self.push(
-            Op::ScaledMatMul {
-                lhs_format: fmt,
-                rhs_format: fmt,
-                scale_layout: layout,
-            },
-            vec![lq, rq, ls, rs],
-            Shape::new(&[m, n], DType::F32),
-            None,
-        )
     }
 
     /// Fused dequant + matmul. See [`Op::DequantMatMul`] for per-scheme

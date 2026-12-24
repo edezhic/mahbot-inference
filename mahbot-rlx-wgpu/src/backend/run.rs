@@ -12,24 +12,23 @@ use crate::kernels::{
     CopyParams, MatmulParams, NORM_VEC4_LANES, argmax_kernel, attention_band_kernel,
     attention_band_rows_for, attention_band_threads, attention_decode_eligible,
     attention_decode_kernel, attention_decode_merge_kernel, attention_decode_online_kernel,
-    attention_kernel, attention_mask_kernel, batch_elementwise_region_kernel, binary_kernel,
-    cast_f32_to_f16_kernel, cast_kernel, concat_kernel, concat_many_kernel, concat_vec4_kernel,
-    conv_transpose2d_kernel, conv1d_implicit_kernel, conv1d_kernel, conv1d_tiled_kernel,
-    conv2d_kernel, dequant_matmul_kernel, dequant_matmul_mlx_kernel, dequantize_i8_kernel,
-    elementwise_region_kernel, expand_kernel, fused_conv_bias_act_kernel, fused_residual_ln_kernel,
-    fused_residual_ln_tee_kernel, fused_residual_ln_tee_vec4_kernel,
-    fused_residual_rms_norm_kernel, fused_swiglu_kernel, gated_residual_kernel, gather_axis_kernel,
-    gather_kernel, gather_packed_kernel, im2col2d_kernel, layer_norm2d_kernel, layernorm_kernel,
-    layernorm_vec4_kernel, matmul_coop_f16_f32acc_kernel, matmul_coop_f16_vulkan_active_kernel,
+    attention_kernel, attention_mask_kernel, binary_kernel, cast_f32_to_f16_kernel, cast_kernel,
+    concat_kernel, concat_many_kernel, concat_vec4_kernel, conv_transpose2d_kernel,
+    conv1d_implicit_kernel, conv1d_kernel, conv1d_tiled_kernel, conv2d_kernel,
+    dequant_matmul_kernel, dequant_matmul_mlx_kernel, dequantize_i8_kernel, expand_kernel,
+    fused_conv_bias_act_kernel, fused_residual_ln_kernel, fused_residual_ln_tee_kernel,
+    fused_residual_ln_tee_vec4_kernel, fused_residual_rms_norm_kernel, fused_swiglu_kernel,
+    gated_residual_kernel, gather_axis_kernel, gather_kernel, gather_packed_kernel,
+    im2col2d_kernel, layer_norm2d_kernel, layernorm_kernel, layernorm_vec4_kernel,
+    matmul_coop_f16_f32acc_kernel, matmul_coop_f16_vulkan_active_kernel,
     matmul_coop_f32_active_kernel, matmul_coop_f32_direct_kernel, matmul_coop16_kernel,
     matmul_f16_compute_kernel, matmul_f16w_kernel, matmul_gemv_kernel, matmul_kernel,
     matmul_qkv_coop_f16_vk_active_kernel, matmul_qkv_coop_f32_kernel, matmul_qkv_kernel,
     matmul_wide_active_kernel, narrow_kernel, narrow_split_kernel, narrow_vec4_kernel,
     norm_rope_kernel, note_attention_band_route, note_attention_decomposed_route,
     note_attention_route, quantize_i8_kernel, reduce_kernel, reverse_kernel, rope_kernel,
-    round_to_format_kernel, sample_kernel, scaled_matmul_decode_kernel, scaled_quant_scale_kernel,
-    scaled_quantize_kernel, snake_beta_kernel, softmax_kernel, transpose_kernel,
-    transpose_vec4_kernel, unary_kernel,
+    sample_kernel, snake_beta_kernel, softmax_kernel, transpose_kernel, transpose_vec4_kernel,
+    unary_kernel,
 };
 
 use super::*;
@@ -525,10 +524,6 @@ impl WgpuExecutable {
 
     pub(crate) fn run_inner(&mut self, inputs: &[(&str, &[f32])]) -> Vec<Vec<f32>> {
         let mut report = RunReport::start(self.in_snapshot);
-        if self.unresolved.is_some() {
-            report.open(Phase::Compile, 0, &self.schedule);
-            self.lazy_compile_for_inputs(inputs);
-        }
         let _upload = crate::buffer::RunGuard::enter();
         report.open(Phase::Stage, 0, &self.schedule);
         let dev = wgpu_device().expect("mahbot-rlx-wgpu: device gone");
@@ -617,9 +612,6 @@ impl WgpuExecutable {
                     Step::KvUnpack { params, .. } => {
                         write_uniform(&dev.queue, &self.uniforms[gpu_ui], params);
                     }
-                    Step::ScaledLowp { params, .. } => {
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], params);
-                    }
                     Step::QuantI8 { params, .. } => {
                         write_uniform(&dev.queue, &self.uniforms[gpu_ui], params);
                     }
@@ -697,15 +689,6 @@ impl WgpuExecutable {
                         self.write_scaled(dev, gpu_ui, params, |p| p.n = scale(p.n));
                     }
                     Step::BufferCopy { .. } | Step::BufferCopyRows { .. } => {}
-                    Step::ElementwiseRegion { params } => {
-                        self.write_scaled(dev, gpu_ui, params, |p| p.len = scale(p.len));
-                    }
-                    Step::BatchElementwiseRegion { params } => {
-                        let mut p = *params;
-                        p.slice_len = scale(p.slice_len);
-                        p.num_batch = scale(p.num_batch);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
-                    }
                     Step::Transpose { params, .. } => {
                         let mut p = *params;
                         if p.bucket_outermost == 1 && p.out_dim_0 > 0 {
@@ -787,12 +770,6 @@ impl WgpuExecutable {
                     }
                     Step::Argmax { params } => {
                         self.write_scaled(dev, gpu_ui, params, |p| p.outer = scale(p.outer));
-                    }
-                    Step::RoundToFormat { params } => {
-                        self.write_scaled(dev, gpu_ui, params, |p| p.n = scale(p.n));
-                    }
-                    Step::DoubleSingle { params } => {
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], params);
                     }
                     Step::Conv2d { params } | Step::Conv2dTiled { params } => {
                         self.write_scaled(dev, gpu_ui, params, |p| p.n = scale(p.n));
@@ -1387,29 +1364,6 @@ impl WgpuExecutable {
                                 enc_steps += 1;
                                 continue;
                             }
-                            Step::ElementwiseRegion { params } => {
-                                let len_s = scale(params.len);
-                                if len_s == 0 {
-                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
-                                    continue;
-                                }
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let ek = elementwise_region_kernel(&dev.device);
-                                pass.set_pipeline(&ek.pipeline);
-                                let (gx, gy, gz) = dispatch_dims(len_s, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
-                            }
-                            Step::BatchElementwiseRegion { params } => {
-                                let slice_len_s = scale(params.slice_len);
-                                let num_batch_s = scale(params.num_batch);
-                                if slice_len_s == 0 || num_batch_s == 0 {
-                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
-                                    continue;
-                                }
-                                let ek = batch_elementwise_region_kernel(&dev.device);
-                                let (gx, gy, _) = dispatch_dims(slice_len_s, 64);
-                                self.launch(&mut pass, ek, gpu_bi, (gx, gy, num_batch_s));
-                            }
                             Step::Transpose { params, .. } => {
                                 let total_s =
                                     if params.bucket_outermost == 1 && params.out_dim_0 > 0 {
@@ -1631,36 +1585,6 @@ impl WgpuExecutable {
                                 };
                                 self.launch_1d(&mut pass, k, gpu_bi, *threads, 64);
                             }
-                            Step::ScaledLowp {
-                                params,
-                                kernel,
-                                threads,
-                            } => {
-                                let k = match kernel {
-                                    ScaledLowpKernel::MatmulDecode => {
-                                        if params.m == 0 || params.n == 0 {
-                                            advance_skipped(step, &mut gpu_bi, &mut step_i);
-                                            continue;
-                                        }
-                                        let k = scaled_matmul_decode_kernel(&dev.device);
-                                        let grid =
-                                            (params.n.div_ceil(16), params.m.div_ceil(16), 1);
-                                        self.launch(&mut pass, k, gpu_bi, grid);
-                                        continue;
-                                    }
-                                    ScaledLowpKernel::QuantScale => {
-                                        scaled_quant_scale_kernel(&dev.device)
-                                    }
-                                    ScaledLowpKernel::Quantize => {
-                                        scaled_quantize_kernel(&dev.device)
-                                    }
-                                };
-                                if *threads == 0 {
-                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
-                                    continue;
-                                }
-                                self.launch_1d(&mut pass, k, gpu_bi, *threads, 64);
-                            }
                             Step::Expand { params, .. } => {
                                 let total_s =
                                     if params.bucket_outermost == 1 && params.out_dim_0 > 0 {
@@ -1691,23 +1615,6 @@ impl WgpuExecutable {
                                 }
                                 let rk = reverse_kernel(&dev.device);
                                 self.launch_1d(&mut pass, rk, gpu_bi, total_s, 64);
-                            }
-                            Step::RoundToFormat { params } => {
-                                let n_s = scale(params.n);
-                                if n_s == 0 {
-                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
-                                    continue;
-                                }
-                                let pk = round_to_format_kernel(&dev.device);
-                                self.launch_1d(&mut pass, pk, gpu_bi, params.threads(n_s), 64);
-                            }
-                            Step::DoubleSingle { params } => {
-                                if params.len == 0 {
-                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
-                                    continue;
-                                }
-                                let pk = crate::kernels::double_single_kernel(&dev.device);
-                                self.launch_1d(&mut pass, pk, gpu_bi, params.len, 64);
                             }
                             Step::Argmax { params } => {
                                 let outer_s = scale(params.outer);

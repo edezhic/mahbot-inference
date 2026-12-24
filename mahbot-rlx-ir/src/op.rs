@@ -47,26 +47,6 @@ pub enum Activation {
     LogSigmoid,
 }
 
-impl Activation {
-    /// Activations the fused-region kernels carry an opcode for; fusing the rest would silently mis-evaluate them.
-    pub fn region_fusable(self) -> bool {
-        !matches!(
-            self,
-            Activation::Floor
-                | Activation::Ceil
-                | Activation::Sign
-                | Activation::Softplus
-                | Activation::Elu
-                | Activation::Erf
-                | Activation::HardSwish
-                | Activation::HardSigmoid
-                | Activation::Mish
-                | Activation::Softsign
-                | Activation::LogSigmoid
-        )
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BinaryOp {
     Add,
@@ -85,24 +65,8 @@ pub enum BinaryOp {
     /// Left/right shift: `a << b` / `a >> b` on integer-valued operands.
     Shl,
     Shr,
-    /// `atan2(a, b)` = angle of the point `(b, a)`, i.e. Rust's `a.atan2(b)`; standalone kernel only (not region-fusable).
+    /// `atan2(a, b)` = angle of the point `(b, a)`, i.e. Rust's `a.atan2(b)`; standalone kernel only.
     Atan2,
-}
-
-impl BinaryOp {
-    /// Ops the fused-region kernels carry opcodes for; fusing the rest would silently mis-evaluate them.
-    pub fn region_fusable(self) -> bool {
-        matches!(
-            self,
-            BinaryOp::Add
-                | BinaryOp::Sub
-                | BinaryOp::Mul
-                | BinaryOp::Div
-                | BinaryOp::Max
-                | BinaryOp::Min
-                | BinaryOp::Pow
-        )
-    }
 }
 
 /// What kind of attention mask the kernel should apply.
@@ -142,11 +106,7 @@ pub enum OpKind {
     Cast,
     Quantize,
     Dequantize,
-    RoundToFormat,
-    DoubleSingle,
     Binary,
-    ElementwiseRegion,
-    BatchElementwiseRegion,
     MatMul,
     LayerNorm,
     LayerNorm2d,
@@ -171,9 +131,6 @@ pub enum OpKind {
     Conv,
     ConvTranspose2d,
     DequantMatMul,
-    ScaledMatMul,
-    ScaledQuantize,
-    ScaledQuantScale,
     FusedSwiGLU,
     FusedMatMulBiasAct,
     FusedConvBiasAct,
@@ -184,21 +141,6 @@ pub enum OpKind {
     // ── Diffusion Transformer (DiT) modulation ──
     GatedResidual,
     KvUnpack,
-}
-
-/// An operand inside a fused `ChainStep`: either a graph input or an `ElementwiseRegion` input.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ChainOperand {
-    Input(u32),
-    Step(u32),
-}
-
-/// One step in a fused element-wise chain; each step produces exactly one scalar result per element.
-#[derive(Debug, Clone, PartialEq)]
-pub enum ChainStep {
-    Activation(Activation, ChainOperand),
-    Cast(DType, ChainOperand),
-    Binary(BinaryOp, ChainOperand, ChainOperand),
 }
 
 /// Pairing convention for `Op::Rope`: families bake the rotation into their weights differently, so the style is explicit.
@@ -320,33 +262,8 @@ pub enum Op {
         zero_points: Vec<i32>,
     },
 
-    /// Round every element to a binary float format emulated on f32 — the "compute in f16 / f8" primitive.
-    RoundToFormat {
-        format: crate::number_format::FloatFormat,
-        scaling: crate::number_format::FormatScaling,
-    },
-
-    /// Double-single arithmetic: f64 carried as `(hi, lo)` F32 pairs in a trailing axis of 2.
-    DoubleSingle(crate::double_single::DfOp),
-
     // ── Element-wise binary ──
     Binary(BinaryOp),
-
-    /// Fused element-wise region: an N-step chain over inputs referenced by index (graph input or region input).
-    ElementwiseRegion {
-        chain: Vec<ChainStep>,
-        num_inputs: u32,
-        scalar_input_mask: u32,
-        input_modulus: [u32; 16],
-    },
-
-    /// The same chain over `num_batch_inputs` planes (horizontal fusion).
-    BatchElementwiseRegion {
-        chain: Vec<ChainStep>,
-        num_batch_inputs: u32,
-        scalar_input_mask: u32,
-        input_modulus: [u32; 16],
-    },
 
     // ── Linear algebra ──
     MatMul,
@@ -452,25 +369,6 @@ pub enum Op {
         scheme: crate::quant::QuantScheme,
     },
 
-    /// Native low-precision GEMM, TN layout (`out = lhs · rhsᵀ`); operands carry logical dims with `dtype = U8`, the byte packing is backend-paired.
-    ScaledMatMul {
-        lhs_format: crate::quant::ScaledFormat,
-        rhs_format: crate::quant::ScaledFormat,
-        scale_layout: crate::quant::ScaleLayout,
-    },
-
-    /// Quantize to packed codes for `Op::ScaledMatMul`: `code[i] = encode(format, x[i] / scale(block_of(i)))`.
-    ScaledQuantize {
-        format: crate::quant::ScaledFormat,
-        scale_layout: crate::quant::ScaleLayout,
-    },
-
-    /// Per-tensor or per-block scale for `format`; output dtype follows `ScaleLayout::scale_dtype`.
-    ScaledQuantScale {
-        format: crate::quant::ScaledFormat,
-        scale_layout: crate::quant::ScaleLayout,
-    },
-
     /// Fused sampling: logits → top-k → top-p → softmax → multinomial.
     ///
     /// A greedy draw — [`sample_is_greedy`] — lowers to argmax with a first-hit tie break on
@@ -573,11 +471,7 @@ impl Op {
             Op::Cast { .. } => OpKind::Cast,
             Op::Quantize { .. } => OpKind::Quantize,
             Op::Dequantize { .. } => OpKind::Dequantize,
-            Op::RoundToFormat { .. } => OpKind::RoundToFormat,
-            Op::DoubleSingle(_) => OpKind::DoubleSingle,
             Op::Binary(_) => OpKind::Binary,
-            Op::ElementwiseRegion { .. } => OpKind::ElementwiseRegion,
-            Op::BatchElementwiseRegion { .. } => OpKind::BatchElementwiseRegion,
             Op::MatMul => OpKind::MatMul,
             Op::LayerNorm { .. } => OpKind::LayerNorm,
             Op::LayerNorm2d { .. } => OpKind::LayerNorm2d,
@@ -603,9 +497,6 @@ impl Op {
             Op::Conv { .. } => OpKind::Conv,
             Op::ConvTranspose2d { .. } => OpKind::ConvTranspose2d,
             Op::DequantMatMul { .. } => OpKind::DequantMatMul,
-            Op::ScaledMatMul { .. } => OpKind::ScaledMatMul,
-            Op::ScaledQuantize { .. } => OpKind::ScaledQuantize,
-            Op::ScaledQuantScale { .. } => OpKind::ScaledQuantScale,
             Op::FusedSwiGLU { .. } => OpKind::FusedSwiGLU,
             Op::FusedMatMulBiasAct { .. } => OpKind::FusedMatMulBiasAct,
             Op::FusedConvBiasAct { .. } => OpKind::FusedConvBiasAct,
@@ -654,11 +545,6 @@ impl Op {
             | Op::FusedSwiGLU { .. }
             | Op::ArgMax { .. }
             | Op::Sample { .. } => 1,
-            Op::RoundToFormat { scaling, .. } => match scaling {
-                crate::number_format::FormatScaling::PerTensor => 2,
-                _ => 1,
-            },
-            Op::DoubleSingle(df) => df.num_inputs(),
             Op::Binary(_) | Op::Gather { .. } | Op::MatMul => 2,
             Op::DequantMatMul { scheme } => {
                 if scheme.is_gguf() {
@@ -669,9 +555,6 @@ impl Op {
                     4
                 }
             }
-            Op::ScaledMatMul { .. } => 4,
-            Op::ScaledQuantize { .. } => 2,
-            Op::ScaledQuantScale { .. } => 1,
             Op::Attention { mask_kind, .. } => match mask_kind {
                 MaskKind::Custom | MaskKind::Bias => 4, // Q, K, V, mask
                 _ => 3,                                 // Q, K, V (mask synthesized in-kernel)
@@ -695,10 +578,6 @@ impl Op {
             Op::KvAppend { .. } => 2,
             Op::KvPack { .. } => 1,
             Op::KvUnpack { .. } => 1,
-            Op::ElementwiseRegion { num_inputs, .. } => *num_inputs as usize,
-            Op::BatchElementwiseRegion {
-                num_batch_inputs, ..
-            } => *num_batch_inputs as usize,
             Op::Custom { num_inputs, .. } => *num_inputs as usize,
             Op::GatedResidual => 3,
         }
@@ -720,17 +599,6 @@ impl core::fmt::Display for Op {
                 None => write!(f, "dequantize(s={})", scales[0]),
                 Some(d) => write!(f, "dequantize(axis={d},nch={})", scales.len()),
             },
-            Op::RoundToFormat { format, scaling } => {
-                write!(
-                    f,
-                    "round_to({})",
-                    crate::number_format::NumberFormat::Float {
-                        format: *format,
-                        scaling: *scaling,
-                    }
-                )
-            }
-            Op::DoubleSingle(df) => write!(f, "{df}"),
             Op::Cast { to } => write!(f, "cast({to})"),
             Op::Binary(op) => write!(f, "{op:?}"),
             Op::MatMul => write!(f, "matmul"),
@@ -807,19 +675,6 @@ impl core::fmt::Display for Op {
                 write!(f, ")")
             }
             Op::DequantMatMul { scheme } => write!(f, "dequant_matmul({scheme})"),
-            Op::ScaledMatMul {
-                lhs_format,
-                rhs_format,
-                scale_layout,
-            } => write!(f, "scaled_matmul({lhs_format}×{rhs_format},{scale_layout})"),
-            Op::ScaledQuantize {
-                format,
-                scale_layout,
-            } => write!(f, "scaled_quantize({format},{scale_layout})"),
-            Op::ScaledQuantScale {
-                format,
-                scale_layout,
-            } => write!(f, "scaled_quant_scale({format},{scale_layout})"),
             Op::Conv { kernel_size, .. } => write!(f, "conv2d({kernel_size:?})"),
             Op::ConvTranspose2d { kernel_size, .. } => {
                 write!(f, "conv_transpose2d({kernel_size:?})")
@@ -874,34 +729,6 @@ impl core::fmt::Display for Op {
                 s.push(')');
                 write!(f, "{s}")
             }
-            Op::ElementwiseRegion {
-                chain,
-                num_inputs,
-                scalar_input_mask,
-                input_modulus: _,
-            } => {
-                if *scalar_input_mask != 0 {
-                    write!(
-                        f,
-                        "ew_region(in={num_inputs},steps={},scalar_mask=0x{:x})",
-                        chain.len(),
-                        scalar_input_mask
-                    )
-                } else {
-                    write!(f, "ew_region(in={num_inputs},steps={})", chain.len())
-                }
-            }
-            Op::BatchElementwiseRegion {
-                chain,
-                num_batch_inputs,
-                scalar_input_mask,
-                ..
-            } => write!(
-                f,
-                "batch_ew_region(batch={num_batch_inputs},steps={},mask=0x{:x})",
-                chain.len(),
-                scalar_input_mask
-            ),
             Op::Custom {
                 name,
                 num_inputs,

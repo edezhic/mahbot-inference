@@ -65,7 +65,7 @@ fn trace_rank1_bias(graph: &Graph, mut id: NodeId, c_out: usize) -> Option<NodeI
 /// [`fusible_conv_activation`]). There it collapses conv + bias-add + relu into
 /// one cuDNN call (1.5–2.1× the unfused path at batch 1). Other shapes (1×1,
 /// depthwise, grouped) and activations (sigmoid/tanh/silu/gelu) are left for the
-/// existing conv + elementwise-region path, which benchmarks faster than the
+/// existing conv + elementwise decomposition, which benchmarks faster than the
 /// epilogue-kernel fallback would be. Every backend that does not claim
 /// `FusedConvBiasAct` decomposes it back to primitives in `unfuse`, so emitting
 /// the fused op never changes semantics.
@@ -113,7 +113,7 @@ impl FuseConvBiasAct {
                             // in; a single NON-fusible activation (sigmoid/tanh/
                             // silu/gelu) makes us BAIL entirely — fusing bias
                             // only and leaving that activation separate is not a
-                            // win, so the whole chain stays on the region path.
+                            // win, so the whole chain stays unfused.
                             let mut activation = None;
                             let mut act_id = None;
                             if uses.has_single_use(add_id) {

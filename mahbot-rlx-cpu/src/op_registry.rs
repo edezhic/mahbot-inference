@@ -9,8 +9,8 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 use mahbot_rlx_ir::{DType, Shape};
 
-// Why an enum, not generics? `CpuKernel` takes inputs of *mixed* dtypes (e.g. Sparse-LU has `(F64
-// values, I32 col_idx, I32 row_ptr, F64 b)`).
+// Why an enum, not generics? `CpuKernel` takes inputs of *mixed* dtypes (e.g. Sparse-LU has `(F32
+// values, I32 col_idx, I32 row_ptr, F32 b)`).
 
 macro_rules! dtype_variants {
     (
@@ -81,7 +81,6 @@ macro_rules! dtype_variants {
 // there, which the IR doesn't guarantee.
 dtype_variants! {
     F32  => f32,        as_f32,  as_f32_mut,  expect_f32,  expect_f32_mut,
-    F64  => f64,        as_f64,  as_f64_mut,  expect_f64,  expect_f64_mut,
     F16  => half::f16,  as_f16,  as_f16_mut,  expect_f16,  expect_f16_mut,
     BF16 => half::bf16, as_bf16, as_bf16_mut, expect_bf16, expect_bf16_mut,
     I8   => i8,         as_i8,   as_i8_mut,   expect_i8,   expect_i8_mut,
@@ -186,10 +185,6 @@ fn cpu_ref_from_bytes<'a>(
             data: as_typed(b, role)?,
             shape: sh,
         },
-        DType::F64 => CpuTensorRef::F64 {
-            data: as_typed(b, role)?,
-            shape: sh,
-        },
         DType::F16 => CpuTensorRef::F16 {
             data: as_typed(b, role)?,
             shape: sh,
@@ -237,10 +232,6 @@ fn cpu_ref_from_bytes<'a>(
 fn cpu_mut_from_bytes<'a>(b: &'a mut [u8], sh: &'a Shape) -> Result<CpuTensorMut<'a>, String> {
     Ok(match sh.dtype() {
         DType::F32 => CpuTensorMut::F32 {
-            data: as_typed_mut(b, "output")?,
-            shape: sh,
-        },
-        DType::F64 => CpuTensorMut::F64 {
             data: as_typed_mut(b, "output")?,
             shape: sh,
         },

@@ -103,25 +103,15 @@ impl Rank4Layout {
     }
 }
 
-/// Why a rank-4 query's layout has no reading.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Rank4Undecided {
-    /// A dim the reading must read is not static.
-    NonStatic,
-    /// Both middle axes are the head count, and nothing on the operand's path declares which
-    /// layout it is.
-    Undeclared,
-}
-
 /// The layout the graph declares for a rank-4 operand, or `None` where nothing on the operand's own
-/// path says which one it is; `Err(())` where a dim the walk reads is dynamic. A producer the graph
-/// does not hold and a producer loop declare nothing: the walk answers rather than indexing.
+/// path says which one it is. A producer the graph does not hold and a producer loop declare
+/// nothing: the walk answers rather than indexing.
 fn declared_rank4_layout(
     graph: &Graph,
     id: NodeId,
     heads: usize,
     head_dim: usize,
-) -> Result<Option<Rank4Layout>, ()> {
+) -> Option<Rank4Layout> {
     declared_rank4_layout_walk(graph, id, heads, head_dim, &mut Vec::new())
 }
 
@@ -131,25 +121,23 @@ fn declared_rank4_layout_walk(
     heads: usize,
     head_dim: usize,
     seen: &mut Vec<NodeId>,
-) -> Result<Option<Rank4Layout>, ()> {
+) -> Option<Rank4Layout> {
     if (id.0 as usize) >= graph.len() || seen.contains(&id) {
-        return Ok(None);
+        return None;
     }
     seen.push(id);
     let node = graph.node(id);
     if node.shape.rank() != 4 {
-        return Ok(None);
+        return None;
     }
     match &node.op {
         Op::Reshape { .. } => {
-            let Some(src_id) = node.inputs.first().copied() else {
-                return Ok(None);
-            };
+            let src_id = node.inputs.first().copied()?;
             if (src_id.0 as usize) >= graph.len() {
-                return Ok(None);
+                return None;
             }
-            let src = graph.node(src_id).shape.try_static_dims().ok_or(())?;
-            let dims = node.shape.try_static_dims().ok_or(())?;
+            let src = graph.node(src_id).shape.static_dims();
+            let dims = node.shape.static_dims();
             let unrolled = match src.len() {
                 n if (1..4).contains(&n) => {
                     src[n - 1] == heads * head_dim
@@ -164,10 +152,10 @@ fn declared_rank4_layout_walk(
                 _ => false,
             };
             if unrolled {
-                return Ok(Some(Rank4Layout::RowsFirst));
+                return Some(Rank4Layout::RowsFirst);
             }
             if src != dims {
-                return Ok(None);
+                return None;
             }
             declared_rank4_layout_walk(graph, src_id, heads, head_dim, seen)
         }
@@ -175,21 +163,17 @@ fn declared_rank4_layout_walk(
             let swaps = match perm[..] {
                 [0, 2, 1, 3] => true,
                 [0, 1, 2, 3] => false,
-                _ => return Ok(None),
+                _ => return None,
             };
-            let Some(src_id) = node.inputs.first().copied() else {
-                return Ok(None);
-            };
-            let Some(src) = declared_rank4_layout_walk(graph, src_id, heads, head_dim, seen)?
-            else {
-                return Ok(None);
-            };
-            Ok(Some(if swaps { src.flipped() } else { src }))
+            let src_id = node.inputs.first().copied()?;
+            let src = declared_rank4_layout_walk(graph, src_id, heads, head_dim, seen)?;
+            Some(if swaps { src.flipped() } else { src })
         }
-        _ => match node.inputs.first().copied() {
-            Some(src) => declared_rank4_layout_walk(graph, src, heads, head_dim, seen),
-            None => Ok(None),
-        },
+        _ => node
+            .inputs
+            .first()
+            .copied()
+            .and_then(|src| declared_rank4_layout_walk(graph, src, heads, head_dim, seen)),
     }
 }
 
@@ -197,35 +181,28 @@ fn declared_rank4_layout_walk(
 /// head count; there the two layouts are shape-identical and only what the graph declares tells
 /// them apart — a reading from the extents alone would be heads-first whatever the operand is, and
 /// the key length would then be read off the head axis (the KV-head count in place of the number
-/// of keys). An operand of any other rank has no rank-4 layout and answers
-/// [`Rank4Undecided::Undeclared`].
+/// of keys). `None` for an operand that is not rank 4 or whose coincident layout nothing declares.
 pub fn rank4_layout(
     graph: &Graph,
     q_id: NodeId,
     heads: usize,
     head_dim: usize,
-) -> Result<Rank4Layout, Rank4Undecided> {
+) -> Option<Rank4Layout> {
     if (q_id.0 as usize) >= graph.len() {
-        return Err(Rank4Undecided::Undeclared);
+        return None;
     }
     let q = &graph.node(q_id).shape;
     if q.rank() != 4 {
-        return Err(Rank4Undecided::Undeclared);
+        return None;
     }
-    let (Some(axis1), Some(axis2)) = (q.dim(1).static_value(), q.dim(2).static_value()) else {
-        return Err(Rank4Undecided::NonStatic);
-    };
+    let (axis1, axis2) = (q.dim(1).unwrap_static(), q.dim(2).unwrap_static());
     if axis1 != heads {
-        return Ok(Rank4Layout::RowsFirst);
+        return Some(Rank4Layout::RowsFirst);
     }
     if axis2 != heads {
-        return Ok(Rank4Layout::HeadsFirst);
+        return Some(Rank4Layout::HeadsFirst);
     }
-    match declared_rank4_layout(graph, q_id, heads, head_dim) {
-        Ok(Some(layout)) => Ok(layout),
-        Ok(None) => Err(Rank4Undecided::Undeclared),
-        Err(()) => Err(Rank4Undecided::NonStatic),
-    }
+    declared_rank4_layout(graph, q_id, heads, head_dim)
 }
 
 /// Canonical `[B, H, S_q, S_k]` mask strides (unused when mask_kind is causal/none).

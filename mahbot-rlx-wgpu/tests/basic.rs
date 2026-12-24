@@ -1469,81 +1469,6 @@ fn dequant_matmul_nvfp4_matches_reference() {
 }
 
 #[test]
-fn dynamic_shape_auto_infers_at_run_time() {
-    if common::no_device() {
-        return;
-    }
-    use mahbot_rlx_ir::shape::Dim;
-    let mut g = Graph::new("dyn-auto");
-    let dyn_shape = mahbot_rlx_ir::Shape::from_dims(&[Dim::Dynamic(0), Dim::Static(4)], DType::F32);
-    let x = g.input("x", dyn_shape);
-    let two = g.add_node(
-        Op::Constant {
-            data: 2.0_f32.to_le_bytes().to_vec(),
-        },
-        vec![],
-        mahbot_rlx_ir::Shape::from_dims(&[Dim::Static(1), Dim::Static(1)], DType::F32),
-    );
-    let two_b = g.add_node(
-        Op::Expand {
-            target_shape: vec![3, 4],
-        },
-        vec![two],
-        Shape::new(&[3, 4], DType::F32),
-    );
-    let dyn_out = mahbot_rlx_ir::Shape::from_dims(&[Dim::Dynamic(0), Dim::Static(4)], DType::F32);
-    let y = g.binary(BinaryOp::Mul, x, two_b, dyn_out);
-    g.set_outputs(vec![y]);
-    let mut exe = WgpuExecutable::compile(g); // no explicit binding!
-    let xv: Vec<f32> = (1..=12).map(|i| i as f32).collect();
-    let r = exe.run(&[("x", &xv)]);
-    let want: Vec<f32> = xv.iter().map(|v| v * 2.0).collect();
-    assert!(
-        close(&r[0], &want, 1e-4),
-        "auto-infer DimBinding mismatch: got {:?} want {want:?}",
-        r[0]
-    );
-}
-
-#[test]
-fn dynamic_shape_resolves_via_compile_with_bindings() {
-    if common::no_device() {
-        return;
-    }
-    use mahbot_rlx_ir::shape::{Dim, DimBinding};
-    let mut g = Graph::new("dyn");
-    let dyn_shape = mahbot_rlx_ir::Shape::from_dims(&[Dim::Dynamic(0), Dim::Static(4)], DType::F32);
-    let x = g.input("x", dyn_shape.clone());
-    let two = g.add_node(
-        Op::Constant {
-            data: 2.0_f32.to_le_bytes().to_vec(),
-        },
-        vec![],
-        Shape::new(&[1, 1], DType::F32),
-    );
-    let two_b = g.add_node(
-        Op::Expand {
-            target_shape: vec![3, 4],
-        },
-        vec![two],
-        Shape::new(&[3, 4], DType::F32),
-    );
-    let y = g.binary(BinaryOp::Mul, x, two_b, Shape::new(&[3, 4], DType::F32));
-    g.set_outputs(vec![y]);
-    let mut bindings = DimBinding::new();
-    bindings.set(0, 3);
-    let mut exe = WgpuExecutable::compile_with_bindings(g, &bindings);
-    let xv: Vec<f32> = (1..=12).map(|i| i as f32).collect();
-    let r = exe.run(&[("x", &xv)]);
-    let want: Vec<f32> = xv.iter().map(|v| v * 2.0).collect();
-    assert!(
-        close(&r[0], &want, 1e-4),
-        "DimBinding mismatch: got {:?} want {want:?}",
-        r[0]
-    );
-}
-
-#[test]
 fn sample_top_k_one_collapses_to_argmax() {
     if common::no_device() {
         return;
@@ -1800,39 +1725,6 @@ fn batched_matmul_3d_by_2d_matches_per_row_reference() {
         close(&r[0], &want, 1e-4),
         "batched matmul mismatch: got {:?} want {want:?}",
         r[0]
-    );
-}
-
-#[test]
-fn region_relu_matches_atomic() {
-    if common::no_device() {
-        return;
-    }
-    use mahbot_rlx_ir::op::{ChainOperand, ChainStep};
-    let mut g_reg = Graph::new("relu_region");
-    let xr = g_reg.input("x", Shape::new(&[8], DType::F32));
-    let chain = vec![ChainStep::Activation(
-        Activation::Relu,
-        ChainOperand::Input(0),
-    )];
-    let region = g_reg.add_node(
-        Op::ElementwiseRegion {
-            chain,
-            num_inputs: 1,
-            scalar_input_mask: 0,
-            input_modulus: [0u32; 16],
-        },
-        vec![xr],
-        Shape::new(&[8], DType::F32),
-    );
-    g_reg.set_outputs(vec![region]);
-    let xs = vec![-1.0f32, 0.0, 0.5, 1.0, -2.0, 3.0, -0.5, 2.5];
-    let mut reg = WgpuExecutable::compile(g_reg);
-    let got_reg = reg.run(&[("x", &xs)]).into_iter().next().unwrap();
-    let want: Vec<f32> = xs.iter().map(|v| v.max(0.0)).collect();
-    assert!(
-        close(&got_reg, &want, 1e-5),
-        "region mismatch: got {got_reg:?} want {want:?}"
     );
 }
 

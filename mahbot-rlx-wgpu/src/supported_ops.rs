@@ -14,11 +14,7 @@ pub const SUPPORTED_OPS: &[OpKind] = &[
     OpKind::Cast,
     OpKind::Quantize,
     OpKind::Dequantize,
-    OpKind::RoundToFormat,
-    OpKind::DoubleSingle,
     OpKind::Binary,
-    OpKind::ElementwiseRegion,
-    OpKind::BatchElementwiseRegion,
     OpKind::MatMul,
     OpKind::LayerNorm,
     OpKind::LayerNorm2d,
@@ -42,9 +38,6 @@ pub const SUPPORTED_OPS: &[OpKind] = &[
     OpKind::Conv,
     OpKind::ConvTranspose2d,
     OpKind::DequantMatMul,
-    OpKind::ScaledMatMul,
-    OpKind::ScaledQuantize,
-    OpKind::ScaledQuantScale,
     OpKind::FusedSwiGLU,
     OpKind::FusedMatMulBiasAct,
     OpKind::FusedConvBiasAct,
@@ -58,27 +51,17 @@ pub fn routes_to_cpu_host(op: &mahbot_rlx_ir::Op) -> bool {
     use mahbot_rlx_ir::Op;
     matches!(
         op,
-        // The native low-precision / INT8 family (`scaled_lowp.wgsl`, `quant_i8.wgsl`) keeps this route as
-        // a RESIDUAL, and listing it is load-bearing rather than conservative: those kernels address the
-        // arena with absolute offsets, so their lowering arms are guarded by `arena_binds_whole_at_zero`,
-        // and a failed guard falls through to the catch-all below. Drop them from this list and that
+        // The INT8 family (`quant_i8.wgsl`) keeps this route as a RESIDUAL, and listing it is
+        // load-bearing rather than conservative: those kernels address the arena with absolute
+        // offsets, so their lowering arms are guarded by `arena_binds_whole_at_zero`, and a failed
+        // guard falls through to the catch-all below. Drop them from this list and that
         // fall-through becomes a no-kernel panic.
-        Op::ScaledMatMul { .. }
-            | Op::ScaledQuantize { .. }
-            | Op::ScaledQuantScale { .. }
-            | Op::Quantize { .. }
-            | Op::Dequantize { .. }
+        Op::Quantize { .. } | Op::Dequantize { .. }
     )
 }
 
-pub const ABSOLUTE_OFFSET_KINDS: &[OpKind] = &[
-    OpKind::Sample,
-    OpKind::ScaledMatMul,
-    OpKind::ScaledQuantize,
-    OpKind::ScaledQuantScale,
-    OpKind::Quantize,
-    OpKind::Dequantize,
-];
+pub const ABSOLUTE_OFFSET_KINDS: &[OpKind] =
+    &[OpKind::Sample, OpKind::Quantize, OpKind::Dequantize];
 
 pub fn addresses_arena_by_absolute_offset(op: &mahbot_rlx_ir::Op) -> bool {
     ABSOLUTE_OFFSET_KINDS.contains(&op.kind())

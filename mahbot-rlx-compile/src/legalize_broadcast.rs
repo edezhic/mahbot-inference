@@ -9,7 +9,6 @@
 //! operand's shape is identical to the output's, a scalar, or a *trailing* slice
 //! of it.
 
-use mahbot_rlx_ir::shape::Dim;
 use mahbot_rlx_ir::{Graph, Node, NodeId, Op, Shape};
 use std::collections::HashMap;
 
@@ -165,10 +164,7 @@ fn maybe_expand(id: NodeId, src: &Shape, target: &Shape, out: &mut Graph) -> Nod
     let target_dims_i64: Vec<i64> = target
         .dims()
         .iter()
-        .map(|d| match d {
-            Dim::Static(n) => *n as i64,
-            Dim::Dynamic(_) => -1,
-        })
+        .map(|d| d.unwrap_static() as i64)
         .collect();
     out.add_node(
         Op::Expand {
@@ -184,14 +180,7 @@ fn shape_eq(a: &Shape, b: &Shape) -> bool {
 }
 
 fn is_scalar(s: &Shape) -> bool {
-    let n: usize = s
-        .dims()
-        .iter()
-        .filter_map(|d| match d {
-            Dim::Static(n) => Some(*n),
-            _ => None,
-        })
-        .product();
+    let n: usize = s.dims().iter().map(|d| d.unwrap_static()).product();
     n == 1
 }
 
@@ -203,10 +192,8 @@ fn is_clean_trailing_broadcast(src: &Shape, target: &Shape) -> bool {
     }
     let off = t_dims.len() - s_dims.len();
     for i in 0..s_dims.len() {
-        match (s_dims[i], t_dims[off + i]) {
-            (Dim::Static(a), Dim::Static(b)) if a == b => {}
-            (Dim::Dynamic(a), Dim::Dynamic(b)) if a == b => {}
-            _ => return false,
+        if s_dims[i].unwrap_static() != t_dims[off + i].unwrap_static() {
+            return false;
         }
     }
     true

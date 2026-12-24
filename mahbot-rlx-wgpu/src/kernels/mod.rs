@@ -60,8 +60,6 @@ pub const COPY_VEC4_WGSL: &str = include_str!("copy_vec4.wgsl");
 pub const COPY_FROM_SLAB_WGSL: &str = include_str!("copy_from_slab.wgsl");
 pub const COPY_FROM_SLAB_VEC4_WGSL: &str = include_str!("copy_from_slab_vec4.wgsl");
 pub const CAST_WGSL: &str = include_str!("cast.wgsl");
-pub const ELEMENTWISE_REGION_WGSL: &str =
-    include_str!(concat!(env!("OUT_DIR"), "/elementwise_region.wgsl"));
 pub const TRANSPOSE_WGSL: &str = include_str!("transpose.wgsl");
 pub const TRANSPOSE_VEC4_WGSL: &str = include_str!("transpose_vec4.wgsl");
 pub const NARROW_WGSL: &str = include_str!("narrow.wgsl");
@@ -85,7 +83,6 @@ pub const ATTENTION_BAND_WGSL: &str = include_str!("attention_band.wgsl");
 pub const ROPE_WGSL: &str = include_str!("rope.wgsl");
 pub const EXPAND_WGSL: &str = include_str!("expand.wgsl");
 pub const REVERSE_WGSL: &str = include_str!("reverse.wgsl");
-pub const SCALED_LOWP_WGSL: &str = include_str!("scaled_lowp.wgsl");
 pub const QUANT_I8_WGSL: &str = include_str!("quant_i8.wgsl");
 pub const ARGMAX_WGSL: &str = include_str!("argmax.wgsl");
 pub const CONV2D_WGSL: &str = include_str!("conv2d.wgsl");
@@ -121,8 +118,6 @@ pub(crate) fn conv_transpose2d_tiled_grid(w_out: u32, sw: u32, c_out: u32) -> [u
     ]
 }
 
-pub const ROUND_TO_FORMAT_WGSL: &str = include_str!("round_to_format.wgsl");
-pub const DOUBLE_SINGLE_WGSL: &str = include_str!("double_single.wgsl");
 /// The sample kernel's workgroup width. `sample.wgsl` spreads a one-row draw across it and the
 /// dispatch is computed with it, so the two must be the same number — a shader wider than its
 /// dispatch would leave part of the reduction unset.
@@ -428,125 +423,6 @@ pub struct AttentionMaskParams {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable, Default)]
-pub struct DoubleSingleParams {
-    pub len: u32,
-    pub rank: u32,
-    pub op: u32,
-    pub k: u32,
-    pub m: u32,
-    pub n: u32,
-    pub a_batch: u32,
-    pub b_batch: u32,
-    pub red_len: u32,
-    pub kept_rank: u32,
-    pub red_rank: u32,
-    pub kind: u32,
-    pub a_off: u32,
-    pub b_off: u32,
-    pub out_off: u32,
-    pub _pad: u32,
-    pub d0: [u32; 8],
-    pub s0: [u32; 8],
-    pub s1: [u32; 8],
-    pub d1: [u32; 8],
-    pub s2: [u32; 8],
-}
-
-impl DoubleSingleParams {
-    pub fn from_plan(
-        op: &mahbot_rlx_ir::double_single::DfOp,
-        plan: &mahbot_rlx_ir::double_single::DfPlan,
-    ) -> Self {
-        use mahbot_rlx_ir::double_single::DfPlan;
-        let mut p = Self::default();
-        match plan {
-            DfPlan::Elementwise {
-                len,
-                rank,
-                out_dims,
-                a_strides,
-                b_strides,
-            } => {
-                p.kind = 0;
-                p.len = *len as u32;
-                p.rank = *rank as u32;
-                p.op = op.code();
-                p.d0 = *out_dims;
-                p.s0 = *a_strides;
-                p.s1 = *b_strides;
-            }
-            DfPlan::MatMul {
-                batch,
-                m,
-                k,
-                n,
-                a_batch,
-                b_batch,
-            } => {
-                p.kind = 1;
-                p.len = (batch * m * n) as u32;
-                p.m = *m as u32;
-                p.k = *k as u32;
-                p.n = *n as u32;
-                p.a_batch = *a_batch as u32;
-                p.b_batch = *b_batch as u32;
-            }
-            DfPlan::Sum {
-                out_len,
-                red_len,
-                kept_rank,
-                kept_dims,
-                kept_strides,
-                red_rank,
-                red_dims,
-                red_strides,
-            } => {
-                p.kind = 2;
-                p.op = op.code();
-                p.len = *out_len as u32;
-                p.red_len = *red_len as u32;
-                p.kept_rank = *kept_rank as u32;
-                p.red_rank = *red_rank as u32;
-                p.d0 = *kept_dims;
-                p.s0 = *kept_strides;
-                p.d1 = *red_dims;
-                p.s2 = *red_strides;
-            }
-        }
-        p
-    }
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct RoundToFormatParams {
-    pub n: u32,
-    pub last_dim: u32,
-    pub block: u32,
-    pub mode: u32,
-    pub man_bits: i32,
-    pub emin: i32,
-    pub emax: i32,
-    pub max_normal: f32,
-    pub in_off: u32,
-    pub amax_off: u32,
-    pub out_off: u32,
-    pub _pad: u32,
-}
-
-impl RoundToFormatParams {
-    pub fn threads(&self, n: u32) -> u32 {
-        if self.mode >= 2 {
-            let ld = self.last_dim.max(1);
-            (n / ld) * ld.div_ceil(self.block.max(1))
-        } else {
-            n
-        }
-    }
-}
-
-#[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct LayerNorm2dParams {
     pub positions: u32,
@@ -595,36 +471,6 @@ pub struct NormRopeParams {
     pub beta_b: u32,
     pub cos_off: u32,
     pub sin_off: u32,
-}
-
-/// PLAN L2 — interpreted N-ary element-wise region. Fixed cap at 32 steps + 16 inputs (ample for
-/// chains rlx produces). 12 padding bytes after `scalar_input_mask` align the next array on WGSL's
-/// 16-byte uniform alignment boundary.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct ElementwiseRegionParams {
-    pub len: u32,
-    pub num_inputs: u32,
-    pub num_steps: u32,
-    pub dst_off: u32,
-    pub input_offs: [u32; 16],
-    pub chain: [u32; 128], // 32 steps * 4 u32s
-    pub scalar_input_mask: u32,
-    pub input_modulus: [u32; 16],
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct BatchElementwiseRegionParams {
-    pub slice_len: u32,
-    pub num_batch: u32,
-    pub num_steps: u32,
-    pub base_dst_off: u32,
-    pub slice_elems: u32,
-    pub batch_input_offs: [u32; 64],
-    pub chain: [u32; 128],
-    pub scalar_input_mask: u32,
-    pub input_modulus: [u32; 16],
 }
 
 /// Layout for a numeric `Op::Cast` (`cast.wgsl`). 32 bytes. `lo_bits`/`hi_bits` are f32-as-u32
@@ -970,25 +816,6 @@ pub struct QuantI8Params {
 }
 
 pub const QUANT_I8_MAX_CHAN: usize = 12;
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct ScaledLowpParams {
-    pub a_byte_off: u32,
-    pub b_byte_off: u32,
-    pub a_scale_byte_off: u32,
-    pub b_scale_byte_off: u32,
-    pub out_off: u32,
-    pub m: u32,
-    pub k: u32,
-    pub n: u32,
-    pub rows: u32,
-    pub cols: u32,
-    pub a_fmt: u32,
-    pub b_fmt: u32,
-    pub scale_mode: u32,
-    pub block: u32,
-}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -1690,8 +1517,6 @@ static SNAKE_BETA: OnceLock<Kernel> = OnceLock::new();
 static UNARY: OnceLock<Kernel> = OnceLock::new();
 static REDUCE: OnceLock<Kernel> = OnceLock::new();
 static SOFTMAX: OnceLock<Kernel> = OnceLock::new();
-static ROUND_TO_FORMAT: OnceLock<Kernel> = OnceLock::new();
-static DOUBLE_SINGLE: OnceLock<Kernel> = OnceLock::new();
 static LAYERNORM: OnceLock<Kernel> = OnceLock::new();
 static LAYERNORM_VEC4: OnceLock<Kernel> = OnceLock::new();
 static NORM_ROPE: OnceLock<Kernel> = OnceLock::new();
@@ -1703,7 +1528,6 @@ static COPY_VEC4: OnceLock<Kernel> = OnceLock::new();
 static COPY_FROM_SLAB: OnceLock<Kernel> = OnceLock::new();
 static COPY_FROM_SLAB_VEC4: OnceLock<Kernel> = OnceLock::new();
 static CAST: OnceLock<Kernel> = OnceLock::new();
-static ELEMENTWISE_REGION: OnceLock<Kernel> = OnceLock::new();
 static TRANSPOSE: OnceLock<Kernel> = OnceLock::new();
 static TRANSPOSE_VEC4: OnceLock<Kernel> = OnceLock::new();
 static NARROW: OnceLock<Kernel> = OnceLock::new();
@@ -1735,9 +1559,6 @@ static EXPAND: OnceLock<Kernel> = OnceLock::new();
 static REVERSE: OnceLock<Kernel> = OnceLock::new();
 static QUANTIZE_I8: OnceLock<Kernel> = OnceLock::new();
 static DEQUANTIZE_I8: OnceLock<Kernel> = OnceLock::new();
-static SCALED_QUANT_SCALE: OnceLock<Kernel> = OnceLock::new();
-static SCALED_QUANTIZE: OnceLock<Kernel> = OnceLock::new();
-static SCALED_MATMUL_DECODE: OnceLock<Kernel> = OnceLock::new();
 static ARGMAX: OnceLock<Kernel> = OnceLock::new();
 static CONV2D: OnceLock<Kernel> = OnceLock::new();
 static CONV1D_TILED: OnceLock<Kernel> = OnceLock::new();
@@ -2413,32 +2234,6 @@ pub fn softmax_kernel(device: &wgpu::Device) -> &'static Kernel {
     SOFTMAX.get_or_init(|| build_kernel(device, "mahbot-rlx-wgpu softmax", SOFTMAX_WGSL, "softmax"))
 }
 
-pub fn double_single_kernel(device: &wgpu::Device) -> &'static Kernel {
-    DOUBLE_SINGLE.get_or_init(|| {
-        let src = format!(
-            "{}\n{DOUBLE_SINGLE_WGSL}",
-            mahbot_rlxsl::dw::wgsl_fast_math_guarded()
-        );
-        build_kernel(
-            device,
-            "mahbot-rlx-wgpu double_single",
-            &src,
-            "double_single",
-        )
-    })
-}
-
-pub fn round_to_format_kernel(device: &wgpu::Device) -> &'static Kernel {
-    ROUND_TO_FORMAT.get_or_init(|| {
-        build_kernel(
-            device,
-            "mahbot-rlx-wgpu round_to_format",
-            ROUND_TO_FORMAT_WGSL,
-            "round_to_format",
-        )
-    })
-}
-
 pub fn layernorm_kernel(device: &wgpu::Device) -> &'static Kernel {
     LAYERNORM
         .get_or_init(|| build_kernel(device, "mahbot-rlx-wgpu layernorm", LAYERNORM_WGSL, "norm"))
@@ -2588,48 +2383,6 @@ pub fn fused_conv_bias_act_kernel(device: &wgpu::Device) -> &'static Kernel {
 
 pub fn cast_kernel(device: &wgpu::Device) -> &'static Kernel {
     CAST.get_or_init(|| build_kernel(device, "mahbot-rlx-wgpu cast", CAST_WGSL, "cast_main"))
-}
-
-pub fn elementwise_region_kernel(device: &wgpu::Device) -> &'static Kernel {
-    // Region params bind as a STORAGE buffer (not uniform) — WGSL's uniform-storage spec requires
-    // 16-byte stride for `array<T, N>`, which our packed `array<u32, N>` chain layout doesn't satisfy.
-    // Storage allows arbitrary stride.
-    ELEMENTWISE_REGION.get_or_init(|| {
-        build_kernel_region(
-            device,
-            "mahbot-rlx-wgpu elementwise_region",
-            ELEMENTWISE_REGION_WGSL,
-            "elementwise_region",
-        )
-    })
-}
-
-static BATCH_ELEMENTWISE_REGION: std::sync::OnceLock<Kernel> = std::sync::OnceLock::new();
-
-pub fn batch_elementwise_region_kernel(device: &wgpu::Device) -> &'static Kernel {
-    BATCH_ELEMENTWISE_REGION.get_or_init(|| {
-        build_kernel_region(
-            device,
-            "mahbot-rlx-wgpu batch_elementwise_region",
-            ELEMENTWISE_REGION_WGSL,
-            "batch_elementwise_region",
-        )
-    })
-}
-
-fn build_kernel_region(
-    device: &wgpu::Device,
-    label: &'static str,
-    wgsl: &str,
-    entry_point: &'static str,
-) -> Kernel {
-    kernel_with(
-        device,
-        label,
-        wgsl,
-        entry_point,
-        &[buffer_entry(0, STORAGE_RW), buffer_entry(1, STORAGE_RO)],
-    )
 }
 
 pub fn transpose_kernel(device: &wgpu::Device) -> &'static Kernel {
@@ -3358,39 +3111,6 @@ pub fn dequantize_i8_kernel(device: &wgpu::Device) -> &'static Kernel {
     })
 }
 
-pub fn scaled_quant_scale_kernel(device: &wgpu::Device) -> &'static Kernel {
-    SCALED_QUANT_SCALE.get_or_init(|| {
-        build_kernel(
-            device,
-            "mahbot-rlx-wgpu scaled_quant_scale",
-            SCALED_LOWP_WGSL,
-            "scaled_quant_scale",
-        )
-    })
-}
-
-pub fn scaled_quantize_kernel(device: &wgpu::Device) -> &'static Kernel {
-    SCALED_QUANTIZE.get_or_init(|| {
-        build_kernel(
-            device,
-            "mahbot-rlx-wgpu scaled_quantize",
-            SCALED_LOWP_WGSL,
-            "scaled_quantize",
-        )
-    })
-}
-
-pub fn scaled_matmul_decode_kernel(device: &wgpu::Device) -> &'static Kernel {
-    SCALED_MATMUL_DECODE.get_or_init(|| {
-        build_kernel(
-            device,
-            "mahbot-rlx-wgpu scaled_matmul_decode",
-            SCALED_LOWP_WGSL,
-            "scaled_matmul_decode",
-        )
-    })
-}
-
 pub fn argmax_kernel(device: &wgpu::Device) -> &'static Kernel {
     ARGMAX.get_or_init(|| build_kernel(device, "mahbot-rlx-wgpu argmax", ARGMAX_WGSL, "argmax"))
 }
@@ -3933,13 +3653,12 @@ pub fn matmul_qkv_coop_f16_vk_widen_kernel(device: &wgpu::Device) -> Option<&'st
 mod tests {
     use super::{
         ATTENTION_DECODE_MAX_HEAD_DIM, ATTENTION_WGSL, CONV_TRANSPOSE2D_TILED_WGSL,
-        CONV_TRANSPOSE2D_WGSL, ELEMENTWISE_REGION_WGSL, FUSED_RESIDUAL_LN_TEE_VEC4_WGSL,
-        LAYER_NORM2D_WGSL, LAYERNORM_VEC4_WGSL, MATMUL_COOP_F32_DIRECT_WGSL,
-        MATMUL_COOP_F32_EDGE_WGSL, MATMUL_COOP_F32_PORTABLE_WGSL, MATMUL_COOP_F32_WGSL,
-        MATMUL_GEMV_WGSL, MATMUL_WGSL, MATMUL_WIDE_NV_WGSL, MATMUL_WIDE_VEC4_WGSL,
-        MATMUL_WIDE_WGSL, NORM_VEC4_LANES, SAMPLE_LANES, SAMPLE_STAGE, SAMPLE_WGSL, SNAKE_BETA_WG,
-        SNAKE_BETA_WGSL, TILED_TILE_CO, TILED_TILE_U, WIDE_TAIL_M, WideGrid, WideVariant,
-        conv_transpose2d_tiled_grid, wide_grid,
+        CONV_TRANSPOSE2D_WGSL, FUSED_RESIDUAL_LN_TEE_VEC4_WGSL, LAYER_NORM2D_WGSL,
+        LAYERNORM_VEC4_WGSL, MATMUL_COOP_F32_DIRECT_WGSL, MATMUL_COOP_F32_EDGE_WGSL,
+        MATMUL_COOP_F32_PORTABLE_WGSL, MATMUL_COOP_F32_WGSL, MATMUL_GEMV_WGSL, MATMUL_WGSL,
+        MATMUL_WIDE_NV_WGSL, MATMUL_WIDE_VEC4_WGSL, MATMUL_WIDE_WGSL, NORM_VEC4_LANES,
+        SAMPLE_LANES, SAMPLE_STAGE, SAMPLE_WGSL, SNAKE_BETA_WG, SNAKE_BETA_WGSL, TILED_TILE_CO,
+        TILED_TILE_U, WIDE_TAIL_M, WideGrid, WideVariant, conv_transpose2d_tiled_grid, wide_grid,
     };
 
     const ATTENTION_DECODE_LANES: u32 = 64;
@@ -4450,37 +4169,6 @@ mod tests {
         }
     }
 
-    fn kernel_activation_subs(src: &str) -> Vec<u32> {
-        let body = src
-            .split_once("fn rlx_activation_apply(")
-            .expect("the generated activation dispatch in the region kernel")
-            .1;
-        let body = body.split("\nfn ").next().unwrap();
-        let mut subs: Vec<u32> = body
-            .split("case ")
-            .skip(1)
-            .filter_map(|rest| rest.split('u').next()?.trim().parse::<u32>().ok())
-            .collect();
-        subs.sort_unstable();
-        subs.dedup();
-        subs
-    }
-
-    #[test]
-    fn declared_region_activation_codes_match_the_kernel_arms() {
-        let mut declared =
-            mahbot_rlx_ir::region_encode::WGSL_REGION_KERNEL_ACTIVATION_SUBS.to_vec();
-        declared.sort_unstable();
-        assert_eq!(
-            kernel_activation_subs(ELEMENTWISE_REGION_WGSL),
-            declared,
-            "the declared region-kernel activation set and `apply_activation`'s arms \
-             disagree: a declared code without an arm is computed as its own input \
-             silently, and an arm left out of the set keeps a region the kernel could \
-             have run off it"
-        );
-    }
-
     #[test]
     fn the_host_constants_are_the_shaders_own() {
         for (name, value) in [
@@ -4513,11 +4201,7 @@ mod fast_math_tests {
     #[test]
     fn every_helper_shader_carries_the_exact_block_once() {
         let exact = mahbot_rlxsl::exact::wgsl_numeric_helpers();
-        for (name, src) in [
-            ("unary", UNARY_WGSL),
-            ("binary", BINARY_WGSL),
-            ("elementwise_region", ELEMENTWISE_REGION_WGSL),
-        ] {
+        for (name, src) in [("unary", UNARY_WGSL), ("binary", BINARY_WGSL)] {
             assert_eq!(
                 src.matches(exact).count(),
                 1,
@@ -4564,6 +4248,6 @@ mod fast_math_tests {
                 assert_eq!(f, src.as_str(), "{name}");
             }
         }
-        assert!(calling >= 29, "only {calling} kernels call the helpers");
+        assert!(calling >= 28, "only {calling} kernels call the helpers");
     }
 }

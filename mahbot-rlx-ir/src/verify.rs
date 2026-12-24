@@ -131,11 +131,6 @@ pub fn verify_op(graph: &Graph, node: &Node) -> Vec<VerifyError> {
     // Ops whose attributes and body signature must agree. These are the
     // configurations that are cheap to state and expensive to debug later.
     match &node.op {
-        Op::ElementwiseRegion { .. } | Op::BatchElementwiseRegion { .. } => {
-            for reason in crate::region_encode::region_modulus_refusals(graph, node) {
-                err(reason);
-            }
-        }
         Op::Rope {
             head_dim, n_rot, ..
         } => {
@@ -247,20 +242,15 @@ pub fn verify_op(graph: &Graph, node: &Node) -> Vec<VerifyError> {
                 let q_id = node.inputs[0];
                 if (q_id.0 as usize) < graph.len() && graph.shape(q_id).rank() == 4 {
                     match crate::rank4_layout(graph, q_id, *num_heads, *head_dim) {
-                        Ok(crate::Rank4Layout::RowsFirst) => {}
-                        Ok(crate::Rank4Layout::HeadsFirst) => err(
+                        Some(crate::Rank4Layout::RowsFirst) => {}
+                        Some(crate::Rank4Layout::HeadsFirst) => err(
                             "Attention reads a packed plane with a heads-first query, and a packed \
                              step is row-major"
                                 .to_string(),
                         ),
-                        Err(crate::Rank4Undecided::Undeclared) => err(
+                        None => err(
                             "Attention reads a packed plane with coincident query extents and no \
                              declared layout to read them in"
-                                .to_string(),
-                        ),
-                        Err(crate::Rank4Undecided::NonStatic) => err(
-                            "Attention reads a packed plane whose query layout reads a dim that is \
-                             not static"
                                 .to_string(),
                         ),
                     }
@@ -288,7 +278,7 @@ pub fn verify_op(graph: &Graph, node: &Node) -> Vec<VerifyError> {
                         && pack_geometry_ok
                     {
                         // A packed plane is `[batch, rows, row bytes]`: the row-major stride the
-                        // packed reads state rests on that rank and on a static last dim.
+                        // packed reads state rests on that rank and on the last dim being the row bytes.
                         if shape.rank() != 3 {
                             err(format!(
                                 "Attention reads a rank-{} packed plane, and a packed plane states \
@@ -297,18 +287,13 @@ pub fn verify_op(graph: &Graph, node: &Node) -> Vec<VerifyError> {
                                 pack.row_bytes()
                             ));
                         } else {
-                            match shape.dims().last() {
-                                Some(d)
-                                    if d.is_static() && d.unwrap_static() == pack.row_bytes() => {}
-                                Some(d) if d.is_static() => err(format!(
+                            let d = shape.dim(shape.rank() - 1);
+                            if d.unwrap_static() != pack.row_bytes() {
+                                err(format!(
                                     "Attention reads a {}-element packed row whose bytes are {}",
                                     d.unwrap_static(),
                                     pack.row_bytes()
-                                )),
-                                _ => err(
-                                    "Attention reads a packed plane whose last dim is not static"
-                                        .to_string(),
-                                ),
+                                ));
                             }
                         }
                     }
@@ -353,8 +338,7 @@ pub fn verify_op(graph: &Graph, node: &Node) -> Vec<VerifyError> {
                     let rank = out.rank();
                     for axis in 0..rank.saturating_sub(1) {
                         let (a, b) = (input.dim(axis), out.dim(axis));
-                        if a.is_static() && b.is_static() && a.unwrap_static() != b.unwrap_static()
-                        {
+                        if a.unwrap_static() != b.unwrap_static() {
                             err(format!(
                                 "KvPack leading dim {axis} is {} in the input and {} in the output",
                                 a.unwrap_static(),
@@ -414,8 +398,7 @@ pub fn verify_op(graph: &Graph, node: &Node) -> Vec<VerifyError> {
                     let rank = out.rank();
                     for axis in 0..rank.saturating_sub(1) {
                         let (a, b) = (in_shape.dim(axis), out.dim(axis));
-                        if a.is_static() && b.is_static() && a.unwrap_static() != b.unwrap_static()
-                        {
+                        if a.unwrap_static() != b.unwrap_static() {
                             err(format!(
                                 "KvUnpack leading dim {axis} is {} in the input and {} in the output",
                                 a.unwrap_static(),
@@ -526,15 +509,12 @@ fn static_num_elements(graph: &Graph, id: NodeId) -> Option<usize> {
     let shape = graph.shape(id);
     let mut prod = 1usize;
     for i in 0..shape.rank() {
-        match shape.dim(i) {
-            crate::shape::Dim::Static(n) => prod *= n,
-            crate::shape::Dim::Dynamic(_) => return None,
-        }
+        prod *= shape.dim(i).unwrap_static();
     }
     Some(prod)
 }
 
-/// Last dimension of `id`'s shape when it is statically known.
+/// Last dimension of `id`'s shape (`None` for a dangling id or a scalar).
 fn static_last_dim(graph: &Graph, id: NodeId) -> Option<usize> {
     if (id.0 as usize) >= graph.len() {
         return None;
@@ -544,10 +524,7 @@ fn static_last_dim(graph: &Graph, id: NodeId) -> Option<usize> {
     if rank == 0 {
         return None;
     }
-    match shape.dim(rank - 1) {
-        crate::shape::Dim::Static(n) => Some(n),
-        crate::shape::Dim::Dynamic(_) => None,
-    }
+    Some(shape.dim(rank - 1).unwrap_static())
 }
 
 /// True when `declared` and `inferred` describe the same logical tensor.
@@ -970,33 +947,6 @@ mod tests {
             "a zero-block pack has no derivable row"
         );
         assert!(verify(&g).iter().any(|e| e.message.contains("0-element")));
-    }
-
-    #[test]
-    fn a_pack_over_a_dynamic_outer_dim_has_no_inferred_shape() {
-        let pack = crate::op::KvPack {
-            block: 32,
-            head_dim: 64,
-            kv_heads: 2,
-        };
-        let mut g = Graph::new("pack");
-        let row = g.input(
-            "row",
-            Shape::from_dims(
-                &[
-                    crate::shape::Dim::Dynamic(0),
-                    crate::shape::Dim::Static(1),
-                    crate::shape::Dim::Static(128),
-                ],
-                DType::F32,
-            ),
-        );
-        let packed = g.kv_pack(row, pack, Shape::new(&[1, 1, pack.row_bytes()], DType::U8));
-        g.set_outputs(vec![packed]);
-        assert!(
-            crate::infer_shape::infer_output_shape(&g, g.node(packed)).is_none(),
-            "a dynamic outer dim has no static packed shape"
-        );
     }
 
     fn arity_errors(g: &Graph) -> String {

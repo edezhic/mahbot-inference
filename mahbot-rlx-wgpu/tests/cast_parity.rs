@@ -159,39 +159,6 @@ fn cast_fused_after_mul_matches_cpu() {
 }
 
 #[test]
-fn region_fused_relu_then_cast_i32() {
-    if common::no_device() {
-        return;
-    }
-    use mahbot_rlx_ir::op::{Activation, ChainOperand, ChainStep};
-    let xs = [-2.5f32, 3.7, 5.9, -0.1, 8.8, 0.0];
-    let n = xs.len();
-    let mut g = Graph::new("region_cast");
-    let x = g.input("x", Shape::new(&[n], DType::F32));
-    let region = g.add_node(
-        Op::ElementwiseRegion {
-            chain: vec![
-                ChainStep::Activation(Activation::Relu, ChainOperand::Input(0)),
-                ChainStep::Cast(DType::I32, ChainOperand::Step(0)),
-            ],
-            num_inputs: 1,
-            scalar_input_mask: 0,
-            input_modulus: [0; 16],
-        },
-        vec![x],
-        Shape::new(&[n], DType::I32),
-    );
-    g.set_outputs(vec![region]);
-    let mut exe = WgpuExecutable::compile(g);
-    let gpu = exe.run(&[("x", &xs)]).into_iter().next().unwrap();
-    assert_eq!(
-        gpu,
-        vec![0.0, 3.0, 5.0, 0.0, 8.0, 0.0],
-        "region cast gpu {gpu:?}"
-    );
-}
-
-#[test]
 fn cast_to_f64_is_rejected() {
     if common::no_device() {
         return;

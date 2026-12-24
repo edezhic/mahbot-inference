@@ -19,7 +19,7 @@ pub struct ResidualBlock {
 }
 
 /// Block scale mapping the block's max-abs onto the format's max magnitude
-/// (the MX / `ScaledMatMul` convention).
+/// (the MX convention).
 fn block_scale(block: &[f32], fmt: ScaledFormat) -> f32 {
     let amax = block.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
     let fmax = fmt

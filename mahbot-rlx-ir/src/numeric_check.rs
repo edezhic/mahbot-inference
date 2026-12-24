@@ -135,9 +135,9 @@ pub fn fix_hint(op: &Op) -> Option<&'static str> {
         Op::Softmax { .. } => {
             Some("all-masked row or -inf logits — use a finite mask fill (-1e9), not f32 -inf")
         }
-        Op::Constant { .. } => Some(
-            "a Constant already holds NaN/inf — likely baked by constant-folding; run with RLX_LINT_NUMERICS to name the source op",
-        ),
+        Op::Constant { .. } => {
+            Some("a Constant already holds NaN/inf — likely baked by constant-folding")
+        }
         _ => None,
     }
 }

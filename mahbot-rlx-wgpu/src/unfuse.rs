@@ -87,10 +87,6 @@ pub fn binary_broadcast_expand_elisions(graph: &Graph) -> Vec<(NodeId, NodeId)> 
             let ok = matches!(&node.op, Op::Binary(_))
                 && node.shape.dtype().size_bytes() <= 4
                 && node.shape.num_elements() != src_shape.num_elements()
-                // Both shapes have to be static before `simple_broadcast` is asked: it demands them, and a dynamic
-                // dim would otherwise reach it by making the count test above `None != Some(..)`.
-                && node.shape.is_static()
-                && src_shape.is_static()
                 && mahbot_rlx_unfuse::simple_broadcast(&node.shape, src_shape).is_some()
                 // A parameter's storage is only read as lanes when its dtype says so: the typed upload stores
                 // `U8`/`I8`/`BF16` raw, so peeling would hand the step the model's packed bytes. Keeping the copy
@@ -141,46 +137,6 @@ fn expand_unsupported_fusions(g: Graph) -> Graph {
 
 pub fn collapse_reshapes(graph: Graph) -> Graph {
     mahbot_rlx_unfuse::collapse_reshapes(graph)
-}
-
-pub fn expand_unimplemented_regions(graph: Graph) -> Graph {
-    expand_unimplemented_regions_with(
-        mahbot_rlx_ir::region_encode::WGSL_REGION_KERNEL_ACTIVATION_SUBS,
-        graph,
-    )
-}
-
-fn expand_unimplemented_regions_with(subs: &'static [u32], graph: Graph) -> Graph {
-    use mahbot_rlx_fusion::Pass as _;
-
-    fn chain_of(op: &mahbot_rlx_ir::Op) -> Option<&[mahbot_rlx_ir::op::ChainStep]> {
-        match op {
-            mahbot_rlx_ir::Op::ElementwiseRegion { chain, .. }
-            | mahbot_rlx_ir::Op::BatchElementwiseRegion { chain, .. } => Some(chain.as_slice()),
-            _ => None,
-        }
-    }
-    // A graph carrying no region the kernel cannot run has nothing to expand, and must come back
-    // untouched rather than rebuilt — this is an unconditional step of every compile on this backend.
-    let unimplemented = |op: &mahbot_rlx_ir::Op| {
-        chain_of(op).is_some_and(|chain| {
-            !mahbot_rlx_ir::region_encode::activation_subs_cover_chain(subs, chain)
-        })
-    };
-    if !graph.nodes().iter().any(|n| unimplemented(&n.op)) {
-        return graph;
-    }
-    let graph = if graph.nodes().iter().any(|n| {
-        matches!(&n.op, mahbot_rlx_ir::Op::BatchElementwiseRegion { .. }) && unimplemented(&n.op)
-    }) {
-        mahbot_rlx_fusion::DecomposeFusionRegions.run(graph)
-    } else {
-        graph
-    };
-    mahbot_rlx_fusion::UnfuseElementwiseRegions {
-        expand_unimplemented: Some(subs),
-    }
-    .run(graph)
 }
 
 /// Read a broadcast `Binary` operand from the tensor an `Expand` was fed, instead of from the
@@ -256,9 +212,9 @@ fn output_fold(
             _ => None,
         }
     };
-    let od = graph.node(mm).shape.try_static_dims()?;
+    let od = graph.node(mm).shape.static_dims();
     let r1 = only(mm)?;
-    let d4 = graph.node(r1).shape.try_static_dims()?;
+    let d4 = graph.node(r1).shape.static_dims();
     if !matches!(graph.node(r1).op, Op::Reshape { .. })
         || d4.len() != 4
         || d4[1] != b2
@@ -316,7 +272,7 @@ fn contiguous(base: NodeId, dims: Vec<usize>) -> View {
 
 fn resolve_view(graph: &Graph, id: NodeId) -> Option<View> {
     let node = graph.node(id);
-    let dims = node.shape.try_static_dims()?;
+    let dims = node.shape.static_dims();
     if node.shape.dtype() != mahbot_rlx_ir::DType::F32 {
         return None;
     }
@@ -448,13 +404,11 @@ pub fn fold_strided_bmm(graph: Graph) -> Graph {
             continue;
         }
         let (a, b) = (node.inputs[0], node.inputs[1]);
-        let (Some(od), Some(ad), Some(bd)) = (
-            node.shape.try_static_dims(),
-            graph.node(a).shape.try_static_dims(),
-            graph.node(b).shape.try_static_dims(),
-        ) else {
-            continue;
-        };
+        let (od, ad, bd) = (
+            node.shape.static_dims(),
+            graph.node(a).shape.static_dims(),
+            graph.node(b).shape.static_dims(),
+        );
         if od.len() != 3 || ad.len() != 3 || bd.len() != 3 || ad[0] != od[0] || bd[0] != od[0] {
             continue;
         }
@@ -573,139 +527,8 @@ pub fn fold_strided_bmm(graph: Graph) -> Graph {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mahbot_rlx_ir::op::{Activation, BinaryOp, ChainOperand, ChainStep};
-    use mahbot_rlx_ir::{DType, OpKind, Shape};
-
-    fn nchw(n: usize, c: usize, h: usize, w: usize) -> Shape {
-        Shape::new(&[n, c, h, w], DType::F32)
-    }
-
-    fn chain_of(a: Activation) -> Vec<ChainStep> {
-        vec![ChainStep::Activation(a, ChainOperand::Input(0))]
-    }
-
-    fn region(chain: Vec<ChainStep>) -> Op {
-        Op::ElementwiseRegion {
-            chain,
-            num_inputs: 1,
-            scalar_input_mask: 0,
-            input_modulus: [0; 16],
-        }
-    }
-
-    fn region_input_graph(a: Activation) -> Graph {
-        let mut g = Graph::new("t");
-        let x = g.input("x", nchw(1, 3, 8, 8));
-        let out = g.add_node(region(chain_of(a)), vec![x], nchw(1, 3, 8, 8));
-        g.set_outputs(vec![out]);
-        g
-    }
-
-    fn count(g: &Graph, pred: impl Fn(&Op) -> bool) -> usize {
-        g.nodes().iter().filter(|n| pred(&n.op)).count()
-    }
-
-    fn kernel_lacking(a: Activation) -> &'static [u32] {
-        let sub = mahbot_rlx_ir::region_encode::activation_sub(a);
-        let subs: Vec<u32> = mahbot_rlx_ir::region_encode::WGSL_REGION_KERNEL_ACTIVATION_SUBS
-            .iter()
-            .copied()
-            .filter(|s| *s != sub)
-            .collect();
-        Box::leak(subs.into_boxed_slice())
-    }
-
-    fn has_region(g: &Graph) -> bool {
-        g.nodes().iter().any(|n| {
-            matches!(
-                n.op,
-                Op::ElementwiseRegion { .. } | Op::BatchElementwiseRegion { .. }
-            )
-        })
-    }
-
-    #[test]
-    fn a_plain_region_on_a_code_the_kernel_lacks_is_expanded() {
-        let out = expand_unimplemented_regions_with(
-            kernel_lacking(Activation::Recip),
-            region_input_graph(Activation::Recip),
-        );
-
-        assert!(!has_region(&out));
-        assert_eq!(
-            count(&out, |op| matches!(op, Op::Activation(Activation::Recip))),
-            1
-        );
-    }
-
-    #[test]
-    fn a_region_on_a_code_the_kernel_honours_is_left_alone() {
-        let out = expand_unimplemented_regions(region_input_graph(Activation::Relu));
-
-        assert_eq!(
-            count(&out, |op| matches!(op, Op::ElementwiseRegion { .. })),
-            1
-        );
-        assert_eq!(count(&out, |op| matches!(op, Op::Activation(_))), 0);
-    }
-
-    #[test]
-    fn a_batch_region_on_a_code_the_kernel_lacks_is_decomposed() {
-        let mut g = Graph::new("t");
-        let batch = g.input("batch", nchw(2, 3, 8, 8));
-        let mut slices = Vec::new();
-        for i in 0..2 {
-            slices.push(g.add_node(
-                Op::Narrow {
-                    axis: 0,
-                    start: i,
-                    len: 1,
-                },
-                vec![batch],
-                nchw(1, 3, 8, 8),
-            ));
-        }
-        let batch_region = g.add_node(
-            Op::BatchElementwiseRegion {
-                chain: chain_of(Activation::Recip),
-                num_batch_inputs: 2,
-                scalar_input_mask: 0,
-                input_modulus: [0; 16],
-            },
-            slices,
-            nchw(2, 3, 8, 8),
-        );
-        g.set_outputs(vec![batch_region]);
-
-        let out = expand_unimplemented_regions_with(kernel_lacking(Activation::Recip), g);
-
-        assert!(!has_region(&out));
-        assert_eq!(count(&out, |op| matches!(op, Op::Concat { axis: 0 })), 1);
-        assert_eq!(
-            count(&out, |op| matches!(op, Op::Activation(Activation::Recip))),
-            2
-        );
-    }
-
-    #[test]
-    fn a_graph_with_no_region_is_returned_unchanged() {
-        let mut g = Graph::new("t");
-        let x = g.input("x", nchw(1, 3, 8, 8));
-        let add = g.add_node(Op::Binary(BinaryOp::Add), vec![x, x], nchw(1, 3, 8, 8));
-        let out = g.add_node(
-            Op::Activation(Activation::Relu),
-            vec![add],
-            nchw(1, 3, 8, 8),
-        );
-        g.set_outputs(vec![out]);
-        let before: Vec<OpKind> = g.nodes().iter().map(|n| n.op.kind()).collect();
-
-        let out = expand_unimplemented_regions(g);
-
-        let after: Vec<OpKind> = out.nodes().iter().map(|n| n.op.kind()).collect();
-        assert_eq!(after, before);
-        assert_eq!(out.nodes().len(), before.len());
-    }
+    use mahbot_rlx_ir::op::BinaryOp;
+    use mahbot_rlx_ir::{DType, Shape};
 
     fn expand(g: &mut Graph, x: NodeId, dims: &[usize]) -> NodeId {
         g.add_node(

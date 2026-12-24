@@ -29,69 +29,9 @@ pub struct CompiledGraph {
     /// Optional param-invariant prepare stage (None = ordinary graph).
     staging: Option<Box<Staging>>,
     io_dtypes: HashMap<String, mahbot_rlx_ir::DType>,
-    /// Round weights to a number format as they are uploaded (see
-    /// [`CompileOptions::number_format`](crate::CompileOptions::number_format)).
-    /// `None` uploads them as given.
-    upload_rounding: Option<UploadRounding>,
-    df: Option<DfBoundary>,
-    widened: std::collections::HashSet<String>,
     io: Option<Box<crate::io_check::IoSpec>>,
     /// The unbound-names warning has been considered (first run only).
     io_checked: bool,
-}
-
-#[derive(Debug, Clone, Default)]
-pub(crate) struct DfBoundary {
-    pub inputs: std::collections::HashSet<String>,
-    pub params: std::collections::HashSet<String>,
-    pub outputs: Vec<usize>,
-}
-
-impl DfBoundary {
-    fn f32_pairs(v: &[f32]) -> Vec<f32> {
-        v.iter().flat_map(|&x| [x, 0.0]).collect()
-    }
-    fn f64_bytes_pairs(b: &[u8]) -> Vec<u8> {
-        let v: Vec<f64> = b
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|c| f64::from_le_bytes(*c))
-            .collect();
-        mahbot_rlx_ir::double_single::split_f64(&v)
-            .iter()
-            .flat_map(|x| x.to_le_bytes())
-            .collect()
-    }
-    fn pairs_to_f64_bytes(b: &[u8]) -> Vec<u8> {
-        let p: Vec<f32> = b
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| f32::from_le_bytes(*c))
-            .collect();
-        mahbot_rlx_ir::double_single::join_f64(&p)
-            .iter()
-            .flat_map(|x| x.to_le_bytes())
-            .collect()
-    }
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct UploadRounding {
-    pub format: mahbot_rlx_ir::FloatFormat,
-    pub scaling: mahbot_rlx_ir::FormatScaling,
-    pub row_len: HashMap<String, usize>,
-}
-
-impl UploadRounding {
-    /// Rounded copy of `data` for `name`, or `None` when `name` is not rounded.
-    fn apply(&self, name: &str, data: &[f32]) -> Option<Vec<f32>> {
-        let row = *self.row_len.get(name)?;
-        let mut v = data.to_vec();
-        self.format.round_slice_scaled(&mut v, self.scaling, row);
-        Some(v)
-    }
 }
 
 impl Clone for CompiledGraph {
@@ -102,9 +42,6 @@ impl Clone for CompiledGraph {
             inner: self.inner.clone_box(),
             device: self.device,
             io_dtypes: self.io_dtypes.clone(),
-            upload_rounding: self.upload_rounding.clone(),
-            df: self.df.clone(),
-            widened: self.widened.clone(),
             io: self.io.clone(),
             io_checked: self.io_checked,
             staging: self.staging.as_ref().map(|s| {
@@ -123,86 +60,12 @@ impl Clone for CompiledGraph {
 }
 
 impl CompiledGraph {
-    /// Round the params named in `rounding` on every later upload.
-    pub(crate) fn set_upload_rounding(&mut self, rounding: Option<UploadRounding>) {
-        self.upload_rounding = rounding;
-    }
-
-    /// Widen the named params to f64 on upload (see [`Self::widened`]).
-    pub(crate) fn set_widened_params(&mut self, names: Vec<String>) {
-        self.widened = names.into_iter().collect();
-    }
-
-    /// Convert the boundary values `df` names between f64 and df pairs.
-    pub(crate) fn set_df_boundary(&mut self, df: Option<DfBoundary>) {
-        self.df = df;
-    }
-
-    fn df_input(&self, name: &str) -> bool {
-        self.df.as_ref().is_some_and(|d| d.inputs.contains(name))
-    }
-
-    fn df_param(&self, name: &str) -> bool {
-        self.df.as_ref().is_some_and(|d| d.params.contains(name))
-    }
-
-    /// `run` / `run_typed` for a graph with double-single boundary values.
-    fn run_df(
-        &mut self,
-        inputs: &[(&str, &[u8], mahbot_rlx_ir::DType)],
-    ) -> Vec<(Vec<u8>, mahbot_rlx_ir::DType)> {
-        use mahbot_rlx_ir::DType;
-        let owned: Vec<(&str, Vec<u8>, DType)> = inputs
-            .iter()
-            .map(|&(n, b, dt)| match (self.df_input(n), dt) {
-                (true, DType::F64) => (n, DfBoundary::f64_bytes_pairs(b), DType::F32),
-                (true, DType::F32) => {
-                    let v: Vec<f32> = b
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|c| f32::from_le_bytes(*c))
-                        .collect();
-                    let p = DfBoundary::f32_pairs(&v);
-                    (
-                        n,
-                        p.iter().flat_map(|x| x.to_le_bytes()).collect(),
-                        DType::F32,
-                    )
-                }
-                (true, other) => panic!("input `{n}` is F64; fed as {other:?}"),
-                (false, _) => (n, b.to_vec(), dt),
-            })
-            .collect();
-        let typed: Vec<(&str, &[u8], DType)> = owned
-            .iter()
-            .map(|(n, b, d)| (*n, b.as_slice(), *d))
-            .collect();
-        self.ensure_prepared();
-        let outs = self.inner.run_typed(&typed);
-        let df_outs = self
-            .df
-            .as_ref()
-            .map(|d| d.outputs.clone())
-            .unwrap_or_default();
-        outs.into_iter()
-            .enumerate()
-            .map(|(i, (b, dt))| match df_outs.contains(&i) {
-                true => (DfBoundary::pairs_to_f64_bytes(&b), DType::F64),
-                false => (b, dt),
-            })
-            .collect()
-    }
-
     pub(crate) fn new(inner: Box<dyn ExecutableGraph>, device: Device) -> Self {
         Self {
             inner,
             device,
             staging: None,
             io_dtypes: HashMap::new(),
-            upload_rounding: None,
-            df: None,
-            widened: Default::default(),
             io: None,
             io_checked: false,
         }
@@ -397,34 +260,11 @@ impl CompiledGraph {
     /// Set a named parameter (model weight).
     /// Call once per parameter after compilation.
     pub fn set_param(&mut self, name: &str, data: &[f32]) {
-        let elems = if self.df_param(name) {
-            data.len() * 2
-        } else {
-            data.len()
-        };
         if let Some(io) = self.io.as_mut()
-            && let Err(e) = io.note_param(name, Some(elems))
+            && let Err(e) = io.note_param(name, Some(data.len()))
         {
             panic!("{e}");
         }
-        if self.df_param(name) {
-            let pairs = DfBoundary::f32_pairs(data);
-            self.inner.set_param(name, &pairs);
-            return;
-        }
-        if self.widened.contains(name) {
-            let wide: Vec<u8> = data
-                .iter()
-                .flat_map(|&x| (x as f64).to_le_bytes())
-                .collect();
-            self.set_param_typed(name, &wide, mahbot_rlx_ir::DType::F64);
-            return;
-        }
-        let rounded = self
-            .upload_rounding
-            .as_ref()
-            .and_then(|r| r.apply(name, data));
-        let data = rounded.as_deref().unwrap_or(data);
         if let Some(dt) = self.narrow_boundary(name) {
             let bytes = crate::backend::narrow_f32_to_bytes(data, dt);
             self.set_param_typed(name, &bytes, dt);
@@ -481,21 +321,6 @@ impl CompiledGraph {
 
     /// [`Self::run_untapped`] with the backend's [`ExecutableGraph::try_run`]
     fn try_run_untapped(&mut self, inputs: &[(&str, &[f32])]) -> Result<Vec<Vec<f32>>, String> {
-        if self.df.is_some() {
-            let bytes: Vec<(&str, Vec<u8>)> = inputs
-                .iter()
-                .map(|(n, v)| (*n, v.iter().flat_map(|x| x.to_le_bytes()).collect()))
-                .collect();
-            let typed: Vec<(&str, &[u8], mahbot_rlx_ir::DType)> = bytes
-                .iter()
-                .map(|(n, b)| (*n, b.as_slice(), mahbot_rlx_ir::DType::F32))
-                .collect();
-            return Ok(self
-                .run_df(&typed)
-                .into_iter()
-                .map(|(b, dt)| crate::backend::widen_bytes_to_f32(&b, dt))
-                .collect());
-        }
         if inputs
             .iter()
             .any(|(n, _)| self.narrow_boundary(n).is_some())
@@ -541,7 +366,7 @@ impl CompiledGraph {
     }
 
     pub fn submit(&mut self, inputs: &[(&str, &[f32])]) -> Option<Result<(), String>> {
-        if self.df.is_some() || self.staging.is_some() {
+        if self.staging.is_some() {
             return None;
         }
         if inputs
@@ -947,38 +772,6 @@ impl CompiledGraph {
         if let Some(io) = self.io.as_mut() {
             let _ = io.note_param(name, None);
         }
-        if self.df_param(name) {
-            let pairs = match dtype {
-                mahbot_rlx_ir::DType::F64 => DfBoundary::f64_bytes_pairs(data),
-                _ => {
-                    let wide = crate::backend::widen_bytes_to_f32(data, dtype);
-                    DfBoundary::f32_pairs(&wide)
-                        .iter()
-                        .flat_map(|x| x.to_le_bytes())
-                        .collect()
-                }
-            };
-            self.inner
-                .set_param_typed(name, &pairs, mahbot_rlx_ir::DType::F32);
-            return;
-        }
-        if self.widened.contains(name) && dtype != mahbot_rlx_ir::DType::F64 {
-            let wide: Vec<u8> = crate::backend::widen_bytes_to_f32(data, dtype)
-                .iter()
-                .flat_map(|&x| (x as f64).to_le_bytes())
-                .collect();
-            self.set_param_typed(name, &wide, mahbot_rlx_ir::DType::F64);
-            return;
-        }
-        let rounded = match &self.upload_rounding {
-            Some(r) if dtype.is_float() => {
-                let wide = crate::backend::widen_bytes_to_f32(data, dtype);
-                r.apply(name, &wide)
-                    .map(|v| crate::backend::narrow_f32_to_bytes(&v, dtype))
-            }
-            _ => None,
-        };
-        let data = rounded.as_deref().unwrap_or(data);
         if let Some(st) = self.staging.as_mut() {
             if st.prepare_params.contains(name) {
                 st.prepare.set_param_typed(name, data, dtype);
@@ -995,14 +788,6 @@ impl CompiledGraph {
     pub fn set_param_range(&mut self, name: &str, byte_offset: usize, data: &[u8]) -> bool {
         if let Some(io) = self.io.as_mut() {
             let _ = io.note_param(name, None);
-        }
-        if self.widened.contains(name)
-            || self
-                .upload_rounding
-                .as_ref()
-                .is_some_and(|r| r.row_len.contains_key(name))
-        {
-            return false;
         }
         if let Some(st) = self.staging.as_mut() {
             let mut done = false;
@@ -1083,9 +868,6 @@ impl CompiledGraph {
         &mut self,
         inputs: &[(&str, &[u8], mahbot_rlx_ir::DType)],
     ) -> Vec<(Vec<u8>, mahbot_rlx_ir::DType)> {
-        if self.df.is_some() {
-            return self.run_df(inputs);
-        }
         self.ensure_prepared();
         self.inner.run_typed(inputs)
     }

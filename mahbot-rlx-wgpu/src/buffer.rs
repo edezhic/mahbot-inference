@@ -2621,7 +2621,7 @@ impl Arena {
     /// Record, per byte offset, what a *parameter's* storage holds from there on: the bytes
     /// [`Self::param_storage_at`] answers with — what the host route's staged read of an operand there
     /// has to fit — and the encoding it names for that operand. `from_plan_split` and
-    /// `compile_static_inner` both call it on the arena they just built.
+    /// `compile_with_gemm_coop` both call it on the arena they just built.
     pub(crate) fn record_param_storage(&mut self, graph: &Graph) {
         self.param_slots.extend(param_storage_bounds(
             graph,

@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Invariants for the low-precision element codec behind `Op::ScaledMatMul` and the MxFp4x2 residual scheme.
+//! Invariants for the low-precision element codec and the MxFp4x2 residual scheme.
 
 use mahbot_rlx_ir::ScaledFormat;
 use mahbot_rlx_ir::lowp_codec::{decode, encode, max_finite};

@@ -46,12 +46,10 @@ pub mod binding_limit;
 pub mod capabilities;
 pub mod compiled;
 mod cpu_low_precision;
-mod deferred;
 pub mod device;
 pub mod device_ext;
 pub mod io_check;
 pub mod options;
-pub mod precision;
 pub mod precompile;
 pub mod registry;
 pub mod session;
@@ -74,10 +72,7 @@ pub use device_ext::{
 };
 pub use io_check::{IoError, TensorInfo};
 pub use mahbot_rlx_compile::CapacityRefusal;
-/// Native low-precision GEMM config for [`CompileOptions::scaled_quant`].
-pub use mahbot_rlx_compile::scaled_quant_insert::ScaledQuantConfig;
-pub use options::{CompileOptions, HalfCasts};
-pub use precision::Precision;
+pub use options::CompileOptions;
 pub use registry::{BackendFactory, backend_for, register_backend, registered_devices};
 pub use try_compile::CompileError;
 
@@ -92,21 +87,14 @@ pub use mahbot_rlx_ir::env::{self, RuntimeOverrides};
 pub use session::Session;
 pub use stages::{
     compile_graph_stages, compile_graph_stages_for_backend, compile_hir_stages,
-    compile_module_stages, fusion_target_for, maybe_log_fusion, options_with_supported_ops,
-    pipeline_for,
+    compile_module_stages, maybe_log_fusion, options_with_supported_ops, pipeline_for,
 };
 
 pub use mahbot_rlx_ir::Tick;
 
 pub use mahbot_rlx_compile::FusionOptions;
-pub use mahbot_rlx_compile::{OpKind, PrecisionPolicy};
-pub use mahbot_rlx_compile::{PipelineInspect, inspect_pipeline};
-pub use mahbot_rlx_ir::{inspect_hir, inspect_lir, inspect_mir, inspect_mir_stats};
 
-pub use mahbot_rlx_compile::emulate_format;
 pub use mahbot_rlx_ir::op;
 pub use mahbot_rlx_ir::{DType, Graph, Node, NodeId, Op, Shape};
-/// Number formats for [`CompileOptions::number_format`].
-pub use mahbot_rlx_ir::{FloatFormat, FormatScaling, NumberFormat};
 
 pub const HAS_GPU_BACKEND: bool = cfg!(feature = "gpu");

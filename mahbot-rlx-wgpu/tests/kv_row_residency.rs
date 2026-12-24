@@ -2,7 +2,6 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use mahbot_rlx_ir::shape::Dim;
 use mahbot_rlx_ir::{DType, Graph, GraphExt, Op, Shape};
 use mahbot_rlx_wgpu::backend::WgpuExecutable;
 use std::num::NonZeroUsize;
@@ -493,9 +492,8 @@ fn a_clone_keeps_the_prefix_feed_its_parent_was_registered_with() {
     if skip() {
         return;
     }
-    let dyn_shape = Shape::from_dims(&[Dim::Dynamic(0), Dim::Static(W)], F);
     let mut g = Graph::new("kv_prefix_feed_clone");
-    let cache = g.input("cache", dyn_shape);
+    let cache = g.input("cache", Shape::new(&[ROWS_A, W], F));
     let out = g.add(cache, cache);
     g.set_outputs(vec![out]);
     let mut exe = WgpuExecutable::compile(g);
@@ -511,51 +509,6 @@ fn a_clone_keeps_the_prefix_feed_its_parent_was_registered_with() {
         clone.has_gpu_handle("cache"),
         "the clone ran without folding its parent's prefix feed in — the \
          registration was dropped with the storage it was made in"
-    );
-}
-
-#[test]
-fn a_recompile_drops_the_resident_marks_the_arena_went_with() {
-    if skip() {
-        return;
-    }
-    let dyn_shape = Shape::from_dims(&[Dim::Dynamic(0), Dim::Static(W)], F);
-    let mut g = Graph::new("kv_row_recompile");
-    let cache = g.input("cache", dyn_shape);
-    let out = g.add(cache, cache);
-    g.set_outputs(vec![out]);
-    let mut exe = WgpuExecutable::compile(g);
-    let seed = rows(ROWS_A, 5.0);
-    let _ = exe.run(&[("cache", &seed[..ROWS_B * W])]);
-    assert!(exe.bind_gpu_handle("cache", &seed[..ROWS_B * W]), "bind");
-    assert!(
-        exe.register_kv_row_feed("cache", 0, None),
-        "cache → output 0"
-    );
-    let _ = exe.run(&[("cache", &seed[..ROWS_B * W])]);
-    assert!(exe.feed_kv_row(0, 1, W), "fold the output row in");
-    let doubled: Vec<f32> = row_of(&seed, 0).iter().map(|v| v * 2.0).collect();
-    assert_eq!(
-        exe.read_gpu_handle_row("cache", 1, W).as_deref(),
-        Some(doubled.as_slice()),
-        "the resident cache does not hold the fed row"
-    );
-    let _ = exe.run(&[("cache", &seed)]);
-    assert!(
-        !exe.feed_kv_row(0, 1, W),
-        "a feed reported success against a rebuilt, zeroed cache"
-    );
-    assert!(
-        exe.read_gpu_handle_row("cache", 0, W).is_none(),
-        "a row readback answered from the storage that was rebuilt"
-    );
-    assert!(
-        exe.read_gpu_handle("cache").is_none(),
-        "a whole-handle readback answered an empty tensor from the rebuilt storage"
-    );
-    assert!(
-        !exe.has_gpu_handle("cache"),
-        "a handle whose rows went with the rebuilt arena still reported as held"
     );
 }
 
