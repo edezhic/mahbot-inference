@@ -5,11 +5,10 @@
 //! `Op::Attention` → matmul / softmax / elementwise, for a backend without an
 //! attention kernel.
 
-use crate::pass::Pass;
+use crate::rewriter::{MatchRewrite, RewriteCtx};
 use mahbot_rlx_ir::infer::GraphExt;
 use mahbot_rlx_ir::op::MaskKind;
 use mahbot_rlx_ir::*;
-use std::collections::HashMap;
 
 const MASKED: f32 = -1e9;
 /// The CPU kernel's key-mask threshold (`mask_binary_threshold`).
@@ -17,7 +16,7 @@ const KEEP_THRESHOLD: f32 = 0.5;
 
 pub struct LowerAttention;
 
-impl Pass for LowerAttention {
+impl MatchRewrite for LowerAttention {
     fn trigger_kinds(&self) -> &[OpKind] {
         &[OpKind::Attention]
     }
@@ -26,47 +25,38 @@ impl Pass for LowerAttention {
         "lower_attention"
     }
 
-    fn run(&self, graph: Graph) -> Graph {
-        if !graph
-            .nodes()
-            .iter()
-            .any(|n| matches!(n.op, Op::Attention { kv_pack: None, .. }))
-        {
-            return graph;
-        }
-        let mut out = Graph::new(&graph.name);
-        let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
-        for node in graph.nodes() {
-            let inputs: Vec<NodeId> = node.inputs.iter().map(|i| id_map[i]).collect();
-            let new_id = match &node.op {
-                Op::Attention {
-                    num_heads,
-                    head_dim,
-                    v_head_dim,
-                    mask_kind,
-                    score_scale,
-                    attn_logit_softcap,
-                    kv_pack: None,
-                    ..
-                } => lower_one(
-                    &mut out,
-                    &inputs,
-                    &node.shape,
-                    Spec {
-                        heads: *num_heads,
-                        head_dim: *head_dim,
-                        v_head_dim: v_head_dim.unwrap_or(*head_dim),
-                        mask: *mask_kind,
-                        scale: score_scale.unwrap_or((*head_dim as f32).powf(-0.5)),
-                        softcap: attn_logit_softcap.filter(|c| *c > 0.0),
-                    },
-                ),
-                _ => out.add_node(node.op.clone(), inputs, node.shape.clone()),
-            };
-            id_map.insert(node.id, new_id);
-        }
-        out.set_outputs(graph.outputs.iter().map(|o| id_map[o]).collect());
-        out
+    fn matches(&self, _graph: &Graph, node: &Node) -> bool {
+        matches!(node.op, Op::Attention { kv_pack: None, .. })
+    }
+
+    fn rewrite(&self, node: &Node, ctx: &mut RewriteCtx) -> Option<NodeId> {
+        let Op::Attention {
+            num_heads,
+            head_dim,
+            v_head_dim,
+            mask_kind,
+            score_scale,
+            attn_logit_softcap,
+            kv_pack: None,
+            ..
+        } = &node.op
+        else {
+            return None;
+        };
+        let inputs = ctx.inputs;
+        Some(lower_one(
+            ctx.out,
+            inputs,
+            &node.shape,
+            Spec {
+                heads: *num_heads,
+                head_dim: *head_dim,
+                v_head_dim: v_head_dim.unwrap_or(*head_dim),
+                mask: *mask_kind,
+                scale: score_scale.unwrap_or((*head_dim as f32).powf(-0.5)),
+                softcap: attn_logit_softcap.filter(|c| *c > 0.0),
+            },
+        ))
     }
 }
 
@@ -290,6 +280,7 @@ fn lower_one(g: &mut Graph, inputs: &[NodeId], out_shape: &Shape, spec: Spec) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pass::Pass;
 
     fn run_cpu(graph: &Graph, feeds: &[(&str, &[f32])]) -> Vec<f32> {
         let plan = mahbot_rlx_compile::memory::plan_memory(graph);

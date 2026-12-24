@@ -5,9 +5,8 @@
 //! Normalize [`Op::Softmax`] to the innermost axis, the one form backends
 //! implement.
 
-use crate::pass::Pass;
+use crate::rewriter::{MatchRewrite, RewriteCtx};
 use mahbot_rlx_ir::*;
-use std::collections::HashMap;
 
 fn swap_with_last_perm(rank: usize, axis: usize) -> Vec<usize> {
     let mut perm: Vec<usize> = (0..rank).collect();
@@ -52,7 +51,7 @@ pub fn lower_softmax(g: &mut Graph, x: NodeId, axis: i32, out_shape: Shape) -> N
 
 pub struct LowerSoftmaxAxis;
 
-impl Pass for LowerSoftmaxAxis {
+impl MatchRewrite for LowerSoftmaxAxis {
     fn trigger_kinds(&self) -> &[OpKind] {
         &[OpKind::Softmax]
     }
@@ -61,41 +60,29 @@ impl Pass for LowerSoftmaxAxis {
         "lower_softmax_axis"
     }
 
-    fn run(&self, graph: Graph) -> Graph {
-        let needs_work = graph.nodes().iter().any(|n| match &n.op {
+    fn matches(&self, _graph: &Graph, node: &Node) -> bool {
+        match &node.op {
             Op::Softmax { axis } => {
-                let rank = n.shape.rank();
+                let rank = node.shape.rank();
                 rank > 0 && *axis != (rank - 1) as i32
             }
             _ => false,
-        });
-        if !needs_work {
-            return graph;
         }
+    }
 
-        let mut new_graph = Graph::new(&graph.name);
-        let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
-
-        for node in graph.nodes() {
-            let new_id = if let Op::Softmax { axis } = &node.op {
-                let x = id_map[&node.inputs[0]];
-                lower_softmax(&mut new_graph, x, *axis, node.shape.clone())
-            } else {
-                let inputs: Vec<NodeId> = node.inputs.iter().map(|i| id_map[i]).collect();
-                new_graph.add_node(node.op.clone(), inputs, node.shape.clone())
-            };
-            id_map.insert(node.id, new_id);
-        }
-
-        let new_outputs: Vec<NodeId> = graph.outputs.iter().map(|i| id_map[i]).collect();
-        new_graph.set_outputs(new_outputs);
-        new_graph
+    fn rewrite(&self, node: &Node, ctx: &mut RewriteCtx) -> Option<NodeId> {
+        let Op::Softmax { axis } = &node.op else {
+            return None;
+        };
+        let x = ctx.input(0);
+        Some(lower_softmax(ctx.out, x, *axis, node.shape.clone()))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pass::Pass;
 
     fn graph_with_softmax(dims: &[usize], axis: i32) -> Graph {
         let mut g = Graph::new("sm");

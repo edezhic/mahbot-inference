@@ -2,11 +2,10 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use crate::pass::Pass;
+use crate::rewriter::{MatchRewrite, RewriteCtx};
 use mahbot_rlx_ir::infer::GraphExt;
 use mahbot_rlx_ir::op::ReduceOp;
 use mahbot_rlx_ir::*;
-use std::collections::HashMap;
 
 const NEG_SENTINEL: f32 = -3.0e38;
 
@@ -102,7 +101,7 @@ pub fn lower_cummax(g: &mut Graph, x: NodeId, axis: i32, exclusive: bool) -> Nod
 
 pub struct LowerCumulative;
 
-impl Pass for LowerCumulative {
+impl MatchRewrite for LowerCumulative {
     fn trigger_kinds(&self) -> &[OpKind] {
         &[OpKind::CumProd, OpKind::CumMax]
     }
@@ -111,34 +110,12 @@ impl Pass for LowerCumulative {
         "lower_cumulative"
     }
 
-    fn run(&self, graph: Graph) -> Graph {
-        if !graph
-            .nodes()
-            .iter()
-            .any(|n| matches!(n.op, Op::CumProd { .. } | Op::CumMax { .. }))
-        {
-            return graph;
+    fn rewrite(&self, node: &Node, ctx: &mut RewriteCtx) -> Option<NodeId> {
+        let x = ctx.input(0);
+        match &node.op {
+            Op::CumProd { axis, exclusive } => Some(lower_cumprod(ctx.out, x, *axis, *exclusive)),
+            Op::CumMax { axis, exclusive } => Some(lower_cummax(ctx.out, x, *axis, *exclusive)),
+            _ => None,
         }
-
-        let mut new_graph = Graph::new(&graph.name);
-        let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
-
-        for node in graph.nodes() {
-            let inputs: Vec<NodeId> = node.inputs.iter().map(|i| id_map[i]).collect();
-            let new_id = match &node.op {
-                Op::CumProd { axis, exclusive } => {
-                    lower_cumprod(&mut new_graph, inputs[0], *axis, *exclusive)
-                }
-                Op::CumMax { axis, exclusive } => {
-                    lower_cummax(&mut new_graph, inputs[0], *axis, *exclusive)
-                }
-                _ => new_graph.add_node(node.op.clone(), inputs, node.shape.clone()),
-            };
-            id_map.insert(node.id, new_id);
-        }
-
-        let new_outputs: Vec<NodeId> = graph.outputs.iter().map(|i| id_map[i]).collect();
-        new_graph.set_outputs(new_outputs);
-        new_graph
     }
 }

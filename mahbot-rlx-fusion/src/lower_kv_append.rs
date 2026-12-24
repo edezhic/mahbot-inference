@@ -4,11 +4,9 @@
 
 //! Lower `Op::KvAppend` to primitives, so a model can use it **portably**.
 
-use std::collections::HashMap;
+use mahbot_rlx_ir::{Graph, GraphExt, Node, NodeId, Op, OpKind};
 
-use mahbot_rlx_ir::{Graph, GraphExt, NodeId, Op, OpKind};
-
-use crate::Pass;
+use crate::rewriter::{MatchRewrite, RewriteCtx};
 
 pub fn lower_kv_append(
     g: &mut Graph,
@@ -52,7 +50,7 @@ impl LowerKvAppend {
     pub const NON_ALIASABLE: Self = Self { all: false };
 }
 
-impl Pass for LowerKvAppend {
+impl MatchRewrite for LowerKvAppend {
     fn trigger_kinds(&self) -> &[OpKind] {
         &[OpKind::KvAppend]
     }
@@ -61,41 +59,24 @@ impl Pass for LowerKvAppend {
         "lower_kv_append"
     }
 
-    fn run(&self, graph: Graph) -> Graph {
-        if !graph
-            .nodes()
-            .iter()
-            .any(|n| matches!(n.op, Op::KvAppend { .. }))
-        {
-            return graph;
-        }
+    fn matches(&self, graph: &Graph, node: &Node) -> bool {
+        matches!(node.op, Op::KvAppend { .. })
+            && (self.all || !kv_append_alias_is_contiguous(graph, node))
+    }
 
-        let mut new_graph = Graph::new(&graph.name);
-        let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
-
-        for node in graph.nodes() {
-            let rewrite = matches!(node.op, Op::KvAppend { .. })
-                && (self.all || !kv_append_alias_is_contiguous(&graph, node));
-            let new_id = if let (true, &Op::KvAppend { axis, pos }) = (rewrite, &node.op) {
-                let cache = id_map[&node.inputs[0]];
-                let row = id_map[&node.inputs[1]];
-                lower_kv_append(&mut new_graph, cache, row, axis, pos)
-            } else {
-                let inputs: Vec<NodeId> = node.inputs.iter().map(|i| id_map[i]).collect();
-                new_graph.add_node(node.op.clone(), inputs, node.shape.clone())
-            };
-            id_map.insert(node.id, new_id);
-        }
-
-        let outputs: Vec<NodeId> = graph.outputs.iter().map(|o| id_map[o]).collect();
-        new_graph.set_outputs(outputs);
-        new_graph
+    fn rewrite(&self, node: &Node, ctx: &mut RewriteCtx) -> Option<NodeId> {
+        let Op::KvAppend { axis, pos } = &node.op else {
+            return None;
+        };
+        let (cache, row) = (ctx.input(0), ctx.input(1));
+        Some(lower_kv_append(ctx.out, cache, row, *axis, *pos))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pass::Pass;
     use mahbot_rlx_ir::{DType, Shape};
 
     const F: DType = DType::F32;

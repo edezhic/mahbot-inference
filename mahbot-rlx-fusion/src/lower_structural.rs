@@ -2,11 +2,10 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use crate::pass::Pass;
+use crate::rewriter::{MatchRewrite, RewriteCtx};
 use mahbot_rlx_ir::infer::GraphExt;
 use mahbot_rlx_ir::op::BinaryOp;
 use mahbot_rlx_ir::*;
-use std::collections::HashMap;
 
 fn static_dims(g: &Graph, x: NodeId) -> Vec<usize> {
     g.shape(x)
@@ -68,7 +67,7 @@ pub fn lower_trilu(g: &mut Graph, x: NodeId, upper: bool, diagonal: i64) -> Node
 
 pub struct LowerStructural;
 
-impl Pass for LowerStructural {
+impl MatchRewrite for LowerStructural {
     fn trigger_kinds(&self) -> &[OpKind] {
         &[OpKind::Clamp, OpKind::Tile, OpKind::Trilu]
     }
@@ -77,33 +76,13 @@ impl Pass for LowerStructural {
         "lower_structural"
     }
 
-    fn run(&self, graph: Graph) -> Graph {
-        if !graph
-            .nodes()
-            .iter()
-            .any(|n| matches!(n.op, Op::Clamp { .. } | Op::Tile { .. } | Op::Trilu { .. }))
-        {
-            return graph;
+    fn rewrite(&self, node: &Node, ctx: &mut RewriteCtx) -> Option<NodeId> {
+        let x = ctx.input(0);
+        match &node.op {
+            Op::Clamp { min, max } => Some(lower_clamp(ctx.out, x, *min, *max)),
+            Op::Tile { reps } => Some(lower_tile(ctx.out, x, reps)),
+            Op::Trilu { upper, diagonal } => Some(lower_trilu(ctx.out, x, *upper, *diagonal)),
+            _ => None,
         }
-
-        let mut new_graph = Graph::new(&graph.name);
-        let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
-
-        for node in graph.nodes() {
-            let inputs: Vec<NodeId> = node.inputs.iter().map(|i| id_map[i]).collect();
-            let new_id = match &node.op {
-                Op::Clamp { min, max } => lower_clamp(&mut new_graph, inputs[0], *min, *max),
-                Op::Tile { reps } => lower_tile(&mut new_graph, inputs[0], reps),
-                Op::Trilu { upper, diagonal } => {
-                    lower_trilu(&mut new_graph, inputs[0], *upper, *diagonal)
-                }
-                _ => new_graph.add_node(node.op.clone(), inputs, node.shape.clone()),
-            };
-            id_map.insert(node.id, new_id);
-        }
-
-        let new_outputs: Vec<NodeId> = graph.outputs.iter().map(|i| id_map[i]).collect();
-        new_graph.set_outputs(new_outputs);
-        new_graph
     }
 }

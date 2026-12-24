@@ -4,10 +4,9 @@
 
 //! Normalize [`Op::ScatterAdd`] to the one form backends implement.
 
-use crate::pass::Pass;
+use crate::rewriter::{MatchRewrite, RewriteCtx};
 use mahbot_rlx_ir::infer::GraphExt;
 use mahbot_rlx_ir::*;
-use std::collections::HashMap;
 
 fn move_to_front_perm(rank: usize, axis: usize) -> (Vec<usize>, Vec<usize>) {
     let mut fwd = Vec::with_capacity(rank);
@@ -55,7 +54,7 @@ pub fn lower_scatter_add(
 
 pub struct LowerScatterAddAxis;
 
-impl Pass for LowerScatterAddAxis {
+impl MatchRewrite for LowerScatterAddAxis {
     fn trigger_kinds(&self) -> &[OpKind] {
         &[OpKind::ScatterAdd]
     }
@@ -64,41 +63,34 @@ impl Pass for LowerScatterAddAxis {
         "lower_scatter_add_axis"
     }
 
-    fn run(&self, graph: Graph) -> Graph {
-        let needs_work = graph.nodes().iter().any(|n| match &n.op {
+    fn matches(&self, graph: &Graph, node: &Node) -> bool {
+        match &node.op {
             Op::ScatterAdd { axis } => {
-                *axis != 0 || graph.node(n.inputs[1]).shape.dtype() == DType::I64
+                *axis != 0 || graph.node(node.inputs[1]).shape.dtype() == DType::I64
             }
             _ => false,
-        });
-        if !needs_work {
-            return graph;
         }
+    }
 
-        let mut new_graph = Graph::new(&graph.name);
-        let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
-
-        for node in graph.nodes() {
-            let new_id = if let Op::ScatterAdd { axis } = &node.op {
-                let updates = id_map[&node.inputs[0]];
-                let indices = id_map[&node.inputs[1]];
-                lower_scatter_add(&mut new_graph, updates, indices, *axis, node.shape.clone())
-            } else {
-                let inputs: Vec<NodeId> = node.inputs.iter().map(|i| id_map[i]).collect();
-                new_graph.add_node(node.op.clone(), inputs, node.shape.clone())
-            };
-            id_map.insert(node.id, new_id);
-        }
-
-        let new_outputs: Vec<NodeId> = graph.outputs.iter().map(|i| id_map[i]).collect();
-        new_graph.set_outputs(new_outputs);
-        new_graph
+    fn rewrite(&self, node: &Node, ctx: &mut RewriteCtx) -> Option<NodeId> {
+        let Op::ScatterAdd { axis } = &node.op else {
+            return None;
+        };
+        let (updates, indices) = (ctx.input(0), ctx.input(1));
+        Some(lower_scatter_add(
+            ctx.out,
+            updates,
+            indices,
+            *axis,
+            node.shape.clone(),
+        ))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pass::Pass;
 
     #[test]
     fn non_zero_axis_is_rewritten_to_axis_zero() {

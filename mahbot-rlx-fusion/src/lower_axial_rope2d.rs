@@ -5,11 +5,10 @@
 //! Lower `Op::AxialRope2d` (SAM2 axial 2-D RoPE) to primitives. Semantic
 //! oracle for every backend that does not rotate natively.
 
-use crate::pass::Pass;
+use crate::rewriter::{MatchRewrite, RewriteCtx};
 use mahbot_rlx_ir::infer::GraphExt;
 use mahbot_rlx_ir::op::BinaryOp;
 use mahbot_rlx_ir::*;
-use std::collections::HashMap;
 
 fn static_dims(s: &Shape) -> Vec<usize> {
     s.dims()
@@ -127,7 +126,7 @@ pub fn lower_axial_rope2d(
 
 pub struct LowerAxialRope2d;
 
-impl Pass for LowerAxialRope2d {
+impl MatchRewrite for LowerAxialRope2d {
     fn trigger_kinds(&self) -> &[OpKind] {
         &[OpKind::AxialRope2d]
     }
@@ -136,48 +135,28 @@ impl Pass for LowerAxialRope2d {
         "lower_axial_rope2d"
     }
 
-    fn run(&self, graph: Graph) -> Graph {
-        if !graph
-            .nodes()
-            .iter()
-            .any(|n| matches!(n.op, Op::AxialRope2d { .. }))
-        {
-            return graph;
-        }
-
-        let mut new_graph = Graph::new(&graph.name);
-        let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
-
-        for node in graph.nodes() {
-            let new_id = if let Op::AxialRope2d {
-                end_x,
-                end_y,
-                head_dim,
-                num_heads,
-                theta,
-                repeat_factor,
-            } = &node.op
-            {
-                let x = id_map[&node.inputs[0]];
-                lower_axial_rope2d(
-                    &mut new_graph,
-                    x,
-                    *end_x,
-                    *end_y,
-                    *head_dim,
-                    *num_heads,
-                    *theta,
-                    *repeat_factor,
-                )
-            } else {
-                let inputs: Vec<NodeId> = node.inputs.iter().map(|i| id_map[i]).collect();
-                new_graph.add_node(node.op.clone(), inputs, node.shape.clone())
-            };
-            id_map.insert(node.id, new_id);
-        }
-
-        let new_outputs: Vec<NodeId> = graph.outputs.iter().map(|i| id_map[i]).collect();
-        new_graph.set_outputs(new_outputs);
-        new_graph
+    fn rewrite(&self, node: &Node, ctx: &mut RewriteCtx) -> Option<NodeId> {
+        let Op::AxialRope2d {
+            end_x,
+            end_y,
+            head_dim,
+            num_heads,
+            theta,
+            repeat_factor,
+        } = &node.op
+        else {
+            return None;
+        };
+        let x = ctx.input(0);
+        Some(lower_axial_rope2d(
+            ctx.out,
+            x,
+            *end_x,
+            *end_y,
+            *head_dim,
+            *num_heads,
+            *theta,
+            *repeat_factor,
+        ))
     }
 }

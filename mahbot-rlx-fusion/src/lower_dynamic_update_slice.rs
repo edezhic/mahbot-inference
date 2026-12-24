@@ -5,12 +5,41 @@
 //! Lower `Op::DynamicUpdateSlice` to a `ScatterNd`, for backends with no
 //! native kernel.
 
-use std::collections::HashMap;
-
 use mahbot_rlx_ir::op::ScatterNdReduction;
-use mahbot_rlx_ir::{DType, Dim, Graph, NodeId, Op, OpKind, Shape};
+use mahbot_rlx_ir::{DType, Dim, Graph, Node, NodeId, Op, OpKind, Shape};
 
-use crate::Pass;
+use crate::rewriter::{MatchRewrite, RewriteCtx};
+
+fn static_dims(s: &Shape) -> Option<Vec<usize>> {
+    s.dims()
+        .iter()
+        .map(|d| match d {
+            Dim::Static(n) => Some(*n),
+            Dim::Dynamic(_) => None,
+        })
+        .collect()
+}
+
+fn update_geometry(
+    g: &Graph,
+    operand: NodeId,
+    update: NodeId,
+    axis: usize,
+) -> Option<(Vec<usize>, Vec<usize>)> {
+    let op_dims = static_dims(g.shape(operand))?;
+    let up_dims = static_dims(g.shape(update))?;
+    if axis >= op_dims.len() || axis >= up_dims.len() || op_dims[..axis] != up_dims[..axis] {
+        return None;
+    }
+    Some((op_dims, up_dims))
+}
+
+fn lowerable(g: &Graph, node: &Node) -> bool {
+    let Op::DynamicUpdateSlice { axis } = &node.op else {
+        return false;
+    };
+    node.inputs.len() >= 3 && update_geometry(g, node.inputs[0], node.inputs[1], *axis).is_some()
+}
 
 pub fn lower_dynamic_update_slice(
     g: &mut Graph,
@@ -19,20 +48,7 @@ pub fn lower_dynamic_update_slice(
     start: NodeId,
     axis: usize,
 ) -> Option<NodeId> {
-    let static_dims = |s: &Shape| -> Option<Vec<usize>> {
-        s.dims()
-            .iter()
-            .map(|d| match d {
-                Dim::Static(n) => Some(*n),
-                Dim::Dynamic(_) => None,
-            })
-            .collect()
-    };
-    let op_dims = static_dims(&g.node(operand).shape)?;
-    let up_dims = static_dims(&g.node(update).shape)?;
-    if op_dims[..axis] != up_dims[..axis] {
-        return None;
-    }
+    let (op_dims, up_dims) = update_geometry(g, operand, update, axis)?;
     let lead = &op_dims[..axis];
     let outer: usize = lead.iter().product();
     let rows = up_dims[axis];
@@ -113,7 +129,7 @@ pub fn lower_dynamic_update_slice(
 
 pub struct LowerDynamicUpdateSlice;
 
-impl Pass for LowerDynamicUpdateSlice {
+impl MatchRewrite for LowerDynamicUpdateSlice {
     fn trigger_kinds(&self) -> &[OpKind] {
         &[OpKind::DynamicUpdateSlice]
     }
@@ -122,36 +138,15 @@ impl Pass for LowerDynamicUpdateSlice {
         "lower_dynamic_update_slice"
     }
 
-    fn run(&self, graph: Graph) -> Graph {
-        if !graph
-            .nodes()
-            .iter()
-            .any(|n| matches!(n.op, Op::DynamicUpdateSlice { .. }))
-        {
-            return graph;
-        }
-        let mut out = Graph::new(&graph.name);
-        let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
-        for node in graph.nodes() {
-            let inputs: Vec<NodeId> = node.inputs.iter().map(|i| id_map[i]).collect();
-            let lowered = match node.op {
-                Op::DynamicUpdateSlice { axis } => {
-                    lower_dynamic_update_slice(&mut out, inputs[0], inputs[1], inputs[2], axis)
-                }
-                _ => None,
-            };
-            let id = match lowered {
-                Some(id) => id,
-                None => {
-                    let id = out.add_node(node.op.clone(), inputs, node.shape.clone());
-                    out.node_mut(id).name = node.name.clone();
-                    id
-                }
-            };
-            id_map.insert(node.id, id);
-        }
-        out.set_outputs(graph.outputs.iter().map(|o| id_map[o]).collect());
-        out.set_vars(graph.vars().iter().map(|(i, o)| (id_map[i], *o)).collect());
-        out
+    fn matches(&self, graph: &Graph, node: &Node) -> bool {
+        lowerable(graph, node)
+    }
+
+    fn rewrite(&self, node: &Node, ctx: &mut RewriteCtx) -> Option<NodeId> {
+        let Op::DynamicUpdateSlice { axis } = &node.op else {
+            return None;
+        };
+        let (operand, update, start) = (ctx.input(0), ctx.input(1), ctx.input(2));
+        lower_dynamic_update_slice(ctx.out, operand, update, start, *axis)
     }
 }

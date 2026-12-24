@@ -5,9 +5,7 @@
 //! Lower `Op::Reduce` on non-last axes (and multi-axis reduce) for backends
 //! that only implement reduction along the trailing dimension (e.g. wgpu).
 
-use std::collections::HashMap;
-
-use crate::pass::Pass;
+use crate::rewriter::{MatchRewrite, RewriteCtx};
 use mahbot_rlx_ir::infer::GraphExt;
 use mahbot_rlx_ir::op::ReduceOp;
 use mahbot_rlx_ir::*;
@@ -108,7 +106,7 @@ fn lower_reduce(
 
 pub struct LowerNonLastAxisReduce;
 
-impl Pass for LowerNonLastAxisReduce {
+impl MatchRewrite for LowerNonLastAxisReduce {
     fn trigger_kinds(&self) -> &[OpKind] {
         &[OpKind::Reduce]
     }
@@ -117,47 +115,76 @@ impl Pass for LowerNonLastAxisReduce {
         "lower_non_last_axis_reduce"
     }
 
-    fn run(&self, graph: Graph) -> Graph {
-        let needs = graph.nodes().iter().any(|n| {
-            if let Op::Reduce { axes, .. } = &n.op {
-                needs_lower(
-                    axes,
-                    n.inputs
-                        .first()
-                        .map(|&i| graph.shape(i).rank())
-                        .unwrap_or(0),
-                )
-            } else {
-                false
-            }
-        });
-        if !needs {
-            return graph;
+    fn matches(&self, graph: &Graph, node: &Node) -> bool {
+        let Op::Reduce { axes, .. } = &node.op else {
+            return false;
+        };
+        let rank = node
+            .inputs
+            .first()
+            .map(|&i| graph.shape(i).rank())
+            .unwrap_or(0);
+        needs_lower(axes, rank)
+    }
+
+    fn rewrite(&self, node: &Node, ctx: &mut RewriteCtx) -> Option<NodeId> {
+        let Op::Reduce { op, axes, keep_dim } = &node.op else {
+            return None;
+        };
+        let input = ctx.input(0);
+        Some(lower_reduce(
+            ctx.out,
+            input,
+            *op,
+            axes,
+            *keep_dim,
+            node.shape.clone(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mahbot_rlx_ir::{DType, Shape};
+
+    fn reduce_graph(axes: Vec<usize>, rank: usize) -> Graph {
+        let mut g = Graph::new("reduce");
+        let x = g.input("x", Shape::new(&vec![2; rank], DType::F32));
+        let out = g.add_node(
+            Op::Reduce {
+                op: ReduceOp::Sum,
+                axes,
+                keep_dim: false,
+            },
+            vec![x],
+            Shape::new(&[1], DType::F32),
+        );
+        g.set_outputs(vec![out]);
+        g
+    }
+
+    #[test]
+    fn matches_only_reductions_off_the_last_axis() {
+        let pass = LowerNonLastAxisReduce;
+        for (axes, rank, expected) in [
+            (vec![0], 2, true),
+            (vec![0, 1], 2, true),
+            (vec![1], 2, false),
+            (vec![], 2, false),
+            (vec![0], 0, false),
+        ] {
+            let g = reduce_graph(axes.clone(), rank);
+            let node = g
+                .nodes()
+                .iter()
+                .find(|n| matches!(n.op, Op::Reduce { .. }))
+                .unwrap();
+            assert_eq!(
+                pass.matches(&g, node),
+                expected,
+                "axes={axes:?} rank={rank}"
+            );
         }
-
-        let mut new_graph = Graph::new(&graph.name);
-        let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
-
-        for node in graph.nodes() {
-            let new_id = if let Op::Reduce { op, axes, keep_dim } = &node.op {
-                let input = id_map[&node.inputs[0]];
-                lower_reduce(
-                    &mut new_graph,
-                    input,
-                    *op,
-                    axes,
-                    *keep_dim,
-                    node.shape.clone(),
-                )
-            } else {
-                let inputs: Vec<NodeId> = node.inputs.iter().map(|i| id_map[i]).collect();
-                new_graph.add_node(node.op.clone(), inputs, node.shape.clone())
-            };
-            id_map.insert(node.id, new_id);
-        }
-
-        let new_outputs: Vec<NodeId> = graph.outputs.iter().map(|i| id_map[i]).collect();
-        new_graph.set_outputs(new_outputs);
-        new_graph
     }
 }

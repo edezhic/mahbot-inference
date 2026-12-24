@@ -4,10 +4,9 @@
 
 //! Lower VAE-specific ops (`GroupNorm`, `BatchNormInference`, `ResizeNearest2x`) to primitives.
 
-use crate::pass::Pass;
+use crate::rewriter::{MatchRewrite, RewriteCtx};
 use mahbot_rlx_ir::infer::GraphExt;
 use mahbot_rlx_ir::*;
-use std::collections::HashMap;
 
 fn scalar_const(g: &mut Graph, v: f32, dtype: DType) -> NodeId {
     let bytes = v.to_le_bytes().to_vec();
@@ -61,7 +60,7 @@ fn broadcast_channel_param(g: &mut Graph, param: NodeId, like: NodeId) -> NodeId
 
 pub struct LowerBatchNormInference;
 
-impl Pass for LowerBatchNormInference {
+impl MatchRewrite for LowerBatchNormInference {
     fn trigger_kinds(&self) -> &[OpKind] {
         &[OpKind::BatchNormInference]
     }
@@ -70,45 +69,27 @@ impl Pass for LowerBatchNormInference {
         "lower_batch_norm_inference"
     }
 
-    fn run(&self, graph: Graph) -> Graph {
-        if !graph
-            .nodes()
-            .iter()
-            .any(|n| matches!(n.op, Op::BatchNormInference { .. }))
-        {
-            return graph;
-        }
-
-        let mut new_graph = Graph::new(&graph.name);
-        let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
-
-        for node in graph.nodes() {
-            let new_id = if let Op::BatchNormInference { eps } = &node.op {
-                let x = id_map[&node.inputs[0]];
-                let gamma = id_map[&node.inputs[1]];
-                let beta = id_map[&node.inputs[2]];
-                let mean = id_map[&node.inputs[3]];
-                let var = id_map[&node.inputs[4]];
-                lower_batch_norm_inference(
-                    &mut new_graph,
-                    x,
-                    gamma,
-                    beta,
-                    mean,
-                    var,
-                    node.shape.clone(),
-                    *eps,
-                )
-            } else {
-                let inputs: Vec<NodeId> = node.inputs.iter().map(|i| id_map[i]).collect();
-                new_graph.add_node(node.op.clone(), inputs, node.shape.clone())
-            };
-            id_map.insert(node.id, new_id);
-        }
-
-        let new_outputs: Vec<NodeId> = graph.outputs.iter().map(|i| id_map[i]).collect();
-        new_graph.set_outputs(new_outputs);
-        new_graph
+    fn rewrite(&self, node: &Node, ctx: &mut RewriteCtx) -> Option<NodeId> {
+        let Op::BatchNormInference { eps } = &node.op else {
+            return None;
+        };
+        let (x, gamma, beta, mean, var) = (
+            ctx.input(0),
+            ctx.input(1),
+            ctx.input(2),
+            ctx.input(3),
+            ctx.input(4),
+        );
+        Some(lower_batch_norm_inference(
+            ctx.out,
+            x,
+            gamma,
+            beta,
+            mean,
+            var,
+            node.shape.clone(),
+            *eps,
+        ))
     }
 }
 
@@ -141,7 +122,7 @@ fn lower_batch_norm_inference(
 
 pub struct LowerGroupNorm;
 
-impl Pass for LowerGroupNorm {
+impl MatchRewrite for LowerGroupNorm {
     fn trigger_kinds(&self) -> &[OpKind] {
         &[OpKind::GroupNorm]
     }
@@ -150,42 +131,20 @@ impl Pass for LowerGroupNorm {
         "lower_group_norm"
     }
 
-    fn run(&self, graph: Graph) -> Graph {
-        if !graph
-            .nodes()
-            .iter()
-            .any(|n| matches!(n.op, Op::GroupNorm { .. }))
-        {
-            return graph;
-        }
-
-        let mut new_graph = Graph::new(&graph.name);
-        let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
-
-        for node in graph.nodes() {
-            let new_id = if let Op::GroupNorm { num_groups, eps } = &node.op {
-                let x = id_map[&node.inputs[0]];
-                let gamma = id_map[&node.inputs[1]];
-                let beta = id_map[&node.inputs[2]];
-                lower_group_norm(
-                    &mut new_graph,
-                    x,
-                    gamma,
-                    beta,
-                    node.shape.clone(),
-                    *num_groups,
-                    *eps,
-                )
-            } else {
-                let inputs: Vec<NodeId> = node.inputs.iter().map(|i| id_map[i]).collect();
-                new_graph.add_node(node.op.clone(), inputs, node.shape.clone())
-            };
-            id_map.insert(node.id, new_id);
-        }
-
-        let new_outputs: Vec<NodeId> = graph.outputs.iter().map(|i| id_map[i]).collect();
-        new_graph.set_outputs(new_outputs);
-        new_graph
+    fn rewrite(&self, node: &Node, ctx: &mut RewriteCtx) -> Option<NodeId> {
+        let Op::GroupNorm { num_groups, eps } = &node.op else {
+            return None;
+        };
+        let (x, gamma, beta) = (ctx.input(0), ctx.input(1), ctx.input(2));
+        Some(lower_group_norm(
+            ctx.out,
+            x,
+            gamma,
+            beta,
+            node.shape.clone(),
+            *num_groups,
+            *eps,
+        ))
     }
 }
 
@@ -255,7 +214,7 @@ fn lower_group_norm(
 
 pub struct LowerResizeNearest2x;
 
-impl Pass for LowerResizeNearest2x {
+impl MatchRewrite for LowerResizeNearest2x {
     fn trigger_kinds(&self) -> &[OpKind] {
         &[OpKind::ResizeNearest2x]
     }
@@ -264,40 +223,18 @@ impl Pass for LowerResizeNearest2x {
         "lower_resize_nearest_2x"
     }
 
-    fn run(&self, graph: Graph) -> Graph {
-        if !graph
-            .nodes()
+    fn rewrite(&self, _node: &Node, ctx: &mut RewriteCtx) -> Option<NodeId> {
+        let x = ctx.input(0);
+        let d: Vec<i64> = ctx
+            .out
+            .shape(x)
+            .dims()
             .iter()
-            .any(|n| matches!(n.op, Op::ResizeNearest2x))
-        {
-            return graph;
-        }
-
-        let mut new_graph = Graph::new(&graph.name);
-        let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
-
-        for node in graph.nodes() {
-            let new_id = if matches!(node.op, Op::ResizeNearest2x) {
-                let x = id_map[&node.inputs[0]];
-                let d: Vec<i64> = new_graph
-                    .shape(x)
-                    .dims()
-                    .iter()
-                    .map(|d| d.unwrap_static() as i64)
-                    .collect();
-                let (n, c, h, w) = (d[0], d[1], d[2], d[3]);
-                let x6 = new_graph.reshape_(x, vec![n, c, h, 1, w, 1]);
-                let up = expand_to(&mut new_graph, x6, &[n, c, h, 2, w, 2]);
-                new_graph.reshape_(up, vec![n, c, 2 * h, 2 * w])
-            } else {
-                let inputs: Vec<NodeId> = node.inputs.iter().map(|i| id_map[i]).collect();
-                new_graph.add_node(node.op.clone(), inputs, node.shape.clone())
-            };
-            id_map.insert(node.id, new_id);
-        }
-
-        let new_outputs: Vec<NodeId> = graph.outputs.iter().map(|i| id_map[i]).collect();
-        new_graph.set_outputs(new_outputs);
-        new_graph
+            .map(|d| d.unwrap_static() as i64)
+            .collect();
+        let (n, c, h, w) = (d[0], d[1], d[2], d[3]);
+        let x6 = ctx.out.reshape_(x, vec![n, c, h, 1, w, 1]);
+        let up = expand_to(ctx.out, x6, &[n, c, h, 2, w, 2]);
+        Some(ctx.out.reshape_(up, vec![n, c, 2 * h, 2 * w]))
     }
 }

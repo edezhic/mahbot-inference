@@ -99,7 +99,16 @@ fn sweep<M: MatchRewrite + ?Sized>(rewrite: &M, graph: &Graph) -> (Graph, bool) 
         .iter()
         .filter_map(|o| id_map.get(o).copied())
         .collect();
+    out.set_output_names(graph.output_names().to_vec());
     out.set_outputs(outputs);
+    out.set_vars(
+        graph
+            .vars()
+            .iter()
+            .filter_map(|(i, o)| id_map.get(i).map(|m| (*m, *o)))
+            .collect(),
+    );
+    out.set_sym_defs(graph.sym_defs().to_vec());
     (out, fired)
 }
 

@@ -2,10 +2,9 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use crate::pass::Pass;
+use crate::rewriter::{MatchRewrite, RewriteCtx};
 use mahbot_rlx_ir::infer::GraphExt;
 use mahbot_rlx_ir::*;
-use std::collections::HashMap;
 
 fn dims(g: &Graph, x: NodeId) -> Vec<usize> {
     g.shape(x)
@@ -19,8 +18,29 @@ fn i64s(v: &[usize]) -> Vec<i64> {
     v.iter().map(|&d| d as i64).collect()
 }
 
-pub fn lower_conv_im2col(
-    g: &mut Graph,
+struct Im2colGeometry {
+    n: usize,
+    ho: usize,
+    wo: usize,
+    o: usize,
+    c: usize,
+    cg: usize,
+    groups: usize,
+    k: usize,
+    rows: usize,
+    kh: usize,
+    kw: usize,
+    sh: usize,
+    sw: usize,
+    ph: usize,
+    pw: usize,
+    dh: usize,
+    dw: usize,
+    col_shape: Shape,
+}
+
+fn conv_im2col_geometry(
+    g: &Graph,
     x: NodeId,
     w: NodeId,
     kernel_size: &[usize],
@@ -28,7 +48,7 @@ pub fn lower_conv_im2col(
     padding: &[usize],
     dilation: &[usize],
     groups: usize,
-) -> Option<NodeId> {
+) -> Option<Im2colGeometry> {
     if kernel_size.len() != 2 || g.shape(x).rank() != 4 || g.shape(w).rank() != 4 {
         return None;
     }
@@ -53,11 +73,51 @@ pub fn lower_conv_im2col(
     let (dh, dw) = (at(dilation, 0, 1), at(dilation, 1, 1));
     let ho = shape::conv2d_spatial_output(h, kh, sh, ph, dh);
     let wo = shape::conv2d_spatial_output(wi, kw, sw, pw, dw);
-    let (s, k) = (ho * wo, kh * kw);
-    let rows = n * s;
-
     let col_shape =
         shape::im2col_output_shape(g.shape(x), [kh, kw], [sh, sw], [ph, pw], [dh, dw]).ok()?;
+    Some(Im2colGeometry {
+        n,
+        ho,
+        wo,
+        o,
+        c,
+        cg,
+        groups,
+        k: kh * kw,
+        rows: n * ho * wo,
+        kh,
+        kw,
+        sh,
+        sw,
+        ph,
+        pw,
+        dh,
+        dw,
+        col_shape,
+    })
+}
+
+fn lower_conv_im2col_geo(g: &mut Graph, x: NodeId, w: NodeId, geo: Im2colGeometry) -> NodeId {
+    let Im2colGeometry {
+        n,
+        ho,
+        wo,
+        o,
+        c,
+        cg,
+        groups,
+        k,
+        rows,
+        kh,
+        kw,
+        sh,
+        sw,
+        ph,
+        pw,
+        dh,
+        dw,
+        col_shape,
+    } = geo;
     let col = g.add_node(
         Op::Im2Col {
             kernel_size: vec![kh, kw],
@@ -91,12 +151,26 @@ pub fn lower_conv_im2col(
         g.reshape_(yt, i64s(&[rows, o]))
     };
     let y4 = g.reshape_(y, i64s(&[n, ho, wo, o]));
-    Some(g.transpose_(y4, vec![0, 3, 1, 2]))
+    g.transpose_(y4, vec![0, 3, 1, 2])
+}
+
+pub fn lower_conv_im2col(
+    g: &mut Graph,
+    x: NodeId,
+    w: NodeId,
+    kernel_size: &[usize],
+    stride: &[usize],
+    padding: &[usize],
+    dilation: &[usize],
+    groups: usize,
+) -> Option<NodeId> {
+    let geo = conv_im2col_geometry(g, x, w, kernel_size, stride, padding, dilation, groups)?;
+    Some(lower_conv_im2col_geo(g, x, w, geo))
 }
 
 pub struct LowerConvIm2col;
 
-impl Pass for LowerConvIm2col {
+impl MatchRewrite for LowerConvIm2col {
     fn trigger_kinds(&self) -> &[OpKind] {
         &[OpKind::Conv]
     }
@@ -105,49 +179,53 @@ impl Pass for LowerConvIm2col {
         "lower_conv_im2col"
     }
 
-    fn run(&self, graph: Graph) -> Graph {
-        if !graph
-            .nodes()
-            .iter()
-            .any(|n| matches!(n.op, Op::Conv { .. }))
-        {
-            return graph;
-        }
-        let mut new_graph = Graph::new(&graph.name);
-        let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
-        for node in graph.nodes() {
-            let lowered = if let Op::Conv {
+    fn matches(&self, graph: &Graph, node: &Node) -> bool {
+        let Op::Conv {
+            kernel_size,
+            stride,
+            padding,
+            dilation,
+            groups,
+        } = &node.op
+        else {
+            return false;
+        };
+        node.inputs.len() == 2
+            && conv_im2col_geometry(
+                graph,
+                node.inputs[0],
+                node.inputs[1],
                 kernel_size,
                 stride,
                 padding,
                 dilation,
-                groups,
-            } = &node.op
-                && node.inputs.len() == 2
-            {
-                let x = id_map[&node.inputs[0]];
-                let w = id_map[&node.inputs[1]];
-                lower_conv_im2col(
-                    &mut new_graph,
-                    x,
-                    w,
-                    kernel_size,
-                    stride,
-                    padding,
-                    dilation,
-                    *groups,
-                )
-            } else {
-                None
-            };
-            let new_id = lowered.unwrap_or_else(|| {
-                let inputs: Vec<NodeId> = node.inputs.iter().map(|i| id_map[i]).collect();
-                new_graph.add_node(node.op.clone(), inputs, node.shape.clone())
-            });
-            id_map.insert(node.id, new_id);
-        }
-        let new_outputs: Vec<NodeId> = graph.outputs.iter().map(|i| id_map[i]).collect();
-        new_graph.set_outputs(new_outputs);
-        new_graph
+                *groups,
+            )
+            .is_some()
+    }
+
+    fn rewrite(&self, node: &Node, ctx: &mut RewriteCtx) -> Option<NodeId> {
+        let Op::Conv {
+            kernel_size,
+            stride,
+            padding,
+            dilation,
+            groups,
+        } = &node.op
+        else {
+            return None;
+        };
+        let (x, w) = (ctx.input(0), ctx.input(1));
+        let geo = conv_im2col_geometry(
+            ctx.out,
+            x,
+            w,
+            kernel_size,
+            stride,
+            padding,
+            dilation,
+            *groups,
+        )?;
+        Some(lower_conv_im2col_geo(ctx.out, x, w, geo))
     }
 }

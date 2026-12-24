@@ -4,10 +4,9 @@
 
 //! Lower `Op::ConvTranspose2d` to a dilate + flip + ordinary `Op::Conv`.
 
-use crate::pass::Pass;
+use crate::rewriter::{MatchRewrite, RewriteCtx};
 use mahbot_rlx_ir::infer::GraphExt;
 use mahbot_rlx_ir::*;
-use std::collections::HashMap;
 
 fn dilate(g: &mut Graph, x: NodeId, axis: usize, s: usize) -> NodeId {
     if s <= 1 {
@@ -120,7 +119,7 @@ pub fn lower_conv_transpose2d(
 
 pub struct LowerConvTranspose2d;
 
-impl Pass for LowerConvTranspose2d {
+impl MatchRewrite for LowerConvTranspose2d {
     fn trigger_kinds(&self) -> &[OpKind] {
         &[OpKind::ConvTranspose2d]
     }
@@ -129,50 +128,29 @@ impl Pass for LowerConvTranspose2d {
         "lower_conv_transpose2d"
     }
 
-    fn run(&self, graph: Graph) -> Graph {
-        if !graph
-            .nodes()
-            .iter()
-            .any(|n| matches!(n.op, Op::ConvTranspose2d { .. }))
-        {
-            return graph;
-        }
-
-        let mut new_graph = Graph::new(&graph.name);
-        let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
-
-        for node in graph.nodes() {
-            let new_id = if let Op::ConvTranspose2d {
-                kernel_size,
-                stride,
-                padding,
-                dilation,
-                output_padding,
-                groups,
-            } = &node.op
-            {
-                let x = id_map[&node.inputs[0]];
-                let w = id_map[&node.inputs[1]];
-                lower_conv_transpose2d(
-                    &mut new_graph,
-                    x,
-                    w,
-                    kernel_size,
-                    stride,
-                    padding,
-                    dilation,
-                    output_padding,
-                    *groups,
-                )
-            } else {
-                let inputs: Vec<NodeId> = node.inputs.iter().map(|i| id_map[i]).collect();
-                new_graph.add_node(node.op.clone(), inputs, node.shape.clone())
-            };
-            id_map.insert(node.id, new_id);
-        }
-
-        let new_outputs: Vec<NodeId> = graph.outputs.iter().map(|i| id_map[i]).collect();
-        new_graph.set_outputs(new_outputs);
-        new_graph
+    fn rewrite(&self, node: &Node, ctx: &mut RewriteCtx) -> Option<NodeId> {
+        let Op::ConvTranspose2d {
+            kernel_size,
+            stride,
+            padding,
+            dilation,
+            output_padding,
+            groups,
+        } = &node.op
+        else {
+            return None;
+        };
+        let (x, w) = (ctx.input(0), ctx.input(1));
+        Some(lower_conv_transpose2d(
+            ctx.out,
+            x,
+            w,
+            kernel_size,
+            stride,
+            padding,
+            dilation,
+            output_padding,
+            *groups,
+        ))
     }
 }

@@ -4,10 +4,9 @@
 
 //! Lower `Op::Pad` to primitives (`full`/`narrow`/`reverse`/`expand`/`concat`).
 
-use crate::pass::Pass;
+use crate::rewriter::{MatchRewrite, RewriteCtx};
 use mahbot_rlx_ir::infer::GraphExt;
 use mahbot_rlx_ir::*;
-use std::collections::HashMap;
 
 fn static_dims(g: &Graph, x: NodeId) -> Vec<usize> {
     g.shape(x)
@@ -125,7 +124,7 @@ pub fn lower_pad(g: &mut Graph, mut cur: NodeId, pads: &[[usize; 2]], mode: PadM
 
 pub struct LowerPad;
 
-impl Pass for LowerPad {
+impl MatchRewrite for LowerPad {
     fn trigger_kinds(&self) -> &[OpKind] {
         &[OpKind::Pad]
     }
@@ -134,27 +133,11 @@ impl Pass for LowerPad {
         "lower_pad"
     }
 
-    fn run(&self, graph: Graph) -> Graph {
-        if !graph.nodes().iter().any(|n| matches!(n.op, Op::Pad { .. })) {
-            return graph;
-        }
-
-        let mut new_graph = Graph::new(&graph.name);
-        let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
-
-        for node in graph.nodes() {
-            let new_id = if let Op::Pad { pads, mode } = &node.op {
-                let x = id_map[&node.inputs[0]];
-                lower_pad(&mut new_graph, x, pads, *mode)
-            } else {
-                let inputs: Vec<NodeId> = node.inputs.iter().map(|i| id_map[i]).collect();
-                new_graph.add_node(node.op.clone(), inputs, node.shape.clone())
-            };
-            id_map.insert(node.id, new_id);
-        }
-
-        let new_outputs: Vec<NodeId> = graph.outputs.iter().map(|i| id_map[i]).collect();
-        new_graph.set_outputs(new_outputs);
-        new_graph
+    fn rewrite(&self, node: &Node, ctx: &mut RewriteCtx) -> Option<NodeId> {
+        let Op::Pad { pads, mode } = &node.op else {
+            return None;
+        };
+        let x = ctx.input(0);
+        Some(lower_pad(ctx.out, x, pads, *mode))
     }
 }

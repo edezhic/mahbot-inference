@@ -4,13 +4,12 @@
 
 //! Lower `Op::DotGeneral` to primitive ops (MatMul + Transpose + Reshape).
 
-use crate::pass::Pass;
+use crate::rewriter::{MatchRewrite, RewriteCtx};
 use mahbot_rlx_ir::*;
-use std::collections::HashMap;
 
 pub struct LowerDotGeneral;
 
-impl Pass for LowerDotGeneral {
+impl MatchRewrite for LowerDotGeneral {
     fn trigger_kinds(&self) -> &[OpKind] {
         &[OpKind::DotGeneral]
     }
@@ -19,49 +18,66 @@ impl Pass for LowerDotGeneral {
         "lower_dot_general"
     }
 
-    fn run(&self, graph: Graph) -> Graph {
-        if !graph
-            .nodes()
-            .iter()
-            .any(|n| matches!(n.op, Op::DotGeneral { .. }))
-        {
-            return graph;
+    fn matches(&self, _graph: &Graph, node: &Node) -> bool {
+        matches!(
+            &node.op,
+            Op::DotGeneral {
+                lhs_contracting,
+                rhs_contracting,
+                lhs_batch,
+                rhs_batch,
+            } if lhs_batch.is_empty()
+                && rhs_batch.is_empty()
+                && lhs_contracting.as_slice() == [1]
+                && rhs_contracting.as_slice() == [0]
+        )
+    }
+
+    fn rewrite(&self, node: &Node, ctx: &mut RewriteCtx) -> Option<NodeId> {
+        let (lhs, rhs) = (ctx.input(0), ctx.input(1));
+        Some(ctx.emit(Op::MatMul, vec![lhs, rhs], node.shape.clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mahbot_rlx_ir::{DType, Shape};
+
+    fn dot_general_graph(
+        lhs_contracting: Vec<usize>,
+        rhs_contracting: Vec<usize>,
+        lhs_batch: Vec<usize>,
+        rhs_batch: Vec<usize>,
+    ) -> Graph {
+        let mut g = Graph::new("dg");
+        let a = g.input("a", Shape::new(&[2, 4], DType::F32));
+        let b = g.input("b", Shape::new(&[4, 3], DType::F32));
+        let out = g.add_node(
+            Op::DotGeneral {
+                lhs_contracting,
+                rhs_contracting,
+                lhs_batch,
+                rhs_batch,
+            },
+            vec![a, b],
+            Shape::new(&[2, 3], DType::F32),
+        );
+        g.set_outputs(vec![out]);
+        g
+    }
+
+    #[test]
+    fn matches_only_the_plain_matmul_contraction() {
+        let pass = LowerDotGeneral;
+        let plain = dot_general_graph(vec![1], vec![0], vec![], vec![]);
+        assert!(pass.matches(&plain, plain.nodes().iter().last().unwrap()));
+        for g in [
+            dot_general_graph(vec![0], vec![0], vec![], vec![]),
+            dot_general_graph(vec![1], vec![1], vec![], vec![]),
+            dot_general_graph(vec![1], vec![0], vec![0], vec![0]),
+        ] {
+            assert!(!pass.matches(&g, g.nodes().iter().last().unwrap()));
         }
-
-        let mut new_graph = Graph::new(&graph.name);
-        let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
-
-        for node in graph.nodes() {
-            let new_id = match &node.op {
-                Op::DotGeneral {
-                    lhs_contracting,
-                    rhs_contracting,
-                    lhs_batch,
-                    rhs_batch,
-                } => {
-                    if lhs_batch.is_empty()
-                        && rhs_batch.is_empty()
-                        && lhs_contracting.as_slice() == [1]
-                        && rhs_contracting.as_slice() == [0]
-                    {
-                        let lhs = id_map[&node.inputs[0]];
-                        let rhs = id_map[&node.inputs[1]];
-                        new_graph.add_node(Op::MatMul, vec![lhs, rhs], node.shape.clone())
-                    } else {
-                        let inputs: Vec<NodeId> = node.inputs.iter().map(|i| id_map[i]).collect();
-                        new_graph.add_node(node.op.clone(), inputs, node.shape.clone())
-                    }
-                }
-                _ => {
-                    let inputs: Vec<NodeId> = node.inputs.iter().map(|i| id_map[i]).collect();
-                    new_graph.add_node(node.op.clone(), inputs, node.shape.clone())
-                }
-            };
-            id_map.insert(node.id, new_id);
-        }
-
-        let new_outputs: Vec<NodeId> = graph.outputs.iter().map(|i| id_map[i]).collect();
-        new_graph.set_outputs(new_outputs);
-        new_graph
     }
 }
