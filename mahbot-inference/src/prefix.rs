@@ -78,6 +78,23 @@ pub(crate) struct PrefixKey {
     pub(crate) part: usize,
 }
 
+impl PrefixKey {
+    pub(crate) fn of(
+        device: mahbot_rlx_runtime::Device,
+        cache: Cache,
+        capacity: usize,
+        bound: usize,
+        part: usize,
+    ) -> Self {
+        Self {
+            device,
+            cache,
+            retention: RetentionKey::of(capacity, bound),
+            part,
+        }
+    }
+}
+
 /// One position's key and value rows, in the cache form the stored prefix belongs to: raw packed
 /// bytes, or widened f32 rows.
 #[derive(Clone)]

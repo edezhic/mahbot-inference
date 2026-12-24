@@ -631,14 +631,15 @@ fn prompt_side(
     outs: &[Option<(Vec<u8>, DType)>],
     sides_base: usize,
     at: usize,
-) -> Result<(Vec<u8>, DType)> {
+) -> Result<(&[u8], DType)> {
     let slot = at
         .checked_sub(1)
         .ok_or_else(|| anyhow!("the chunk output {at} has no requested slot"))?;
-    outs.get(sides_base + slot)
+    let (bytes, dtype) = outs
+        .get(sides_base + slot)
         .and_then(Option::as_ref)
-        .cloned()
-        .ok_or_else(|| anyhow!("the prompt chunk answered no output {at}"))
+        .ok_or_else(|| anyhow!("the prompt chunk answered no output {at}"))?;
+    Ok((bytes.as_slice(), *dtype))
 }
 
 /// One call's prompt and decode graphs, layout and capture: the state every phase of the call
@@ -700,16 +701,16 @@ impl CallContext<'_> {
                             bound: self.bound,
                             window,
                             row_len: self.prompt_plane.row_elems,
-                            k: &kb,
-                            v: &vb,
+                            k: kb,
+                            v: vb,
                         };
                         for graph in self.chunk_graphs.values_mut() {
                             write_plane_bytes_chunk(&mut graph.runner, &chunk)?;
                         }
                         write_plane_bytes_chunk(&mut self.step.runner, &chunk)?;
                     } else {
-                        let kf = decode_f32(&kb, kd)?;
-                        let vf = decode_f32(&vb, vd)?;
+                        let kf = decode_f32(kb, kd)?;
+                        let vf = decode_f32(vb, vd)?;
                         let chunk = PlaneChunk {
                             plane,
                             start: pos,
@@ -732,7 +733,7 @@ impl CallContext<'_> {
                 }
                 Lfm3Sides::ShortConv { state, block } => {
                     let (sb, sd) = prompt_side(outs, sides_base, state)?;
-                    let values = decode_f32(&sb, sd)?;
+                    let values = decode_f32(sb, sd)?;
                     for graph in self.chunk_graphs.values_mut() {
                         graph
                             .runner
@@ -876,7 +877,7 @@ impl CallContext<'_> {
             }
             if index + 1 == chunks.len() {
                 let (lb, ld) = prompt_side(&outs, sides_base, sides_len + 1)?;
-                let last = decode_f32(&lb, ld)?;
+                let last = decode_f32(lb, ld)?;
                 if last.len() != self.cfg.d {
                     bail!(
                         "the prompt's last row is {} values, not {}",
@@ -931,7 +932,7 @@ impl CallContext<'_> {
         });
         let reads = step_reads
             .as_ref()
-            .map_or_else(|| vec![1], |reads| reads.reads.clone());
+            .map_or(&[1][..], |reads| reads.reads.as_slice());
         let out = self
             .step
             .runner
@@ -940,7 +941,7 @@ impl CallContext<'_> {
                 written,
                 whole_dst,
                 self.step_plane.row_elems,
-                &reads,
+                reads,
             )
             .ok_or_else(|| anyhow!("the resident planes refused step {written}"))?;
         if self.plan.blocks > 0 && !self.step.runner.feed_state() {
@@ -978,12 +979,13 @@ impl CallContext<'_> {
             written,
             tokens_len,
         )?;
-        let key = crate::prefix::PrefixKey {
-            device: self.device,
-            cache: self.step_cache,
-            retention: crate::prefix::RetentionKey::of(self.capacity, self.bound),
-            part: self.part,
-        };
+        let key = crate::prefix::PrefixKey::of(
+            self.device,
+            self.step_cache,
+            self.capacity,
+            self.bound,
+            self.part,
+        );
         Ok(capture.into_stored(key, tokens_kept, planes))
     }
 }
@@ -1289,17 +1291,7 @@ impl Generator {
 
         let (selection, shared_prefix) = loop {
             let mut selection = self.select_device(&shape, request)?;
-            device::with_fallback_allowed(|| {
-                self.build(
-                    &shape.chunks,
-                    capacity,
-                    selection.bound,
-                    selection.device,
-                    selection.prompt_cache,
-                    selection.step_cache,
-                    reuse,
-                )
-            })?;
+            self.build_selection(&shape, selection, reuse)?;
             // The graphs compiled inside `build`, so the device and its cache representation are
             // settled now. A non-capacity graphics compile failure may have switched the device
             // under automatic choice; discard every graph, admit the call again on the settled
@@ -1312,36 +1304,21 @@ impl Generator {
                     Candidate::Fits(selection) => selection,
                     Candidate::Refused(reason) => return Err(refused(reason)),
                 };
-                device::with_fallback_allowed(|| {
-                    self.build(
-                        &shape.chunks,
-                        capacity,
-                        selection.bound,
-                        selection.device,
-                        selection.prompt_cache,
-                        selection.step_cache,
-                        reuse,
-                    )
-                })?;
+                self.build_selection(&shape, selection, reuse)?;
                 settled = device::chosen().unwrap_or(selection.device);
             }
             let Selection {
                 device,
-                prompt_cache,
                 step_cache,
                 bound,
+                ..
             } = selection;
             let cache = device::cache()?;
             if settled != device || cache != step_cache {
                 self.clear_graphs();
                 bail!("{}", settled_mismatch(device, step_cache, settled, cache));
             }
-            let key = crate::prefix::PrefixKey {
-                device: settled,
-                cache,
-                retention: crate::prefix::RetentionKey::of(capacity, bound),
-                part,
-            };
+            let key = crate::prefix::PrefixKey::of(device, cache, capacity, bound, part);
             if self.prefix.as_ref().is_some_and(|stored| stored.key != key) {
                 self.prefix = None;
                 shared_prefix = 0;
@@ -1351,15 +1328,7 @@ impl Generator {
                     continue;
                 }
             }
-            break (
-                Selection {
-                    device,
-                    prompt_cache,
-                    step_cache,
-                    bound,
-                },
-                shared_prefix,
-            );
+            break (selection, shared_prefix);
         };
         let Selection {
             device,
@@ -1387,9 +1356,8 @@ impl Generator {
             .take()
             .ok_or_else(|| anyhow!("the head graph is missing after the build"))?;
         let figures = {
-            let settled = device::chosen().unwrap_or_else(device::of);
-            let (_, weights_in_arena) = weight_policy(settled);
-            let retained = self.retained_prompt(&shape, bound, settled, prompt_cache, step_cache);
+            let (_, weights_in_arena) = weight_policy(device);
+            let retained = self.retained_prompt(&shape, bound, device, prompt_cache, step_cache);
             let prompt_figures: Vec<GraphFigure> = chunk_graphs
                 .values()
                 .map(|graph| GraphFigure::compiled(graph, weights_in_arena))
@@ -1404,7 +1372,7 @@ impl Generator {
                 bound,
                 prompt_cache,
                 step_cache,
-                settled,
+                device,
                 &prompt_figures,
                 GraphFigure::compiled(&step, weights_in_arena),
                 GraphFigure::compiled(&head, weights_in_arena),
@@ -1632,6 +1600,33 @@ impl Generator {
             })?)
         };
         Ok((prompt, step, head))
+    }
+
+    /// Build this call's graph set for `selection`, allowing the automatic device fallback that
+    /// forces the caller to discard and rebuild the whole set on the settled device.
+    fn build_selection(
+        &mut self,
+        shape: &CallShape<'_>,
+        selection: Selection,
+        capture: bool,
+    ) -> Result<()> {
+        let Selection {
+            device,
+            prompt_cache,
+            step_cache,
+            bound,
+        } = selection;
+        device::with_fallback_allowed(|| {
+            self.build(
+                &shape.chunks,
+                shape.capacity,
+                bound,
+                device,
+                prompt_cache,
+                step_cache,
+                capture,
+            )
+        })
     }
 
     /// Build all graphs this call needs without leaving a partial set behind. If a compile switches
@@ -1879,10 +1874,7 @@ impl Generator {
                 prompt_cache,
                 shape.capture,
             )?;
-            let graph = built.into_graph()?;
-            let weights = graphs::built_weights_bytes(&graph);
-            let arena = mahbot_rlx_runtime::planned_graph_bytes(graph, device);
-            prompt_graphs.push(GraphFigure::planned(arena, weights));
+            prompt_graphs.push(planned_figure(built, device)?);
         }
         let (_, weights_in_arena) = weight_policy(device);
         prompt_graphs.extend(
@@ -1890,22 +1882,17 @@ impl Generator {
                 .iter()
                 .map(|&(_, graph)| GraphFigure::compiled(graph, weights_in_arena)),
         );
-        let built = graphs::lfm3_step_capture(
-            Arc::clone(&self.model),
-            shape.capacity,
-            bound,
-            step_cache,
-            shape.capture,
+        let step_graph = planned_figure(
+            graphs::lfm3_step_capture(
+                Arc::clone(&self.model),
+                shape.capacity,
+                bound,
+                step_cache,
+                shape.capture,
+            )?,
+            device,
         )?;
-        let graph = built.into_graph()?;
-        let weights = graphs::built_weights_bytes(&graph);
-        let arena = mahbot_rlx_runtime::planned_graph_bytes(graph, device);
-        let step_graph = GraphFigure::planned(arena, weights);
-        let built = graphs::lfm3_head(Arc::clone(&self.model))?;
-        let graph = built.into_graph()?;
-        let weights = graphs::built_weights_bytes(&graph);
-        let arena = mahbot_rlx_runtime::planned_graph_bytes(graph, device);
-        let head_graph = GraphFigure::planned(arena, weights);
+        let head_graph = planned_figure(graphs::lfm3_head(Arc::clone(&self.model))?, device)?;
         Ok(self.call_figures(
             shape,
             bound,
@@ -2477,7 +2464,17 @@ fn ceiling_refusal(
     )
 }
 
-/// The f32 values of a chunk output, from the dtype the backend answered.
+/// The planned footprint of one built graph on `device`; the graph is never compiled or run.
+fn planned_figure(
+    built: mahbot_rlx_flow::BuiltModel,
+    device: mahbot_rlx_runtime::Device,
+) -> Result<GraphFigure> {
+    let graph = built.into_graph()?;
+    let weights = graphs::built_weights_bytes(&graph);
+    let arena = mahbot_rlx_runtime::planned_graph_bytes(graph, device);
+    Ok(GraphFigure::planned(arena, weights))
+}
+
 /// The contiguous `(chunk row offset, slot, rows)` runs a prompt chunk of `rows` rows at `start`
 /// leaves in a resident plane: a windowed plane keeps the last rows its ring holds; a
 /// whole-context plane keeps the rows the sink-plus-recent rule still holds after the chunk, with
@@ -2565,9 +2562,13 @@ fn write_plane_chunk<T>(
         let to = from + take * chunk.row_len;
         if to > chunk.k.len() || to > chunk.v.len() {
             bail!(
-                "a prompt chunk's {} rows are shorter than its {} rows",
+                "prompt plane {} holds {}/{} key/value rows of width {}, too short for its {} rows \
+                 ({to} entries needed)",
                 chunk.plane,
-                chunk.rows
+                chunk.k.len() / chunk.row_len,
+                chunk.v.len() / chunk.row_len,
+                chunk.row_len,
+                chunk.rows,
             );
         }
         write(slot, &chunk.k[from..to], &chunk.v[from..to])?;
