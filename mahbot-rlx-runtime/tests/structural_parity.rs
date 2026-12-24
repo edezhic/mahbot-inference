@@ -13,60 +13,12 @@ mod common;
 
 const F: DType = DType::F32;
 
-fn structural_run(kind: &str, dims: &[usize], x: &[f32], device: Device) -> Vec<f32> {
+fn clamp_run(dims: &[usize], x: &[f32], device: Device) -> Vec<f32> {
     let mut g = Graph::new("structural");
     let inp = g.input("x", Shape::new(dims, F));
-    let y = match kind {
-        "clamp" => g.clamp_(inp, -1.0, 2.5),
-        "tile" => g.tile_(inp, vec![2, 2]),
-        _ => g.trilu_(inp, true, 0),
-    };
+    let y = g.clamp_(inp, -1.0, 2.5);
     g.set_outputs(vec![y]);
     Session::new(device).compile(g).run(&[("x", x)]).remove(0)
-}
-
-fn tile_ref(dims: &[usize], reps: &[usize], x: &[f32]) -> Vec<f32> {
-    let rank = dims.len();
-    let out_dims: Vec<usize> = (0..rank).map(|i| dims[i] * reps[i]).collect();
-    let stride = |d: &[usize]| {
-        let mut s = vec![1usize; rank];
-        for i in (0..rank.saturating_sub(1)).rev() {
-            s[i] = s[i + 1] * d[i + 1];
-        }
-        s
-    };
-    let ins = stride(dims);
-    let outs = stride(&out_dims);
-    let total: usize = out_dims.iter().product();
-    let mut out = vec![0f32; total];
-    for (o, slot) in out.iter_mut().enumerate() {
-        let mut rem = o;
-        let mut inflat = 0usize;
-        for ax in 0..rank {
-            let c = rem / outs[ax];
-            rem %= outs[ax];
-            inflat += (c % dims[ax]) * ins[ax];
-        }
-        *slot = x[inflat];
-    }
-    out
-}
-
-fn trilu_ref(dims: &[usize], upper: bool, x: &[f32]) -> Vec<f32> {
-    let rank = dims.len();
-    let (rows, cols) = (dims[rank - 2], dims[rank - 1]);
-    let mut out = x.to_vec();
-    for p in 0..dims[..rank - 2].iter().product::<usize>().max(1) {
-        for r in 0..rows {
-            for c in 0..cols {
-                let keep = if upper { c >= r } else { c <= r };
-                if !keep {
-                    out[p * rows * cols + r * cols + c] = 0.0;
-                }
-            }
-        }
-    }
-    out
 }
 
 #[cfg(feature = "gpu")]
@@ -88,40 +40,17 @@ fn fill(n: usize, seed: f32) -> Vec<f32> {
 }
 
 #[test]
-fn clamp_tile_and_trilu_match_their_reference() {
+fn clamp_matches_its_reference() {
     let _gpu = common::serialize_gpu();
     let cx = [-3.0f32, -0.5, 0.0, 1.2, 4.0, 2.0, -1.0, 3.5];
     let want: Vec<f32> = cx.iter().map(|v| v.clamp(-1.0, 2.5)).collect();
-    assert_eq!(structural_run("clamp", &[8], &cx, Device::Cpu), want);
-
-    let (td, tx) = ([2usize, 3], (1..=6).map(|i| i as f32).collect::<Vec<f32>>());
-    assert_eq!(
-        structural_run("tile", &td, &tx, Device::Cpu),
-        tile_ref(&td, &[2, 2], &tx)
-    );
-
-    let (hd, hx) = (
-        [4usize, 4],
-        (1..=16).map(|i| i as f32).collect::<Vec<f32>>(),
-    );
-    assert_eq!(
-        structural_run("trilu", &hd, &hx, Device::Cpu),
-        trilu_ref(&hd, true, &hx)
-    );
+    assert_eq!(clamp_run(&[8], &cx, Device::Cpu), want);
 
     #[cfg(feature = "gpu")]
     if !common::skip_unless(Device::Gpu) {
         assert_eq!(
-            structural_run("clamp", &[8], &cx, Device::Gpu),
-            structural_run("clamp", &[8], &cx, Device::Cpu)
-        );
-        assert_eq!(
-            structural_run("tile", &td, &tx, Device::Gpu),
-            structural_run("tile", &td, &tx, Device::Cpu)
-        );
-        assert_eq!(
-            structural_run("trilu", &hd, &hx, Device::Gpu),
-            structural_run("trilu", &hd, &hx, Device::Cpu)
+            clamp_run(&[8], &cx, Device::Gpu),
+            clamp_run(&[8], &cx, Device::Cpu)
         );
     }
 }

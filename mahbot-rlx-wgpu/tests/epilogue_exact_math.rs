@@ -68,7 +68,7 @@ fn every_epilogue_divides_exactly_and_fuses_its_polynomials() {
             "{name}: calls the builtin `exp` (its rounding depends on the math mode)"
         );
     }
-    assert_eq!(seen, 19, "the epilogue shaders moved; update this test");
+    assert_eq!(seen, 18, "the epilogue shaders moved; update this test");
 }
 
 #[test]
@@ -79,10 +79,8 @@ fn norm_softmax_attention_kernels_use_the_exact_helpers() {
         "fused_residual_ln.wgsl",
         "fused_residual_ln_tee.wgsl",
         "fused_residual_rms_norm.wgsl",
-        "ada_layer_norm.wgsl",
         "softmax.wgsl",
         "attention.wgsl",
-        "group_norm.wgsl",
     ] {
         let src = std::fs::read_to_string(dir.join(name)).unwrap();
         assert!(

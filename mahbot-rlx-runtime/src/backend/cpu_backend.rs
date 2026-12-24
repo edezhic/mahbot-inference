@@ -25,8 +25,6 @@ impl Backend for CpuBackend {
     }
 
     fn compile(&self, graph: Graph, options: &CompileOptions) -> Box<dyn ExecutableGraph> {
-        use mahbot_rlx_fusion::Pass as _;
-        let graph = mahbot_rlx_fusion::LowerIf.run(graph);
         if let Err(errors) =
             mahbot_rlx_compile::legalize_for_backend(&graph, mahbot_rlx_cpu::SUPPORTED_OPS)
         {
@@ -97,7 +95,7 @@ impl Backend for CpuBackend {
         } else {
             None
         };
-        let exe = build_cpu_executable(exec_graph, plan, io_manifest, options.rng, alignment);
+        let exe = build_cpu_executable(exec_graph, plan, io_manifest, alignment);
         if let Some(t2) = t2 {
             eprintln!("[compile_lir] build_thunks={:?}", t2.elapsed());
         }
@@ -137,7 +135,6 @@ fn build_cpu_executable(
     graph: Graph,
     plan: MemoryPlan,
     io_manifest: cpu_low_precision::IoDtypeManifest,
-    rng: mahbot_rlx_ir::RngOptions,
     alignment: usize,
 ) -> CpuExecutable {
     crate::backend::claim_cpu_pool();
@@ -219,7 +216,7 @@ fn build_cpu_executable(
         }
     }
 
-    let schedule = thunk::compile_thunks_with_rng(&graph, &arena, rng);
+    let schedule = thunk::compile_thunks(&graph, &arena);
 
     let mut input_slots = Vec::new();
     for node in graph.nodes() {
@@ -297,9 +294,6 @@ fn build_cpu_executable(
         kv_row_feeds: Vec::new(),
         state_feeds: Vec::new(),
         active_extent: None,
-        moe_resident: None,
-        moe_resident_layers: None,
-        moe_topk_capture: None,
         keep_ranges: None,
         shared_present,
         shared_to_write,
@@ -310,19 +304,13 @@ fn reads_weight_only(op: &Op) -> bool {
     matches!(
         op,
         Op::MatMul
-            | Op::DotGeneral { .. }
             | Op::Gather { .. }
             | Op::DequantMatMul { .. }
-            | Op::DequantGroupedMatMul { .. }
-            | Op::GroupedMatMul
             | Op::Transpose { .. }
             | Op::Conv { .. }
             | Op::ConvTranspose2d { .. }
-            | Op::Conv3d { .. }
-            | Op::ConvTranspose3d { .. }
             | Op::FusedConvBiasAct { .. }
             | Op::FusedMatMulBiasAct { .. }
-            | Op::FusedMatMulResidual
             | Op::FusedSwiGLU { .. }
             | Op::ScaledMatMul { .. }
     )
@@ -337,7 +325,7 @@ fn shared_weight_plan(
     let mut readers_ok: HashMap<NodeId, bool> = HashMap::new();
     for node in graph.nodes() {
         if let Some(&(root, _)) = views.get(&node.id) {
-            if matches!(node.op, Op::KvAppend { .. } | Op::DynamicUpdateSlice { .. }) {
+            if matches!(node.op, Op::KvAppend { .. }) {
                 readers_ok.insert(root, false);
             }
             continue;
@@ -448,9 +436,6 @@ struct CpuExecutable {
     /// State blocks fed back after a step: handle, output.
     state_feeds: Vec<(String, usize)>,
     active_extent: Option<(usize, usize)>,
-    moe_resident: Option<std::sync::Arc<[bool]>>,
-    moe_resident_layers: Option<std::sync::Arc<Vec<std::sync::Arc<[bool]>>>>,
-    moe_topk_capture: Option<std::sync::Arc<mahbot_rlx_cpu::moe_topk_capture::MoeTopkCapture>>,
     keep_ranges: Option<Vec<(usize, usize)>>,
     shared_present: std::collections::HashSet<String>,
     shared_to_write: std::collections::HashMap<String, usize>,
@@ -779,7 +764,6 @@ impl ExecutableGraph for CpuExecutable {
     fn capabilities(&self) -> crate::ExecutableCapabilities {
         crate::ExecutableCapabilities {
             clone: true,
-            moe: true,
             persistent_handles: true,
             gpu_handles: true,
             kv_resident: true,
@@ -1239,14 +1223,6 @@ impl ExecutableGraph for CpuExecutable {
         self.release_scratch_pages();
     }
 
-    fn set_rng(&mut self, rng: mahbot_rlx_ir::RngOptions) {
-        *self.schedule.rng.write().unwrap() = rng;
-    }
-
-    fn rng(&self) -> mahbot_rlx_ir::RngOptions {
-        *self.schedule.rng.read().unwrap()
-    }
-
     /// Rewrite the draw seeds of this executable's `Sample` thunks, in order. Answers `false`
     /// (writing nothing) when the thunk `Sample` count is not `seeds.len()`. Greedy draws
     /// (`mahbot_rlx_ir::sample_is_greedy`) lower to `Thunk::ArgReduce`, so a greedy graph has no
@@ -1269,43 +1245,6 @@ impl ExecutableGraph for CpuExecutable {
             }
         }
         true
-    }
-
-    fn set_moe_resident_experts(&mut self, mask: &[bool]) {
-        self.moe_resident_layers = None;
-        self.schedule.moe_resident_layers = None;
-        self.moe_resident = Some(Arc::from(mask));
-        self.schedule.moe_resident = self.moe_resident.clone();
-    }
-
-    fn set_moe_resident_experts_per_layer(&mut self, masks: &[&[bool]]) {
-        self.moe_resident = None;
-        self.schedule.moe_resident = None;
-        let layers: Vec<Arc<[bool]>> = masks.iter().map(|m| Arc::from(*m)).collect();
-        let arc = Arc::new(layers);
-        self.moe_resident_layers = Some(arc.clone());
-        self.schedule.moe_resident_layers = Some(arc);
-    }
-
-    fn enable_moe_topk_capture(&mut self, num_experts: usize) -> bool {
-        let cap = mahbot_rlx_cpu::moe_topk_capture::MoeTopkCapture::new(num_experts);
-        self.moe_topk_capture = Some(cap.clone());
-        self.schedule.moe_topk_capture = Some(cap);
-        true
-    }
-
-    fn take_moe_topk_capture(&mut self) -> Option<Vec<Vec<u32>>> {
-        let cap = self.moe_topk_capture.as_ref()?;
-        let layers = cap.take_layers();
-        if layers.is_empty() {
-            None
-        } else {
-            Some(layers)
-        }
-    }
-
-    fn take_moe_residency_stats(&mut self) -> Option<crate::MoeResidencyStats> {
-        mahbot_rlx_cpu::moe_residency::take_last_forward_stats()
     }
 
     fn set_param_typed(&mut self, name: &str, data: &[u8], dtype: mahbot_rlx_ir::DType) {
@@ -1404,7 +1343,16 @@ impl ExecutableGraph for CpuExecutable {
                 let declared = self.io_manifest.output_dtype(idx, exec_dtype);
                 if matches!(
                     exec_dtype,
-                    DType::F64 | DType::I32 | DType::I64 | DType::U32 | DType::C64 | DType::C128
+                    DType::F64
+                        | DType::I32
+                        | DType::I64
+                        | DType::U32
+                        | DType::C64
+                        | DType::C128
+                        | DType::U8
+                        | DType::I8
+                        | DType::I16
+                        | DType::Bool
                 ) {
                     let n_elems = self.graph.node(id).shape.num_elements().unwrap_or(0);
                     let n_bytes = n_elems * exec_dtype.size_bytes();

@@ -15,7 +15,6 @@ impl Backend for WgpuBackend {
 
     fn compile(&self, graph: Graph, options: &CompileOptions) -> Box<dyn ExecutableGraph> {
         use mahbot_rlx_fusion::Pass as _;
-        let graph = mahbot_rlx_fusion::LowerIf.run(graph);
         let graph = mahbot_rlx_compile::legalize_or_rewrite_for_backend(
             graph,
             mahbot_rlx_wgpu::SUPPORTED_OPS,
@@ -26,7 +25,6 @@ impl Backend for WgpuBackend {
                 mahbot_rlx_compile::format_legalize_error("wgpu", &errors)
             );
         });
-        let graph = apply_scan_device_preference(graph, options);
         let graph = crate::precompile::precompile_cleanup(graph, options);
         let graph = mahbot_rlx_compile::LegalizeBroadcast.run(graph);
         let compile_result = crate::stages::compile_graph_stages_for_backend(
@@ -43,11 +41,7 @@ impl Backend for WgpuBackend {
         };
         let (graph, io_manifest) = cpu_low_precision::prepare_f32_exec_graph(graph);
         Box::new(WgpuExecutableWrapper {
-            inner: WgpuExecutable::compile_rng_with_gemm_coop(
-                graph,
-                options.rng,
-                options.wgpu_gemm_coop,
-            ),
+            inner: WgpuExecutable::compile_with_gemm_coop(graph, options.wgpu_gemm_coop),
             io_manifest,
         })
     }
@@ -58,11 +52,7 @@ impl Backend for WgpuBackend {
         let graph = prepare_fused_graph(graph, options, mahbot_rlx_wgpu::SUPPORTED_OPS, "wgpu");
         let (graph, io_manifest) = cpu_low_precision::prepare_f32_exec_graph(graph);
         Box::new(WgpuExecutableWrapper {
-            inner: WgpuExecutable::compile_rng_with_gemm_coop(
-                graph,
-                options.rng,
-                options.wgpu_gemm_coop,
-            ),
+            inner: WgpuExecutable::compile_with_gemm_coop(graph, options.wgpu_gemm_coop),
             io_manifest,
         })
     }
@@ -219,14 +209,6 @@ impl ExecutableGraph for WgpuExecutableWrapper {
         self.inner.set_active_extent(extent);
     }
 
-    fn set_rng(&mut self, rng: mahbot_rlx_ir::RngOptions) {
-        self.inner.set_rng(rng);
-    }
-
-    fn rng(&self) -> mahbot_rlx_ir::RngOptions {
-        self.inner.rng()
-    }
-
     fn set_param_typed(&mut self, name: &str, data: &[u8], dtype: mahbot_rlx_ir::DType) {
         match dtype {
             mahbot_rlx_ir::DType::U8 | mahbot_rlx_ir::DType::I8 => {
@@ -237,9 +219,7 @@ impl ExecutableGraph for WgpuExecutableWrapper {
                 self.inner.set_param(name, f32_slice.as_ref());
             }
             mahbot_rlx_ir::DType::BF16 => {
-                if !self.inner.set_param_bf16_packed(name, data) {
-                    self.inner.set_param_bytes(name, data);
-                }
+                self.inner.set_param_bytes(name, data);
             }
             mahbot_rlx_ir::DType::F16
             | mahbot_rlx_ir::DType::F64

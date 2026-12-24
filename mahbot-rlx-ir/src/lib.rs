@@ -6,7 +6,6 @@
 
 pub mod arena_range;
 pub mod attention_layout;
-pub mod audio;
 pub mod bytes;
 pub mod capability;
 pub mod cpu_features;
@@ -16,14 +15,12 @@ pub mod dynamic;
 pub mod env;
 pub mod env_registry;
 pub mod equivalence;
-pub mod fft;
 pub mod graph;
 pub mod hir;
 pub mod infer;
 pub mod infer_shape;
 pub mod inspect;
 pub mod lir;
-pub mod logical_kernel;
 pub mod lowp_codec;
 pub mod measure;
 pub mod mir;
@@ -74,26 +71,17 @@ pub use env_registry::{
 pub use equivalence::{
     IgnoreConfig, fingerprint, node_value_key, ops_deep_eq, structural_hash, structurally_eq,
 };
-pub use fft::{FftAlgo, FftContraction, FftMeta, FftNorm, FftPolicy, FftTwiddles, fft_meta};
-pub use fft::{apply_fft_policy, fft_policy, resolve_fft_algo, set_fft_policy};
 pub use graph::{Graph, Node, NodeId};
 pub use hir::{FusionPolicy, HirGraphExt, HirModule, HirMut, HirNode, HirNodeId, HirOp};
 pub use infer::GraphExt;
 pub use inspect::{inspect_graph_diff, inspect_hir, inspect_lir, inspect_mir, inspect_mir_stats};
 pub use lir::{LirBufferPlan, LirBufferSlot, LirIoManifest, LirModule, LirViewAlias};
-pub use logical_kernel::{
-    KernelDispatchConfig, KernelDispatchPolicy, LogicalKernelEntry, logical_kinds_in_graph,
-    registered_logical_kernels, should_lower_to_common,
-};
 pub use measure::Tick;
 pub use mir::{MirModule, MirNode, MirNodeId, MirOp};
 pub use module::{GraphModule, GraphStage};
 pub use number_format::{FloatFormat, FormatScaling, NumberFormat};
 pub use numeric_check::{BadValue, DebugMode, DebugScanner, NanReport, check_node, first_bad};
-pub use op::{
-    AdaNormKind, ChainOperand, ChainStep, Op, OpKind, PadMode, RegionPrologue, RopeStyle,
-    ScatterNdReduction, TransformStep, sample_is_greedy,
-};
+pub use op::{ChainOperand, ChainStep, Op, OpKind, PadMode, RopeStyle, sample_is_greedy};
 pub use op_registry::{CustomOpError, LowerContext, OpExtension, is_op_registered, lookup_op};
 pub use op_registry::{OpRegistry, global_registry, register_op, register_op_strict};
 pub use ops::attention::attention_kind_op;
@@ -102,18 +90,11 @@ pub use provenance::{NodeOrigin, node_label, stamp_pass_origins};
 pub use quant::{QuantMap, QuantScheme, ScaleLayout, ScaledFormat};
 pub use quiet_panic::catch_quiet;
 pub use region_encode::{
-    FK_BATCH_SINGLE_KERNEL_MAX, REGION_META_WORDS, REGION_PROLOGUE_NONE,
-    REGION_PROLOGUE_RESIZE_NEAREST_2X_NCHW, RegionNchwDims, batch_region_slice_dst_off_f32,
-    batch_region_slice_elems, batch_region_slice_shape, encode_chain_operand, encode_chain_steps,
-    encode_elementwise_region_meta, encode_prologue_tail, fk_batch_single_kernel_enabled,
-    fk_batch_use_single_launch,
+    FK_BATCH_SINGLE_KERNEL_MAX, batch_region_slice_dst_off_f32, batch_region_slice_elems,
+    batch_region_slice_shape, encode_chain_operand, encode_chain_steps,
+    fk_batch_single_kernel_enabled, fk_batch_use_single_launch,
 };
-pub use rng::{
-    BNNS_AES_CTR_STATE_SIZE, BnnsAesCtr128, GUMBEL_UNIFORM_EPS, Philox4x32, RngBackend, RngOptions,
-    argmax_f32, bnns_categorical_from_uniform, bnns_entropy_seed, bnns_generator_state_is_fresh,
-    bnns_seed_from_generator_state, bnns_uniform_f32_from_u32, combine_seed, fill_normal_like,
-    fill_uniform_like, gumbel_max_argmax_with, gumbel01_from_uniform, ort_engine_seed,
-};
+pub use rng::Philox4x32;
 pub use verify::{VerifyError, verify, verify_all, verify_shapes, verify_unique_leaf_names};
 
 /// Lower a HIR module to MIR, then extract the legacy [`Graph`] API surface.

@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! GPU kernels for the indexing ops `ArgMax` / `ArgMin` and `Reverse`.
+//! GPU kernels for `ArgReduce` and `Reverse`.
 
 use std::sync::{Arc, Once};
 
@@ -68,7 +68,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
     let in_off = params[4];
     let reduced = params[7];
     let inner = params[8];
-    let is_max = params[9] != 0u;
     if (idx >= params[1]) { return; }
     let o = idx / inner;
     let i = idx % inner;
@@ -77,8 +76,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
     var best_idx = 0u;
     for (var r = 1u; r < reduced; r = r + 1u) {
         let v = arena[base + r * inner];
-        let better = select((v < best), (v > best), is_max);
-        if (better) {
+        if (v > best) {
             best = v;
             best_idx = r;
         }

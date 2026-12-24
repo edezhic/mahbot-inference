@@ -20,7 +20,6 @@ pub(crate) struct DeferredExecutable {
     device: Device,
     params: Vec<(String, Vec<f32>)>,
     typed_params: Vec<(String, Vec<u8>, mahbot_rlx_ir::DType)>,
-    rng: mahbot_rlx_ir::RngOptions,
     /// The currently-active specialization and the binding it was built for.
     current: Option<(DimBinding, Box<dyn ExecutableGraph>)>,
 }
@@ -39,7 +38,6 @@ impl DeferredExecutable {
             device,
             params: Vec::new(),
             typed_params: Vec::new(),
-            rng: mahbot_rlx_ir::RngOptions::default(),
             current: None,
         }
     }
@@ -57,7 +55,6 @@ impl DeferredExecutable {
             .backend
             .compile_module(module, self.device, &self.options)
             .expect("deferred dynamic-shape compile: backend failed on specialized graph");
-        inner.set_rng(self.rng);
         for (name, data) in &self.params {
             inner.set_param(name, data);
         }
@@ -152,17 +149,6 @@ impl ExecutableGraph for DeferredExecutable {
     ) -> Vec<(Vec<u8>, mahbot_rlx_ir::DType)> {
         self.ensure_from_typed(inputs);
         self.active().run_typed(inputs)
-    }
-
-    fn set_rng(&mut self, rng: mahbot_rlx_ir::RngOptions) {
-        self.rng = rng;
-        if let Some((_, inner)) = &mut self.current {
-            inner.set_rng(rng);
-        }
-    }
-
-    fn rng(&self) -> mahbot_rlx_ir::RngOptions {
-        self.rng
     }
 
     fn read_gpu_handle_spans(&self, spans: &[(&str, usize, usize)]) -> Vec<Option<Vec<u8>>> {

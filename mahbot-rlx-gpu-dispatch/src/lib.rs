@@ -7,5 +7,4 @@
 //! reads a dispatch table without linking a single shader.
 
 pub mod dispatch;
-pub mod indexing;
 pub mod shipped;

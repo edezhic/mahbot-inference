@@ -44,24 +44,7 @@ pub trait GraphExt {
     // ── Normalization ───────────────────────────────────────
     fn ln(&mut self, x: NodeId, gamma: NodeId, beta: NodeId, eps: f32) -> NodeId;
     fn layer_norm2d(&mut self, x: NodeId, gamma: NodeId, beta: NodeId, eps: f32) -> NodeId;
-    fn group_norm(
-        &mut self,
-        x: NodeId,
-        gamma: NodeId,
-        beta: NodeId,
-        num_groups: usize,
-        eps: f32,
-    ) -> NodeId;
     fn rms_norm(&mut self, x: NodeId, gamma: NodeId, beta: NodeId, eps: f32) -> NodeId;
-
-    fn ada_layer_norm(
-        &mut self,
-        x: NodeId,
-        scale: NodeId,
-        shift: NodeId,
-        norm: crate::op::AdaNormKind,
-        eps: f32,
-    ) -> NodeId;
 
     fn gated_residual(&mut self, x: NodeId, y: NodeId, gate: NodeId) -> NodeId;
 
@@ -88,17 +71,6 @@ pub trait GraphExt {
         groups: usize,
     ) -> NodeId;
 
-    // ── Pooling (NCHW) ───────────────────────────────────────
-    /// 2-D pooling; channels pass through, only the spatial axes shrink.
-    fn pool2d(
-        &mut self,
-        input: NodeId,
-        kind: crate::op::ReduceOp,
-        kernel_size: [usize; 2],
-        stride: [usize; 2],
-        padding: [usize; 2],
-    ) -> NodeId;
-
     // ── Reduction ───────────────────────────────────────────
     fn sum(&mut self, x: NodeId, axes: Vec<usize>, keep_dim: bool) -> NodeId;
     fn mean(&mut self, x: NodeId, axes: Vec<usize>, keep_dim: bool) -> NodeId;
@@ -111,27 +83,9 @@ pub trait GraphExt {
     fn concat_(&mut self, inputs: Vec<NodeId>, axis: usize) -> NodeId;
     /// Pad each axis by `pads[i] = [before, after]` (rank-aligned) per `mode`.
     fn pad_(&mut self, x: NodeId, pads: Vec<[usize; 2]>, mode: PadMode) -> NodeId;
-    /// Strided slice along `axis`: `len` reads at `start + j*step` (`step != 0`,
-    /// may be negative for reverse).
-    fn slice_(&mut self, x: NodeId, axis: usize, start: usize, len: usize, step: i64) -> NodeId;
-    /// Cyclic shift: `out[i] = x[(i - shifts[k]) mod n]` along each `dims[k]`.
-    /// Shape-preserving; shifts may be negative or exceed the axis length.
-    fn roll_(&mut self, x: NodeId, shifts: Vec<i64>, dims: Vec<usize>) -> NodeId;
     /// Elementwise `clamp(x, min, max)`.
     fn clamp_(&mut self, x: NodeId, min: f32, max: f32) -> NodeId;
-    /// Tile `x` by `reps[i]` along axis `i` (rank-aligned).
-    fn tile_(&mut self, x: NodeId, reps: Vec<usize>) -> NodeId;
-    /// Keep upper/lower triangle (last two axes) relative to `diagonal`.
-    fn trilu_(&mut self, x: NodeId, upper: bool, diagonal: i64) -> NodeId;
-    /// Cumulative product along `axis` (shape-inferring).
-    fn cumprod_(&mut self, x: NodeId, axis: i32, exclusive: bool) -> NodeId;
-    /// Cumulative maximum along `axis` (shape-inferring).
-    fn cummax_(&mut self, x: NodeId, axis: i32, exclusive: bool) -> NodeId;
     fn gather_(&mut self, table: NodeId, indices: NodeId, axis: usize) -> NodeId;
-
-    // ── Comparison ──────────────────────────────────────────
-    fn eq(&mut self, lhs: NodeId, rhs: NodeId) -> NodeId;
-    fn lt(&mut self, lhs: NodeId, rhs: NodeId) -> NodeId;
 
     // ── Attention ───────────────────────────────────────────
     fn attention_(
@@ -314,17 +268,6 @@ impl GraphExt for Graph {
         Graph::layer_norm2d(self, x, gamma, beta, eps)
     }
 
-    fn group_norm(
-        &mut self,
-        x: NodeId,
-        gamma: NodeId,
-        beta: NodeId,
-        num_groups: usize,
-        eps: f32,
-    ) -> NodeId {
-        Graph::group_norm(self, x, gamma, beta, num_groups, eps)
-    }
-
     fn conv2d(
         &mut self,
         input: NodeId,
@@ -345,17 +288,6 @@ impl GraphExt for Graph {
             dilation,
             groups,
         )
-    }
-
-    fn pool2d(
-        &mut self,
-        input: NodeId,
-        kind: crate::op::ReduceOp,
-        kernel_size: [usize; 2],
-        stride: [usize; 2],
-        padding: [usize; 2],
-    ) -> NodeId {
-        Graph::pool2d(self, input, kind, kernel_size, stride, padding)
     }
 
     fn conv_transpose2d(
@@ -385,18 +317,6 @@ impl GraphExt for Graph {
     fn rms_norm(&mut self, x: NodeId, gamma: NodeId, beta: NodeId, eps: f32) -> NodeId {
         let s = shape::unary_shape(self.shape(x));
         self.add_node(Op::RmsNorm { axis: -1, eps }, vec![x, gamma, beta], s)
-    }
-
-    fn ada_layer_norm(
-        &mut self,
-        x: NodeId,
-        scale: NodeId,
-        shift: NodeId,
-        norm: crate::op::AdaNormKind,
-        eps: f32,
-    ) -> NodeId {
-        let s = shape::unary_shape(self.shape(x));
-        self.add_node(Op::AdaLayerNorm { norm, eps }, vec![x, scale, shift], s)
     }
 
     fn gated_residual(&mut self, x: NodeId, y: NodeId, gate: NodeId) -> NodeId {
@@ -444,71 +364,15 @@ impl GraphExt for Graph {
         self.add_node(Op::Pad { pads, mode }, vec![x], s)
     }
 
-    fn roll_(&mut self, x: NodeId, shifts: Vec<i64>, dims: Vec<usize>) -> NodeId {
-        assert_eq!(
-            shifts.len(),
-            dims.len(),
-            "roll: shifts and dims must be the same length"
-        );
-        let s = shape::unary_shape(self.shape(x));
-        self.add_node(Op::Roll { shifts, dims }, vec![x], s)
-    }
-
-    fn slice_(&mut self, x: NodeId, axis: usize, start: usize, len: usize, step: i64) -> NodeId {
-        let s = shape::slice_shape(self.shape(x), axis, len).expect("slice shape inference");
-        self.add_node(
-            Op::Slice {
-                axis,
-                start,
-                len,
-                step,
-            },
-            vec![x],
-            s,
-        )
-    }
-
     fn clamp_(&mut self, x: NodeId, min: f32, max: f32) -> NodeId {
         let s = shape::unary_shape(self.shape(x));
         self.add_node(Op::Clamp { min, max }, vec![x], s)
-    }
-
-    fn tile_(&mut self, x: NodeId, reps: Vec<usize>) -> NodeId {
-        let s = shape::tile_shape(self.shape(x), &reps).expect("tile shape inference");
-        self.add_node(Op::Tile { reps }, vec![x], s)
-    }
-
-    fn trilu_(&mut self, x: NodeId, upper: bool, diagonal: i64) -> NodeId {
-        let s = shape::unary_shape(self.shape(x));
-        self.add_node(Op::Trilu { upper, diagonal }, vec![x], s)
-    }
-
-    fn cumprod_(&mut self, x: NodeId, axis: i32, exclusive: bool) -> NodeId {
-        let s = shape::unary_shape(self.shape(x));
-        self.add_node(Op::CumProd { axis, exclusive }, vec![x], s)
-    }
-
-    fn cummax_(&mut self, x: NodeId, axis: i32, exclusive: bool) -> NodeId {
-        let s = shape::unary_shape(self.shape(x));
-        self.add_node(Op::CumMax { axis, exclusive }, vec![x], s)
     }
 
     fn gather_(&mut self, table: NodeId, indices: NodeId, axis: usize) -> NodeId {
         let s = shape::gather_shape(self.shape(table), self.shape(indices), axis)
             .expect("gather shape inference");
         self.gather(table, indices, axis, s)
-    }
-
-    fn eq(&mut self, lhs: NodeId, rhs: NodeId) -> NodeId {
-        let s = shape::compare_shape(self.shape(lhs), self.shape(rhs))
-            .expect("compare shape inference");
-        self.add_node(Op::Compare(CmpOp::Eq), vec![lhs, rhs], s)
-    }
-
-    fn lt(&mut self, lhs: NodeId, rhs: NodeId) -> NodeId {
-        let s = shape::compare_shape(self.shape(lhs), self.shape(rhs))
-            .expect("compare shape inference");
-        self.add_node(Op::Compare(CmpOp::Lt), vec![lhs, rhs], s)
     }
 
     fn attention_(

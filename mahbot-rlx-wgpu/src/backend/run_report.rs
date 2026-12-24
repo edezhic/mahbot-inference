@@ -214,7 +214,6 @@ pub(crate) struct RunReport {
     schedule_len: usize,
     intervals: Vec<Interval>,
     pending: Vec<(&'static str, usize)>,
-    tail: Vec<(&'static str, usize)>,
     passes: Vec<PassRecord>,
     passes_since_close: u32,
     timer: Option<PassTimer>,
@@ -238,7 +237,6 @@ impl RunReport {
             schedule_len: 0,
             intervals: Vec::new(),
             pending: Vec::new(),
-            tail: Vec::new(),
             passes: Vec::new(),
             passes_since_close: 0,
             timer: None,
@@ -275,7 +273,7 @@ impl RunReport {
     }
 
     pub(crate) fn note_step(&mut self, step: &Step) {
-        if !self.enabled || super::step::step_is_tail_host(step) {
+        if !self.enabled {
             return;
         }
         merge(&mut self.pending, [(step_name(step), 1)]);
@@ -288,28 +286,22 @@ impl RunReport {
         let Some(pass) = self.passes.last_mut() else {
             return;
         };
-        let mut tail = Vec::new();
-        fold_range(start..end, sched, &mut pass.kinds, &mut tail);
+        fold_range(start..end, sched, &mut pass.kinds);
         pass.kinds
             .sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
     }
 
     /// The schedule's end, read where the run loop reaches it — with the schedule still in hand, which
     /// is what makes a return edge countable. A run that returns from the loop or from inside its last
-    /// batch (dispatch-only, a deferred tail) never reaches a mark of its own, and without this it
-    /// would close its last interval over an empty range — losing the steps it covered, and reporting a
-    /// `reached=` short of the schedule.
+    /// batch (dispatch-only) never reaches a mark of its own, and without this it would close its last
+    /// interval over an empty range — losing the steps it covered, and reporting a `reached=` short of
+    /// the schedule.
     pub(crate) fn end_of_schedule(&mut self, cursor: usize, sched: &[Step]) {
         if !self.enabled {
             return;
         }
         let end = cursor.min(sched.len());
-        fold_range(
-            self.open_cursor.min(end)..end,
-            sched,
-            &mut self.pending,
-            &mut self.tail,
-        );
+        fold_range(self.open_cursor.min(end)..end, sched, &mut self.pending);
         self.open_cursor = end;
         self.cursor_seen = self.cursor_seen.max(cursor);
     }
@@ -381,10 +373,7 @@ impl RunReport {
             return;
         }
         let mut kinds = std::mem::take(&mut self.pending);
-        fold_range(self.open_cursor..cursor, sched, &mut kinds, &mut self.tail);
-        if self.open_phase == Phase::Host {
-            merge(&mut kinds, std::mem::take(&mut self.tail));
-        }
+        fold_range(self.open_cursor..cursor, sched, &mut kinds);
         kinds.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
         let interval_index = self.intervals.len() as u32;
         let attach = self.passes.len() - self.passes_since_close as usize;
@@ -578,7 +567,6 @@ impl Drop for RunReport {
             self.open(Phase::Probe, self.cursor_seen, &[]);
             self.probe();
         }
-        merge(&mut self.pending, std::mem::take(&mut self.tail));
         self.boundary(self.cursor_seen, &[]);
         eprintln!("{}", self.render());
     }
@@ -588,17 +576,12 @@ fn fold_range(
     range: std::ops::Range<usize>,
     sched: &[Step],
     kinds: &mut Vec<(&'static str, usize)>,
-    tail: &mut Vec<(&'static str, usize)>,
 ) {
     let Some(range) = sched.get(range) else {
         return;
     };
     for step in range {
-        if super::step::step_is_tail_host(step) {
-            merge(tail, [(step_name(step), 1)]);
-        } else {
-            merge(kinds, [(step_name(step), 1)]);
-        }
+        merge(kinds, [(step_name(step), 1)]);
     }
 }
 

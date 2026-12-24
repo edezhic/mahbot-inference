@@ -7,7 +7,7 @@
 use crate::op::{Op, OpKind};
 
 /// Number of [`OpKind`] variants.
-pub const N_KINDS: usize = 104;
+pub const N_KINDS: usize = 47;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OpCaps(u32);
@@ -36,18 +36,11 @@ impl OpCaps {
     /// Collapses one or more axes; drives loop iteration in a fused kernel.
     pub const REDUCTION: Self = Self(1 << 5);
 
-    /// May appear in an [`Op::TransformRegion`] chain.
-    pub const TRANSFORM: Self = Self(1 << 6);
-
     /// A composite op with a decomposition into primitives — the backend
     /// rewriter can unfuse it when a target lacks the native kernel.
     pub const FUSED: Self = Self(1 << 7);
 
-    /// Carries one or more nested [`Graph`](crate::Graph) bodies. Consumers
-    /// that walk the IR recursively must descend via [`Op::subgraphs`].
-    pub const NESTED_BODY: Self = Self(1 << 8);
-
-    /// Output is not a function of the inputs alone (RNG / sampling). Never
+    /// Output is not a function of the inputs alone (sampling). Never
     /// const-foldable, never CSE-able, and a hard root for hoisting.
     pub const NONDETERMINISTIC: Self = Self(1 << 9);
 
@@ -87,23 +80,14 @@ impl OpKind {
         OpKind::RoundToFormat,
         OpKind::DoubleSingle,
         OpKind::Binary,
-        OpKind::Compare,
-        OpKind::Where,
-        OpKind::Fma,
         OpKind::ElementwiseRegion,
-        OpKind::TransformRegion,
         OpKind::BatchElementwiseRegion,
         OpKind::MatMul,
-        OpKind::DotGeneral,
         OpKind::LayerNorm,
         OpKind::LayerNorm2d,
-        OpKind::GroupNorm,
-        OpKind::BatchNormInference,
         OpKind::RmsNorm,
-        OpKind::ResizeNearest2x,
         OpKind::Attention,
         OpKind::Rope,
-        OpKind::AxialRope2d,
         OpKind::Reshape,
         OpKind::Transpose,
         OpKind::Narrow,
@@ -115,125 +99,46 @@ impl OpKind {
         OpKind::Gather,
         OpKind::Reverse,
         OpKind::Pad,
-        OpKind::Slice,
-        OpKind::Roll,
         OpKind::Clamp,
-        OpKind::Tile,
-        OpKind::Trilu,
         OpKind::Reduce,
-        OpKind::Histogram,
         OpKind::Softmax,
-        OpKind::Cumsum,
-        OpKind::CumProd,
-        OpKind::CumMax,
         OpKind::ArgMax,
-        OpKind::ArgMin,
-        OpKind::TopK,
         OpKind::Sample,
-        OpKind::RngNormal,
-        OpKind::RngUniform,
         OpKind::Conv,
-        OpKind::Im2Col,
         OpKind::ConvTranspose2d,
-        OpKind::Conv3d,
-        OpKind::ConvTranspose3d,
-        OpKind::Pool,
-        OpKind::ComplexNormSq,
-        OpKind::Conjugate,
-        OpKind::GroupedMatMul,
-        OpKind::DequantGroupedMatMul,
-        OpKind::DequantGroupedMatMulMlx,
-        OpKind::DequantMoEWeights,
-        OpKind::ScatterAdd,
-        OpKind::ScatterNd,
-        OpKind::ScatterElements,
-        OpKind::GatherNd,
-        OpKind::GatherElements,
         OpKind::DequantMatMul,
         OpKind::ScaledMatMul,
         OpKind::ScaledQuantize,
         OpKind::ScaledQuantScale,
-        OpKind::SelectiveScan,
-        OpKind::GatedDeltaNet,
-        OpKind::Lstm,
-        OpKind::Gru,
-        OpKind::Rnn,
-        OpKind::Mamba2,
         OpKind::FusedSwiGLU,
         OpKind::FusedMatMulBiasAct,
-        OpKind::FusedMatMulResidual,
         OpKind::FusedConvBiasAct,
         OpKind::FusedResidualLN,
         OpKind::FusedResidualRmsNorm,
-        OpKind::FusedAttentionBlock,
-        OpKind::FusedTransformerLayer,
-        OpKind::If,
-        OpKind::While,
-        OpKind::Scan,
         OpKind::Custom,
-        OpKind::CustomFn,
-        OpKind::Fft,
-        OpKind::FftPocketFft,
-        OpKind::FftQ,
-        OpKind::FftButterflyStage,
-        OpKind::LogMel,
-        OpKind::WelchPeaks,
-        OpKind::AdaLayerNorm,
         OpKind::GatedResidual,
-        OpKind::DynamicUpdateSlice,
     ];
 
     pub const fn caps(self) -> OpCaps {
         use OpKind::*;
         match self {
             Input | Param | Constant => OpCaps::LEAF,
-            Activation | Cast | Binary | Compare => {
-                OpCaps::ELEMENTWISE.union(OpCaps::CONST_FOLDABLE)
+            Activation | Cast | Binary => OpCaps::ELEMENTWISE.union(OpCaps::CONST_FOLDABLE),
+            ElementwiseRegion | BatchElementwiseRegion => OpCaps::ELEMENTWISE,
+            MatMul | Conv | ConvTranspose2d | DequantMatMul | ScaledMatMul => {
+                OpCaps::BLAS.union(OpCaps::FUSION_BOUNDARY)
             }
-            Where | Fma | ElementwiseRegion | BatchElementwiseRegion => OpCaps::ELEMENTWISE,
-            MatMul
-            | DotGeneral
-            | Conv
-            | Im2Col
-            | ConvTranspose2d
-            | Conv3d
-            | ConvTranspose3d
-            | GroupedMatMul
-            | DequantGroupedMatMul
-            | DequantGroupedMatMulMlx
-            | DequantMoEWeights
-            | DequantMatMul
-            | ScaledMatMul
-            | FusedMatMulResidual => OpCaps::BLAS.union(OpCaps::FUSION_BOUNDARY),
-            ResizeNearest2x => OpCaps::TRANSFORM,
             Reshape | Expand => OpCaps::CONST_FOLDABLE,
-            Reduce | Softmax | TopK => OpCaps::REDUCTION,
-            Sample | RngNormal | RngUniform => OpCaps::NONDETERMINISTIC,
+            Reduce | Softmax => OpCaps::REDUCTION,
+            Sample => OpCaps::NONDETERMINISTIC,
             FusedMatMulBiasAct | FusedConvBiasAct => {
                 OpCaps::BLAS.union(OpCaps::FUSION_BOUNDARY.union(OpCaps::FUSED))
             }
-            SelectiveScan
-            | GatedDeltaNet
-            | Lstm
-            | Gru
-            | Rnn
-            | Mamba2
-            | FusedSwiGLU
-            | FusedResidualLN
-            | FusedResidualRmsNorm
-            | FusedAttentionBlock
-            | FusedTransformerLayer
-            | AdaLayerNorm
-            | GatedResidual => OpCaps::FUSED,
-            If | While | Scan | CustomFn => OpCaps::NESTED_BODY,
-            Quantize | Dequantize | RoundToFormat | DoubleSingle | TransformRegion | LayerNorm
-            | LayerNorm2d | GroupNorm | BatchNormInference | RmsNorm | Attention | Rope
-            | AxialRope2d | Transpose | Narrow | Concat | KvAppend | KvPack | KvUnpack | Gather
-            | Reverse | Pad | Slice | Roll | Clamp | Tile | Trilu | Histogram | Cumsum
-            | CumProd | CumMax | ArgMax | ArgMin | Pool | ComplexNormSq | Conjugate
-            | ScatterAdd | ScatterNd | ScatterElements | GatherNd | GatherElements
-            | ScaledQuantize | ScaledQuantScale | Custom | Fft | FftPocketFft | FftQ
-            | FftButterflyStage | LogMel | WelchPeaks | DynamicUpdateSlice => OpCaps::NONE,
+            FusedSwiGLU | FusedResidualLN | FusedResidualRmsNorm => OpCaps::FUSED,
+            Quantize | Dequantize | RoundToFormat | DoubleSingle | LayerNorm | LayerNorm2d
+            | RmsNorm | Attention | Rope | Transpose | Narrow | Concat | KvAppend | KvPack
+            | KvUnpack | Gather | Reverse | Pad | Clamp | ArgMax | ScaledQuantize
+            | ScaledQuantScale | Custom | GatedResidual => OpCaps::NONE,
         }
     }
 
@@ -248,11 +153,6 @@ impl Op {
     /// Element-wise ops are prime fusion candidates.
     pub fn is_elementwise(&self) -> bool {
         self.kind().has(OpCaps::ELEMENTWISE)
-    }
-
-    /// True if this op may appear in a [`Op::TransformRegion`] chain.
-    pub fn is_transform_eligible(&self) -> bool {
-        self.kind().has(OpCaps::TRANSFORM)
     }
 
     /// True if this op is a BLAS/compute-intensive op that forms a fusion boundary.
@@ -280,14 +180,8 @@ impl Op {
         self.kind().has(OpCaps::CONST_FOLDABLE)
     }
 
-    /// True if this op carries nested [`Graph`](crate::Graph) bodies.
-    /// Equivalent to `!self.subgraphs().is_empty()`, without the walk.
-    pub fn has_nested_body(&self) -> bool {
-        self.kind().has(OpCaps::NESTED_BODY)
-    }
-
-    /// True if the output is not a function of the inputs alone (RNG /
-    /// sampling), so it must never be folded, CSE'd or hoisted.
+    /// True if the output is not a function of the inputs alone (sampling),
+    /// so it must never be folded, CSE'd or hoisted.
     pub fn is_nondeterministic(&self) -> bool {
         self.kind().has(OpCaps::NONDETERMINISTIC)
     }
@@ -321,42 +215,6 @@ mod tests {
             if kind.has(OpCaps::NONDETERMINISTIC) {
                 assert!(!kind.has(OpCaps::CONST_FOLDABLE), "{kind:?}");
             }
-        }
-    }
-
-    #[test]
-    fn nested_body_flag_agrees_with_the_subgraph_accessor() {
-        let g = || Box::new(crate::Graph::new("b"));
-        let cases: Vec<Op> = vec![
-            Op::MatMul,
-            Op::If {
-                then_branch: g(),
-                else_branch: g(),
-            },
-            Op::While {
-                cond: g(),
-                body: g(),
-                max_iterations: None,
-            },
-            Op::Scan {
-                body: g(),
-                length: 1,
-                save_trajectory: false,
-                num_bcast: 0,
-                num_xs: 0,
-            },
-            Op::CustomFn {
-                fwd_body: g(),
-                num_inputs: 1,
-            },
-        ];
-        for op in cases {
-            assert_eq!(
-                op.has_nested_body(),
-                !op.subgraphs().is_empty(),
-                "{:?} disagrees with its subgraph accessor",
-                op.kind()
-            );
         }
     }
 

@@ -69,9 +69,8 @@ pub use capabilities::ExecutableCapabilities;
 pub use compiled::CompiledGraph;
 pub use device::{Device, DeviceFromStrError};
 pub use device_ext::{
-    available_devices, fastest_device, feature_compiled, first_unsupported_op,
-    first_unsupported_op_with_options, is_available, supports, supports_graph,
-    supports_graph_with_options,
+    available_devices, fastest_device, feature_compiled, first_unsupported_op, is_available,
+    supports, supports_graph,
 };
 pub use io_check::{IoError, TensorInfo};
 pub use mahbot_rlx_compile::CapacityRefusal;
@@ -81,14 +80,6 @@ pub use options::{CompileOptions, HalfCasts};
 pub use precision::Precision;
 pub use registry::{BackendFactory, backend_for, register_backend, registered_devices};
 pub use try_compile::CompileError;
-
-#[cfg(feature = "cpu")]
-pub use mahbot_rlx_cpu::moe_residency::MoeResidencyStats;
-#[cfg(not(feature = "cpu"))]
-#[derive(Debug, Clone, Default)]
-pub struct MoeResidencyStats;
-#[cfg(feature = "cpu")]
-pub use mahbot_rlx_cpu::moe_topk_capture::MoeTopkCapture;
 
 /// Worker width the CPU backend's pool actually runs with.
 #[cfg(feature = "cpu")]
@@ -113,9 +104,8 @@ pub use mahbot_rlx_compile::{PipelineInspect, inspect_pipeline};
 pub use mahbot_rlx_ir::{inspect_hir, inspect_lir, inspect_mir, inspect_mir_stats};
 
 pub use mahbot_rlx_compile::emulate_format;
-pub use mahbot_rlx_ir::logical_kernel::{KernelDispatchConfig, KernelDispatchPolicy};
 pub use mahbot_rlx_ir::op;
-pub use mahbot_rlx_ir::{DType, Graph, Node, NodeId, Op, RngBackend, RngOptions, Shape};
+pub use mahbot_rlx_ir::{DType, Graph, Node, NodeId, Op, Shape};
 /// Number formats for [`CompileOptions::number_format`].
 pub use mahbot_rlx_ir::{FloatFormat, FormatScaling, NumberFormat};
 

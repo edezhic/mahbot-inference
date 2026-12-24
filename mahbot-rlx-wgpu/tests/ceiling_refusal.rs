@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 mod common;
-use mahbot_rlx_ir::{DType, Graph, GraphExt, Shape};
+use mahbot_rlx_ir::{DType, Graph, GraphExt, Op, Shape};
 use mahbot_rlx_wgpu::backend::WgpuExecutable;
 
 const F: DType = DType::F32;
@@ -27,7 +27,11 @@ fn striping_is_refused_loudly_at_plan_time_before_anything_executes() {
     let f = g.param("f", Shape::new(&[F_ROWS, COLS], F));
     let s1 = g.sum(f, vec![1], false);
     let a = g.input("a", Shape::new(&[A_ROWS, COLS], F));
-    let cs = g.cumsum(a, -1, false, Shape::new(&[A_ROWS, COLS], F));
+    let cs = g.add_node(
+        Op::Reverse { axes: vec![1] },
+        vec![a],
+        Shape::new(&[A_ROWS, COLS], F),
+    );
     let s2 = g.sum(f, vec![0], false);
     g.set_outputs(vec![cs, s1, s2]);
     let caught =

@@ -50,8 +50,7 @@ impl Session {
     }
 
     /// Compile a MIR graph through the fusion-first pipeline (`GraphModule` → LIR).
-    pub fn compile(&self, mut graph: Graph) -> CompiledGraph {
-        mahbot_rlx_ir::apply_fft_policy(&mut graph);
+    pub fn compile(&self, graph: Graph) -> CompiledGraph {
         self.compile_untapped(graph)
     }
 
@@ -123,8 +122,7 @@ impl Session {
     }
 
     /// Compile with explicit options (full control over the pipeline).
-    pub fn compile_with(&self, mut graph: Graph, options: &crate::CompileOptions) -> CompiledGraph {
-        mahbot_rlx_ir::apply_fft_policy(&mut graph);
+    pub fn compile_with(&self, graph: Graph, options: &crate::CompileOptions) -> CompiledGraph {
         self.compile_with_untapped(graph, options)
     }
 
@@ -231,9 +229,7 @@ impl Session {
                 return (graph, None);
             }
         };
-        if let Some((_, op)) =
-            crate::device_ext::first_unsupported_op_with_options(self.device, &l.graph, options)
-        {
+        if let Some((_, op)) = crate::device_ext::first_unsupported_op(self.device, &l.graph) {
             if forced {
                 panic!(
                     "number format f64x2: {:?} has no kernel for {op}",

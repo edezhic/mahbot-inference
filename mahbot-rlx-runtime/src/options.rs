@@ -8,7 +8,6 @@ use crate::Precision;
 use mahbot_rlx_compile::scaled_quant_insert::ScaledQuantConfig;
 use mahbot_rlx_compile::{FusionOptions, FusionTarget, PrecisionPolicy};
 use mahbot_rlx_ir::OpKind;
-use mahbot_rlx_ir::logical_kernel::KernelDispatchConfig;
 use std::collections::HashMap;
 
 /// All knobs the compile pipeline understands.
@@ -22,8 +21,6 @@ pub struct CompileOptions {
     pub scaled_quant: Option<ScaledQuantConfig>,
     pub number_format: Option<mahbot_rlx_ir::NumberFormat>,
     pub number_format_options: mahbot_rlx_compile::emulate_format::EmulateOptions,
-    /// RNG policy for in-graph [`Op::RngNormal`](mahbot_rlx_ir::Op::RngNormal) / [`Op::RngUniform`](mahbot_rlx_ir::Op::RngUniform) nodes.
-    pub rng: mahbot_rlx_ir::RngOptions,
     /// Run dead-code elimination as part of compile. Default: true.
     pub dce: bool,
     /// Run constant folding. Default: true (cheap, only helps).
@@ -41,9 +38,6 @@ pub struct CompileOptions {
     pub dim_binding: Option<mahbot_rlx_ir::DimBinding>,
     /// Bake fixed param tensors into constants before DCE / constant folding.
     pub param_bindings: Option<HashMap<String, Vec<f32>>>,
-    /// Native vs common IR lowering ([`KernelDispatchConfig`], `RLX_KERNEL_DISPATCH=common`).
-    pub kernel_dispatch: KernelDispatchConfig,
-    pub scan_unroll_max_length: u32,
     pub cache_param_invariant: bool,
     /// Static provable NaN/Inf lint during compile (`RLX_LINT_NUMERICS`).
     pub lint_numerics: bool,
@@ -51,8 +45,6 @@ pub struct CompileOptions {
     pub fusion_report: bool,
     /// Skip Conv+Bias+Act fusion (`RLX_DISABLE_CONV_BIAS_ACT_FUSION`).
     pub disable_conv_bias_act_fusion: bool,
-    /// Disable IO-gated peaks-only fusion (`RLX_NO_IO_PEAKS_OUTPUT`).
-    pub no_io_peaks_output: bool,
     pub simplify_transposes: bool,
     pub half_casts: HalfCasts,
     /// Whether a graphics executable may take the cooperative-matrix GEMM route for a
@@ -94,7 +86,6 @@ impl CompileOptions {
             scaled_quant: None,
             number_format: None,
             number_format_options: Default::default(),
-            rng: mahbot_rlx_ir::RngOptions::default(),
             dce: true,
             constant_folding: true,
             fusion_target: None,
@@ -104,13 +95,10 @@ impl CompileOptions {
             supported_ops: None,
             dim_binding: None,
             param_bindings: None,
-            kernel_dispatch: KernelDispatchConfig::default(),
-            scan_unroll_max_length: 64,
             cache_param_invariant: false,
             lint_numerics: false,
             fusion_report: false,
             disable_conv_bias_act_fusion: false,
-            no_io_peaks_output: false,
             simplify_transposes: false,
             half_casts: HalfCasts::Widen,
             wgpu_gemm_coop: true,
@@ -130,7 +118,6 @@ impl CompileOptions {
         if env_registry::flag("RLX_CACHE_PARAM_INVARIANT") {
             self.cache_param_invariant = true;
         }
-        self.kernel_dispatch = KernelDispatchConfig::from_env();
         if env_registry::flag("RLX_LINT_NUMERICS") {
             self.lint_numerics = true;
         }
@@ -145,9 +132,6 @@ impl CompileOptions {
         }
         if env_registry::flag("RLX_WGPU_GEMM_COOP_DISABLE") {
             self.wgpu_gemm_coop = false;
-        }
-        if env_registry::flag("RLX_NO_IO_PEAKS_OUTPUT") {
-            self.no_io_peaks_output = true;
         }
         if let Some(v) = env_registry::var("RLX_HALF_CASTS") {
             match v.parse::<HalfCasts>() {

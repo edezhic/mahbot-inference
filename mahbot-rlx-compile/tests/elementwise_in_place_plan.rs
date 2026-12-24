@@ -14,7 +14,7 @@ use mahbot_rlx_compile::memory::{
     plan_memory_with_dequant_guard, plan_memory_with_options_policy,
 };
 use mahbot_rlx_compile::plan_check::{PlanFindingKind, check_plan};
-use mahbot_rlx_ir::op::{Activation, ChainOperand, ChainStep, RegionPrologue};
+use mahbot_rlx_ir::op::{Activation, ChainOperand, ChainStep};
 use mahbot_rlx_ir::{DType, Graph, GraphExt, NodeId, Op, Shape};
 
 const F: DType = DType::F32;
@@ -167,30 +167,6 @@ fn every_unprovable_operand_is_refused() {
         g.set_outputs(vec![act]);
         (g, act)
     };
-    let fused_prologue = || {
-        let mut g = Graph::new("prologue");
-        let shape = Shape::new(&[8, 64], F);
-        let x = g.input("x", shape.clone());
-        let w = g.param("w", shape.clone());
-        let mm = g.matmul(x, w, shape.clone());
-        let region = g.add_node(
-            Op::ElementwiseRegion {
-                chain: vec![ChainStep::Activation(
-                    Activation::Relu,
-                    ChainOperand::Input(0),
-                )],
-                num_inputs: 1,
-                scalar_input_mask: 0,
-                input_modulus: [0; 16],
-                prologue: RegionPrologue::ResizeNearest2x,
-                prologue_input: 0,
-            },
-            vec![mm],
-            shape.clone(),
-        );
-        g.set_outputs(vec![region]);
-        (g, region)
-    };
     let fused_modulus = || {
         let mut g = Graph::new("region_modulus");
         let shape = Shape::new(&[8, 64], F);
@@ -208,8 +184,6 @@ fn every_unprovable_operand_is_refused() {
                 num_inputs: 1,
                 scalar_input_mask: 0,
                 input_modulus,
-                prologue: RegionPrologue::None,
-                prologue_input: 0,
             },
             vec![mm],
             shape.clone(),
@@ -218,13 +192,12 @@ fn every_unprovable_operand_is_refused() {
         (g, region)
     };
 
-    let cases: [(&str, fn() -> (Graph, NodeId)); 7] = [
+    let cases: [(&str, fn() -> (Graph, NodeId)); 6] = [
         ("repeated", repeated),
         ("second_reader", second_reader),
         ("output_root", output_root),
         ("boundary_root", boundary_root),
         ("narrow_view", narrow_view),
-        ("fused_prologue", fused_prologue),
         ("fused_modulus", fused_modulus),
     ];
     for (name, build) in cases {

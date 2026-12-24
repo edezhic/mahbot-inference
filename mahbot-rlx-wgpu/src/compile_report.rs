@@ -87,13 +87,3 @@ impl Drop for Bracket {
         }
     }
 }
-
-pub(crate) fn restart() {
-    if enabled() {
-        LEDGER.with(|l| {
-            let mut ledger = l.borrow_mut();
-            ledger.restarts += 1;
-            ledger.phases.clear();
-        });
-    }
-}

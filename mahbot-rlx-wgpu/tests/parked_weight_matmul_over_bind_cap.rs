@@ -21,33 +21,20 @@ fn param_matmul_is_right_when_the_arena_exceeds_the_binding_limit() {
     let mp = g.param("mp", Shape::new(&[n], DType::F32));
     let mi = g.input("mi", Shape::new(&[n], DType::F32));
     let mj = g.input("mj", Shape::new(&[n], DType::F32));
-    let ce = g.add_node(
-        mahbot_rlx_ir::Op::Compare(mahbot_rlx_ir::op::CmpOp::Eq),
+    let msum = g.add_node(
+        mahbot_rlx_ir::Op::Binary(mahbot_rlx_ir::op::BinaryOp::Add),
         vec![mi, mj],
-        Shape::new(&[n], DType::Bool),
-    );
-    let wh = g.add_node(
-        mahbot_rlx_ir::Op::Where,
-        vec![ce, mi, mp],
         Shape::new(&[n], DType::F32),
     );
-    let fm = g.add_node(
-        mahbot_rlx_ir::Op::Fma,
-        vec![mi, mj, mi],
+    let wh = g.add_node(
+        mahbot_rlx_ir::Op::Binary(mahbot_rlx_ir::op::BinaryOp::Add),
+        vec![msum, mp],
         Shape::new(&[n], DType::F32),
     );
     let (nc, nh, nw) = (8usize, 4usize, 5usize);
     let nx = g.input("nx", Shape::new(&[1, nc, nh, nw], DType::F32));
     let gg = g.param("gg", Shape::new(&[nc], DType::F32));
     let gb = g.param("gb", Shape::new(&[nc], DType::F32));
-    let gn = g.add_node(
-        mahbot_rlx_ir::Op::GroupNorm {
-            num_groups: 2,
-            eps: 1e-5,
-        },
-        vec![nx, gg, gb],
-        Shape::new(&[1, nc, nh, nw], DType::F32),
-    );
     let ln2 = g.add_node(
         mahbot_rlx_ir::Op::LayerNorm2d { eps: 1e-6 },
         vec![nx, gg, gb],
@@ -106,26 +93,7 @@ fn param_matmul_is_right_when_the_arena_exceeds_the_binding_limit() {
         vec![mi, mp],
         Shape::new(&[n], DType::F32),
     );
-    let cs_param = g.add_node(
-        mahbot_rlx_ir::Op::Cumsum {
-            axis: -1,
-            exclusive: false,
-        },
-        vec![mp],
-        Shape::new(&[n], DType::F32),
-    );
-    let late = g.mul(md, mi);
-    let cs_late = g.add_node(
-        mahbot_rlx_ir::Op::Cumsum {
-            axis: -1,
-            exclusive: false,
-        },
-        vec![late],
-        Shape::new(&[n], DType::F32),
-    );
-    g.set_outputs(vec![
-        y, side, yb, y4, d, ct, ct2, md, wh, fm, gn, ln2, cs_param, cs_late,
-    ]);
+    g.set_outputs(vec![y, side, yb, y4, d, ct, ct2, md, wh, ln2]);
     let xv: Vec<f32> = (0..big).map(|i| ((i % 977) as f32 * 0.01).sin()).collect();
     let av: Vec<f32> = (0..m * k).map(|i| (i as f32 * 0.013).cos()).collect();
     let wv: Vec<f32> = (0..k * n).map(|i| (i as f32 * 0.007).sin() * 0.1).collect();
@@ -219,26 +187,19 @@ fn param_matmul_is_right_when_the_arena_exceeds_the_binding_limit() {
         let wh_bad = (0..n)
             .filter(|&i| gpu[8][i].to_bits() != cpu[8][i].to_bits())
             .count();
-        assert_eq!(wh_bad, 0, "Compare/Where off CPU under the binding cap");
-        let fm_bad = (0..n)
-            .filter(|&i| gpu[9][i].to_bits() != cpu[9][i].to_bits())
-            .count();
-        assert_eq!(fm_bad, 0, "Fma off CPU under the binding cap");
-        for (j, nm) in [
-            (12, "Cumsum of a parked param"),
-            (13, "Cumsum of a late activation"),
-        ] {
-            let bad = (0..n)
-                .filter(|&i| gpu[j][i].to_bits() != cpu[j][i].to_bits())
-                .count();
-            assert_eq!(bad, 0, "{nm} off CPU under the binding cap");
-        }
-        for (j, nm) in [(10, "GroupNorm"), (11, "LayerNorm2d")] {
-            let e = gpu[j]
+        assert_eq!(
+            wh_bad, 0,
+            "elementwise side path off CPU under the binding cap"
+        );
+        {
+            let e = gpu[9]
                 .iter()
-                .zip(&cpu[j])
+                .zip(&cpu[9])
                 .fold(0f32, |s, (a, b)| s.max((a - b).abs()));
-            assert!(e < 1e-5, "{nm} with parked gamma/beta off CPU by {e:e}");
+            assert!(
+                e < 1e-5,
+                "LayerNorm2d with parked gamma/beta off CPU by {e:e}"
+            );
         }
         assert!(
             p_err < 1e-5,

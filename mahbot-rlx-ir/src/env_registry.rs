@@ -150,10 +150,10 @@ pub const FAMILIES: &[(&str, &str, &str)] = &[
 pub const PROFILES: &[(&str, &str, &[(&str, &str)])] = &[
     (
         "debug",
-        "runtime logging, the dispatch report, static NaN lint",
+        "runtime logging, the GPU schedule, static NaN lint",
         &[
             ("RLX_VERBOSE", "1"),
-            ("RLX_DISPATCH_REPORT", "1"),
+            ("RLX_WGPU_SCHEDULE", "1"),
             ("RLX_LINT_NUMERICS", "1"),
         ],
     ),
@@ -382,13 +382,16 @@ mod tests {
 
     #[test]
     fn family_lists_switch_on_their_members() {
-        let raw = reader(&[("RLX_DISABLE", "cse, sccp"), ("RLX_TRACE", "gguf")]);
+        let raw = reader(&[
+            ("RLX_DISABLE", "cse, conv_bias_act_fusion"),
+            ("RLX_TRACE", "gguf"),
+        ]);
         assert_eq!(
             super::resolve("RLX_DISABLE_CSE", &raw).as_deref(),
             Some("1")
         );
         assert_eq!(
-            super::resolve("RLX_DISABLE_SCCP", &raw).as_deref(),
+            super::resolve("RLX_DISABLE_CONV_BIAS_ACT_FUSION", &raw).as_deref(),
             Some("1")
         );
         assert_eq!(super::resolve("RLX_GGUF_TRACE", &raw).as_deref(), Some("1"));
@@ -404,12 +407,12 @@ mod tests {
     fn profiles_layer_below_explicit_values_and_later_ones_win() {
         let raw = reader(&[("RLX_PROFILE", "debug")]);
         assert_eq!(
-            super::resolve("RLX_DISPATCH_REPORT", &raw).as_deref(),
+            super::resolve("RLX_WGPU_SCHEDULE", &raw).as_deref(),
             Some("1")
         );
-        let raw = reader(&[("RLX_PROFILE", "debug"), ("RLX_DISPATCH_REPORT", "0")]);
+        let raw = reader(&[("RLX_PROFILE", "debug"), ("RLX_WGPU_SCHEDULE", "0")]);
         assert_eq!(
-            super::resolve("RLX_DISPATCH_REPORT", &raw).as_deref(),
+            super::resolve("RLX_WGPU_SCHEDULE", &raw).as_deref(),
             Some("0")
         );
         let raw = reader(&[("RLX_PROFILE", "debug,nans")]);

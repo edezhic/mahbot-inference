@@ -24,9 +24,7 @@ fn integer_safe(op: &Op) -> bool {
             | Op::Transpose { .. }
             | Op::Concat { .. }
             | Op::Expand { .. }
-            | Op::FftQ { .. }
             | Op::Custom { .. }
-            | Op::DynamicUpdateSlice { .. }
     )
 }
 

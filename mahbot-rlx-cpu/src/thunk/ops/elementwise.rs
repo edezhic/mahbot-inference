@@ -672,249 +672,6 @@ pub(crate) fn compile_transpose(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>)
     }
 }
 
-pub(crate) fn compile_scatter_add(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
-    let CompileCtx { graph, arena, .. } = *cx;
-    let Op::ScatterAdd { axis } = &node.op else {
-        unreachable!()
-    };
-    // Kernels implement the axis-0 form only.
-    assert_eq!(
-        *axis, 0,
-        "mahbot-rlx-cpu: ScatterAdd axis {axis} reached the backend; run LowerScatterAddAxis first"
-    );
-    {
-        // updates: [num_updates, ...trailing], indices: [num_updates], output: [out_dim, ...trailing]
-        let upd_shape = &graph.node(node.inputs[0]).shape;
-        let out_shape = &node.shape;
-        let num_updates = upd_shape.dim(0).unwrap_static();
-        let out_dim = out_shape.dim(0).unwrap_static();
-        let trailing: usize = (1..out_shape.rank())
-            .map(|i| out_shape.dim(i).unwrap_static())
-            .product::<usize>()
-            .max(1);
-        Thunk::ScatterAdd {
-            updates: node_offset(arena, node.inputs[0]),
-            indices: node_offset(arena, node.inputs[1]),
-            dst: node_offset(arena, node.id),
-            num_updates: num_updates as u32,
-            out_dim: out_dim as u32,
-            trailing: trailing as u32,
-        }
-    }
-}
-
-pub(crate) fn compile_scatter_nd(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
-    let CompileCtx { graph, arena, .. } = *cx;
-    let Op::ScatterNd { reduction } = &node.op else {
-        unreachable!()
-    };
-    let data_shape = &graph.node(node.inputs[0]).shape;
-    let indices_shape = &graph.node(node.inputs[1]).shape;
-    let updates_shape = &graph.node(node.inputs[2]).shape;
-    let data_len = data_shape.num_elements().unwrap_or(0);
-    let updates_len = updates_shape.num_elements().unwrap_or(0);
-    let indices_len = indices_shape.num_elements().unwrap_or(0);
-    let indices_i64 = u8::from(indices_shape.dtype() == mahbot_rlx_ir::DType::I64);
-    Thunk::ScatterNd {
-        data: node_offset(arena, node.inputs[0]),
-        indices: node_offset(arena, node.inputs[1]),
-        updates: node_offset(arena, node.inputs[2]),
-        dst: node_offset(arena, node.id),
-        data_shape: (0..data_shape.rank())
-            .map(|i| data_shape.dim(i).unwrap_static() as u32)
-            .collect(),
-        indices_shape: (0..indices_shape.rank())
-            .map(|i| indices_shape.dim(i).unwrap_static() as u32)
-            .collect(),
-        data_len: data_len as u32,
-        updates_len: updates_len as u32,
-        indices_len: indices_len as u32,
-        indices_i64,
-        reduction: *reduction,
-    }
-}
-
-fn shape_u32s(shape: &mahbot_rlx_ir::Shape) -> Vec<u32> {
-    (0..shape.rank())
-        .map(|i| shape.dim(i).unwrap_static() as u32)
-        .collect()
-}
-
-pub(crate) fn compile_scatter_elements(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
-    let CompileCtx { graph, arena, .. } = *cx;
-    let Op::ScatterElements { axis, reduction } = &node.op else {
-        unreachable!()
-    };
-    let data_shape = &graph.node(node.inputs[0]).shape;
-    let indices_shape = &graph.node(node.inputs[1]).shape;
-    let updates_shape = &graph.node(node.inputs[2]).shape;
-    Thunk::ScatterElements {
-        data: node_offset(arena, node.inputs[0]),
-        indices: node_offset(arena, node.inputs[1]),
-        updates: node_offset(arena, node.inputs[2]),
-        dst: node_offset(arena, node.id),
-        data_shape: shape_u32s(data_shape),
-        indices_shape: shape_u32s(indices_shape),
-        data_len: data_shape.num_elements().unwrap_or(0) as u32,
-        updates_len: updates_shape.num_elements().unwrap_or(0) as u32,
-        indices_len: indices_shape.num_elements().unwrap_or(0) as u32,
-        indices_i64: u8::from(indices_shape.dtype() == mahbot_rlx_ir::DType::I64),
-        axis: *axis,
-        reduction: *reduction,
-    }
-}
-
-pub(crate) fn compile_gather_nd(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
-    let CompileCtx { graph, arena, .. } = *cx;
-    let Op::GatherNd { batch_dims } = &node.op else {
-        unreachable!()
-    };
-    let data_shape = &graph.node(node.inputs[0]).shape;
-    let indices_shape = &graph.node(node.inputs[1]).shape;
-    Thunk::GatherNd {
-        data: node_offset(arena, node.inputs[0]),
-        indices: node_offset(arena, node.inputs[1]),
-        dst: node_offset(arena, node.id),
-        data_shape: shape_u32s(data_shape),
-        indices_shape: shape_u32s(indices_shape),
-        data_len: data_shape.num_elements().unwrap_or(0) as u32,
-        indices_len: indices_shape.num_elements().unwrap_or(0) as u32,
-        out_len: node.shape.num_elements().unwrap_or(0) as u32,
-        indices_i64: u8::from(indices_shape.dtype() == mahbot_rlx_ir::DType::I64),
-        batch_dims: *batch_dims,
-    }
-}
-
-pub(crate) fn compile_gather_elements(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
-    let CompileCtx { graph, arena, .. } = *cx;
-    let Op::GatherElements { axis } = &node.op else {
-        unreachable!()
-    };
-    let data_shape = &graph.node(node.inputs[0]).shape;
-    let indices_shape = &graph.node(node.inputs[1]).shape;
-    Thunk::GatherElements {
-        data: node_offset(arena, node.inputs[0]),
-        indices: node_offset(arena, node.inputs[1]),
-        dst: node_offset(arena, node.id),
-        data_shape: shape_u32s(data_shape),
-        indices_shape: shape_u32s(indices_shape),
-        data_len: data_shape.num_elements().unwrap_or(0) as u32,
-        indices_len: indices_shape.num_elements().unwrap_or(0) as u32,
-        out_len: node.shape.num_elements().unwrap_or(0) as u32,
-        indices_i64: u8::from(indices_shape.dtype() == mahbot_rlx_ir::DType::I64),
-        data_elem_bytes: data_shape.dtype().size_bytes() as u8,
-        axis: *axis,
-    }
-}
-
-pub(crate) fn compile_compare(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
-    let CompileCtx { graph, arena, .. } = *cx;
-    let Op::Compare(cmp) = &node.op else {
-        unreachable!()
-    };
-    {
-        let len = node.shape.num_elements().unwrap();
-        let lhs_n = graph.node(node.inputs[0]).shape.num_elements().unwrap();
-        let rhs_n = graph.node(node.inputs[1]).shape.num_elements().unwrap();
-        let lhs_scalar = lhs_n == 1 && len > 1;
-        let rhs_scalar = rhs_n == 1 && len > 1;
-        let in_dtype = graph.node(node.inputs[0]).shape.dtype();
-        let inputs_i64 = u8::from(in_dtype == mahbot_rlx_ir::DType::I64);
-        // A *partial* broadcast operand (numel neither 1 nor `len`) — e.g. rhs `[.,L,1]` against `[.,L,L]` —
-        // cannot be indexed by the flat fast path, which would read `len` elements from a shorter operand
-        // (past its end, into adjacent arena memory → wrong mask).
-        let lhs_partial = lhs_n != len && lhs_n != 1;
-        let rhs_partial = rhs_n != len && rhs_n != 1;
-        let out_dims_s = get_static_dims(graph, node.id);
-        let lhs_dims_s = get_static_dims(graph, node.inputs[0]);
-        let rhs_dims_s = get_static_dims(graph, node.inputs[1]);
-        let (out_dims_bcast, bcast_lhs_strides, bcast_rhs_strides) = if (lhs_partial || rhs_partial)
-            && !out_dims_s.is_empty()
-            && !lhs_dims_s.is_empty()
-            && !rhs_dims_s.is_empty()
-        {
-            // `broadcast_strides` asserts rank-in <= rank-out with no idea which node it is compiling, which makes
-            // an inconsistent graph very hard to localize.
-            assert!(
-                lhs_dims_s.len() <= out_dims_s.len() && rhs_dims_s.len() <= out_dims_s.len(),
-                "Compare {:?} at {}: operand rank exceeds output rank \
-                 (lhs {lhs_dims_s:?}, rhs {rhs_dims_s:?}, out {out_dims_s:?}) — \
-                 broadcasting cannot reduce rank, so the graph's shape metadata is inconsistent",
-                cmp,
-                node.name.as_deref().unwrap_or("<unnamed>"),
-            );
-            (
-                out_dims_s.iter().map(|&d| d as u32).collect::<Vec<u32>>(),
-                broadcast_strides(&lhs_dims_s, &out_dims_s),
-                broadcast_strides(&rhs_dims_s, &out_dims_s),
-            )
-        } else {
-            (Vec::new(), Vec::new(), Vec::new())
-        };
-        Thunk::Compare {
-            lhs: node_offset(arena, node.inputs[0]),
-            rhs: node_offset(arena, node.inputs[1]),
-            dst: node_offset(arena, node.id),
-            len: len as u32,
-            op: *cmp,
-            inputs_i64,
-            inputs_elem_bytes: in_dtype.size_bytes() as u8,
-            dst_elem_bytes: node.shape.dtype().size_bytes() as u8,
-            lhs_scalar,
-            rhs_scalar,
-            lhs_len: lhs_n as u32,
-            rhs_len: rhs_n as u32,
-            out_dims_bcast,
-            bcast_lhs_strides,
-            bcast_rhs_strides,
-        }
-    }
-}
-
-pub(crate) fn compile_where(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
-    let CompileCtx { graph, arena, .. } = *cx;
-    let Op::Where = &node.op else { unreachable!() };
-    {
-        let len = node.shape.num_elements().unwrap();
-        let cn = graph.node(node.inputs[0]).shape.num_elements().unwrap();
-        let tn = graph.node(node.inputs[1]).shape.num_elements().unwrap();
-        let fn_ = graph.node(node.inputs[2]).shape.num_elements().unwrap();
-        let cond_scalar = cn == 1 && len > 1;
-        let true_scalar = tn == 1 && len > 1;
-        let false_scalar = fn_ == 1 && len > 1;
-        let elem_bytes = node.shape.dtype().size_bytes() as u8;
-        let cond_elem_bytes = graph.node(node.inputs[0]).shape.dtype().size_bytes() as u8;
-        Thunk::Where {
-            cond: node_offset(arena, node.inputs[0]),
-            on_true: node_offset(arena, node.inputs[1]),
-            on_false: node_offset(arena, node.inputs[2]),
-            dst: node_offset(arena, node.id),
-            len: len as u32,
-            elem_bytes,
-            cond_elem_bytes,
-            cond_scalar,
-            true_scalar,
-            false_scalar,
-        }
-    }
-}
-
-pub(crate) fn compile_fma(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
-    let CompileCtx { arena, .. } = *cx;
-    let Op::Fma = &node.op else { unreachable!() };
-    {
-        let len = node.shape.num_elements().unwrap();
-        Thunk::Fma {
-            a: node_offset(arena, node.inputs[0]),
-            b: node_offset(arena, node.inputs[1]),
-            c: node_offset(arena, node.inputs[2]),
-            dst: node_offset(arena, node.id),
-            len: len as u32,
-            elem_bytes: node.shape.dtype().size_bytes() as u8,
-        }
-    }
-}
-
 pub(crate) fn compile_concat(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::Concat { axis } = &node.op else {
@@ -1010,43 +767,34 @@ pub(crate) fn compile_elementwise_region(node: &mahbot_rlx_ir::Node, cx: &Compil
         chain,
         scalar_input_mask,
         input_modulus,
-        prologue,
         ..
     } = &node.op
     else {
         unreachable!()
     };
-    {
-        // The scalar interpreter handles plain chains; prologue (resize) regions are GPU-only and never reach
-        // here on the CPU path (the graphfused fusion options disable prologue/FK fusion).
-        if *prologue != mahbot_rlx_ir::op::RegionPrologue::None {
-            Thunk::Nop
-        } else {
-            let input_offs: Vec<usize> = node
-                .inputs
-                .iter()
-                .map(|&id| node_offset(arena, id))
-                .collect();
-            // Resolve each operand's storage lane from the width the memory plan gave it.
-            let lane_of = |id: NodeId| {
-                let n = graph.node(id).shape.num_elements().unwrap_or(0);
-                let bytes = arena.byte_size(id);
-                let elem = bytes.checked_div(n).unwrap_or(4);
-                crate::thunk::types::LaneKind::resolve(graph.node(id).shape.dtype(), elem)
-            };
-            let in_lanes: Vec<crate::thunk::types::LaneKind> =
-                node.inputs.iter().map(|&id| lane_of(id)).collect();
-            Thunk::ElementwiseRegion {
-                dst: node_offset(arena, node.id),
-                len: node.shape.num_elements().unwrap_or(0) as u32,
-                input_offs,
-                chain: chain.clone(),
-                scalar_input_mask: *scalar_input_mask,
-                input_modulus: *input_modulus,
-                in_lanes,
-                out_lane: lane_of(node.id),
-            }
-        }
+    let input_offs: Vec<usize> = node
+        .inputs
+        .iter()
+        .map(|&id| node_offset(arena, id))
+        .collect();
+    // Resolve each operand's storage lane from the width the memory plan gave it.
+    let lane_of = |id: NodeId| {
+        let n = graph.node(id).shape.num_elements().unwrap_or(0);
+        let bytes = arena.byte_size(id);
+        let elem = bytes.checked_div(n).unwrap_or(4);
+        crate::thunk::types::LaneKind::resolve(graph.node(id).shape.dtype(), elem)
+    };
+    let in_lanes: Vec<crate::thunk::types::LaneKind> =
+        node.inputs.iter().map(|&id| lane_of(id)).collect();
+    Thunk::ElementwiseRegion {
+        dst: node_offset(arena, node.id),
+        len: node.shape.num_elements().unwrap_or(0) as u32,
+        input_offs,
+        chain: chain.clone(),
+        scalar_input_mask: *scalar_input_mask,
+        input_modulus: *input_modulus,
+        in_lanes,
+        out_lane: lane_of(node.id),
     }
 }
 
@@ -1350,150 +1098,6 @@ pub(crate) fn exec_binary_full_f64(t: &Thunk, base: *mut u8) {
 }
 
 #[inline(always)]
-pub(crate) fn exec_binary_full_c64(t: &Thunk, base: *mut u8) {
-    let Thunk::BinaryFullC64 {
-        lhs,
-        rhs,
-        dst,
-        len,
-        lhs_len,
-        rhs_len,
-        op,
-        out_dims_bcast,
-        bcast_lhs_strides,
-        bcast_rhs_strides,
-    } = t
-    else {
-        unreachable!()
-    };
-    {
-        // Complex element layout: [re_0, im_0, re_1, im_1, ...] Underlying f32 buffer length is 2·N (N =
-        // complex element count).
-        let n_out = *len as usize;
-        let n_l = *lhs_len as usize;
-        let n_r = *rhs_len as usize;
-        unsafe {
-            let l = sl(*lhs, base, 2 * n_l);
-            let r = sl(*rhs, base, 2 * n_r);
-            let d = sl_mut(*dst, base, 2 * n_out);
-            let do_c64 = |a_re: f32, a_im: f32, b_re: f32, b_im: f32| -> (f32, f32) {
-                match op {
-                    BinaryOp::Add => (a_re + b_re, a_im + b_im),
-                    BinaryOp::Sub => (a_re - b_re, a_im - b_im),
-                    BinaryOp::Mul => (a_re * b_re - a_im * b_im, a_re * b_im + a_im * b_re),
-                    BinaryOp::Div => {
-                        let denom = b_re * b_re + b_im * b_im;
-                        (
-                            (a_re * b_re + a_im * b_im) / denom,
-                            (a_im * b_re - a_re * b_im) / denom,
-                        )
-                    }
-                    BinaryOp::Max
-                    | BinaryOp::Min
-                    | BinaryOp::Pow
-                    | BinaryOp::Mod
-                    | BinaryOp::BitAnd
-                    | BinaryOp::BitOr
-                    | BinaryOp::BitXor
-                    | BinaryOp::Shl
-                    | BinaryOp::Shr
-                    | BinaryOp::Atan2 => {
-                        unreachable!("C64 max/min/pow/mod/bitwise/atan2 rejected at lowering")
-                    }
-                }
-            };
-            if n_l == n_out && n_r == n_out {
-                for i in 0..n_out {
-                    let (re, im) = do_c64(l[2 * i], l[2 * i + 1], r[2 * i], r[2 * i + 1]);
-                    d[2 * i] = re;
-                    d[2 * i + 1] = im;
-                }
-            } else if !out_dims_bcast.is_empty() {
-                // Strided complex broadcast: strides are in *complex element* units; multiply by 2 when indexing into
-                // the f32 buffer.
-                let rank = out_dims_bcast.len();
-                let mut coords = vec![0u32; rank];
-                for i in 0..n_out {
-                    let mut rem = i;
-                    for ax in (0..rank).rev() {
-                        let sz = out_dims_bcast[ax] as usize;
-                        coords[ax] = (rem % sz) as u32;
-                        rem /= sz;
-                    }
-                    let mut li: usize = 0;
-                    let mut ri: usize = 0;
-                    for ax in 0..rank {
-                        li += coords[ax] as usize * bcast_lhs_strides[ax] as usize;
-                        ri += coords[ax] as usize * bcast_rhs_strides[ax] as usize;
-                    }
-                    let (re, im) = do_c64(l[2 * li], l[2 * li + 1], r[2 * ri], r[2 * ri + 1]);
-                    d[2 * i] = re;
-                    d[2 * i + 1] = im;
-                }
-            } else {
-                // Modulo fallback (scalar / last-axis broadcast).
-                for i in 0..n_out {
-                    let li = if n_l == 1 { 0 } else { i % n_l };
-                    let ri = if n_r == 1 { 0 } else { i % n_r };
-                    let (re, im) = do_c64(l[2 * li], l[2 * li + 1], r[2 * ri], r[2 * ri + 1]);
-                    d[2 * i] = re;
-                    d[2 * i + 1] = im;
-                }
-            }
-        }
-    }
-}
-
-#[inline(always)]
-pub(crate) fn exec_activation_c64(t: &Thunk, base: *mut u8) {
-    let Thunk::ActivationC64 {
-        src,
-        dst,
-        len,
-        kind,
-    } = t
-    else {
-        unreachable!()
-    };
-    {
-        let n = *len as usize;
-        unsafe {
-            let s = sl(*src, base, 2 * n);
-            let d = sl_mut(*dst, base, 2 * n);
-            for i in 0..n {
-                let a = s[2 * i];
-                let b = s[2 * i + 1];
-                let (re, im) = match kind {
-                    Activation::Neg => (-a, -b),
-                    Activation::Exp => {
-                        // exp(a + bi) = e^a · (cos b + i·sin b)
-                        let ea = a.exp();
-                        (ea * b.cos(), ea * b.sin())
-                    }
-                    Activation::Log => {
-                        // log(z) = log|z| + i·arg(z), principal branch
-                        let r = (a * a + b * b).sqrt();
-                        (r.ln(), b.atan2(a))
-                    }
-                    Activation::Sqrt => {
-                        // sqrt(a+bi) = sqrt((|z|+a)/2) + sign(b)·i·sqrt((|z|-a)/2) Principal branch; for b == 0 and a < 0
-                        // returns +i·sqrt(|a|).
-                        let r = (a * a + b * b).sqrt();
-                        let re = ((r + a) * 0.5).max(0.0).sqrt();
-                        let im_mag = ((r - a) * 0.5).max(0.0).sqrt();
-                        let im = if b >= 0.0 { im_mag } else { -im_mag };
-                        (re, im)
-                    }
-                    _ => unreachable!("non-C64 activation kind survived lowering"),
-                };
-                d[2 * i] = re;
-                d[2 * i + 1] = im;
-            }
-        }
-    }
-}
-
-#[inline(always)]
 pub(crate) fn exec_gather(t: &Thunk, base: *mut u8) {
     let Thunk::Gather {
         table,
@@ -1599,8 +1203,7 @@ pub(crate) fn exec_activation_in_place(t: &Thunk, base: *mut u8) {
         let len = *len as usize;
         unsafe {
             let d = sl_mut(*data, base, len);
-            // Serial scalar transcendentals were a per-op cost for models heavy in tanh/sigmoid/exp (LSTM/GRU
-            // gates, vocoders).
+            // Serial scalar transcendentals were a per-op cost for activation-heavy graphs (tanh/sigmoid/exp).
             let par = crate::pool::should_parallelize(len);
             macro_rules! apply {
                 ($f:expr) => {{
@@ -1790,57 +1393,6 @@ pub(crate) fn exec_kv_unpack(t: &Thunk, base: *mut u8) {
                 row_elems,
             );
             crate::kv_pack::unpack_row(*pack, packed, out);
-        }
-    }
-}
-
-/// [`Thunk::DynamicUpdateSlice`]: the rows at the runtime `start`, in place.
-pub(crate) fn exec_dynamic_update_slice(t: &Thunk, base: *mut u8) {
-    let Thunk::DynamicUpdateSlice {
-        src,
-        dst,
-        start,
-        start_dtype,
-        outer,
-        extent,
-        rows,
-        row_bytes,
-    } = t
-    else {
-        unreachable!()
-    };
-    let (outer, extent, rows, row_bytes) = (
-        *outer as usize,
-        *extent as usize,
-        *rows as usize,
-        *row_bytes as usize,
-    );
-    if rows == 0 || row_bytes == 0 || rows > extent {
-        return;
-    }
-    let at = unsafe {
-        let p = base.add(*start);
-        match start_dtype {
-            mahbot_rlx_ir::DType::F32 => (p as *const f32).read_unaligned() as i64,
-            mahbot_rlx_ir::DType::F64 => (p as *const f64).read_unaligned() as i64,
-            mahbot_rlx_ir::DType::I32 => i64::from((p as *const i32).read_unaligned()),
-            mahbot_rlx_ir::DType::U32 => i64::from((p as *const u32).read_unaligned()),
-            mahbot_rlx_ir::DType::I64 => (p as *const i64).read_unaligned(),
-            other => panic!("dynamic_update_slice: start of dtype {other:?}"),
-        }
-    };
-    // Clamped, as JAX clamps: the rows always land inside the operand.
-    let at = at.clamp(0, (extent - rows) as i64) as usize;
-    let span = rows * row_bytes;
-    unsafe {
-        let from = base.add(*src);
-        let to = base.add(*dst);
-        for o in 0..outer {
-            std::ptr::copy(
-                from.add(o * span),
-                to.add(o * extent * row_bytes + at * row_bytes),
-                span,
-            );
         }
     }
 }
@@ -2041,232 +1593,6 @@ pub(crate) fn exec_concat_half(t: &Thunk, base: *mut u8) {
 }
 
 #[inline(always)]
-pub(crate) fn exec_scatter_add(t: &Thunk, base: *mut u8) {
-    let Thunk::ScatterAdd {
-        updates,
-        indices,
-        dst,
-        num_updates,
-        out_dim,
-        trailing,
-    } = t
-    else {
-        unreachable!()
-    };
-    {
-        let num_updates = *num_updates as usize;
-        let out_dim = *out_dim as usize;
-        let trailing = *trailing as usize;
-        unsafe {
-            let upd = sl(*updates, base, num_updates * trailing);
-            let ids = sl(*indices, base, num_updates);
-            let out = sl_mut(*dst, base, out_dim * trailing);
-            // Zero the output first — semantics are accumulate-into-zeros.
-            for v in out.iter_mut() {
-                *v = 0.0;
-            }
-            for i in 0..num_updates {
-                let row = ids[i] as usize;
-                debug_assert!(row < out_dim, "ScatterAdd index out of range");
-                let src_off = i * trailing;
-                let dst_off = row * trailing;
-                for j in 0..trailing {
-                    out[dst_off + j] += upd[src_off + j];
-                }
-            }
-        }
-    }
-}
-
-#[inline(always)]
-pub(crate) fn exec_scatter_nd(t: &Thunk, base: *mut u8) {
-    let Thunk::ScatterNd {
-        data,
-        indices,
-        updates,
-        dst,
-        data_shape,
-        indices_shape,
-        data_len,
-        updates_len,
-        indices_len,
-        indices_i64,
-        reduction,
-    } = t
-    else {
-        unreachable!()
-    };
-    let data_shape: Vec<usize> = data_shape.iter().map(|&d| d as usize).collect();
-    let indices_shape: Vec<usize> = indices_shape.iter().map(|&d| d as usize).collect();
-    let data_len = *data_len as usize;
-    let updates_len = *updates_len as usize;
-    let indices_len = *indices_len as usize;
-    unsafe {
-        let data_s = sl(*data, base, data_len);
-        let updates_s = sl(*updates, base, updates_len);
-        let out = sl_mut(*dst, base, data_len);
-        let idx_i64: Vec<i64> = if *indices_i64 != 0 {
-            let ptr = base.add(*indices) as *const i64;
-            std::slice::from_raw_parts(ptr, indices_len).to_vec()
-        } else {
-            sl(*indices, base, indices_len)
-                .iter()
-                .map(|&x| x as i64)
-                .collect()
-        };
-        let (offsets, slice) =
-            crate::onnx_indexing::scatter_nd_dst_offsets(&data_shape, &idx_i64, &indices_shape);
-        crate::onnx_indexing::scatter_nd_into_f32(
-            data_s, updates_s, out, &offsets, slice, *reduction,
-        );
-    }
-}
-
-fn load_indices_i64(base: *mut u8, off: usize, len: usize, as_i64: u8) -> Vec<i64> {
-    unsafe {
-        if as_i64 != 0 {
-            let ptr = base.add(off) as *const i64;
-            std::slice::from_raw_parts(ptr, len).to_vec()
-        } else {
-            sl(off, base, len).iter().map(|&x| x as i64).collect()
-        }
-    }
-}
-
-#[inline(always)]
-pub(crate) fn exec_scatter_elements(t: &Thunk, base: *mut u8) {
-    let Thunk::ScatterElements {
-        data,
-        indices,
-        updates,
-        dst,
-        data_shape,
-        indices_shape,
-        data_len,
-        updates_len,
-        indices_len,
-        indices_i64,
-        axis,
-        reduction,
-    } = t
-    else {
-        unreachable!()
-    };
-    let data_shape: Vec<usize> = data_shape.iter().map(|&d| d as usize).collect();
-    let idx_shape: Vec<usize> = indices_shape.iter().map(|&d| d as usize).collect();
-    unsafe {
-        let data_s = sl(*data, base, *data_len as usize);
-        let updates_s = sl(*updates, base, *updates_len as usize);
-        let out = sl_mut(*dst, base, *data_len as usize);
-        let idx = load_indices_i64(base, *indices, *indices_len as usize, *indices_i64);
-        crate::onnx_indexing::scatter_elements_f32(
-            data_s,
-            updates_s,
-            &idx,
-            out,
-            &data_shape,
-            &idx_shape,
-            *axis,
-            *reduction,
-        );
-    }
-}
-
-#[inline(always)]
-pub(crate) fn exec_gather_nd(t: &Thunk, base: *mut u8) {
-    let Thunk::GatherNd {
-        data,
-        indices,
-        dst,
-        data_shape,
-        indices_shape,
-        data_len,
-        indices_len,
-        out_len,
-        indices_i64,
-        batch_dims,
-    } = t
-    else {
-        unreachable!()
-    };
-    let data_shape: Vec<usize> = data_shape.iter().map(|&d| d as usize).collect();
-    let indices_shape: Vec<usize> = indices_shape.iter().map(|&d| d as usize).collect();
-    unsafe {
-        let data_s = sl(*data, base, *data_len as usize);
-        let out = sl_mut(*dst, base, *out_len as usize);
-        let idx = load_indices_i64(base, *indices, *indices_len as usize, *indices_i64);
-        let (offsets, slice) = crate::onnx_indexing::gather_nd_src_offsets(
-            &data_shape,
-            &idx,
-            &indices_shape,
-            (*batch_dims).max(0) as usize,
-        );
-        for (t, &off) in offsets.iter().enumerate() {
-            let d0 = t * slice;
-            for j in 0..slice {
-                if let (Some(&s), Some(d)) = (data_s.get(off + j), out.get_mut(d0 + j)) {
-                    *d = s;
-                }
-            }
-        }
-    }
-}
-
-#[inline(always)]
-pub(crate) fn exec_gather_elements(t: &Thunk, base: *mut u8) {
-    let Thunk::GatherElements {
-        data,
-        indices,
-        dst,
-        data_shape,
-        indices_shape,
-        data_len,
-        indices_len,
-        out_len,
-        indices_i64,
-        data_elem_bytes,
-        axis,
-    } = t
-    else {
-        unreachable!()
-    };
-    let data_shape: Vec<usize> = data_shape.iter().map(|&d| d as usize).collect();
-    let indices_shape: Vec<usize> = indices_shape.iter().map(|&d| d as usize).collect();
-    let elem_bytes = (*data_elem_bytes as usize).max(1);
-    unsafe {
-        let idx = load_indices_i64(base, *indices, *indices_len as usize, *indices_i64);
-        if elem_bytes == 4 {
-            // Fast path preserves the (well-tested) f32 element copy.
-            let data_s = sl(*data, base, *data_len as usize);
-            let out = sl_mut(*dst, base, *out_len as usize);
-            crate::onnx_indexing::gather_elements_f32(
-                data_s,
-                &idx,
-                out,
-                &data_shape,
-                &indices_shape,
-                *axis,
-            );
-        } else {
-            // Dtype-agnostic byte copy for I64/I8/… data (e.g. int64 token ids).
-            let data_b =
-                std::slice::from_raw_parts(base.add(*data), *data_len as usize * elem_bytes);
-            let out_b =
-                std::slice::from_raw_parts_mut(base.add(*dst), *out_len as usize * elem_bytes);
-            crate::onnx_indexing::gather_elements_bytes(
-                data_b,
-                &idx,
-                out_b,
-                &data_shape,
-                &indices_shape,
-                *axis,
-                elem_bytes,
-            );
-        }
-    }
-}
-
-#[inline(always)]
 pub(crate) fn exec_gather_axis(t: &Thunk, base: *mut u8) {
     let Thunk::GatherAxis {
         table,
@@ -2395,7 +1721,7 @@ pub(crate) fn exec_reverse(t: &Thunk, base: *mut u8) {
     }
 }
 
-/// Host-fallback entry for `Op::GatedDeltaNet` (unified-memory arena).
+/// Host-fallback entry for `Op::Reverse` (unified-memory arena).
 pub unsafe fn execute_reverse(
     src: usize,
     dst: usize,
@@ -2524,19 +1850,6 @@ pub(crate) fn region_cast_scalar(to: mahbot_rlx_ir::DType, v: f32) -> f32 {
     }
 }
 
-#[inline]
-pub(crate) fn region_compare_scalar(op: mahbot_rlx_ir::op::CmpOp, l: f32, r: f32) -> bool {
-    use mahbot_rlx_ir::op::CmpOp as C;
-    match op {
-        C::Eq => l == r,
-        C::Ne => l != r,
-        C::Lt => l < r,
-        C::Le => l <= r,
-        C::Gt => l > r,
-        C::Ge => l >= r,
-    }
-}
-
 /// Resolve one chain operand for output element `gid`: a previous step result (`scratch[s]`) or an
 /// external input read with broadcast (`input[gid % mod]`, scalar inputs read element 0).
 #[inline]
@@ -2595,20 +1908,6 @@ pub(crate) fn region_eval_elem(
             S::Activation(a, x) => region_activation_scalar(*a, r(x, &scratch)),
             S::Cast(to, x) => region_cast_scalar(*to, r(x, &scratch)),
             S::Binary(op, l, rr) => region_binary_scalar(*op, r(l, &scratch), r(rr, &scratch)),
-            S::Compare(op, l, rr) => {
-                if region_compare_scalar(*op, r(l, &scratch), r(rr, &scratch)) {
-                    1.0
-                } else {
-                    0.0
-                }
-            }
-            S::Where(c, t, f) => {
-                if r(c, &scratch) != 0.0 {
-                    r(t, &scratch)
-                } else {
-                    r(f, &scratch)
-                }
-            }
         };
     }
     scratch[chain.len() - 1]

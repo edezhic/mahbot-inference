@@ -21,7 +21,7 @@ name = "mahbot_rlx_wgpu"
 hand-run = []
 
 [build-dependencies]
-# Generates the unary/binary/elementwise-region/compare WGSL switches from the
+# Generates the unary/binary/elementwise-region WGSL switches from the
 # shared scalar-expression manifest and supplies the numeric/activation helpers
 # prepended to the hand-written shader mains.
 mahbot-rlxsl = { workspace = true }
@@ -295,10 +295,6 @@ name = "host_stage_cache_parity"
 required-features = ["hand-run"]
 
 [[test]]
-name = "hosted_audio_step_placement"
-required-features = ["hand-run"]
-
-[[test]]
 name = "kv_row_readback_step_counts"
 required-features = ["hand-run"]
 
@@ -419,10 +415,6 @@ name = "fast_math_option"
 required-features = ["hand-run"]
 
 [[test]]
-name = "folds_on_striped_arena"
-required-features = ["hand-run"]
-
-[[test]]
 name = "fused_matmul_bias_parity"
 required-features = ["hand-run"]
 
@@ -468,9 +460,5 @@ required-features = ["hand-run"]
 
 [[test]]
 name = "transpose_output"
-required-features = ["hand-run"]
-
-[[test]]
-name = "two_window_striped"
 required-features = ["hand-run"]
 

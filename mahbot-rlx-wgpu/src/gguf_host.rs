@@ -42,35 +42,6 @@ pub fn run_dequant_matmul_gguf(
     );
 }
 
-pub fn run_dequant_grouped_matmul_gguf(
-    arena: &Arena,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    m: usize,
-    k: usize,
-    n: usize,
-    num_experts: usize,
-    scheme_id: u32,
-    x_byte_off: usize,
-    w_byte_off: usize,
-    idx_byte_off: usize,
-    out_byte_off: usize,
-) {
-    let mut a = WgpuArena::new(arena, device, queue);
-    mahbot_rlx_gpu_host::run_dequant_grouped_matmul_gguf(
-        &mut a,
-        m,
-        k,
-        n,
-        num_experts,
-        scheme_id,
-        x_byte_off,
-        w_byte_off,
-        idx_byte_off,
-        out_byte_off,
-    );
-}
-
 pub fn run_dequant_matmul_mlx(
     arena: &Arena,
     device: &wgpu::Device,
@@ -97,40 +68,5 @@ pub fn run_dequant_matmul_mlx(
         scale_byte_off,
         zp_byte_off,
         out_byte_off,
-    );
-}
-
-pub fn run_dequant_grouped_matmul_mlx(
-    arena: &Arena,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    m: usize,
-    k: usize,
-    n: usize,
-    num_experts: usize,
-    scheme: mahbot_rlx_ir::quant::QuantScheme,
-    x_byte_off: usize,
-    w_byte_off: usize,
-    scale_byte_off: usize,
-    zp_byte_off: usize,
-    idx_byte_off: usize,
-    out_byte_off: usize,
-    scale_bf16: bool,
-) {
-    let mut a = WgpuArena::new(arena, device, queue);
-    mahbot_rlx_gpu_host::run_dequant_grouped_matmul_mlx(
-        &mut a,
-        m,
-        k,
-        n,
-        num_experts,
-        scheme,
-        x_byte_off,
-        w_byte_off,
-        scale_byte_off,
-        zp_byte_off,
-        idx_byte_off,
-        out_byte_off,
-        scale_bf16,
     );
 }

@@ -5,7 +5,7 @@
 //! Element-wise builders: binary ops, activations (plan #53).
 
 use crate::op::{Activation, BinaryOp};
-use crate::{DType, Graph, NodeId, Op, Shape};
+use crate::{Graph, NodeId, Op, Shape};
 
 impl Graph {
     /// Binary element-wise operation.
@@ -100,17 +100,5 @@ impl Graph {
             shape,
             None,
         )
-    }
-
-    pub fn complex_norm_sq(&mut self, z: NodeId) -> NodeId {
-        let z_shape = self.shape(z).clone();
-        debug_assert_eq!(
-            z_shape.dtype(),
-            DType::C64,
-            "complex_norm_sq: input must be C64, got {:?}",
-            z_shape.dtype()
-        );
-        let out_shape = Shape::from_dims(z_shape.dims(), DType::F32);
-        self.push(Op::ComplexNormSq, vec![z], out_shape, None)
     }
 }

@@ -9,37 +9,27 @@ use crate::buffer::{
 };
 use crate::device::wgpu_device;
 use crate::kernels::{
-    CopyParams, FRAMES_WORKGROUP, MatmulParams, NORM_VEC4_LANES, ada_layer_norm_kernel,
-    argmax_kernel, attention_band_kernel, attention_band_rows_for, attention_band_threads,
-    attention_decode_eligible, attention_decode_kernel, attention_decode_merge_kernel,
-    attention_decode_online_kernel, attention_kernel, attention_mask_kernel, axial_rope2d_kernel,
-    batch_elementwise_region_kernel, batch_norm_inference_kernel, binary_c64_kernel, binary_kernel,
-    cast_f32_to_f16_kernel, cast_kernel, compare_kernel, complex_cast_kernel,
-    complex_norm_sq_kernel, concat_kernel, concat_many_kernel, concat_vec4_kernel,
-    conjugate_c64_kernel, conv_transpose2d_kernel, conv_transpose3d_kernel, conv1d_implicit_kernel,
-    conv1d_kernel, conv1d_tiled_kernel, conv2d_kernel, conv3d_ctile_kernel, conv3d_kernel,
-    copy_sanitize_kernel, cum_scan_kernel, cumsum_kernel, dequant_matmul_kernel,
-    dequant_matmul_mlx_kernel, dequantize_i8_kernel, elementwise_region_kernel,
-    elementwise_region_spatial_kernel, expand_kernel, fft_butterfly_stage_kernel, fma_kernel,
-    frames_kernel, fused_conv_bias_act_kernel, fused_residual_ln_kernel,
+    CopyParams, MatmulParams, NORM_VEC4_LANES, argmax_kernel, attention_band_kernel,
+    attention_band_rows_for, attention_band_threads, attention_decode_eligible,
+    attention_decode_kernel, attention_decode_merge_kernel, attention_decode_online_kernel,
+    attention_kernel, attention_mask_kernel, batch_elementwise_region_kernel, binary_kernel,
+    cast_f32_to_f16_kernel, cast_kernel, concat_kernel, concat_many_kernel, concat_vec4_kernel,
+    conv_transpose2d_kernel, conv1d_implicit_kernel, conv1d_kernel, conv1d_tiled_kernel,
+    conv2d_kernel, dequant_matmul_kernel, dequant_matmul_mlx_kernel, dequantize_i8_kernel,
+    elementwise_region_kernel, expand_kernel, fused_conv_bias_act_kernel, fused_residual_ln_kernel,
     fused_residual_ln_tee_kernel, fused_residual_ln_tee_vec4_kernel,
-    fused_residual_rms_norm_kernel, fused_swiglu_kernel, gated_delta_net_kernel,
-    gated_residual_kernel, gather_axis_kernel, gather_elements_kernel, gather_kernel,
-    gather_nd_kernel, gather_packed_kernel, group_norm_kernel, grouped_matmul_kernel, gru_kernel,
-    im2col2d_kernel, layer_norm2d_kernel, layernorm_kernel, layernorm_vec4_kernel, lstm_kernel,
-    mamba2_kernel, matmul_bf16w_kernel, matmul_coop_f16_f32acc_kernel,
-    matmul_coop_f16_vulkan_active_kernel, matmul_coop_f32_active_kernel,
-    matmul_coop_f32_direct_kernel, matmul_coop16_kernel, matmul_f16_compute_kernel,
-    matmul_f16w_kernel, matmul_gemv_kernel, matmul_kernel, matmul_qkv_coop_f16_vk_active_kernel,
-    matmul_qkv_coop_f32_kernel, matmul_qkv_kernel, matmul_wide_active_kernel, narrow_kernel,
-    narrow_split_kernel, narrow_vec4_kernel, norm_rope_kernel, note_attention_band_route,
-    note_attention_decomposed_route, note_attention_route, pool1d_kernel, pool2d_kernel,
-    pool3d_kernel, quantize_i8_kernel, reduce_kernel, resize_nearest2x_kernel, reverse_kernel,
-    rnn_kernel, rope_kernel, round_to_format_kernel, sample_kernel, scaled_matmul_decode_kernel,
-    scaled_quant_scale_kernel, scaled_quantize_kernel, scatter_add_kernel, scatter_elements_kernel,
-    scatter_nd_reduce_kernel, selective_scan_kernel, snake_beta_kernel, softmax_kernel,
-    topk_kernel, transpose_kernel, transpose_vec4_kernel, unary_kernel, welch_peaks_gpu_kernel,
-    where_kernel,
+    fused_residual_rms_norm_kernel, fused_swiglu_kernel, gated_residual_kernel, gather_axis_kernel,
+    gather_kernel, gather_packed_kernel, im2col2d_kernel, layer_norm2d_kernel, layernorm_kernel,
+    layernorm_vec4_kernel, matmul_coop_f16_f32acc_kernel, matmul_coop_f16_vulkan_active_kernel,
+    matmul_coop_f32_active_kernel, matmul_coop_f32_direct_kernel, matmul_coop16_kernel,
+    matmul_f16_compute_kernel, matmul_f16w_kernel, matmul_gemv_kernel, matmul_kernel,
+    matmul_qkv_coop_f16_vk_active_kernel, matmul_qkv_coop_f32_kernel, matmul_qkv_kernel,
+    matmul_wide_active_kernel, narrow_kernel, narrow_split_kernel, narrow_vec4_kernel,
+    norm_rope_kernel, note_attention_band_route, note_attention_decomposed_route,
+    note_attention_route, quantize_i8_kernel, reduce_kernel, reverse_kernel, rope_kernel,
+    round_to_format_kernel, sample_kernel, scaled_matmul_decode_kernel, scaled_quant_scale_kernel,
+    scaled_quantize_kernel, snake_beta_kernel, softmax_kernel, transpose_kernel,
+    transpose_vec4_kernel, unary_kernel,
 };
 
 use super::*;
@@ -96,7 +86,7 @@ impl WgpuExecutable {
                 || self
                     .buffer_copy_route_now(step, host_cache, dev)
                     .is_some_and(CopyRoute::joins_batch));
-        step_is_tail_host(step) || (step_runs_on_host(step) && !joins)
+        step_runs_on_host(step) && !joins
     }
 
     /// The run path's route answer for a copy `step`, or `None` for every other step kind. **This is
@@ -524,60 +514,6 @@ impl WgpuExecutable {
         self.in_snapshot = false;
     }
 
-    fn buffer_copy_is_gpu_only(&self, step: &Step) -> bool {
-        let Some((src_byte_off, dst_byte_off, nbytes)) = step.copy_geometry().map(|c| c.extent())
-        else {
-            return false;
-        };
-        // The weight and two-window routes answer for a contiguous copy only; a row move's device
-        // route is the single window over its extent.
-        if !matches!(step, Step::BufferCopyRows { .. })
-            && (weight_to_act_copy(src_byte_off, dst_byte_off)
-                || buffer_copy_two_windows(&self.arena, src_byte_off, dst_byte_off, nbytes)
-                    .is_some())
-        {
-            return true;
-        }
-        crate::device::wgpu_device().is_some_and(|dev| {
-            buffer_copy_gpu_window(
-                &self.arena,
-                src_byte_off,
-                dst_byte_off,
-                nbytes,
-                dev.device.limits().max_storage_buffer_binding_size,
-            )
-            .is_some()
-        })
-    }
-
-    /// True when the schedule holds a step whose host arm reads the arena back to the CPU — a host
-    /// op, or a copy no route can bind. The row move's host arm is one batched device copy and does
-    /// not count.
-    pub fn blocks_on_host(&self) -> bool {
-        if mahbot_rlx_ir::env::flag("RLX_WGPU_STRIPE_VERBOSE") {
-            for s in &self.schedule {
-                if let Some((src_byte_off, dst_byte_off, bytes)) =
-                    s.copy_geometry().map(|c| c.extent())
-                    && !self.buffer_copy_is_gpu_only(s)
-                {
-                    eprintln!(
-                        "[mahbot-rlx-wgpu] host {} {src_byte_off:#x} -> {dst_byte_off:#x} ({bytes} B), sharded {} shard {}",
-                        step_name(s),
-                        self.arena.is_sharded(),
-                        self.arena.shard_size
-                    );
-                }
-            }
-        }
-        self.schedule.iter().any(|s| {
-            (super::step_runs_on_host(s)
-                && !gguf_step_is_gpu_only(s, self.active_extent, self.dequant_slab)
-                && !self.buffer_copy_is_gpu_only(s)
-                && !matches!(s, Step::BufferCopyRows { .. }))
-                || super::step_is_tail_host(s)
-        })
-    }
-
     pub fn host_plan(&self) -> super::HostPlan {
         super::host_plan(&self.schedule)
     }
@@ -585,62 +521,6 @@ impl WgpuExecutable {
     pub fn host_summary(&self) -> Option<String> {
         let plan = self.host_plan();
         (!plan.is_empty()).then(|| plan.summary())
-    }
-
-    pub(crate) fn run_tail_host_audio_ops(&self, dev: &crate::device::WgpuDevice) {
-        if !self.schedule.iter().any(step_is_tail_host) {
-            return;
-        }
-        for step in &self.schedule {
-            if !step_is_tail_host(step) {
-                continue;
-            }
-            match step {
-                Step::WelchPeaksHost {
-                    spec_byte_off,
-                    dst_byte_off,
-                    welch_batch,
-                    n_fft,
-                    n_segments,
-                    k,
-                } => {
-                    crate::welch_peaks_host::run_welch_peaks(
-                        &self.arena,
-                        &dev.device,
-                        &dev.queue,
-                        *spec_byte_off as usize,
-                        *dst_byte_off as usize,
-                        *welch_batch as usize,
-                        *n_fft as usize,
-                        *n_segments as usize,
-                        *k as usize,
-                    );
-                }
-                Step::LogMelHost {
-                    spec_byte_off,
-                    filt_byte_off,
-                    dst_byte_off,
-                    outer,
-                    n_fft,
-                    n_bins,
-                    n_mels,
-                } => {
-                    crate::log_mel_host::run_log_mel(
-                        &self.arena,
-                        &dev.device,
-                        &dev.queue,
-                        *spec_byte_off as usize,
-                        *filt_byte_off as usize,
-                        *dst_byte_off as usize,
-                        *outer as usize,
-                        *n_fft as usize,
-                        *n_bins as usize,
-                        *n_mels as usize,
-                    );
-                }
-                _ => {}
-            }
-        }
     }
 
     pub(crate) fn run_inner(&mut self, inputs: &[(&str, &[f32])]) -> Vec<Vec<f32>> {
@@ -737,16 +617,10 @@ impl WgpuExecutable {
                     Step::KvUnpack { params, .. } => {
                         write_uniform(&dev.queue, &self.uniforms[gpu_ui], params);
                     }
-                    Step::IndexingNd { params, .. } => {
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], params);
-                    }
                     Step::ScaledLowp { params, .. } => {
                         write_uniform(&dev.queue, &self.uniforms[gpu_ui], params);
                     }
                     Step::QuantI8 { params, .. } => {
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], params);
-                    }
-                    Step::BatchNormInference { params, .. } => {
                         write_uniform(&dev.queue, &self.uniforms[gpu_ui], params);
                     }
                     Step::Matmul {
@@ -791,19 +665,13 @@ impl WgpuExecutable {
                         };
                         write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
-                    Step::Binary { params } | Step::Compare { params } => {
+                    Step::Binary { params } => {
                         self.write_scaled(dev, gpu_ui, params, |p| p.n = scale(p.n));
                     }
                     Step::SnakeBeta { params } => {
                         self.write_scaled(dev, gpu_ui, params, |p| p.outer = scale(p.outer));
                     }
                     Step::Unary { params, .. } => {
-                        self.write_scaled(dev, gpu_ui, params, |p| p.n = scale(p.n));
-                    }
-                    Step::Where { params } => {
-                        self.write_scaled(dev, gpu_ui, params, |p| p.n = scale(p.n));
-                    }
-                    Step::Fma { params } => {
                         self.write_scaled(dev, gpu_ui, params, |p| p.n = scale(p.n));
                     }
                     Step::Reduce { params } => {
@@ -818,37 +686,15 @@ impl WgpuExecutable {
                     Step::LayerNorm { params } => {
                         self.write_scaled(dev, gpu_ui, params, |p| p.outer = scale(p.outer));
                     }
-                    Step::GroupNorm { params } => {
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], params);
-                    }
                     Step::LayerNorm2d { params } => {
-                        // Same as GroupNorm: NCHW geometry is fixed and the step is never scaled, so the params go out
-                        // verbatim.
+                        // NCHW geometry is fixed and the step is never scaled, so the params go out verbatim.
                         write_uniform(&dev.queue, &self.uniforms[gpu_ui], params);
                     }
                     Step::FusedSwiGLU { params } => {
                         self.write_scaled(dev, gpu_ui, params, |p| p.outer = scale(p.outer));
                     }
-                    Step::Cumsum { params } => {
-                        self.write_scaled(dev, gpu_ui, params, |p| p.outer = scale(p.outer));
-                    }
-                    Step::CumScan { params } => {
-                        self.write_scaled(dev, gpu_ui, params, |p| p.outer = scale(p.outer));
-                    }
                     Step::Cast { params } => {
                         self.write_scaled(dev, gpu_ui, params, |p| p.n = scale(p.n));
-                    }
-                    Step::ComplexCast { params } => {
-                        self.write_scaled(dev, gpu_ui, params, |p| p.n = scale(p.n));
-                    }
-                    Step::BinaryC64 { params } => {
-                        self.write_scaled(dev, gpu_ui, params, |p| p.n = scale(p.n));
-                    }
-                    Step::ComplexNormSq { params } | Step::ConjugateC64 { params } => {
-                        self.write_scaled(dev, gpu_ui, params, |p| p.n = scale(p.n));
-                    }
-                    Step::FftButterflyStage { params } => {
-                        self.write_scaled(dev, gpu_ui, params, |p| p.batch = scale(p.batch));
                     }
                     Step::BufferCopy { .. } | Step::BufferCopyRows { .. } => {}
                     Step::ElementwiseRegion { params } => {
@@ -942,21 +788,6 @@ impl WgpuExecutable {
                     Step::Argmax { params } => {
                         self.write_scaled(dev, gpu_ui, params, |p| p.outer = scale(p.outer));
                     }
-                    Step::Pool2d { params } => {
-                        self.write_scaled(dev, gpu_ui, params, |p| p.n = scale(p.n));
-                    }
-                    Step::ResizeNearest2x { params } => {
-                        let mut p = *params;
-                        p.planes = scale(p.planes);
-                        p.n_total = p.planes * 4 * p.h * p.w;
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
-                    }
-                    Step::AxialRope2d { params } => {
-                        let mut p = *params;
-                        p.batch = scale(p.batch);
-                        p.n_total = p.batch * p.seq * p.hidden;
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
-                    }
                     Step::RoundToFormat { params } => {
                         self.write_scaled(dev, gpu_ui, params, |p| p.n = scale(p.n));
                     }
@@ -969,69 +800,14 @@ impl WgpuExecutable {
                     Step::FusedConvBiasAct { params } => {
                         self.write_scaled(dev, gpu_ui, params, |p| p.n = scale(p.n));
                     }
-                    Step::Pool1d { params } => {
-                        self.write_scaled(dev, gpu_ui, params, |p| p.n = scale(p.n));
-                    }
-                    Step::Pool3d { params } => {
-                        self.write_scaled(dev, gpu_ui, params, |p| p.n = scale(p.n));
-                    }
                     Step::Conv1d { params } => {
-                        self.write_scaled(dev, gpu_ui, params, |p| p.n = scale(p.n));
-                    }
-                    Step::Conv3d { params } => {
                         self.write_scaled(dev, gpu_ui, params, |p| p.n = scale(p.n));
                     }
                     Step::ConvTranspose2d { params } | Step::ConvTranspose2dTiled { params } => {
                         self.write_scaled(dev, gpu_ui, params, |p| p.n = scale(p.n));
                     }
-                    Step::ConvTranspose3d { params } => {
-                        self.write_scaled(dev, gpu_ui, params, |p| p.n = scale(p.n));
-                    }
-                    Step::ScatterAdd { params } => {
-                        let mut p = *params;
-                        if p.op == 1 {
-                            p.num_updates = scale(p.num_updates);
-                        }
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
-                    }
-                    Step::TopK { params } => {
-                        self.write_scaled(dev, gpu_ui, params, |p| p.outer = scale(p.outer));
-                    }
-                    Step::WelchPeaksGpu { params } => {
-                        self.write_scaled(dev, gpu_ui, params, |p| {
-                            p.welch_batch = scale(p.welch_batch)
-                        });
-                    }
-                    Step::Frames { params } => {
-                        self.write_scaled(dev, gpu_ui, params, |p| p.total = scale(p.total));
-                    }
-                    Step::GroupedMatmul { params } => {
-                        self.write_scaled(dev, gpu_ui, params, |p| p.m = scale(p.m));
-                    }
                     Step::Sample { params } => {
                         self.write_scaled(dev, gpu_ui, params, |p| p.outer = scale(p.outer));
-                    }
-                    Step::SelectiveScan { params } => {
-                        self.write_scaled(dev, gpu_ui, params, |p| p.seq = scale(p.seq));
-                    }
-                    Step::Mamba2 { params } => {
-                        self.write_scaled(dev, gpu_ui, params, |p| p.seq = scale(p.seq));
-                    }
-                    Step::Gru { params } => {
-                        self.write_scaled(dev, gpu_ui, params, |p| p.seq = scale(p.seq));
-                    }
-                    Step::Rnn { params } => {
-                        self.write_scaled(dev, gpu_ui, params, |p| p.seq = scale(p.seq));
-                    }
-                    Step::LstmGpu { params } => {
-                        self.write_scaled(dev, gpu_ui, params, |p| p.seq = scale(p.seq));
-                    }
-                    Step::GatedDeltaNet {
-                        params,
-                        use_gpu: true,
-                        ..
-                    } => {
-                        self.write_scaled(dev, gpu_ui, params, |p| p.seq = scale(p.seq));
                     }
                     Step::DequantMatmul { params } => {
                         self.write_scaled(dev, gpu_ui, params, |p| p.m = scale(p.m));
@@ -1046,36 +822,17 @@ impl WgpuExecutable {
                     | Step::DequantMatmulInt8Host { .. }
                     | Step::DequantMatmulMlxHost { .. }
                     | Step::Conv2dHost { .. }
-                    | Step::DequantGroupedMatmulGguf { .. }
-                    | Step::DequantGroupedMatmulMlxHost { .. }
-                    | Step::GatedDeltaNet { use_gpu: false, .. }
-                    | Step::Lstm { .. }
                     | Step::ConvTranspose2dHost { .. }
-                    | Step::ConvTranspose3dHost { .. }
-                    | Step::GroupNormHost { .. }
                     | Step::LayerNorm2dHost { .. }
-                    | Step::ResizeNearest2xHost { .. }
                     | Step::ReverseHost { .. }
                     | Step::ArgReduceHost { .. }
-                    | Step::AxialRope2dHost { .. }
-                    | Step::GruHost { .. }
-                    | Step::RnnHost { .. }
                     | Step::CustomHost { .. }
-                    | Step::FftHost { .. }
-                    | Step::FftQHost { .. }
-                    | Step::ScanHost { .. }
                     | Step::HostOp { .. }
-                    | Step::CpuIndexing { .. }
                     | Step::ConcatHost { .. }
                     | Step::ConcatHostPieces { .. }
                     | Step::TransposeHost { .. }
                     | Step::NarrowHost { .. }
-                    | Step::ExpandHost { .. }
-                    | Step::Im2ColHost { .. }
-                    | Step::RngNormalHost { .. }
-                    | Step::RngUniformHost { .. }
-                    | Step::WelchPeaksHost { .. }
-                    | Step::LogMelHost { .. } => {}
+                    | Step::ExpandHost { .. } => {}
                     Step::FusedResidualLn { params } => {
                         self.write_scaled(dev, gpu_ui, params, |p| p.outer = scale(p.outer));
                     }
@@ -1083,9 +840,6 @@ impl WgpuExecutable {
                         self.write_scaled(dev, gpu_ui, params, |p| p.outer = scale(p.outer));
                     }
                     Step::FusedResidualRmsNorm { params } => {
-                        self.write_scaled(dev, gpu_ui, params, |p| p.outer = scale(p.outer));
-                    }
-                    Step::AdaLayerNorm { params } => {
                         self.write_scaled(dev, gpu_ui, params, |p| p.outer = scale(p.outer));
                     }
                     Step::GatedResidual { params } => {
@@ -1107,13 +861,8 @@ impl WgpuExecutable {
                     .iter()
                     .filter(|s| step_runs_on_host(s))
                     .count();
-                let tail = self
-                    .schedule
-                    .iter()
-                    .filter(|s| step_is_tail_host(s))
-                    .count();
                 eprintln!(
-                    "[wgpu-counters] steps={} host={host} tail_host={tail} uniforms={} \
+                    "[wgpu-counters] steps={} host={host} uniforms={} \
                      bind_groups={} final_gpu_ui={gpu_ui}",
                     self.schedule.len(),
                     self.uniforms.len(),
@@ -1128,7 +877,6 @@ impl WgpuExecutable {
         let no_gemv = mahbot_rlx_ir::env::flag("RLX_WGPU_NO_GEMV");
         let mm_w_active = matmul_wide_active_kernel(&dev.device);
         let mm_f16w = matmul_f16w_kernel(&dev.device);
-        let mm_bf16w = matmul_bf16w_kernel(&dev.device);
         let mm_f16c = matmul_f16_compute_kernel(&dev.device);
         let mm_coop = matmul_coop16_kernel(&dev.device);
         let mm_coop_f16acc = matmul_coop_f16_f32acc_kernel(&dev.device);
@@ -1138,9 +886,6 @@ impl WgpuExecutable {
         let bk = binary_kernel(&dev.device);
         let sbk = snake_beta_kernel(&dev.device);
         let uk = unary_kernel(&dev.device);
-        let ck = compare_kernel(&dev.device);
-        let wk = where_kernel(&dev.device);
-        let fk = fma_kernel(&dev.device);
         let one_op_per_pass = mahbot_rlx_ir::env::flag("RLX_WGPU_ONE_OP_PER_PASS")
             || self.snapshot_stop.is_some()
             || crate::step_profile::active();
@@ -1207,10 +952,6 @@ impl WgpuExecutable {
                         report.begin_pass(&mut enc)
                     };
                     while step_i < self.schedule.len() {
-                        if step_is_tail_host(&self.schedule[step_i]) {
-                            step_i += 1;
-                            continue;
-                        }
                         if self.static_once_done && self.static_once_steps.contains(&step_i) {
                             let step = &self.schedule[step_i];
                             if step_runs_on_host(step) {
@@ -1319,21 +1060,13 @@ impl WgpuExecutable {
                                     coop_f16_vk_bind_group(self, step_i, gpu_bi, coop_f16_wide),
                                     &[],
                                 );
-                                // Kernel selection: specialized arms first (Bf16Packed, cooperative f16/f32), then f16 compute
+                                // Kernel selection: specialized arms first (cooperative f16/f32), then f16 compute
                                 // (compute_precision == F16 + b_is_param + SHADER_F16 → matmul_f16_compute: f16 multiply, f32 acc
                                 // — 2× ALU on Apple), legacy RLX_WGPU_F16_WEIGHTS opt-in → matmul_f16w (storage-only f16;
                                 // experimental, currently regresses on Apple), gemv (m ≤ 4), wide-N (m ≥ 32, n ≥ 64) →
                                 // matmul_wide, otherwise → matmul (small/skinny).
                                 let f16w_opt_in = mahbot_rlx_ir::env::flag("RLX_WGPU_F16_WEIGHTS");
-                                if *b_is_param && *compute_precision == MatmulCompute::Bf16Packed {
-                                    crate::backend::bf16_packed_dispatch_inc();
-                                    pass.set_pipeline(&mm_bf16w.pipeline);
-                                    pass.dispatch_workgroups(
-                                        n.div_ceil(32),
-                                        m_s.div_ceil(32),
-                                        *batch,
-                                    );
-                                } else if let Some(f16acc) = mm_coop_f16acc.as_ref()
+                                if let Some(f16acc) = mm_coop_f16acc.as_ref()
                                     && (*compute_precision == MatmulCompute::CoopF16F32Acc
                                         || *compute_precision
                                             == MatmulCompute::CoopF16F32AccScratch)
@@ -1492,14 +1225,6 @@ impl WgpuExecutable {
                                 );
                                 self.launch(&mut pass, sbk, gpu_bi, grid);
                             }
-                            Step::Compare { params } => {
-                                let n_s = scale(params.n);
-                                if n_s == 0 {
-                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
-                                    continue;
-                                }
-                                self.launch_1d(&mut pass, ck, gpu_bi, n_s, 64);
-                            }
                             Step::Unary { params } => {
                                 let n_s = scale(params.n);
                                 if n_s == 0 {
@@ -1507,22 +1232,6 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 self.launch_1d(&mut pass, uk, gpu_bi, n_s, 64);
-                            }
-                            Step::Where { params } => {
-                                let n_s = scale(params.n);
-                                if n_s == 0 {
-                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
-                                    continue;
-                                }
-                                self.launch_1d(&mut pass, wk, gpu_bi, n_s, 64);
-                            }
-                            Step::Fma { params } => {
-                                let n_s = scale(params.n);
-                                if n_s == 0 {
-                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
-                                    continue;
-                                }
-                                self.launch_1d(&mut pass, fk, gpu_bi, n_s, 64);
                             }
                             Step::Reduce { params } => {
                                 let outer_s = scale(params.outer);
@@ -1580,67 +1289,6 @@ impl WgpuExecutable {
                                 let grid = dispatch_dims(outer_s.saturating_mul(lanes), lanes);
                                 self.launch(&mut pass, lk, gpu_bi, grid);
                             }
-                            Step::GroupNorm { params } => {
-                                if params.groups_total == 0 || params.group_elems == 0 {
-                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
-                                    continue;
-                                }
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                if params.chunks > 1 {
-                                    let [partial, apply, head] = if params.half != 0 {
-                                        [
-                                            "group_norm_partial",
-                                            "group_norm_apply",
-                                            "group_norm_head",
-                                        ]
-                                        .map(|e| {
-                                            crate::kernels::half_kernel(
-                                                &dev.device,
-                                                e,
-                                                params.split != 0,
-                                                params.half,
-                                            )
-                                        })
-                                    } else if params.split != 0 {
-                                        [
-                                            "group_norm_partial",
-                                            "group_norm_apply",
-                                            "group_norm_head",
-                                        ]
-                                        .map(|e| crate::kernels::two_window_kernel(&dev.device, e))
-                                    } else {
-                                        let k =
-                                            crate::kernels::group_norm_split_kernels(&dev.device);
-                                        [&k[0], &k[1], &k[2]]
-                                    };
-                                    let wgs = params.groups_total.saturating_mul(params.chunks);
-                                    for (k, n) in
-                                        [(partial, wgs), (apply, wgs), (head, params.groups_total)]
-                                    {
-                                        pass.set_pipeline(&k.pipeline);
-                                        let (gx, gy, gz) =
-                                            dispatch_dims(n.saturating_mul(256), 256);
-                                        pass.dispatch_workgroups(gx, gy, gz);
-                                    }
-                                } else {
-                                    let gk = if params.half != 0 {
-                                        crate::kernels::half_kernel(
-                                            &dev.device,
-                                            "group_norm",
-                                            params.split != 0,
-                                            params.half,
-                                        )
-                                    } else if params.split != 0 {
-                                        crate::kernels::two_window_kernel(&dev.device, "group_norm")
-                                    } else {
-                                        group_norm_kernel(&dev.device)
-                                    };
-                                    pass.set_pipeline(&gk.pipeline);
-                                    let (gx, gy, gz) =
-                                        dispatch_dims(params.groups_total.saturating_mul(256), 256);
-                                    pass.dispatch_workgroups(gx, gy, gz);
-                                }
-                            }
                             Step::LayerNorm2d { params } => {
                                 if params.positions == 0 || params.c == 0 {
                                     advance_skipped(step, &mut gpu_bi, &mut step_i);
@@ -1660,24 +1308,6 @@ impl WgpuExecutable {
                                 let grid = dispatch_dims(outer_s.saturating_mul(params.n_half), 64);
                                 self.launch(&mut pass, k, gpu_bi, grid);
                             }
-                            Step::Cumsum { params } => {
-                                let outer_s = scale(params.outer);
-                                if outer_s == 0 {
-                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
-                                    continue;
-                                }
-                                let ck2 = cumsum_kernel(&dev.device);
-                                self.launch_1d(&mut pass, ck2, gpu_bi, outer_s, 64);
-                            }
-                            Step::CumScan { params } => {
-                                let outer_s = scale(params.outer);
-                                if outer_s == 0 {
-                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
-                                    continue;
-                                }
-                                let ck2 = cum_scan_kernel(&dev.device);
-                                self.launch_1d(&mut pass, ck2, gpu_bi, outer_s, 64);
-                            }
                             Step::Cast { params } => {
                                 let n_s = scale(params.n);
                                 if n_s == 0 {
@@ -1686,52 +1316,6 @@ impl WgpuExecutable {
                                 }
                                 let cast_k = cast_kernel(&dev.device);
                                 self.launch_1d(&mut pass, cast_k, gpu_bi, n_s, 64);
-                            }
-                            Step::ComplexCast { params } => {
-                                let n_s = scale(params.n);
-                                if n_s == 0 {
-                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
-                                    continue;
-                                }
-                                let k = complex_cast_kernel(&dev.device);
-                                self.launch_1d(&mut pass, k, gpu_bi, n_s, 64);
-                            }
-                            Step::BinaryC64 { params } => {
-                                let n_s = scale(params.n);
-                                if n_s == 0 {
-                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
-                                    continue;
-                                }
-                                let k = binary_c64_kernel(&dev.device);
-                                self.launch_1d(&mut pass, k, gpu_bi, n_s, 64);
-                            }
-                            Step::ComplexNormSq { params } => {
-                                let n_s = scale(params.n);
-                                if n_s == 0 {
-                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
-                                    continue;
-                                }
-                                let k = complex_norm_sq_kernel(&dev.device);
-                                self.launch_1d(&mut pass, k, gpu_bi, n_s, 64);
-                            }
-                            Step::ConjugateC64 { params } => {
-                                let n_s = scale(params.n);
-                                if n_s == 0 {
-                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
-                                    continue;
-                                }
-                                let k = conjugate_c64_kernel(&dev.device);
-                                self.launch_1d(&mut pass, k, gpu_bi, n_s, 64);
-                            }
-                            Step::FftButterflyStage { params } => {
-                                let batch_s = scale(params.batch);
-                                let n = batch_s.saturating_mul(params.half);
-                                if n == 0 {
-                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
-                                    continue;
-                                }
-                                let k = fft_butterfly_stage_kernel(&dev.device);
-                                self.launch_1d(&mut pass, k, gpu_bi, n, 64);
                             }
                             Step::DequantMatmulGguf {
                                 m,
@@ -1810,23 +1394,10 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                if params.prologue
-                                    == mahbot_rlx_ir::REGION_PROLOGUE_RESIZE_NEAREST_2X_NCHW
-                                {
-                                    let ek = elementwise_region_spatial_kernel(&dev.device);
-                                    pass.set_pipeline(&ek.pipeline);
-                                    let (gx, gy, gz) = dispatch_prologue_nchw(
-                                        params.out_w,
-                                        params.out_h,
-                                        params.out_n * params.out_c,
-                                    );
-                                    pass.dispatch_workgroups(gx, gy, gz);
-                                } else {
-                                    let ek = elementwise_region_kernel(&dev.device);
-                                    pass.set_pipeline(&ek.pipeline);
-                                    let (gx, gy, gz) = dispatch_dims(len_s, 64);
-                                    pass.dispatch_workgroups(gx, gy, gz);
-                                }
+                                let ek = elementwise_region_kernel(&dev.device);
+                                pass.set_pipeline(&ek.pipeline);
+                                let (gx, gy, gz) = dispatch_dims(len_s, 64);
+                                pass.dispatch_workgroups(gx, gy, gz);
                             }
                             Step::BatchElementwiseRegion { params } => {
                                 let slice_len_s = scale(params.slice_len);
@@ -2060,14 +1631,6 @@ impl WgpuExecutable {
                                 };
                                 self.launch_1d(&mut pass, k, gpu_bi, *threads, 64);
                             }
-                            Step::BatchNormInference { threads, .. } => {
-                                if *threads == 0 {
-                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
-                                    continue;
-                                }
-                                let k = batch_norm_inference_kernel(&dev.device);
-                                self.launch_1d(&mut pass, k, gpu_bi, *threads, 64);
-                            }
                             Step::ScaledLowp {
                                 params,
                                 kernel,
@@ -2097,28 +1660,6 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 self.launch_1d(&mut pass, k, gpu_bi, *threads, 64);
-                            }
-                            Step::IndexingNd { params, kernel, .. } => {
-                                if params.n == 0 {
-                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
-                                    continue;
-                                }
-                                let k = match kernel {
-                                    IndexingNdKernel::GatherNd => gather_nd_kernel(&dev.device),
-                                    IndexingNdKernel::GatherElements => {
-                                        gather_elements_kernel(&dev.device)
-                                    }
-                                    IndexingNdKernel::ScatterElements => {
-                                        scatter_elements_kernel(&dev.device)
-                                    }
-                                    IndexingNdKernel::ScatterNd => {
-                                        scatter_nd_reduce_kernel(&dev.device)
-                                    }
-                                    IndexingNdKernel::CopySanitize => {
-                                        copy_sanitize_kernel(&dev.device)
-                                    }
-                                };
-                                self.launch_1d(&mut pass, k, gpu_bi, params.n, 64);
                             }
                             Step::Expand { params, .. } => {
                                 let total_s =
@@ -2151,15 +1692,6 @@ impl WgpuExecutable {
                                 let rk = reverse_kernel(&dev.device);
                                 self.launch_1d(&mut pass, rk, gpu_bi, total_s, 64);
                             }
-                            Step::ResizeNearest2x { params } => {
-                                let total = scale(params.planes) * 4 * params.h * params.w;
-                                if total == 0 {
-                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
-                                    continue;
-                                }
-                                let pk = resize_nearest2x_kernel(&dev.device);
-                                self.launch_1d(&mut pass, pk, gpu_bi, total, 64);
-                            }
                             Step::RoundToFormat { params } => {
                                 let n_s = scale(params.n);
                                 if n_s == 0 {
@@ -2186,26 +1718,6 @@ impl WgpuExecutable {
                                 let amk = argmax_kernel(&dev.device);
                                 let grid = dispatch_dims(outer_s.saturating_mul(64), 64);
                                 self.launch(&mut pass, amk, gpu_bi, grid);
-                            }
-                            Step::Pool2d { params } => {
-                                let n_s = scale(params.n);
-                                if n_s == 0 {
-                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
-                                    continue;
-                                }
-                                let pk = pool2d_kernel(&dev.device);
-                                let total = n_s * params.c * params.h_out * params.w_out;
-                                self.launch_1d(&mut pass, pk, gpu_bi, total, 64);
-                            }
-                            Step::AxialRope2d { params } => {
-                                let batch_s = scale(params.batch);
-                                if batch_s == 0 {
-                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
-                                    continue;
-                                }
-                                let total = batch_s * params.seq * params.hidden;
-                                let pk = axial_rope2d_kernel(&dev.device);
-                                self.launch_1d(&mut pass, pk, gpu_bi, total, 64);
                             }
                             Step::Conv2d { params } => {
                                 let n_s = scale(params.n);
@@ -2249,27 +1761,6 @@ impl WgpuExecutable {
                                 let (gx, gy, _) = dispatch_dims(total, 64);
                                 self.launch(&mut pass, imk, gpu_bi, (gx, gy, (*images).max(1)));
                             }
-                            Step::Pool1d { params } => {
-                                let n_s = scale(params.n);
-                                if n_s == 0 {
-                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
-                                    continue;
-                                }
-                                let pk = pool1d_kernel(&dev.device);
-                                let total = n_s * params.c * params.l_out;
-                                self.launch_1d(&mut pass, pk, gpu_bi, total, 64);
-                            }
-                            Step::Pool3d { params } => {
-                                let n_s = scale(params.n);
-                                if n_s == 0 {
-                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
-                                    continue;
-                                }
-                                let pk = pool3d_kernel(&dev.device);
-                                let total =
-                                    n_s * params.c * params.d_out * params.h_out * params.w_out;
-                                self.launch_1d(&mut pass, pk, gpu_bi, total, 64);
-                            }
                             Step::Conv1d { params } => {
                                 let n_s = scale(params.n);
                                 if n_s == 0 {
@@ -2289,129 +1780,6 @@ impl WgpuExecutable {
                                     1,
                                 );
                                 self.launch(&mut pass, ck, gpu_bi, grid);
-                            }
-                            Step::Conv3d { params } => {
-                                let n_s = scale(params.n);
-                                if n_s == 0 {
-                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
-                                    continue;
-                                }
-                                let tiled = params.groups <= 1
-                                    && !mahbot_rlx_ir::env::flag("RLX_WGPU_CONV3D_SCALAR");
-                                let spatial = params.d_out * params.h_out * params.w_out;
-                                let w1 = mahbot_rlx_ir::env::flag("RLX_WGPU_CONV3D_NO_W2");
-                                let w2 = !w1 && mahbot_rlx_ir::env::flag("RLX_WGPU_CONV3D_W2");
-                                let c8 = !w1
-                                    && !w2
-                                    && params.c_out > 4
-                                    && !mahbot_rlx_ir::env::flag("RLX_WGPU_CONV3D_NO_C8");
-                                let w4_total = |tile: u32| {
-                                    n_s * params.c_out.div_ceil(tile)
-                                        * params.d_out
-                                        * params.h_out
-                                        * params.w_out.div_ceil(4)
-                                };
-                                let k3 = params.res_max != 0
-                                    || (c8
-                                        && params.is_k3()
-                                        && params.act != crate::unfuse::ARGMAX_ACT
-                                        && params.act != crate::unfuse::TOPK_ACT
-                                        && !mahbot_rlx_ir::env::flag("RLX_WGPU_CONV3D_NO_K3"));
-                                let k3_total = || {
-                                    params.c_out.div_ceil(8)
-                                        * (n_s
-                                            * params.d_out
-                                            * params.h_out
-                                            * params.w_out.div_ceil(4))
-                                        .div_ceil(64)
-                                        * 64
-                                };
-                                let (ck, total) = if params.half != 0 {
-                                    let two = params.split != 0;
-                                    let k = |e| {
-                                        crate::kernels::half_kernel(
-                                            &dev.device,
-                                            e,
-                                            two,
-                                            params.half,
-                                        )
-                                    };
-                                    if params.act == crate::unfuse::ARGMAX_ACT {
-                                        (k("conv3d_argmax"), n_s * spatial)
-                                    } else if params.act == crate::unfuse::TOPK_ACT {
-                                        (k("conv3d_topk"), n_s * spatial)
-                                    } else if k3 {
-                                        (k("conv3d_k3_c8"), k3_total())
-                                    } else if params.c_out > 4 {
-                                        (k("conv3d_ctile_w4c8"), w4_total(8))
-                                    } else {
-                                        (k("conv3d_ctile_w4"), w4_total(4))
-                                    }
-                                } else if params.split != 0 {
-                                    let k = |e| crate::kernels::two_window_kernel(&dev.device, e);
-                                    if params.act == crate::unfuse::ARGMAX_ACT {
-                                        (k("conv3d_argmax"), n_s * spatial)
-                                    } else if params.act == crate::unfuse::TOPK_ACT {
-                                        (k("conv3d_topk"), n_s * spatial)
-                                    } else if w2 {
-                                        (
-                                            k("conv3d_ctile_w2"),
-                                            n_s * params.c_out.div_ceil(4)
-                                                * params.d_out
-                                                * params.h_out
-                                                * params.w_out.div_ceil(2),
-                                        )
-                                    } else if w1 {
-                                        (
-                                            k("conv3d_ctile"),
-                                            n_s * params.c_out.div_ceil(4) * spatial,
-                                        )
-                                    } else if k3 {
-                                        (k("conv3d_k3_c8"), k3_total())
-                                    } else if c8 {
-                                        (k("conv3d_ctile_w4c8"), w4_total(8))
-                                    } else {
-                                        (k("conv3d_ctile_w4"), w4_total(4))
-                                    }
-                                } else if params.act == crate::unfuse::TOPK_ACT {
-                                    (
-                                        crate::kernels::conv3d_topk_kernel(&dev.device),
-                                        n_s * spatial,
-                                    )
-                                } else if params.act == crate::unfuse::ARGMAX_ACT {
-                                    (
-                                        crate::kernels::conv3d_argmax_kernel(&dev.device),
-                                        n_s * spatial,
-                                    )
-                                } else if tiled && k3 {
-                                    (crate::kernels::conv3d_k3_c8_kernel(&dev.device), k3_total())
-                                } else if tiled && c8 {
-                                    (
-                                        crate::kernels::conv3d_ctile_w4c8_kernel(&dev.device),
-                                        w4_total(8),
-                                    )
-                                } else if tiled && !w1 && !w2 {
-                                    (
-                                        crate::kernels::conv3d_ctile_w4_kernel(&dev.device),
-                                        w4_total(4),
-                                    )
-                                } else if tiled && w2 {
-                                    (
-                                        crate::kernels::conv3d_ctile_w2_kernel(&dev.device),
-                                        n_s * params.c_out.div_ceil(4)
-                                            * params.d_out
-                                            * params.h_out
-                                            * params.w_out.div_ceil(2),
-                                    )
-                                } else if tiled {
-                                    (
-                                        conv3d_ctile_kernel(&dev.device),
-                                        n_s * params.c_out.div_ceil(4) * spatial,
-                                    )
-                                } else {
-                                    (conv3d_kernel(&dev.device), n_s * params.c_out * spatial)
-                                };
-                                self.launch_1d(&mut pass, ck, gpu_bi, total, 64);
                             }
                             Step::ConvTranspose2d { params } => {
                                 let n_s = scale(params.n);
@@ -2438,55 +1806,6 @@ impl WgpuExecutable {
                                 );
                                 self.launch(&mut pass, ck, gpu_bi, (gx, gy, gz));
                             }
-                            Step::ConvTranspose3d { params } => {
-                                let n_s = scale(params.n);
-                                if n_s == 0 {
-                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
-                                    continue;
-                                }
-                                let ck = conv_transpose3d_kernel(&dev.device);
-                                let total =
-                                    n_s * params.c_out * params.d_out * params.h_out * params.w_out;
-                                self.launch_1d(&mut pass, ck, gpu_bi, total, 64);
-                            }
-                            Step::ScatterAdd { params } => {
-                                let sk = scatter_add_kernel(&dev.device);
-                                // Phase 0 zeros the FULL output (preserves accumulator semantics). Phase 1 scatters first
-                                // num_updates_active updates only; the serial single-workgroup kernel is kept for unmeasured
-                                // performance reasons — see scatter_add.wgsl.
-                                if params.op == 0 {
-                                    self.launch_1d(&mut pass, sk, gpu_bi, params.out_total, 64);
-                                } else {
-                                    self.launch(&mut pass, sk, gpu_bi, (1, 1, 1));
-                                }
-                            }
-                            Step::TopK { params } => {
-                                let outer_s = scale(params.outer);
-                                if outer_s == 0 {
-                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
-                                    continue;
-                                }
-                                let tk = topk_kernel(&dev.device);
-                                self.launch_1d(&mut pass, tk, gpu_bi, outer_s, 64);
-                            }
-                            Step::WelchPeaksGpu { params } => {
-                                let batch_s = scale(params.welch_batch);
-                                if batch_s == 0 {
-                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
-                                    continue;
-                                }
-                                let wk = welch_peaks_gpu_kernel(&dev.device);
-                                self.launch_1d(&mut pass, wk, gpu_bi, batch_s, 64);
-                            }
-                            Step::Frames { params } => {
-                                let total = scale(params.total);
-                                if total == 0 {
-                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
-                                    continue;
-                                }
-                                let fk = frames_kernel(&dev.device);
-                                self.launch_1d(&mut pass, fk, gpu_bi, total, FRAMES_WORKGROUP);
-                            }
                             Step::WgpuGpuKernel { name, workgroups } => {
                                 let gk = crate::wgpu_gpu_custom::lookup(name).expect(
                                 "WgpuGpuKernel vanished from the registry between compile and run",
@@ -2497,16 +1816,6 @@ impl WgpuExecutable {
                                 );
                                 self.launch(&mut pass, &kernel, gpu_bi, *workgroups);
                             }
-                            Step::GroupedMatmul { params } => {
-                                let m_s = scale(params.m);
-                                if m_s == 0 {
-                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
-                                    continue;
-                                }
-                                let gk = grouped_matmul_kernel(&dev.device);
-                                let grid = (params.n.div_ceil(8), m_s.div_ceil(8), 1);
-                                self.launch(&mut pass, gk, gpu_bi, grid);
-                            }
                             Step::Sample { params } => {
                                 let outer_s = scale(params.outer);
                                 if outer_s == 0 {
@@ -2516,37 +1825,6 @@ impl WgpuExecutable {
                                 let sk = sample_kernel(&dev.device);
                                 let grid = dispatch_dims(outer_s, crate::kernels::SAMPLE_LANES);
                                 self.launch(&mut pass, sk, gpu_bi, grid);
-                            }
-                            Step::SelectiveScan { params } => {
-                                let ssk = selective_scan_kernel(&dev.device);
-                                let total = params.batch * params.hidden;
-                                self.launch_1d(&mut pass, ssk, gpu_bi, total, 64);
-                            }
-                            Step::GatedDeltaNet {
-                                params,
-                                use_gpu: true,
-                                ..
-                            } => {
-                                let gk = gated_delta_net_kernel(&dev.device);
-                                let grid = (params.batch * params.heads, 1, 1);
-                                self.launch(&mut pass, gk, gpu_bi, grid);
-                            }
-                            Step::Mamba2 { params } => {
-                                let mk = mamba2_kernel(&dev.device);
-                                let total = params.batch * params.heads * params.head_dim;
-                                self.launch_1d(&mut pass, mk, gpu_bi, total, 64);
-                            }
-                            Step::Gru { params } => {
-                                let gk = gru_kernel(&dev.device);
-                                self.launch(&mut pass, gk, gpu_bi, (params.batch, 1, 1));
-                            }
-                            Step::Rnn { params } => {
-                                let rk = rnn_kernel(&dev.device);
-                                self.launch(&mut pass, rk, gpu_bi, (params.batch, 1, 1));
-                            }
-                            Step::LstmGpu { params } => {
-                                let lk = lstm_kernel(&dev.device);
-                                self.launch(&mut pass, lk, gpu_bi, (params.batch, 1, 1));
                             }
                             Step::DequantMatmul { params } => {
                                 let m_s = scale(params.m);
@@ -2606,16 +1884,6 @@ impl WgpuExecutable {
                                 let frk = fused_residual_rms_norm_kernel(&dev.device);
                                 let grid = dispatch_dims(outer_s.saturating_mul(64), 64);
                                 self.launch(&mut pass, frk, gpu_bi, grid);
-                            }
-                            Step::AdaLayerNorm { params } => {
-                                let outer_s = scale(params.outer);
-                                if outer_s == 0 {
-                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
-                                    continue;
-                                }
-                                let ak = ada_layer_norm_kernel(&dev.device);
-                                let grid = dispatch_dims(outer_s.saturating_mul(64), 64);
-                                self.launch(&mut pass, ak, gpu_bi, grid);
                             }
                             Step::GatedResidual { params } => {
                                 let outer_s = scale(params.outer);
@@ -2696,36 +1964,17 @@ impl WgpuExecutable {
                             | Step::DequantMatmulInt8Host { .. }
                             | Step::DequantMatmulMlxHost { .. }
                             | Step::Conv2dHost { .. }
-                            | Step::DequantGroupedMatmulGguf { .. }
-                            | Step::DequantGroupedMatmulMlxHost { .. }
-                            | Step::GatedDeltaNet { use_gpu: false, .. }
-                            | Step::Lstm { .. }
                             | Step::ConvTranspose2dHost { .. }
-                            | Step::ConvTranspose3dHost { .. }
-                            | Step::GroupNormHost { .. }
                             | Step::LayerNorm2dHost { .. }
-                            | Step::ResizeNearest2xHost { .. }
                             | Step::ReverseHost { .. }
                             | Step::ArgReduceHost { .. }
-                            | Step::AxialRope2dHost { .. }
-                            | Step::GruHost { .. }
-                            | Step::RnnHost { .. }
                             | Step::CustomHost { .. }
-                            | Step::FftHost { .. }
-                            | Step::FftQHost { .. }
-                            | Step::ScanHost { .. }
                             | Step::HostOp { .. }
-                            | Step::CpuIndexing { .. }
                             | Step::ConcatHost { .. }
                             | Step::ConcatHostPieces { .. }
                             | Step::TransposeHost { .. }
                             | Step::NarrowHost { .. }
-                            | Step::ExpandHost { .. }
-                            | Step::Im2ColHost { .. }
-                            | Step::RngNormalHost { .. }
-                            | Step::RngUniformHost { .. }
-                            | Step::WelchPeaksHost { .. }
-                            | Step::LogMelHost { .. } => {}
+                            | Step::ExpandHost { .. } => {}
                         }
                         if step_owns_slot(step) {
                             gpu_bi += 1;
@@ -2752,7 +2001,6 @@ impl WgpuExecutable {
                         if enc_steps >= encode_chunk_steps
                             && step_i < self.schedule.len()
                             && !step_runs_on_host(&self.schedule[step_i])
-                            && !step_is_tail_host(&self.schedule[step_i])
                         {
                             break;
                         }
@@ -2787,14 +2035,13 @@ impl WgpuExecutable {
                         .pending_read_indices
                         .as_ref()
                         .is_some_and(|indices| indices.is_empty());
-                let defer_tail = gpu_schedule_done && self.schedule.iter().any(step_is_tail_host);
                 let mut fused_readback: Option<(
                     ReadbackLayout,
                     std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
                     Vec<usize>,
                     wgpu::Buffer,
                 )> = None;
-                if gpu_schedule_done && !skip_readback && !defer_tail {
+                if gpu_schedule_done && !skip_readback {
                     if !self.gpu_handle_feeds.is_empty() {
                         self.propagate_gpu_handle_feeds_on_gpu(dev, &mut enc);
                     }
@@ -2849,74 +2096,6 @@ impl WgpuExecutable {
                 crate::backend::note_device_submit();
                 crate::step_profile::resolve(&mut enc);
                 let main_submission = dev.queue.submit(std::iter::once(enc.finish()));
-                if defer_tail {
-                    report.open(Phase::Wait, step_i, &self.schedule);
-                    crate::backend::note_device_wait();
-                    let _ = dev.device.poll(wgpu::PollType::wait_indefinitely());
-                    report.open(Phase::Host, step_i, &self.schedule);
-                    self.run_tail_host_audio_ops(dev);
-                    if !skip_readback {
-                        report.open(Phase::Readback, step_i, &self.schedule);
-                        let mut rb_enc =
-                            dev.device
-                                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                                    label: Some("mahbot-rlx-wgpu readback after tail-host"),
-                                });
-                        if !self.gpu_handle_feeds.is_empty() {
-                            self.propagate_gpu_handle_feeds_on_gpu(dev, &mut rb_enc);
-                        }
-                        let plan = self.readback_plan();
-                        let out_ids_all: Vec<_> = self.graph.outputs.clone();
-                        let out_ids: Vec<_> = plan.iter().map(|&i| out_ids_all[i]).collect();
-                        let layout = ReadbackLayout::for_nodes(&self.arena, &out_ids);
-                        if use_tiny_readback(&layout, out_ids.len()) && plan == vec![0] {
-                            if self.tiny_readback.is_none() {
-                                self.tiny_readback = Some(TinyReadbackStaging::new(&dev.device));
-                            }
-                            let tiny = self.tiny_readback.as_ref().expect("tiny readback");
-                            encode_readback_copies(
-                                &mut rb_enc,
-                                &self.arena,
-                                tiny.buffer(),
-                                &out_ids,
-                                &layout,
-                            );
-                            let map_rx = schedule_readback_map(&mut rb_enc, tiny.buffer(), &layout);
-                            crate::backend::note_device_submit();
-                            let sub = dev.queue.submit(std::iter::once(rb_enc.finish()));
-                            wait_readback_map(&dev.device, sub, &map_rx, layout.total_bytes);
-                            map_rx.recv().unwrap().unwrap();
-                            // Decode before arming: `tiny` borrows `self` immutably and the borrow must end
-                            // before `arm_static_once` takes it mutably; the unmap frees staging for scanning.
-                            let decoded =
-                                vec![decode_tiny_mapped_f32(tiny.buffer(), layout.total_bytes)];
-                            self.debug_scans_after_run(dev);
-                            self.arm_static_once();
-                            return self.pack_readback_outputs(&plan, decoded);
-                        }
-                        let staging_buf = {
-                            let mut staging = self.staging();
-                            ReadbackStaging::prepare(&dev.device, &mut staging, layout.total_bytes);
-                            staging.as_ref().expect("staging").buffer().clone()
-                        };
-                        encode_readback_copies(
-                            &mut rb_enc,
-                            &self.arena,
-                            &staging_buf,
-                            &out_ids,
-                            &layout,
-                        );
-                        let map_rx = schedule_readback_map(&mut rb_enc, &staging_buf, &layout);
-                        crate::backend::note_device_submit();
-                        let sub = dev.queue.submit(std::iter::once(rb_enc.finish()));
-                        wait_readback_map(&dev.device, sub, &map_rx, layout.total_bytes);
-                        map_rx.recv().unwrap().unwrap();
-                        let partial = decode_mapped_readback_f32(&staging_buf, &layout);
-                        self.debug_scans_after_run(dev);
-                        self.arm_static_once();
-                        return self.pack_readback_outputs(&plan, partial);
-                    }
-                }
                 let need_host_sync = step_i < self.schedule.len()
                     && self.step_breaks_batch(step_i, &scale, one_op_per_pass, &host_cache, dev);
                 if need_host_sync {
@@ -2933,7 +2112,7 @@ impl WgpuExecutable {
                 }
                 if gpu_schedule_done {
                     report.end_of_schedule(step_i, &self.schedule);
-                    if skip_readback || defer_tail {
+                    if skip_readback {
                         self.arm_static_once();
                         return self
                             .graph
@@ -2975,26 +2154,14 @@ impl WgpuExecutable {
                 break;
             }
             if !step_runs_on_host(&self.schedule[step_i]) {
-                assert!(
-                    !step_is_tail_host(&self.schedule[step_i]),
-                    "mahbot-rlx-wgpu: STOPPED (hosted audio step stranded): the walk reached the hosted \
-                     audio step `{}` at schedule index {step_i} with no device batch in hand, and \
-                     this path cannot advance it — something took the batch away: \
-                     RLX_WGPU_ENCODE_CHUNK (a boundary just short of it), \
-                     RLX_WGPU_ONE_OP_PER_PASS, RLX_WGPU_SNAPSHOT, or a route the copy or packed \
-                     multiply in front of it declined. Unset that switch, or precede the step with \
-                     device work this route dispatches.",
-                    step_name(&self.schedule[step_i]),
-                );
                 continue;
             }
             report.open(Phase::Host, step_i, &self.schedule);
             // Does this host step go straight at the device, bypassing the mirror? The cache-aware steps below
-            // read and write through `host_cache` themselves; everything else (the `with_whole_arena` family —
-            // GroupNorm, LayerNorm2d, Reverse, Gru, …) reads the device and rewrites the arena underneath it.
-            // Only the first half used to happen: a `HostOp` following a hosted GroupNorm re-read its stale
-            // cached input, silently, because a run of consecutive host steps never reaches a dispatch that
-            // clears the mirror.
+            // read and write through `host_cache` themselves; the remaining host steps (LayerNorm2d, Reverse,
+            // ConvTranspose2d, …) read the device and rewrite the arena underneath it. Without this split a
+            // `HostOp` following one of those re-read its stale cached input, silently, because a run of
+            // consecutive host steps never reaches a dispatch that clears the mirror.
             let bypasses_host_cache = !matches!(
                 &self.schedule[step_i],
                 Step::HostOp { .. }
@@ -3055,14 +2222,9 @@ impl WgpuExecutable {
                     let dst = *dst_byte_off;
                     let nbytes = *bytes as u64;
                     let src_is_weight = crate::buffer::is_weight_off(src as usize);
-                    let dst_is_weight = crate::buffer::is_weight_off(dst as usize);
                     // Weight → arena: two distinct buffers, so a plain GPU copy is legal. Deferred mirror writes keep
                     // the old path (they must land first and are flushed there).
-                    if src_is_weight
-                        && !dst_is_weight
-                        && !host_cache.has_deferred_writes()
-                        && !mahbot_rlx_ir::env::flag("RLX_WGPU_HOST_BUFFER_COPY")
-                    {
+                    if weight_to_act_copy(src, dst) && !host_cache.has_deferred_writes() {
                         self.arena.copy_weight_to_act(
                             &dev.device,
                             &dev.queue,
@@ -3390,153 +2552,6 @@ impl WgpuExecutable {
                         Some(&mut host_cache),
                     );
                 }
-                Step::DequantGroupedMatmulGguf {
-                    m,
-                    k,
-                    n,
-                    num_experts,
-                    scheme_id,
-                    x_byte_off,
-                    w_byte_off,
-                    idx_byte_off,
-                    out_byte_off,
-                } => {
-                    if let crate::gguf_gpu::DequantSlab::At(scratch_off) = self.dequant_slab {
-                        let scratch_off = scratch_off.get();
-                        crate::gguf_gpu::run_dequant_grouped_matmul_gguf_gpu(
-                            &self.arena,
-                            &dev.device,
-                            &dev.queue,
-                            *m as usize,
-                            *k as usize,
-                            *n as usize,
-                            *num_experts as usize,
-                            *scheme_id,
-                            *x_byte_off as usize,
-                            *w_byte_off as usize,
-                            *idx_byte_off as usize,
-                            scratch_off,
-                            *out_byte_off as usize,
-                            &mut report.marks(),
-                        );
-                    } else {
-                        crate::gguf_host::run_dequant_grouped_matmul_gguf(
-                            &self.arena,
-                            &dev.device,
-                            &dev.queue,
-                            *m as usize,
-                            *k as usize,
-                            *n as usize,
-                            *num_experts as usize,
-                            *scheme_id,
-                            *x_byte_off as usize,
-                            *w_byte_off as usize,
-                            *idx_byte_off as usize,
-                            *out_byte_off as usize,
-                        );
-                    }
-                }
-                Step::DequantGroupedMatmulMlxHost {
-                    m,
-                    k,
-                    n,
-                    num_experts,
-                    scheme,
-                    x_byte_off,
-                    w_byte_off,
-                    scale_byte_off,
-                    zp_byte_off,
-                    idx_byte_off,
-                    out_byte_off,
-                    scale_bf16,
-                } => {
-                    crate::gguf_host::run_dequant_grouped_matmul_mlx(
-                        &self.arena,
-                        &dev.device,
-                        &dev.queue,
-                        scale(*m) as usize,
-                        *k as usize,
-                        *n as usize,
-                        *num_experts as usize,
-                        *scheme,
-                        *x_byte_off as usize,
-                        *w_byte_off as usize,
-                        *scale_byte_off as usize,
-                        *zp_byte_off as usize,
-                        *idx_byte_off as usize,
-                        *out_byte_off as usize,
-                        *scale_bf16,
-                    );
-                }
-                Step::GatedDeltaNet {
-                    params,
-                    q_byte_off,
-                    k_byte_off,
-                    v_byte_off,
-                    g_byte_off,
-                    beta_byte_off,
-                    state_byte_off,
-                    dst_byte_off,
-                    use_gpu: false,
-                } => {
-                    crate::gdn_host::run_gated_delta_net(
-                        &self.arena,
-                        &dev.device,
-                        &dev.queue,
-                        *q_byte_off as usize,
-                        *k_byte_off as usize,
-                        *v_byte_off as usize,
-                        *g_byte_off as usize,
-                        *beta_byte_off as usize,
-                        *state_byte_off as usize,
-                        *dst_byte_off as usize,
-                        params.batch as usize,
-                        scale(params.seq) as usize,
-                        params.heads as usize,
-                        params.state_size as usize,
-                        params.use_carry != 0,
-                        params.gate_per_channel != 0,
-                    );
-                }
-                Step::GatedDeltaNet { use_gpu: true, .. } => {
-                    unreachable!("mahbot-rlx-wgpu: GPU GatedDeltaNet handled in compute pass");
-                }
-                Step::Lstm {
-                    x_byte_off,
-                    w_ih_byte_off,
-                    w_hh_byte_off,
-                    bias_byte_off,
-                    h0_byte_off,
-                    c0_byte_off,
-                    dst_byte_off,
-                    batch,
-                    seq,
-                    input_size,
-                    hidden,
-                    num_layers,
-                    bidirectional,
-                    carry,
-                } => {
-                    crate::lstm_host::run_lstm(
-                        &self.arena,
-                        &dev.device,
-                        &dev.queue,
-                        *x_byte_off as usize,
-                        *w_ih_byte_off as usize,
-                        *w_hh_byte_off as usize,
-                        *bias_byte_off as usize,
-                        *h0_byte_off as usize,
-                        *c0_byte_off as usize,
-                        *dst_byte_off as usize,
-                        *batch as usize,
-                        *seq as usize,
-                        *input_size as usize,
-                        *hidden as usize,
-                        *num_layers as usize,
-                        *bidirectional,
-                        *carry,
-                    );
-                }
                 Step::ConvTranspose2dHost {
                     src_byte_off,
                     weight_byte_off,
@@ -3583,92 +2598,6 @@ impl WgpuExecutable {
                         *groups as usize,
                     );
                 }
-                Step::ConvTranspose3dHost {
-                    src_byte_off,
-                    weight_byte_off,
-                    dst_byte_off,
-                    n,
-                    c_in,
-                    d,
-                    h,
-                    w_in,
-                    c_out,
-                    d_out,
-                    h_out,
-                    w_out,
-                    kd,
-                    kh,
-                    kw,
-                    sd,
-                    sh,
-                    sw,
-                    pd,
-                    ph,
-                    pw,
-                    dd,
-                    dh,
-                    dw,
-                    groups,
-                } => {
-                    crate::conv_transpose3d_host::run_conv_transpose3d(
-                        &self.arena,
-                        &dev.device,
-                        &dev.queue,
-                        *src_byte_off as usize,
-                        *weight_byte_off as usize,
-                        *dst_byte_off as usize,
-                        *n as usize,
-                        *c_in as usize,
-                        *d as usize,
-                        *h as usize,
-                        *w_in as usize,
-                        *c_out as usize,
-                        *d_out as usize,
-                        *h_out as usize,
-                        *w_out as usize,
-                        *kd as usize,
-                        *kh as usize,
-                        *kw as usize,
-                        *sd as usize,
-                        *sh as usize,
-                        *sw as usize,
-                        *pd as usize,
-                        *ph as usize,
-                        *pw as usize,
-                        *dd as usize,
-                        *dh as usize,
-                        *dw as usize,
-                        *groups as usize,
-                    );
-                }
-                Step::GroupNormHost {
-                    src_byte_off,
-                    gamma_byte_off,
-                    beta_byte_off,
-                    dst_byte_off,
-                    n,
-                    c,
-                    h,
-                    w,
-                    num_groups,
-                    eps,
-                } => {
-                    crate::vision_host::run_group_norm(
-                        &self.arena,
-                        &dev.device,
-                        &dev.queue,
-                        *src_byte_off as usize,
-                        *gamma_byte_off as usize,
-                        *beta_byte_off as usize,
-                        *dst_byte_off as usize,
-                        *n as usize,
-                        *c as usize,
-                        *h as usize,
-                        *w as usize,
-                        *num_groups as usize,
-                        *eps,
-                    );
-                }
                 Step::LayerNorm2dHost {
                     src_byte_off,
                     gamma_byte_off,
@@ -3695,26 +2624,6 @@ impl WgpuExecutable {
                         *eps,
                     );
                 }
-                Step::ResizeNearest2xHost {
-                    src_byte_off,
-                    dst_byte_off,
-                    n,
-                    c,
-                    h,
-                    w,
-                } => {
-                    crate::vision_host::run_resize_nearest_2x(
-                        &self.arena,
-                        &dev.device,
-                        &dev.queue,
-                        *src_byte_off as usize,
-                        *dst_byte_off as usize,
-                        *n as usize,
-                        *c as usize,
-                        *h as usize,
-                        *w as usize,
-                    );
-                }
                 Step::ReverseHost {
                     src_byte_off,
                     dst_byte_off,
@@ -3739,7 +2648,6 @@ impl WgpuExecutable {
                     outer,
                     reduced,
                     inner,
-                    is_max,
                 } => {
                     crate::vision_host::run_argreduce(
                         &self.arena,
@@ -3750,109 +2658,6 @@ impl WgpuExecutable {
                         *outer as usize,
                         *reduced as usize,
                         *inner as usize,
-                        *is_max,
-                    );
-                }
-                Step::AxialRope2dHost {
-                    src_byte_off,
-                    dst_byte_off,
-                    batch,
-                    seq,
-                    hidden,
-                    end_x,
-                    end_y,
-                    head_dim,
-                    num_heads,
-                    theta,
-                    repeat_factor,
-                } => {
-                    crate::vision_host::run_axial_rope2d(
-                        &self.arena,
-                        &dev.device,
-                        &dev.queue,
-                        *src_byte_off as usize,
-                        *dst_byte_off as usize,
-                        *batch as usize,
-                        *seq as usize,
-                        *hidden as usize,
-                        *end_x as usize,
-                        *end_y as usize,
-                        *head_dim as usize,
-                        *num_heads as usize,
-                        *theta,
-                        *repeat_factor as usize,
-                    );
-                }
-                Step::GruHost {
-                    x,
-                    w_ih,
-                    w_hh,
-                    b_ih,
-                    b_hh,
-                    h0,
-                    dst,
-                    batch,
-                    seq,
-                    input_size,
-                    hidden,
-                    num_layers,
-                    bidirectional,
-                    carry,
-                } => {
-                    crate::vision_host::run_gru(
-                        &self.arena,
-                        &dev.device,
-                        &dev.queue,
-                        *x as usize,
-                        *w_ih as usize,
-                        *w_hh as usize,
-                        *b_ih as usize,
-                        *b_hh as usize,
-                        *h0 as usize,
-                        *dst as usize,
-                        *batch as usize,
-                        *seq as usize,
-                        *input_size as usize,
-                        *hidden as usize,
-                        *num_layers as usize,
-                        *bidirectional,
-                        *carry,
-                    );
-                }
-                Step::RnnHost {
-                    x,
-                    w_ih,
-                    w_hh,
-                    bias,
-                    h0,
-                    dst,
-                    batch,
-                    seq,
-                    input_size,
-                    hidden,
-                    num_layers,
-                    bidirectional,
-                    carry,
-                    relu,
-                } => {
-                    crate::vision_host::run_rnn(
-                        &self.arena,
-                        &dev.device,
-                        &dev.queue,
-                        *x as usize,
-                        *w_ih as usize,
-                        *w_hh as usize,
-                        *bias as usize,
-                        *h0 as usize,
-                        *dst as usize,
-                        *batch as usize,
-                        *seq as usize,
-                        *input_size as usize,
-                        *hidden as usize,
-                        *num_layers as usize,
-                        *bidirectional,
-                        *carry,
-                        *relu,
                     );
                 }
                 Step::CustomHost {
@@ -3873,53 +2678,6 @@ impl WgpuExecutable {
                         attrs,
                     );
                 }
-                Step::FftHost {
-                    src_byte_off,
-                    dst_byte_off,
-                    outer,
-                    n_complex,
-                    inverse,
-                    norm_tag,
-                    dtype_tag,
-                } => {
-                    crate::fft_host::run_fft1d(
-                        &self.arena,
-                        &dev.device,
-                        &dev.queue,
-                        *src_byte_off as usize,
-                        *dst_byte_off as usize,
-                        *outer as usize,
-                        *n_complex as usize,
-                        *inverse,
-                        *norm_tag,
-                        fft_dtype_from_tag(*dtype_tag),
-                    );
-                }
-                Step::FftQHost {
-                    src_byte_off,
-                    dst_byte_off,
-                    outer,
-                    n_complex,
-                    inverse,
-                    norm_tag,
-                    scale_tag,
-                } => {
-                    crate::fft_host::run_fft1d_q(
-                        &self.arena,
-                        &dev.device,
-                        &dev.queue,
-                        *src_byte_off as usize,
-                        *dst_byte_off as usize,
-                        *outer as usize,
-                        *n_complex as usize,
-                        *inverse,
-                        *norm_tag,
-                        *scale_tag,
-                    );
-                }
-                Step::ScanHost { desc } => {
-                    crate::scan_host::run_scan(&self.arena, &dev.device, &dev.queue, desc);
-                }
                 Step::HostOp {
                     desc,
                     param_operands,
@@ -3932,9 +2690,6 @@ impl WgpuExecutable {
                         param_operands,
                         Some(&mut host_cache),
                     );
-                }
-                Step::CpuIndexing { thunk } => {
-                    crate::scan_host::run_indexing(&self.arena, &dev.device, &dev.queue, thunk);
                 }
                 Step::ConcatHost {
                     dst_byte_off,
@@ -4044,155 +2799,6 @@ impl WgpuExecutable {
                         *param_operand,
                         Some(&mut host_cache),
                     );
-                }
-                Step::WelchPeaksHost { .. } | Step::LogMelHost { .. } => {
-                    unreachable!("tail-host audio ops run after GPU wait")
-                }
-                Step::Im2ColHost {
-                    x_byte_off,
-                    col_byte_off,
-                    n,
-                    c_in,
-                    h,
-                    w,
-                    h_out,
-                    w_out,
-                    kh,
-                    kw,
-                    sh,
-                    sw,
-                    ph,
-                    pw,
-                    dh,
-                    dw_dil,
-                } => {
-                    crate::im2col_host::run_im2col(
-                        &self.arena,
-                        &dev.device,
-                        &dev.queue,
-                        *x_byte_off as usize,
-                        *col_byte_off as usize,
-                        *n,
-                        *c_in,
-                        *h,
-                        *w,
-                        *h_out,
-                        *w_out,
-                        *kh,
-                        *kw,
-                        *sh,
-                        *sw,
-                        *ph,
-                        *pw,
-                        *dh,
-                        *dw_dil,
-                    );
-                }
-                Step::RngNormalHost {
-                    dst_byte_off,
-                    len,
-                    mean,
-                    scale,
-                    key,
-                    op_seed,
-                } => {
-                    let opts = *self.rng.read().expect("rng lock");
-                    match opts.backend {
-                        mahbot_rlx_ir::RngBackend::Philox | mahbot_rlx_ir::RngBackend::Zero => {
-                            let zero = matches!(opts.backend, mahbot_rlx_ir::RngBackend::Zero);
-                            let (seed_lo, seed_hi) = if zero {
-                                (0u32, 0u32)
-                            } else {
-                                let seed = mahbot_rlx_ir::combine_seed(opts.seed, *key);
-                                ((seed & 0xFFFF_FFFF) as u32, (seed >> 32) as u32)
-                            };
-                            let kern = if zero {
-                                crate::kernels::rng_fill_zero_kernel(&dev.device)
-                            } else {
-                                crate::kernels::rng_normal_philox_kernel(&dev.device)
-                            };
-                            wgpu_rng_dispatch(
-                                &dev.device,
-                                &dev.queue,
-                                &self.arena,
-                                &mut host_cache,
-                                kern,
-                                *dst_byte_off,
-                                *len,
-                                *mean,
-                                *scale,
-                                seed_lo,
-                                seed_hi,
-                            );
-                        }
-                        mahbot_rlx_ir::RngBackend::Ort | mahbot_rlx_ir::RngBackend::Bnns => {
-                            crate::rng_host::run_rng_normal(
-                                &self.arena,
-                                &dev.device,
-                                &dev.queue,
-                                *dst_byte_off as usize,
-                                *len as usize,
-                                *mean,
-                                *scale,
-                                *key,
-                                *op_seed,
-                                opts,
-                            );
-                        }
-                    }
-                }
-                Step::RngUniformHost {
-                    dst_byte_off,
-                    len,
-                    low,
-                    high,
-                    key,
-                    op_seed,
-                } => {
-                    let opts = *self.rng.read().expect("rng lock");
-                    match opts.backend {
-                        mahbot_rlx_ir::RngBackend::Philox | mahbot_rlx_ir::RngBackend::Zero => {
-                            let zero = matches!(opts.backend, mahbot_rlx_ir::RngBackend::Zero);
-                            let (seed_lo, seed_hi) = if zero {
-                                (0u32, 0u32)
-                            } else {
-                                let seed = mahbot_rlx_ir::combine_seed(opts.seed, *key);
-                                ((seed & 0xFFFF_FFFF) as u32, (seed >> 32) as u32)
-                            };
-                            let kern = if zero {
-                                crate::kernels::rng_fill_zero_kernel(&dev.device)
-                            } else {
-                                crate::kernels::rng_uniform_philox_kernel(&dev.device)
-                            };
-                            wgpu_rng_dispatch(
-                                &dev.device,
-                                &dev.queue,
-                                &self.arena,
-                                &mut host_cache,
-                                kern,
-                                *dst_byte_off,
-                                *len,
-                                *low,
-                                *high,
-                                seed_lo,
-                                seed_hi,
-                            );
-                        }
-                        mahbot_rlx_ir::RngBackend::Ort | mahbot_rlx_ir::RngBackend::Bnns => {
-                            crate::rng_host::run_rng_uniform(
-                                &self.arena,
-                                &dev.device,
-                                &dev.queue,
-                                *dst_byte_off as usize,
-                                *len as usize,
-                                *low,
-                                *high,
-                                *key,
-                                *op_seed,
-                                opts,
-                            );
-                        }
-                    }
                 }
                 _ => break,
             }
@@ -4377,74 +2983,6 @@ fn clear_mirror(
     host_cache.clear();
 }
 
-/// One-shot on-device Philox / Zero RNG fill (no host round-trip): binds a 256-byte-aligned arena
-/// window plus a params uniform, dispatches `kern` (`rng_philox.wgsl`), then marks the region
-/// GPU-dirty so later host reads re-fetch.
-fn wgpu_rng_dispatch(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    arena: &Arena,
-    host_cache: &mut mahbot_rlx_gpu_host::HostTensorCache,
-    kern: &crate::kernels::Kernel,
-    dst_byte_off: u32,
-    len: u32,
-    a: f32,
-    b: f32,
-    seed_lo: u32,
-    seed_hi: u32,
-) {
-    if len == 0 {
-        return;
-    }
-    let dst = dst_byte_off as u64;
-    let max_binding = device.limits().max_storage_buffer_binding_size;
-    let hi = dst + (len as u64) * 4;
-    let mut base = (dst / 256) * 256;
-    let span = hi.saturating_sub(base).max(1);
-    let mut size = span.div_ceil(256) * 256;
-    size = size.max(256).min(max_binding);
-    if base.saturating_add(size) > arena.size as u64 {
-        base = (arena.size as u64).saturating_sub(size);
-        base = (base / 256) * 256;
-    }
-    let p = crate::kernels::RngParams {
-        n: len,
-        out_off: ((dst - base) / 4) as u32,
-        a,
-        b,
-        seed_lo,
-        seed_hi,
-        _p0: 0,
-        _p1: 0,
-    };
-    let u = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("mahbot-rlx-wgpu rng uniform"),
-        size: std::mem::size_of::<crate::kernels::RngParams>() as u64,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    write_uniform(queue, &u, &p);
-    let bg = bind_arena_window(device, kern, arena, base, size, &u);
-    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("mahbot-rlx-wgpu rng"),
-    });
-    {
-        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("mahbot-rlx-wgpu rng pass"),
-            ..Default::default()
-        });
-        pass.set_pipeline(&kern.pipeline);
-        pass.set_bind_group(0, &bg, &[]);
-        let (gx, gy, gz) = dispatch_dims(len, 64);
-        pass.dispatch_workgroups(gx, gy, gz);
-    }
-    crate::backend::note_device_submit();
-    queue.submit(std::iter::once(enc.finish()));
-    crate::backend::note_device_wait();
-    let _ = device.poll(wgpu::PollType::wait_indefinitely());
-    host_cache.invalidate(dst as usize);
-}
-
 /// The staging buffer a device-side row move bounces through: `copy_buffer_to_buffer` cannot copy
 /// within one buffer, so each row lands here and is copied back out.
 fn create_row_staging(dev: &crate::device::WgpuDevice, bytes: u64) -> wgpu::Buffer {
@@ -4456,9 +2994,9 @@ fn create_row_staging(dev: &crate::device::WgpuDevice, bytes: u64) -> wgpu::Buff
     })
 }
 
-/// A `DequantMatmulGguf` step that will take the scratch-free fused GEMV — the same condition the
-/// executor uses to pick it — rather than a path that reads the arena back to the CPU. Copied by
-/// `copy` with the destination its own binding ([`crate::kernels::two_window_kernel`]) —
+/// A contiguous copy on a sharded arena whose source and destination each lie in one stripe and
+/// in different stripes: the two windows it returns are the source's and destination's stripe
+/// windows, each bound to its own binding for [`crate::kernels::two_window_kernel`] —
 /// `copy_buffer_to_buffer` cannot copy within one buffer, and the host path blocks (the browser
 /// refuses it).
 fn buffer_copy_two_windows(
@@ -4540,41 +3078,6 @@ fn weight_to_act_copy(src: u64, dst: u64) -> bool {
     crate::buffer::is_weight_off(src as usize)
         && !crate::buffer::is_weight_off(dst as usize)
         && !mahbot_rlx_ir::env::flag("RLX_WGPU_HOST_BUFFER_COPY")
-}
-
-/// GPU copy within the activation arena, or `None` when it has to stage through the host: an
-/// operand in the weight buffer, a sharded arena, a span wider than one storage binding, a discrete
-/// cooperative-matrix backend, or `RLX_WGPU_HOST_BUFFER_COPY`. The same decision the step's own GPU
-/// path makes, minus pending host writes — which a step encoded mid-section never has.
-fn buffer_copy_gpu_window(
-    arena: &crate::buffer::Arena,
-    src: u64,
-    dst: u64,
-    nbytes: u64,
-    max_binding: u64,
-) -> Option<(u64, u64)> {
-    if crate::buffer::is_weight_off(src as usize)
-        || crate::buffer::is_weight_off(dst as usize)
-        || arena.is_sharded()
-        || crate::device::coop_discrete_backend()
-        || mahbot_rlx_ir::env::flag("RLX_WGPU_HOST_BUFFER_COPY")
-    {
-        return None;
-    }
-    let lo = src.min(dst);
-    let hi = src.saturating_add(nbytes).max(dst.saturating_add(nbytes));
-    if hi.saturating_sub(lo) > max_binding {
-        return None;
-    }
-    // The window must cover [base, hi] with `base` floored to 256 B (≤ lo); sizing from `lo` instead
-    // clips a copy that straddles a 256 B boundary.
-    let mut base = (lo / 256) * 256;
-    let span = hi.saturating_sub(base).max(1);
-    let size = (span.div_ceil(256) * 256).max(256).min(max_binding);
-    if base.saturating_add(size) > arena.size as u64 {
-        base = ((arena.size as u64).saturating_sub(size) / 256) * 256;
-    }
-    Some((base, size))
 }
 
 fn gguf_step_is_gpu_only(

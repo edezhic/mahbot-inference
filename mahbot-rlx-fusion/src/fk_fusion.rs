@@ -2,13 +2,12 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! FKL-inspired transform / prologue / batch fusion passes.
+//! FKL-inspired batch fusion passes.
 
-use crate::fusion_fragment::{prologue_for_transform_op, transform_chain_eligible};
 use crate::graph_rewrite::Rewriter;
 use crate::pass::{Pass, PassResult};
 use mahbot_rlx_ir::op::*;
-use mahbot_rlx_ir::{Graph, NodeId, Op, Shape};
+use mahbot_rlx_ir::{Graph, NodeId, Op};
 use std::collections::HashMap;
 
 fn consumer_counts(graph: &Graph) -> HashMap<NodeId, usize> {
@@ -23,162 +22,6 @@ fn consumer_counts(graph: &Graph) -> HashMap<NodeId, usize> {
     }
     consumers
 }
-
-fn is_prologue_candidate(
-    graph: &Graph,
-    resize_id: NodeId,
-    consumers: &HashMap<NodeId, usize>,
-) -> bool {
-    if consumers.get(&resize_id).copied() != Some(1) {
-        return false;
-    }
-    let Some(consumer_id) = graph
-        .nodes()
-        .iter()
-        .find(|n| n.inputs.contains(&resize_id))
-        .map(|n| n.id)
-    else {
-        return false;
-    };
-    let consumer = graph.node(consumer_id);
-    if matches!(
-        consumer.op,
-        Op::ElementwiseRegion {
-            prologue: RegionPrologue::None,
-            ..
-        }
-    ) {
-        return consumer.inputs.contains(&resize_id);
-    }
-    consumer.inputs.len() == 1
-        && consumer.inputs[0] == resize_id
-        && unary_region_step_from_op(graph, consumer).is_some()
-}
-
-fn remap_chain_input_slots(chain: &[ChainStep], a: u32, b: u32) -> Vec<ChainStep> {
-    let remap = |op: ChainOperand| -> ChainOperand {
-        match op {
-            ChainOperand::Input(i) if i == a => ChainOperand::Input(b),
-            ChainOperand::Input(i) if i == b => ChainOperand::Input(a),
-            other => other,
-        }
-    };
-    chain
-        .iter()
-        .map(|step| match step {
-            ChainStep::Activation(act, x) => ChainStep::Activation(*act, remap(*x)),
-            ChainStep::Cast(dt, x) => ChainStep::Cast(*dt, remap(*x)),
-            ChainStep::Binary(op, l, r) => ChainStep::Binary(*op, remap(*l), remap(*r)),
-            ChainStep::Compare(op, l, r) => ChainStep::Compare(*op, remap(*l), remap(*r)),
-            ChainStep::Where(c, t, f) => ChainStep::Where(remap(*c), remap(*t), remap(*f)),
-        })
-        .collect()
-}
-
-fn swap_region_input_metadata(
-    scalar_input_mask: u32,
-    input_modulus: [u32; 16],
-    a: usize,
-    b: usize,
-) -> (u32, [u32; 16]) {
-    let mut mask = scalar_input_mask;
-    let bit_a = 1u32 << a;
-    let bit_b = 1u32 << b;
-    let a_set = mask & bit_a != 0;
-    let b_set = mask & bit_b != 0;
-    mask = (mask & !(bit_a | bit_b))
-        | (if a_set { bit_b } else { 0 })
-        | (if b_set { bit_a } else { 0 });
-    let mut modulus = input_modulus;
-    modulus.swap(a, b);
-    (mask, modulus)
-}
-
-pub struct MarkTransformRegions;
-
-impl Pass for MarkTransformRegions {
-    fn name(&self) -> &str {
-        "mark_transform_regions"
-    }
-
-    fn run(&self, graph: Graph) -> Graph {
-        self.run_with_status(graph).graph
-    }
-
-    fn run_with_status(&self, graph: Graph) -> PassResult {
-        let consumers = consumer_counts(&graph);
-        let mut chain_members: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
-
-        for node in graph.nodes() {
-            if !transform_chain_eligible(&node.op) {
-                continue;
-            }
-            if is_prologue_candidate(&graph, node.id, &consumers) {
-                continue;
-            }
-            let mut members = vec![node.id];
-            let mut cur = node.id;
-            if consumers.get(&node.id).copied().unwrap_or(0) == 1 {
-                while let Some(next_node) = graph.nodes().iter().find(|n| {
-                    n.inputs.len() == 1 && n.inputs[0] == cur && transform_chain_eligible(&n.op)
-                }) {
-                    if consumers.get(&next_node.id).copied().unwrap_or(0) != 1 {
-                        break;
-                    }
-                    if is_prologue_candidate(&graph, next_node.id, &consumers) {
-                        break;
-                    }
-                    members.push(next_node.id);
-                    cur = next_node.id;
-                }
-            }
-            let tail = *members.last().unwrap();
-            chain_members.insert(tail, members);
-        }
-
-        if chain_members.is_empty() {
-            return PassResult::unchanged(graph);
-        }
-
-        let mut fused_away: HashMap<NodeId, ()> = HashMap::new();
-        for (tail, members) in &chain_members {
-            for &m in members.iter().filter(|id| **id != *tail) {
-                fused_away.insert(m, ());
-            }
-        }
-
-        let mut rw = Rewriter::new(&graph.name);
-        for node in graph.nodes() {
-            if fused_away.contains_key(&node.id) {
-                continue;
-            }
-            if let Some(members) = chain_members.get(&node.id) {
-                let external_input = graph.node(members[0]).inputs[0];
-                rw.ensure_mapped(&graph, std::slice::from_ref(&external_input));
-                let steps: Vec<TransformStep> = (0..members.len())
-                    .map(|_| TransformStep::ResizeNearest2x(ChainOperand::Input(0)))
-                    .collect();
-                let tail_shape = graph.node(*members.last().unwrap()).shape.clone();
-                let fused = rw.add_fused(
-                    Op::TransformRegion {
-                        steps,
-                        num_inputs: 1,
-                    },
-                    std::slice::from_ref(&external_input),
-                    tail_shape,
-                );
-                for m in members {
-                    rw.replace(*m, fused);
-                }
-                continue;
-            }
-            rw.copy_node(node);
-        }
-        rw.finish_reporting(&graph.outputs)
-    }
-}
-
-pub struct FuseRegionPrologue;
 
 fn unary_region_step_from_op(graph: &Graph, node: &mahbot_rlx_ir::Node) -> Option<ChainStep> {
     match &node.op {
@@ -200,176 +43,11 @@ fn unary_region_step_from_op(graph: &Graph, node: &mahbot_rlx_ir::Node) -> Optio
     }
 }
 
-fn try_fuse_resize_into_region(
-    rw: &mut Rewriter,
-    graph: &Graph,
-    consumers: &HashMap<NodeId, usize>,
-    fused_resize: &mut HashMap<NodeId, ()>,
-    resize_id: NodeId,
-    resize_slot: usize,
-    chain: Vec<ChainStep>,
-    num_inputs: u32,
-    scalar_input_mask: u32,
-    input_modulus: [u32; 16],
-    out_shape: Shape,
-    region_inputs: &[NodeId],
-    consumer_id: NodeId,
-) -> bool {
-    if fused_resize.contains_key(&resize_id) {
-        return false;
-    }
-    if region_inputs.get(resize_slot).copied() != Some(resize_id) {
-        return false;
-    }
-    let resize_node = graph.node(resize_id);
-    if !matches!(resize_node.op, Op::ResizeNearest2x) {
-        return false;
-    }
-    if consumers.get(&resize_id).copied() != Some(1) {
-        return false;
-    }
-    let Some(prologue) = prologue_for_transform_op(&resize_node.op) else {
-        return false;
-    };
-    let resize_input = resize_node.inputs[0];
-    let mut inputs: Vec<NodeId> = region_inputs.to_vec();
-    let mut chain = chain;
-    let mut scalar_input_mask = scalar_input_mask;
-    let mut input_modulus = input_modulus;
-    if resize_slot != 0 {
-        inputs.swap(0, resize_slot);
-        chain = remap_chain_input_slots(&chain, 0, resize_slot as u32);
-        (scalar_input_mask, input_modulus) =
-            swap_region_input_metadata(scalar_input_mask, input_modulus, 0, resize_slot);
-    }
-    inputs[0] = resize_input;
-    rw.ensure_mapped(graph, &inputs);
-    let fused = rw.add_fused(
-        Op::ElementwiseRegion {
-            chain,
-            num_inputs,
-            scalar_input_mask,
-            input_modulus,
-            prologue,
-            prologue_input: 0,
-        },
-        &inputs,
-        out_shape,
-    );
-    rw.replace(resize_id, fused);
-    rw.replace(consumer_id, fused);
-    fused_resize.insert(resize_id, ());
-    true
-}
-
-impl Pass for FuseRegionPrologue {
-    fn name(&self) -> &str {
-        "fuse_region_prologue"
-    }
-
-    fn run(&self, graph: Graph) -> Graph {
-        self.run_with_status(graph).graph
-    }
-
-    fn run_with_status(&self, graph: Graph) -> PassResult {
-        let consumers = consumer_counts(&graph);
-        let mut rw = Rewriter::new(&graph.name);
-        let mut fused_resize: HashMap<NodeId, ()> = HashMap::new();
-
-        for node in graph.nodes() {
-            if fused_resize.contains_key(&node.id) {
-                continue;
-            }
-            if matches!(node.op, Op::ResizeNearest2x)
-                && is_prologue_candidate(&graph, node.id, &consumers)
-            {
-                continue;
-            }
-            if let Op::ElementwiseRegion {
-                chain,
-                num_inputs,
-                scalar_input_mask,
-                input_modulus,
-                prologue,
-                prologue_input: _,
-            } = &node.op
-            {
-                if *prologue != RegionPrologue::None {
-                    rw.copy_node(node);
-                    continue;
-                }
-                if node.inputs.is_empty() {
-                    rw.copy_node(node);
-                    continue;
-                }
-                if let Some((resize_slot, resize_id)) =
-                    node.inputs.iter().enumerate().find_map(|(i, &id)| {
-                        if matches!(graph.node(id).op, Op::ResizeNearest2x)
-                            && consumers.get(&id).copied() == Some(1)
-                        {
-                            Some((i, id))
-                        } else {
-                            None
-                        }
-                    })
-                    && try_fuse_resize_into_region(
-                        &mut rw,
-                        &graph,
-                        &consumers,
-                        &mut fused_resize,
-                        resize_id,
-                        resize_slot,
-                        chain.clone(),
-                        *num_inputs,
-                        *scalar_input_mask,
-                        *input_modulus,
-                        node.shape.clone(),
-                        &node.inputs,
-                        node.id,
-                    )
-                {
-                    continue;
-                }
-                rw.copy_node(node);
-                continue;
-            }
-            if node.inputs.len() == 1 {
-                let resize_id = node.inputs[0];
-                if let Some(step) = unary_region_step_from_op(&graph, node) {
-                    if try_fuse_resize_into_region(
-                        &mut rw,
-                        &graph,
-                        &consumers,
-                        &mut fused_resize,
-                        resize_id,
-                        0,
-                        vec![step],
-                        1,
-                        0,
-                        [0; 16],
-                        node.shape.clone(),
-                        std::slice::from_ref(&resize_id),
-                        node.id,
-                    ) {
-                        continue;
-                    }
-                }
-            }
-            if fused_resize.contains_key(&node.id) {
-                continue;
-            }
-            rw.copy_node(node);
-        }
-        rw.finish_reporting(&graph.outputs)
-    }
-}
-
 #[derive(Hash, PartialEq, Eq)]
 struct RegionSignature {
     chain_len: usize,
     num_inputs: u32,
     scalar_input_mask: u32,
-    prologue: RegionPrologue,
     modulus: [u32; 16],
 }
 
@@ -379,8 +57,6 @@ fn region_signature(op: &Op) -> Option<RegionSignature> {
         num_inputs,
         scalar_input_mask,
         input_modulus,
-        prologue,
-        prologue_input: _,
     } = op
     else {
         return None;
@@ -392,7 +68,6 @@ fn region_signature(op: &Op) -> Option<RegionSignature> {
         chain_len: chain.len(),
         num_inputs: *num_inputs,
         scalar_input_mask: *scalar_input_mask,
-        prologue: *prologue,
         modulus: *input_modulus,
     })
 }
@@ -538,8 +213,6 @@ impl Pass for MarkBatchSliceRegions {
                         num_inputs: 1,
                         scalar_input_mask: 0,
                         input_modulus: [0; 16],
-                        prologue: RegionPrologue::None,
-                        prologue_input: 0,
                     },
                     std::slice::from_ref(&mapped_narrow),
                     narrow.shape.clone(),
@@ -659,8 +332,6 @@ impl Pass for FuseBatchPreprocess {
                         num_inputs: _,
                         scalar_input_mask,
                         input_modulus: _,
-                        prologue,
-                        prologue_input: _,
                     } = &template.op
                     else {
                         unreachable!();
@@ -678,8 +349,6 @@ impl Pass for FuseBatchPreprocess {
                             num_batch_inputs: narrow_old.len() as u32,
                             scalar_input_mask: *scalar_input_mask,
                             input_modulus: [0; 16],
-                            prologue: *prologue,
-                            prologue_input: 0,
                         },
                         &narrow_old,
                         concat_node.shape.clone(),
@@ -710,12 +379,10 @@ impl Pass for DecomposeFusionRegions {
     }
 
     fn run_with_status(&self, graph: Graph) -> PassResult {
-        let any = graph.nodes().iter().any(|n| {
-            matches!(
-                n.op,
-                Op::TransformRegion { .. } | Op::BatchElementwiseRegion { .. }
-            )
-        });
+        let any = graph
+            .nodes()
+            .iter()
+            .any(|n| matches!(n.op, Op::BatchElementwiseRegion { .. }));
         if !any {
             return PassResult::unchanged(graph);
         }
@@ -723,40 +390,11 @@ impl Pass for DecomposeFusionRegions {
         let mut rw = Rewriter::new(&graph.name);
         for node in graph.nodes() {
             match &node.op {
-                Op::TransformRegion { steps, .. } => {
-                    rw.ensure_mapped(&graph, &node.inputs);
-                    let mut cur_inputs: Vec<NodeId> =
-                        node.inputs.iter().map(|id| rw.map(*id)).collect();
-                    let mut cur_shape = graph.node(node.inputs[0]).shape.clone();
-                    for TransformStep::ResizeNearest2x(_) in steps {
-                        if cur_shape.rank() == 4 {
-                            cur_shape = Shape::new(
-                                &[
-                                    cur_shape.dim(0).unwrap_static(),
-                                    cur_shape.dim(1).unwrap_static(),
-                                    cur_shape.dim(2).unwrap_static() * 2,
-                                    cur_shape.dim(3).unwrap_static() * 2,
-                                ],
-                                cur_shape.dtype(),
-                            );
-                        }
-                        let new_id = rw.new_graph.add_node(
-                            Op::ResizeNearest2x,
-                            cur_inputs.clone(),
-                            cur_shape.clone(),
-                        );
-                        cur_inputs = vec![new_id];
-                    }
-                    let last = *cur_inputs.last().unwrap();
-                    rw.replace(node.id, last);
-                }
                 Op::BatchElementwiseRegion {
                     chain,
                     num_batch_inputs,
                     scalar_input_mask,
                     input_modulus: _,
-                    prologue,
-                    prologue_input: _,
                 } => {
                     rw.ensure_mapped(&graph, &node.inputs);
                     let mapped: Vec<NodeId> = node.inputs.iter().map(|id| rw.map(*id)).collect();
@@ -765,17 +403,7 @@ impl Pass for DecomposeFusionRegions {
                         continue;
                     }
                     let mut slice_ids = Vec::with_capacity(mapped.len());
-                    for input_id in mapped {
-                        let mut region_input = input_id;
-                        if *prologue == RegionPrologue::ResizeNearest2x {
-                            let in_shape = rw.new_graph.node(region_input).shape.clone();
-                            let out_shape = resize_nearest_shape(&in_shape, &node.shape);
-                            region_input = rw.new_graph.add_node(
-                                Op::ResizeNearest2x,
-                                vec![region_input],
-                                out_shape,
-                            );
-                        }
+                    for region_input in mapped {
                         let slice_shape = rw.new_graph.node(region_input).shape.clone();
                         let slice = rw.new_graph.add_node(
                             Op::ElementwiseRegion {
@@ -783,8 +411,6 @@ impl Pass for DecomposeFusionRegions {
                                 num_inputs: 1,
                                 scalar_input_mask: *scalar_input_mask,
                                 input_modulus: [0; 16],
-                                prologue: RegionPrologue::None,
-                                prologue_input: 0,
                             },
                             vec![region_input],
                             slice_shape,
@@ -802,13 +428,6 @@ impl Pass for DecomposeFusionRegions {
                     );
                     rw.replace(node.id, concat);
                 }
-                Op::ElementwiseRegion {
-                    prologue: RegionPrologue::ResizeNearest2x,
-                    prologue_input: 0,
-                    ..
-                } => {
-                    rw.copy_node(node);
-                }
                 _ => {
                     rw.copy_node(node);
                 }
@@ -818,65 +437,14 @@ impl Pass for DecomposeFusionRegions {
     }
 }
 
-fn resize_nearest_shape(in_shape: &Shape, fallback: &Shape) -> Shape {
-    if in_shape.rank() == 4 {
-        Shape::new(
-            &[
-                in_shape.dim(0).unwrap_static(),
-                in_shape.dim(1).unwrap_static(),
-                in_shape.dim(2).unwrap_static() * 2,
-                in_shape.dim(3).unwrap_static() * 2,
-            ],
-            in_shape.dtype(),
-        )
-    } else {
-        fallback.clone()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fusion::{MarkElementwiseRegions, UnfuseElementwiseRegions};
-    use crate::pass::run_passes;
+    use crate::fusion::MarkElementwiseRegions;
     use mahbot_rlx_ir::{DType, Shape};
 
     fn nchw(n: usize, c: usize, h: usize, w: usize) -> Shape {
         Shape::new(&[n, c, h, w], DType::F32)
-    }
-
-    fn elementwise_region(
-        g: &mut Graph,
-        chain: Vec<ChainStep>,
-        inputs: Vec<NodeId>,
-        shape: Shape,
-        prologue: RegionPrologue,
-    ) -> NodeId {
-        g.add_node(
-            Op::ElementwiseRegion {
-                chain,
-                num_inputs: inputs.len() as u32,
-                scalar_input_mask: 0,
-                input_modulus: [0; 16],
-                prologue,
-                prologue_input: 0,
-            },
-            inputs,
-            shape,
-        )
-    }
-
-    fn resize_relu() -> Graph {
-        let mut g = Graph::new("t");
-        let x = g.input("x", nchw(1, 3, 8, 8));
-        let up = g.add_node(Op::ResizeNearest2x, vec![x], nchw(1, 3, 16, 16));
-        let out = g.add_node(
-            Op::Activation(Activation::Relu),
-            vec![up],
-            nchw(1, 3, 16, 16),
-        );
-        g.set_outputs(vec![out]);
-        g
     }
 
     fn has_elementwise_region(g: &Graph) -> bool {
@@ -895,73 +463,8 @@ mod tests {
         has_elementwise_region(g) || has_batch_region(g)
     }
 
-    fn only_region(g: &Graph) -> &mahbot_rlx_ir::Node {
-        g.nodes()
-            .iter()
-            .find(|n| matches!(n.op, Op::ElementwiseRegion { .. }))
-            .expect("region")
-    }
-
     fn count(g: &Graph, f: impl Fn(&Op) -> bool) -> usize {
         g.nodes().iter().filter(|n| f(&n.op)).count()
-    }
-
-    #[test]
-    fn a_resize_that_is_not_input_zero_is_still_found() {
-        let mut g = Graph::new("t");
-        let x = g.input("x", nchw(1, 3, 8, 8));
-        let a = g.input("a", nchw(1, 3, 16, 16));
-        let up = g.add_node(Op::ResizeNearest2x, vec![x], nchw(1, 3, 16, 16));
-        let chain = vec![
-            ChainStep::Activation(Activation::Relu, ChainOperand::Input(1)),
-            ChainStep::Binary(BinaryOp::Add, ChainOperand::Input(0), ChainOperand::Step(0)),
-        ];
-        let region = elementwise_region(
-            &mut g,
-            chain,
-            vec![a, up],
-            nchw(1, 3, 16, 16),
-            RegionPrologue::None,
-        );
-        g.set_outputs(vec![region]);
-
-        let out = FuseRegionPrologue.run(g);
-        assert_eq!(count(&out, |op| matches!(op, Op::ResizeNearest2x)), 0);
-        let region = only_region(&out);
-        assert_eq!(
-            out.node(region.inputs[0]).op,
-            Op::Input { name: "x".into() }
-        );
-        assert_eq!(
-            out.node(region.inputs[1]).op,
-            Op::Input { name: "a".into() }
-        );
-        let Op::ElementwiseRegion { prologue, .. } = &region.op else {
-            panic!("expected elementwise region");
-        };
-        assert_eq!(*prologue, RegionPrologue::ResizeNearest2x);
-    }
-
-    #[test]
-    fn gpu_unfuse_preserves_a_prologue_region() {
-        let passes: Vec<&dyn crate::pass::Pass> = vec![
-            &MarkElementwiseRegions,
-            &FuseRegionPrologue,
-            &UnfuseElementwiseRegions::FOR_GPU,
-        ];
-        let out = run_passes(resize_relu(), &passes, false);
-        assert_eq!(
-            count(&out, |op| matches!(
-                op,
-                Op::ElementwiseRegion {
-                    prologue: RegionPrologue::ResizeNearest2x,
-                    prologue_input: 0,
-                    ..
-                }
-            )),
-            1
-        );
-        assert_eq!(count(&out, |op| matches!(op, Op::ResizeNearest2x)), 0);
     }
 
     const KERNEL_SUBS: &[u32] = &[3];
@@ -995,16 +498,6 @@ mod tests {
         FuseBatchPreprocess.run(g)
     }
 
-    fn form_prologue_regions(g: Graph) -> Graph {
-        let g = MarkBatchSliceRegions.run(g);
-        let g = MarkTransformRegions.run(g);
-        FuseRegionPrologue.run(g)
-    }
-
-    fn resize_activation(act: Activation) -> Graph {
-        crate::fk_graphs::resize_activation_graph("t", act, 1, 3, 8, 8)
-    }
-
     fn batch_narrow_activation(act: Activation) -> Graph {
         crate::fk_graphs::batch_narrow_activation_primitive_graph("t", act, 2, 3, 8, 8)
     }
@@ -1020,13 +513,7 @@ mod tests {
 
     #[test]
     fn a_code_the_region_kernel_lacks_forms_no_region() {
-        let cases: [(&str, fn() -> Graph, fn(Graph) -> Graph, fn(&Graph) -> bool); 3] = [
-            (
-                "resize → Round",
-                || resize_activation(Activation::Round),
-                form_prologue_regions,
-                has_elementwise_region,
-            ),
+        let cases: [(&str, fn() -> Graph, fn(Graph) -> Graph, fn(&Graph) -> bool); 2] = [
             (
                 "narrow → Recip → concat",
                 || batch_narrow_activation(Activation::Recip),

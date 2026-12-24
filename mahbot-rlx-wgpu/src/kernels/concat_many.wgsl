@@ -11,9 +11,9 @@
 // `CONCAT_MANY_MAX` pieces, a real dtype, and every input plus the output inside
 // one bind window — so no piece is ever staged, which would cost more than the
 // dispatches it replaced. A walked extent does not cut the pieces: the axis a walk
-// trims is the leading one and is not necessarily this concat's (a framing over a
-// row source has it inside `inner`), so the step copies the planned run and the
-// rows past the walk are rows nothing reads at that extent.
+// trims is the leading one and is not necessarily this concat's (a row source may
+// keep that axis inside `inner`), so the step copies the planned run and the rows
+// past the walk are rows nothing reads at that extent.
 struct Params {
     inner: u32,    // product of the trailing dims (the row width below the axis)
     out_off: u32,

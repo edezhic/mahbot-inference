@@ -10,7 +10,7 @@ mod graph_ext;
 mod lower;
 
 pub use fusion::FusionPolicy;
-pub use graph_ext::{GridMode, GridPad, HirGraphExt, HirMut};
+pub use graph_ext::{HirGraphExt, HirMut};
 
 use crate::mir::MirModule;
 use crate::op::Activation;
@@ -90,28 +90,6 @@ pub enum HirOp {
     /// Int8/NVFP4 schemes take `[x, w_q, scale, zp]`.
     DequantMatMul {
         scheme: QuantScheme,
-    },
-
-    GatedDeltaNet {
-        state_size: usize,
-        carry_state: bool,
-        gate_per_channel: bool,
-    },
-
-    /// Multi-layer (optionally bidirectional) LSTM. Packed weights;
-    /// `+ [h0, c0]` when `carry`. See [`crate::Op::Lstm`].
-    Lstm {
-        hidden_size: usize,
-        num_layers: usize,
-        bidirectional: bool,
-        carry: bool,
-    },
-
-    Gru {
-        hidden_size: usize,
-        num_layers: usize,
-        bidirectional: bool,
-        carry: bool,
     },
 
     /// Rotary position embedding. Inputs: `[x, cos, sin]`.
@@ -380,180 +358,6 @@ impl HirModule {
         self.push_block(HirOp::DequantMatMul { scheme }, inputs, out_shape, None)
     }
 
-    /// Gated DeltaNet without carry state (prefill / reset per batch).
-    pub fn gated_delta_net(
-        &mut self,
-        q: HirNodeId,
-        k: HirNodeId,
-        v: HirNodeId,
-        g: HirNodeId,
-        beta: HirNodeId,
-        state_size: usize,
-        out_shape: Shape,
-    ) -> HirNodeId {
-        self.push_block(
-            HirOp::GatedDeltaNet {
-                state_size,
-                carry_state: false,
-                gate_per_channel: false,
-            },
-            vec![q, k, v, g, beta],
-            out_shape,
-            None,
-        )
-    }
-
-    /// Gated DeltaNet with a **per-channel** log-gate (`g` is `[b, s, h, n]`) —
-    /// Kimi-K3 KDA. Prefill / reset per batch.
-    pub fn gated_delta_net_pc(
-        &mut self,
-        q: HirNodeId,
-        k: HirNodeId,
-        v: HirNodeId,
-        g: HirNodeId,
-        beta: HirNodeId,
-        state_size: usize,
-        out_shape: Shape,
-    ) -> HirNodeId {
-        self.push_block(
-            HirOp::GatedDeltaNet {
-                state_size,
-                carry_state: false,
-                gate_per_channel: true,
-            },
-            vec![q, k, v, g, beta],
-            out_shape,
-            None,
-        )
-    }
-
-    /// Gated DeltaNet with decode carry — threads `state` in/out.
-    pub fn gated_delta_net_carry(
-        &mut self,
-        q: HirNodeId,
-        k: HirNodeId,
-        v: HirNodeId,
-        g: HirNodeId,
-        beta: HirNodeId,
-        state: HirNodeId,
-        state_size: usize,
-        out_shape: Shape,
-    ) -> HirNodeId {
-        self.push_block(
-            HirOp::GatedDeltaNet {
-                state_size,
-                carry_state: true,
-                gate_per_channel: false,
-            },
-            vec![q, k, v, g, beta, state],
-            out_shape,
-            None,
-        )
-    }
-
-    /// Gated DeltaNet with decode carry and a **per-channel** log-gate (KDA).
-    pub fn gated_delta_net_carry_pc(
-        &mut self,
-        q: HirNodeId,
-        k: HirNodeId,
-        v: HirNodeId,
-        g: HirNodeId,
-        beta: HirNodeId,
-        state: HirNodeId,
-        state_size: usize,
-        out_shape: Shape,
-    ) -> HirNodeId {
-        self.push_block(
-            HirOp::GatedDeltaNet {
-                state_size,
-                carry_state: true,
-                gate_per_channel: true,
-            },
-            vec![q, k, v, g, beta, state],
-            out_shape,
-            None,
-        )
-    }
-
-    /// Multi-layer (optionally bidirectional) LSTM with packed weights.
-    /// `out_shape` = `[batch, seq, D*hidden]`. See [`crate::Op::Lstm`].
-    pub fn lstm(
-        &mut self,
-        x: HirNodeId,
-        w_ih: HirNodeId,
-        w_hh: HirNodeId,
-        bias: HirNodeId,
-        hidden_size: usize,
-        num_layers: usize,
-        bidirectional: bool,
-        out_shape: Shape,
-    ) -> HirNodeId {
-        self.push_block(
-            HirOp::Lstm {
-                hidden_size,
-                num_layers,
-                bidirectional,
-                carry: false,
-            },
-            vec![x, w_ih, w_hh, bias],
-            out_shape,
-            None,
-        )
-    }
-
-    pub fn gru(
-        &mut self,
-        x: HirNodeId,
-        w_ih: HirNodeId,
-        w_hh: HirNodeId,
-        b_ih: HirNodeId,
-        b_hh: HirNodeId,
-        hidden_size: usize,
-        num_layers: usize,
-        bidirectional: bool,
-        out_shape: Shape,
-    ) -> HirNodeId {
-        self.push_block(
-            HirOp::Gru {
-                hidden_size,
-                num_layers,
-                bidirectional,
-                carry: false,
-            },
-            vec![x, w_ih, w_hh, b_ih, b_hh],
-            out_shape,
-            None,
-        )
-    }
-
-    /// LSTM threading decode state: `h0`/`c0` `[L*D, batch, hidden]` in,
-    /// `hn`/`cn` written back in place.
-    pub fn lstm_carry(
-        &mut self,
-        x: HirNodeId,
-        w_ih: HirNodeId,
-        w_hh: HirNodeId,
-        bias: HirNodeId,
-        h0: HirNodeId,
-        c0: HirNodeId,
-        hidden_size: usize,
-        num_layers: usize,
-        bidirectional: bool,
-        out_shape: Shape,
-    ) -> HirNodeId {
-        self.push_block(
-            HirOp::Lstm {
-                hidden_size,
-                num_layers,
-                bidirectional,
-                carry: true,
-            },
-            vec![x, w_ih, w_hh, bias, h0, c0],
-            out_shape,
-            None,
-        )
-    }
-
     /// Rotary position embedding.
     pub fn rope(
         &mut self,
@@ -614,12 +418,6 @@ pub(crate) fn default_hir_block_label(op: &HirOp) -> Option<String> {
         HirOp::Attention { .. } => "attention".into(),
         HirOp::DepthwiseConv1dCausal { .. } => "depthwise_conv1d_causal".into(),
         HirOp::DequantMatMul { scheme } => format!("dequant_matmul({scheme})"),
-        HirOp::GatedDeltaNet {
-            carry_state: true, ..
-        } => "gated_delta_net_carry".into(),
-        HirOp::GatedDeltaNet { .. } => "gated_delta_net".into(),
-        HirOp::Lstm { .. } => "lstm".into(),
-        HirOp::Gru { .. } => "gru".into(),
         HirOp::RoPE { .. } => "rope".into(),
         HirOp::RmsNorm { .. } => "rms_norm".into(),
         HirOp::Mir(_) => "mir".into(),

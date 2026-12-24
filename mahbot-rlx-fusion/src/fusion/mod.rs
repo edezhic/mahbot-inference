@@ -9,36 +9,28 @@ use mahbot_rlx_ir::*;
 
 use crate::graph_rewrite::Rewriter;
 
-mod ada_layer_norm;
-mod attention_block;
 mod conv_bias_act;
 mod gated_residual;
 mod mark_elementwise;
 mod matmul_bias_act;
-mod matmul_residual;
 mod residual_ln;
 mod residual_rmsnorm;
 mod rmsnorm_reshape;
 mod shared_input_matmul;
 mod swiglu;
 mod swiglu_dual;
-mod transformer_layer;
 mod unfuse_elementwise;
 
-pub use ada_layer_norm::*;
-pub use attention_block::*;
 pub use conv_bias_act::*;
 pub use gated_residual::*;
 pub use mark_elementwise::*;
 pub use matmul_bias_act::*;
-pub use matmul_residual::*;
 pub use residual_ln::*;
 pub use residual_rmsnorm::*;
 pub use rmsnorm_reshape::*;
 pub use shared_input_matmul::*;
 pub use swiglu::*;
 pub use swiglu_dual::*;
-pub use transformer_layer::*;
 pub use unfuse_elementwise::*;
 
 fn fusible_mm_bias_epilogue_activation(act: Activation) -> bool {
@@ -55,76 +47,6 @@ fn sole_consumer(graph: &Graph, id: NodeId) -> Option<NodeId> {
         .iter()
         .find(|n| n.inputs.contains(&id))
         .map(|n| n.id)
-}
-
-fn narrow_parent(node: &Node) -> Option<(NodeId, usize, usize, usize)> {
-    match &node.op {
-        Op::Narrow { axis, start, len } => Some((node.inputs[0], *axis, *start, *len)),
-        _ => None,
-    }
-}
-
-fn fused_mm_bias_none(node: &Node) -> Option<(NodeId, NodeId, NodeId)> {
-    if let Op::FusedMatMulBiasAct { activation: None } = &node.op
-        && node.inputs.len() == 3
-    {
-        return Some((node.inputs[0], node.inputs[1], node.inputs[2]));
-    }
-    None
-}
-
-fn fused_residual_ln_no_bias(node: &Node) -> Option<(NodeId, NodeId, NodeId, NodeId, f32)> {
-    if let Op::FusedResidualLN {
-        has_bias: false,
-        eps,
-    } = &node.op
-        && node.inputs.len() == 4
-    {
-        return Some((
-            node.inputs[0],
-            node.inputs[1],
-            node.inputs[2],
-            node.inputs[3],
-            *eps,
-        ));
-    }
-    None
-}
-
-fn fused_mm_bias_act(node: &Node) -> Option<(NodeId, NodeId, NodeId, Activation)> {
-    if let Op::FusedMatMulBiasAct {
-        activation: Some(a),
-    } = &node.op
-        && node.inputs.len() == 3
-    {
-        return Some((node.inputs[0], node.inputs[1], node.inputs[2], *a));
-    }
-    None
-}
-
-fn fused_attn_block_bert(
-    node: &Node,
-) -> Option<(usize, usize, NodeId, NodeId, NodeId, NodeId, NodeId, NodeId)> {
-    if let Op::FusedAttentionBlock {
-        num_heads,
-        head_dim,
-        has_bias: true,
-        has_rope: false,
-    } = &node.op
-        && node.inputs.len() == 6
-    {
-        return Some((
-            *num_heads,
-            *head_dim,
-            node.inputs[0],
-            node.inputs[1],
-            node.inputs[2],
-            node.inputs[3],
-            node.inputs[4],
-            node.inputs[5],
-        ));
-    }
-    None
 }
 
 pub fn clip_elementwise_regions(graph: Graph, limits: crate::limits::FusionLimits) -> Graph {
@@ -155,8 +77,6 @@ pub fn clip_elementwise_regions(graph: Graph, limits: crate::limits::FusionLimit
             num_inputs: _,
             scalar_input_mask: _,
             input_modulus: _,
-            prologue: _,
-            prologue_input: _,
         } = &node.op
         else {
             unreachable!();
@@ -224,42 +144,6 @@ pub fn clip_elementwise_regions(graph: Graph, limits: crate::limits::FusionLimit
                     let shape = Shape::from_dims(&dims, dt);
                     (
                         rw.new_graph.add_node(Op::Binary(*op), vec![l, r], shape),
-                        dt,
-                    )
-                }
-                ChainStep::Compare(op, lhs, rhs) => {
-                    let l = resolve(lhs);
-                    let r = resolve(rhs);
-                    let l_shape = shape_of(lhs, &region_inputs, &step_ids, &rw);
-                    let r_shape = shape_of(rhs, &region_inputs, &step_ids, &rw);
-                    let bcast = l_shape
-                        .broadcast_with(&r_shape)
-                        .unwrap_or_else(|e| panic!("clip_elementwise_regions: {e}"));
-                    let dims: Vec<_> = bcast.dims().to_vec();
-                    let shape = Shape::from_dims(&dims, mahbot_rlx_ir::DType::U8);
-                    (
-                        rw.new_graph.add_node(Op::Compare(*op), vec![l, r], shape),
-                        mahbot_rlx_ir::DType::U8,
-                    )
-                }
-                ChainStep::Where(cond, x, y) => {
-                    let cn = resolve(cond);
-                    let xn = resolve(x);
-                    let yn = resolve(y);
-                    let dt = dtype_of(x, &region_inputs, &step_dtypes, &rw);
-                    let x_shape = shape_of(x, &region_inputs, &step_ids, &rw);
-                    let y_shape = shape_of(y, &region_inputs, &step_ids, &rw);
-                    let c_shape = shape_of(cond, &region_inputs, &step_ids, &rw);
-                    let bcast_xy = x_shape
-                        .broadcast_with(&y_shape)
-                        .unwrap_or_else(|e| panic!("clip_elementwise_regions: {e}"));
-                    let bcast = c_shape.broadcast_with(&bcast_xy).unwrap_or_else(|e| {
-                        panic!("clip_elementwise_regions: cannot broadcast cond {c_shape:?} ⊗ {bcast_xy:?} for Where: {e}")
-                    });
-                    let dims: Vec<_> = bcast.dims().to_vec();
-                    let shape = Shape::from_dims(&dims, dt);
-                    (
-                        rw.new_graph.add_node(Op::Where, vec![cn, xn, yn], shape),
                         dt,
                     )
                 }
@@ -479,8 +363,8 @@ mod tests {
 
     #[test]
     fn an_oversized_shared_input_group_stays_unfused() {
-        // A ~0.5 GiB Concat weight is worse than the unfused linears (F5 AdaLN).
-        let mut g = Graph::new("adaln_pack");
+        // A ~0.5 GiB Concat weight is worse than the unfused linears.
+        let mut g = Graph::new("shared_pack");
         let x = g.input("t", f32_shape(&[1, 64]));
         let mut outs = Vec::new();
         for i in 0..8 {
@@ -646,145 +530,5 @@ mod tests {
         let fused = MarkElementwiseRegions.run(g);
         assert_eq!(regions(&fused), 0);
         assert_eq!(fused.len(), before);
-    }
-
-    fn attention_block(g: &mut Graph, hidden: NodeId, b: usize, s: usize) -> NodeId {
-        let (nh, dh) = (4usize, 8usize);
-        let h = nh * dh;
-        let mask = g.input("attention_mask", f32_shape(&[b, s]));
-        let qkv_w = g.param("qkv_w", f32_shape(&[h, 3 * h]));
-        let qkv_b = g.param("qkv_b", f32_shape(&[3 * h]));
-        let qkv_mm = g.mm(hidden, qkv_w);
-        let qkv = g.add(qkv_mm, qkv_b);
-        let sl = f32_shape(&[b, s, h]);
-        let q = g.narrow_(qkv, 2, 0, h);
-        let k = g.narrow_(qkv, 2, h, h);
-        let v = g.narrow_(qkv, 2, 2 * h, h);
-        let attn = g.attention(q, k, v, mask, nh, dh, sl);
-        let out_w = g.param("out_w", f32_shape(&[h, h]));
-        let out_b = g.param("out_b", f32_shape(&[h]));
-        let out_mm = g.mm(attn, out_w);
-        g.add(out_mm, out_b)
-    }
-
-    #[test]
-    fn a_large_attention_block_is_not_fused() {
-        let mut g = Graph::new("attn-block-large");
-        let hidden = g.input("hidden", f32_shape(&[16, 128, 32]));
-        let out = attention_block(&mut g, hidden, 16, 128);
-        g.set_outputs(vec![out]);
-
-        let fused = FuseAttentionBlock.run(FuseMatMulBiasAct.run(g));
-        assert_eq!(
-            count(&fused, |op| matches!(op, Op::FusedAttentionBlock { .. })),
-            0
-        );
-    }
-
-    #[test]
-    fn a_full_bert_layer_collapses_into_one_fused_node() {
-        let (b, s, h) = (1usize, 4usize, 32usize);
-        let mut g = Graph::new("bert-layer");
-        let hidden = g.input("hidden", f32_shape(&[b, s, h]));
-        let attn_out = attention_block(&mut g, hidden, b, s);
-        let res1 = g.add(attn_out, hidden);
-        let ln1_g = g.param("ln1_g", f32_shape(&[h]));
-        let ln1_b = g.param("ln1_b", f32_shape(&[h]));
-        let h1 = g.ln(res1, ln1_g, ln1_b, 1e-12);
-
-        let fc1_w = g.param("fc1_w", f32_shape(&[h, 4 * h]));
-        let fc1_b = g.param("fc1_b", f32_shape(&[4 * h]));
-        let fc1_mm = g.mm(h1, fc1_w);
-        let fc1_add = g.add(fc1_mm, fc1_b);
-        let fc1 = g.gelu(fc1_add);
-        let fc2_w = g.param("fc2_w", f32_shape(&[4 * h, h]));
-        let fc2_b = g.param("fc2_b", f32_shape(&[h]));
-        let fc2_mm = g.mm(fc1, fc2_w);
-        let ffn_out = g.add(fc2_mm, fc2_b);
-
-        let res2 = g.add(ffn_out, h1);
-        let ln2_g = g.param("ln2_g", f32_shape(&[h]));
-        let ln2_b = g.param("ln2_b", f32_shape(&[h]));
-        let out = g.ln(res2, ln2_g, ln2_b, 1e-12);
-        g.set_outputs(vec![out]);
-
-        let g = FuseMatMulBiasAct.run(g);
-        let g = FuseResidualLN.run(g);
-        let g = FuseAttentionBlock.run(g);
-        let g = FuseTransformerLayer.run(g);
-
-        assert_eq!(
-            count(&g, |op| matches!(op, Op::FusedTransformerLayer { .. })),
-            1
-        );
-        assert_eq!(
-            count(&g, |op| matches!(op, Op::FusedAttentionBlock { .. })),
-            0
-        );
-        assert_eq!(count(&g, |op| matches!(op, Op::FusedResidualLN { .. })), 0);
-        assert_eq!(
-            count(&g, |op| matches!(op, Op::FusedMatMulBiasAct { .. })),
-            0
-        );
-
-        let out_node = g.node(g.outputs[0]);
-        assert!(matches!(
-            out_node.op,
-            Op::FusedTransformerLayer {
-                num_heads: 4,
-                head_dim: 8,
-                intermediate_size: 128,
-                has_bias: true,
-                ..
-            }
-        ));
-        assert_eq!(out_node.inputs.len(), 14);
-    }
-
-    #[test]
-    fn an_ada_layer_norm_with_one_plus_scale_fuses() {
-        let (b, s, d) = (2usize, 4usize, 8usize);
-        let mut g = Graph::new("ada");
-        let x = g.input("x", f32_shape(&[b, s, d]));
-        let scale = g.input("scale", f32_shape(&[b, 1, d]));
-        let shift = g.input("shift", f32_shape(&[b, 1, d]));
-        let gamma = g.full(&[d], 1.0, DType::F32);
-        let beta = g.zeros(&[d], DType::F32);
-        let n = g.layer_norm(x, gamma, beta, -1, 1e-5, f32_shape(&[b, s, d]));
-        let target = vec![b as i64, s as i64, d as i64];
-        let scale_e = g.add_node(
-            Op::Expand {
-                target_shape: target.clone(),
-            },
-            vec![scale],
-            f32_shape(&[b, s, d]),
-        );
-        let one = g.full(&[1], 1.0, DType::F32);
-        let one_plus = g.add(one, scale_e);
-        let scaled = g.mul(n, one_plus);
-        let shift_e = g.add_node(
-            Op::Expand {
-                target_shape: target,
-            },
-            vec![shift],
-            f32_shape(&[b, s, d]),
-        );
-        let out = g.add(scaled, shift_e);
-        g.set_outputs(vec![out]);
-
-        let fused = FuseAdaLayerNorm.run(g);
-        let out_node = fused.node(fused.outputs[0]);
-        assert!(
-            matches!(
-                out_node.op,
-                Op::AdaLayerNorm {
-                    norm: AdaNormKind::LayerNorm,
-                    ..
-                }
-            ),
-            "{}",
-            out_node.op
-        );
-        assert_eq!(out_node.inputs.len(), 3);
     }
 }

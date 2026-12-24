@@ -4,20 +4,12 @@
 
 #![cfg(feature = "cpu")]
 
-use mahbot_rlx_fusion::pass::Pass;
-use mahbot_rlx_fusion::{LowerConvIm2col, LowerConvTranspose2d};
-use mahbot_rlx_ir::{DType, Graph, Op, Shape};
+use mahbot_rlx_ir::{DType, Graph, Shape};
 use mahbot_rlx_runtime::{Device, Session};
 
 mod common;
 
 const F: DType = DType::F32;
-
-fn ramp(n: usize, seed: usize) -> Vec<f32> {
-    (0..n)
-        .map(|i| (((i * 37 + seed * 11) % 23) as f32 - 11.0) / 7.0)
-        .collect()
-}
 
 #[derive(Clone, Copy)]
 struct Cfg {
@@ -468,129 +460,4 @@ fn conv_transpose2d_refuses_a_degenerate_grouping() {
         !msg.contains("RLX_WGPU_CONV_HOST=1") && !msg.contains("RLX_WGPU_FORCE_HOST=1"),
         "c6g4: no route computes this geometry, so none may be named; got: {msg}"
     );
-}
-
-#[test]
-fn output_padding_is_trailing_only() {
-    let cfg = TCfg::sym(1, 1, 3, 3, 3, 2, 1);
-    let cfg = TCfg { op: [1, 1], ..cfg };
-    let (x, w) = (ramp(9, 3), ramp(9, 4));
-    let run = |g: Graph| {
-        let mut c = Session::new(Device::Cpu).compile(g);
-        c.run(&[("x", x.as_slice()), ("w", w.as_slice())]).remove(0)
-    };
-    let native = run(tconv_graph(&cfg));
-    let lowered = run(LowerConvTranspose2d.run(tconv_graph(&cfg)));
-    assert_eq!(native.len(), 36);
-    for (i, (a, b)) in native.iter().zip(&lowered).enumerate() {
-        assert!(
-            (a - b).abs() < 1e-5,
-            "element {i}: native {a} vs lowered {b}"
-        );
-    }
-}
-
-fn im2col_cfgs() -> Vec<(&'static str, Cfg)> {
-    vec![
-        (
-            "plain 3x3",
-            Cfg::new(2, 3, 5, 7, 6, [3, 3], [1, 1], [0, 0], [1, 1], 1),
-        ),
-        (
-            "pad 1 freq only",
-            Cfg::new(1, 1, 8, 9, 10, [3, 3], [1, 1], [0, 1], [1, 1], 1),
-        ),
-        (
-            "stride 2x2",
-            Cfg::new(2, 8, 6, 9, 11, [3, 3], [2, 2], [0, 0], [1, 1], 1),
-        ),
-        (
-            "stride 1x2",
-            Cfg::new(1, 4, 6, 7, 9, [3, 3], [1, 2], [0, 0], [1, 1], 1),
-        ),
-        (
-            "dilation 2",
-            Cfg::new(1, 3, 4, 9, 9, [3, 3], [1, 1], [2, 2], [2, 2], 1),
-        ),
-        (
-            "depthwise 7x7 pad 0,3",
-            Cfg::new(2, 6, 6, 10, 8, [7, 7], [1, 1], [0, 3], [1, 1], 6),
-        ),
-        (
-            "depthwise 1xk (conv1d)",
-            Cfg::new(2, 5, 5, 1, 12, [1, 5], [1, 1], [0, 2], [1, 1], 5),
-        ),
-        (
-            "depthwise multiplier 2",
-            Cfg::new(1, 3, 6, 6, 6, [3, 3], [1, 1], [1, 1], [1, 1], 3),
-        ),
-        (
-            "groups 2",
-            Cfg::new(2, 4, 6, 6, 7, [3, 3], [1, 1], [1, 1], [1, 1], 2),
-        ),
-        (
-            "pointwise 1x1",
-            Cfg::new(2, 6, 4, 5, 5, [1, 1], [1, 1], [0, 0], [1, 1], 1),
-        ),
-    ]
-}
-
-#[test]
-fn lower_conv_im2col_matches_the_native_kernel() {
-    for (name, cfg) in im2col_cfgs() {
-        let (x, w) = conv2d_inputs(&cfg);
-        let run = |g: Graph| {
-            let mut c = Session::new(Device::Cpu).compile(g);
-            c.run(&[("x", x.as_slice()), ("w", w.as_slice())]).remove(0)
-        };
-        let native = run(conv2d_graph(&cfg));
-        let lowered_graph = LowerConvIm2col.run(conv2d_graph(&cfg));
-        assert!(
-            !lowered_graph
-                .nodes()
-                .iter()
-                .any(|n| matches!(n.op, Op::Conv { .. })),
-            "{name}: Conv left in the graph"
-        );
-        let lowered = run(lowered_graph);
-        assert_eq!(native.len(), lowered.len(), "{name}: length");
-        let scale = native.iter().fold(1f32, |m, v| m.max(v.abs()));
-        let worst = native
-            .iter()
-            .zip(&lowered)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0f32, f32::max);
-        assert!(
-            worst <= 1e-4 * scale,
-            "{name}: max |Δ| {worst} (scale {scale})"
-        );
-    }
-}
-
-#[test]
-fn lower_conv_transpose2d_matches_the_native_kernel() {
-    for (name, cfg) in tconv_cfgs() {
-        let (x, w) = tconv_inputs(&cfg);
-        let run = |g: Graph| {
-            let mut c = Session::new(Device::Cpu).compile(g);
-            c.run(&[("x", x.as_slice()), ("w", w.as_slice())]).remove(0)
-        };
-        let native = run(tconv_graph(&cfg));
-        let lowered_graph = LowerConvTranspose2d.run(tconv_graph(&cfg));
-        assert!(
-            !lowered_graph
-                .nodes()
-                .iter()
-                .any(|n| matches!(n.op, Op::ConvTranspose2d { .. })),
-            "{name}: the pass left a ConvTranspose2d behind"
-        );
-        let lowered = run(lowered_graph);
-        assert_eq!(native.len(), lowered.len(), "{name}: output size differs");
-        for (i, (a, b)) in native.iter().zip(&lowered).enumerate() {
-            assert!(
-                (a - b).abs() < 1e-4,
-                "{name}: element {i} native {a} vs lowered {b}"
-            );
-        }
-    }
 }

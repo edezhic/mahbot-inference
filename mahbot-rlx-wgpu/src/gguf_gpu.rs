@@ -511,21 +511,8 @@ pub fn dequant_gguf_scratch_bytes(graph: &Graph) -> usize {
             let k = x_total / m.max(1);
             max = max.max(k * n * std::mem::size_of::<f32>());
         }
-        if let Op::DequantGroupedMatMul { scheme: _ } = &node.op {
-            let in_shape = &graph.node(node.inputs[0]).shape;
-            let m = in_shape.dim(in_shape.rank() - 2).unwrap_static();
-            let k = in_shape.dim(in_shape.rank() - 1).unwrap_static();
-            let n = node.shape.dim(node.shape.rank() - 1).unwrap_static();
-            max = max.max(k * n * 4 + m * k * 4 + m * n * 4);
-        }
     }
     max
-}
-
-fn slab_bytes_for(scheme: mahbot_rlx_ir::quant::QuantScheme, k: usize, n: usize) -> usize {
-    let block_elems = scheme.gguf_block_size() as usize;
-    let block_bytes = scheme.gguf_block_bytes() as usize;
-    (k * n) / block_elems * block_bytes
 }
 
 /// The schemes the row-grouped GEMM serves, each with the entry point of `dequant_gemm_gguf.wgsl`
@@ -2377,121 +2364,6 @@ fn encode_dequant_matmul_gguf_gemv_one(
             });
         }
     }
-}
-
-pub fn run_dequant_grouped_matmul_gguf_gpu(
-    arena: &Arena,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    m: usize,
-    k: usize,
-    n: usize,
-    num_experts: usize,
-    scheme_id: u32,
-    x_byte_off: usize,
-    w_byte_off: usize,
-    idx_byte_off: usize,
-    scratch_byte_off: usize,
-    out_byte_off: usize,
-    marks: &mut PassMarks<'_>,
-) {
-    if arena.is_sharded() {
-        crate::gguf_host::run_dequant_grouped_matmul_gguf(
-            arena,
-            device,
-            queue,
-            m,
-            k,
-            n,
-            num_experts,
-            scheme_id,
-            x_byte_off,
-            w_byte_off,
-            idx_byte_off,
-            out_byte_off,
-        );
-        return;
-    }
-    let scheme = scheme_from_id(scheme_id);
-    let slab_bytes = slab_bytes_for(scheme, k, n);
-    let num_blocks = (k * n) / scheme.gguf_block_size() as usize;
-
-    let x_bytes = arena.read_bytes_range(device, queue, x_byte_off, m * k * 4);
-    let x_host: Vec<f32> = x_bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect();
-
-    let idx_bytes = arena.read_bytes_range(device, queue, idx_byte_off, m * 4);
-    let idx_host: Vec<f32> = idx_bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect();
-
-    let (packed_in, original_pos, offsets) =
-        mahbot_rlx_cpu::gguf_matmul::grouped_moe_sort_plan(&x_host, &idx_host, m, k, num_experts);
-
-    let dequant_off = scratch_byte_off;
-    let pack_in_off = scratch_byte_off + k * n * 4;
-    let pack_out_off = scratch_byte_off + (k * n + m * k) * 4;
-
-    let pack_in_bytes: Vec<u8> = packed_in.iter().flat_map(|v| v.to_le_bytes()).collect();
-    arena.write_bytes_range(queue, pack_in_off, &pack_in_bytes);
-
-    for e in 0..num_experts {
-        let count = offsets[e + 1] - offsets[e];
-        if count == 0 {
-            continue;
-        }
-        let w_off = w_byte_off + e * slab_bytes;
-        launch_dequant_gguf(
-            arena,
-            device,
-            queue,
-            w_off,
-            dequant_off,
-            scheme_id,
-            num_blocks,
-            marks,
-        );
-        let in_start = offsets[e];
-        dispatch_matmul_bt(
-            device,
-            queue,
-            &arena.buffer,
-            count as u32,
-            k as u32,
-            n as u32,
-            (pack_in_off / 4 + in_start * k) as u32,
-            (dequant_off / 4) as u32,
-            (pack_out_off / 4 + in_start * n) as u32,
-            marks,
-        );
-    }
-
-    let pack_out_bytes = arena.read_bytes_range(device, queue, pack_out_off, m * n * 4);
-    let packed_out: Vec<f32> = pack_out_bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect();
-
-    let mut out_host = vec![0f32; m * n];
-    mahbot_rlx_cpu::gguf_matmul::grouped_moe_unpermute_out(
-        &packed_out,
-        &original_pos,
-        &mut out_host,
-        m,
-        n,
-    );
-
-    let out_bytes: Vec<u8> = out_host.iter().flat_map(|v| v.to_le_bytes()).collect();
-    arena.write_bytes_range(queue, out_byte_off, &out_bytes);
 }
 
 #[cfg(test)]

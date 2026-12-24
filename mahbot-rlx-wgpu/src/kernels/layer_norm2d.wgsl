@@ -4,14 +4,14 @@
 
 // Channel-first LayerNorm2d on NCHW (candle / SAM semantics): every
 // (batch, spatial) position is normalised across the CHANNEL axis, so the
-// reduction strides by `hw` where GroupNorm's strides by 1.
+// reduction strides by `hw`.
 //
 //   y[n, c, i] = (x[n, c, i] - mean(n, i)) * rsqrt(var(n, i) + eps)
 //                * gamma[c] + beta[c]
 //
 // ONE WORKGROUP PER (batch, spatial) POSITION, 64 threads, shared-memory tree
 // reduction over the channel axis — the same shape and the same STABLE
-// TWO-PASS variance as `group_norm.wgsl` (subtracting the mean before squaring
+// TWO-PASS variance (subtracting the mean before squaring
 // keeps the f32 result from drifting at 1024 channels, where the
 // `E[x²] − E[x]²` form cancels catastrophically against a large DC offset).
 //

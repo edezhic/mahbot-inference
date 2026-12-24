@@ -96,7 +96,6 @@ pub enum WgpuMatmul {
     Coop16,
     CoopF32,
     CoopF16Vk,
-    Bf16Packed,
 }
 
 impl WgpuMatmul {
@@ -108,7 +107,6 @@ impl WgpuMatmul {
             Self::Coop16 => "coop16",
             Self::CoopF32 => "coop_f32",
             Self::CoopF16Vk => "coop_f16_vk",
-            Self::Bf16Packed => "bf16_packed",
         }
     }
 
@@ -121,7 +119,6 @@ impl WgpuMatmul {
             "coop16" => Self::Coop16,
             "coop_f32" => Self::CoopF32,
             "coop_f16_vk" => Self::CoopF16Vk,
-            "bf16_packed" => Self::Bf16Packed,
             _ => return None,
         })
     }

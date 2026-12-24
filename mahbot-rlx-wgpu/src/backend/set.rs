@@ -8,10 +8,6 @@ use std::collections::HashMap;
 use super::*;
 
 impl WgpuExecutable {
-    pub fn set_rng(&mut self, rng: mahbot_rlx_ir::RngOptions) {
-        *self.rng.write().expect("rng lock") = rng;
-    }
-
     pub fn set_active_extent(&mut self, extent: Option<(usize, usize)>) {
         self.active_extent = extent;
     }
@@ -66,10 +62,8 @@ impl WgpuExecutable {
 
     /// Give this executable the parameter bytes `other` holds on the device. Left alone: a name one of
     /// the two arenas cannot hold the parameter's own bytes for (the parent never bound it, another
-    /// storage tightened the bound, or this clone has no slot for it); a bf16-packed weight, whose
-    /// bytes are in a side buffer only its own writer fills — a hole this copy inherits from the stash,
-    /// which [`Self::set_param_bf16_packed`] never fed either; and a parameter the shared weight buffer
-    /// already holds for this scope.
+    /// storage tightened the bound, or this clone has no slot for it); and a parameter the shared weight
+    /// buffer already holds for this scope.
     pub(super) fn copy_params_from(&mut self, other: &Self) {
         let Some(dev) = wgpu_device() else {
             return;
@@ -79,9 +73,6 @@ impl WgpuExecutable {
                 continue;
             };
             if !other.arena.has(src_id) || !self.arena.has(dst_id) {
-                continue;
-            }
-            if other.arena.is_bf16_packed(src_id) || self.arena.is_bf16_packed(dst_id) {
                 continue;
             }
             // What moves is the parameter's own storage — from its declared type and element count, not from
@@ -240,24 +231,6 @@ impl WgpuExecutable {
         crate::buffer::is_weight_off(off)
             && storage.bytes == len
             && self.arena.weight_write_resident(off)
-    }
-
-    pub fn set_param_bf16_packed(&mut self, name: &str, data: &[u8]) -> bool {
-        self.invalidate_static_weight_packs();
-        if self.unresolved.is_some() {
-            return false;
-        }
-        let Some(&id) = self.param_offsets.get(name) else {
-            return false;
-        };
-        if self.arena.has(id) && self.arena.is_bf16_packed(id) {
-            let dev = wgpu_device().expect("mahbot-rlx-wgpu: device gone");
-            self.arena.write_bf16_packed(&dev.queue, id, data);
-            self.note_param_written(name, dev);
-            true
-        } else {
-            false
-        }
     }
 
     pub fn set_gpu_handle_feed(&mut self, handle_name: &str, output_index: usize) -> bool {

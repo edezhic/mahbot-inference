@@ -4,7 +4,7 @@
 
 //! Canonical integer opcodes for the standalone elementwise kernels — one source of truth per backend.
 
-use crate::op::{Activation, BinaryOp, CmpOp, ReduceOp};
+use crate::op::{Activation, BinaryOp, ReduceOp};
 
 impl BinaryOp {
     /// Every [`BinaryOp`] variant, for exhaustive test/parity fan-out.
@@ -47,30 +47,6 @@ impl BinaryOp {
     }
 }
 
-impl CmpOp {
-    /// Every [`CmpOp`] variant, for exhaustive test/parity fan-out.
-    pub const ALL: [CmpOp; 6] = [
-        CmpOp::Eq,
-        CmpOp::Ne,
-        CmpOp::Lt,
-        CmpOp::Le,
-        CmpOp::Gt,
-        CmpOp::Ge,
-    ];
-
-    /// Opcode passed to the `compare` kernel on every backend.
-    pub const fn opcode(self) -> u32 {
-        match self {
-            CmpOp::Eq => 0,
-            CmpOp::Ne => 1,
-            CmpOp::Lt => 2,
-            CmpOp::Le => 3,
-            CmpOp::Gt => 4,
-            CmpOp::Ge => 5,
-        }
-    }
-}
-
 impl ReduceOp {
     /// Every [`ReduceOp`] variant, for exhaustive test/parity fan-out.
     pub const ALL: [ReduceOp; 5] = [
@@ -88,16 +64,6 @@ impl ReduceOp {
             ReduceOp::Sum => 0,
             ReduceOp::Mean => 1,
             ReduceOp::Max => 2,
-            ReduceOp::Min => 3,
-            ReduceOp::Prod => 4,
-        }
-    }
-
-    pub const fn pool_opcode(self) -> u32 {
-        match self {
-            ReduceOp::Max => 0,
-            ReduceOp::Mean => 1,
-            ReduceOp::Sum => 2,
             ReduceOp::Min => 3,
             ReduceOp::Prod => 4,
         }
@@ -197,17 +163,9 @@ mod tests {
     }
 
     #[test]
-    fn compare_opcodes_are_a_bijection() {
-        let ids: Vec<u32> = CmpOp::ALL.iter().map(|&o| o.opcode()).collect();
-        assert_bijection("CmpOp::opcode", &ids);
-    }
-
-    #[test]
     fn reduce_opcodes_are_a_bijection() {
         let ids: Vec<u32> = ReduceOp::ALL.iter().map(|&o| o.opcode()).collect();
         assert_bijection("ReduceOp::opcode", &ids);
-        let pool: Vec<u32> = ReduceOp::ALL.iter().map(|&o| o.pool_opcode()).collect();
-        assert_bijection("ReduceOp::pool_opcode", &pool);
     }
 
     #[test]
@@ -222,7 +180,6 @@ mod tests {
     #[test]
     fn all_arrays_have_expected_lengths() {
         assert_eq!(BinaryOp::ALL.len(), 14);
-        assert_eq!(CmpOp::ALL.len(), 6);
         assert_eq!(ReduceOp::ALL.len(), 5);
         assert_eq!(Activation::ALL.len(), 29);
     }
@@ -239,13 +196,9 @@ mod tests {
         ] {
             assert_eq!(op.opcode(), want, "BinaryOp::{op:?}");
         }
-        assert_eq!(CmpOp::Eq.opcode(), 0);
-        assert_eq!(CmpOp::Ge.opcode(), 5);
         assert_eq!(ReduceOp::Sum.opcode(), 0);
         assert_eq!(ReduceOp::Prod.opcode(), 4);
         assert_eq!(ReduceOp::Max.opcode(), 2);
-        assert_eq!(ReduceOp::Max.pool_opcode(), 0);
-        assert_eq!(ReduceOp::Sum.pool_opcode(), 2);
         assert_eq!(Activation::Relu.opcode_relu_first(), 0);
         assert_eq!(Activation::Gelu.opcode_relu_first(), 9);
         assert_eq!(Activation::Recip.opcode_relu_first(), 17);

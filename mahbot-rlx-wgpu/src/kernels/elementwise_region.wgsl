@@ -10,7 +10,7 @@
 // The final step's result is written to dst.
 //
 // Encoding (4 u32s per step):
-//   chain[k*4 + 0] = op_kind  (0=Activation, 1=Cast, 2=Binary, 3=Compare)
+//   chain[k*4 + 0] = op_kind  (0=Activation, 1=Cast, 2=Binary)
 //   chain[k*4 + 1] = op_sub   (discriminant of the inner op variant)
 //   chain[k*4 + 2] = lhs_enc  (bit 31 = src kind: 0=Input, 1=Step;
 //                              bits 0..30 = index)
@@ -30,46 +30,11 @@ struct Params {
     input_offs: array<u32, MAX_INPUTS>,
     chain: array<u32, 128>,   // MAX_STEPS * 4
     scalar_input_mask: u32,
-    prologue: u32,
-    out_n: u32,
-    out_c: u32,
-    out_h: u32,
-    out_w: u32,
-    prologue_input: u32,
     input_modulus: array<u32, MAX_INPUTS>,
 };
 
-fn region_input_row_resize2x_nchw(
-    gid: u32,
-    out_n: u32,
-    out_c: u32,
-    out_h: u32,
-    out_w: u32,
-) -> u32 {
-    let plane = out_c * out_h * out_w;
-    let local = gid % plane;
-    let batch = gid / plane;
-    let w_pos = local % out_w;
-    let tmp = local / out_w;
-    let h_pos = tmp % out_h;
-    let c_pos = tmp / out_h;
-    let in_w = out_w / 2u;
-    let in_h = out_h / 2u;
-    let in_plane = out_c * in_h * in_w;
-    return batch * in_plane + c_pos * in_h * in_w + (h_pos / 2u) * in_w + (w_pos / 2u);
-}
-
-fn region_resolve_row(
-    gid: u32,
-    kind: u32,
-    idx: u32,
-    prologue_row0: u32,
-    has_prologue_row0: u32,
-) -> u32 {
+fn region_resolve_row(gid: u32, kind: u32, idx: u32) -> u32 {
     if (kind != 0u) { return 0u; }
-    if (has_prologue_row0 != 0u && idx == params.prologue_input) {
-        return prologue_row0;
-    }
     if ((params.scalar_input_mask & (1u << idx)) != 0u) { return 0u; }
     if (params.input_modulus[idx] != 0u) { return gid % params.input_modulus[idx]; }
     return gid;
@@ -85,14 +50,12 @@ fn resolve_operand(
     enc: u32,
     i: u32,
     scratch: ptr<function, array<f32, 32>>,
-    prologue_row0: u32,
-    has_prologue_row0: u32,
 ) -> f32 {
     let kind = enc >> 31u;
     let idx  = enc & 0x7FFFFFFFu;
     if (kind == 0u) {
         let off = params.input_offs[idx];
-        let row = region_resolve_row(i, kind, idx, prologue_row0, has_prologue_row0);
+        let row = region_resolve_row(i, kind, idx);
         return arena[off + row];
     } else {
         return (*scratch)[idx];
@@ -138,25 +101,7 @@ fn apply_cast(sub: u32, x: f32) -> f32 {
     return select(t, 0.0f, x != x); // NaN → 0
 }
 
-fn apply_compare(sub: u32, a: f32, b: f32) -> f32 {
-    if (sub == 0u) { return select(0.0f, 1.0f, a == b); } // Eq
-    if (sub == 1u) { return select(0.0f, 1.0f, a != b); } // Ne
-    if (sub == 2u) { return select(0.0f, 1.0f, a <  b); } // Lt
-    if (sub == 3u) { return select(0.0f, 1.0f, a <= b); } // Le
-    if (sub == 4u) { return select(0.0f, 1.0f, a >  b); } // Gt
-    if (sub == 5u) { return select(0.0f, 1.0f, a >= b); } // Ge
-    return 0.0f;
-}
-
 fn run_region(i: u32) {
-    var prologue_row0: u32 = 0u;
-    var has_prologue_row0: u32 = 0u;
-    if (params.prologue == 1u) {
-        prologue_row0 = region_input_row_resize2x_nchw(
-            i, params.out_n, params.out_c, params.out_h, params.out_w);
-        has_prologue_row0 = 1u;
-    }
-
     var scratch: array<f32, 32>;
     var last_idx: u32 = 0u;
     for (var k: u32 = 0u; k < params.num_steps; k = k + 1u) {
@@ -166,25 +111,16 @@ fn run_region(i: u32) {
         let lhs_enc = params.chain[base + 2u];
         let rhs_enc = params.chain[base + 3u];
 
-        let lhs = resolve_operand(lhs_enc, i, &scratch, prologue_row0, has_prologue_row0);
+        let lhs = resolve_operand(lhs_enc, i, &scratch);
         var result: f32;
         if (op_kind == 0u) {
             result = apply_activation(op_sub, lhs);
         } else if (op_kind == 1u) {
             // Cast. op_sub carries the target-class code (cast_region_sub).
             result = apply_cast(op_sub, lhs);
-        } else if (op_kind == 2u) {
-            let rhs = resolve_operand(rhs_enc, i, &scratch, prologue_row0, has_prologue_row0);
-            result = apply_binary(op_sub, lhs, rhs);
-        } else if (op_kind == 3u) {
-            let rhs = resolve_operand(rhs_enc, i, &scratch, prologue_row0, has_prologue_row0);
-            result = apply_compare(op_sub, lhs, rhs);
         } else {
-            // op_kind == 4u: Where (3-operand select). op_sub carries
-            // cond_enc; lhs already resolved is on_true; rhs is on_false.
-            let cond = resolve_operand(op_sub, i, &scratch, prologue_row0, has_prologue_row0);
-            let on_false = resolve_operand(rhs_enc, i, &scratch, prologue_row0, has_prologue_row0);
-            result = select(on_false, lhs, cond != 0.0f);
+            let rhs = resolve_operand(rhs_enc, i, &scratch);
+            result = apply_binary(op_sub, lhs, rhs);
         }
         scratch[k] = result;
         last_idx = k;
@@ -197,19 +133,6 @@ fn elementwise_region(@builtin(global_invocation_id) gid: vec3<u32>,
                       @builtin(num_workgroups) ngs: vec3<u32>) {
     let i = gid.x + gid.y * ngs.x * 64u;
     if (i >= params.len) { return; }
-    run_region(i);
-}
-
-// NCHW spatial grid for resize-nearest prologue (8×8×1 workgroups).
-@compute @workgroup_size(8, 8, 1)
-fn elementwise_region_spatial(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let wo = gid.x;
-    let ho = gid.y;
-    let nc = gid.z;
-    if (nc >= params.out_n * params.out_c || ho >= params.out_h || wo >= params.out_w) {
-        return;
-    }
-    let i = nc * params.out_h * params.out_w + ho * params.out_w + wo;
     run_region(i);
 }
 
@@ -269,16 +192,9 @@ fn run_batch_region(i: u32, batch_idx: u32) {
             result = apply_activation(op_sub, lhs);
         } else if (op_kind == 1u) {
             result = apply_cast(op_sub, lhs);
-        } else if (op_kind == 2u) {
+        } else {
             let rhs = resolve_operand_batch(rhs_enc, i, batch_idx, &scratch);
             result = apply_binary(op_sub, lhs, rhs);
-        } else if (op_kind == 3u) {
-            let rhs = resolve_operand_batch(rhs_enc, i, batch_idx, &scratch);
-            result = apply_compare(op_sub, lhs, rhs);
-        } else {
-            let cond = resolve_operand_batch(op_sub, i, batch_idx, &scratch);
-            let on_false = resolve_operand_batch(rhs_enc, i, batch_idx, &scratch);
-            result = select(on_false, lhs, cond != 0.0f);
         }
         scratch[k] = result;
         last_idx = k;

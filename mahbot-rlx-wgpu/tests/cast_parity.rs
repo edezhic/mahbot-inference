@@ -163,7 +163,7 @@ fn region_fused_relu_then_cast_i32() {
     if common::no_device() {
         return;
     }
-    use mahbot_rlx_ir::op::{Activation, ChainOperand, ChainStep, RegionPrologue};
+    use mahbot_rlx_ir::op::{Activation, ChainOperand, ChainStep};
     let xs = [-2.5f32, 3.7, 5.9, -0.1, 8.8, 0.0];
     let n = xs.len();
     let mut g = Graph::new("region_cast");
@@ -177,8 +177,6 @@ fn region_fused_relu_then_cast_i32() {
             num_inputs: 1,
             scalar_input_mask: 0,
             input_modulus: [0; 16],
-            prologue: RegionPrologue::None,
-            prologue_input: 0,
         },
         vec![x],
         Shape::new(&[n], DType::I32),

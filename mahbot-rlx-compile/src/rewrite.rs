@@ -9,38 +9,20 @@
 
 use std::collections::{HashMap, HashSet};
 
-use mahbot_rlx_fusion::control_flow::{LowerControlFlow, LowerScan};
 use mahbot_rlx_fusion::fusion::UnfuseElementwiseRegions;
-use mahbot_rlx_fusion::lower_attention::LowerAttention;
-use mahbot_rlx_fusion::lower_axial_rope2d::LowerAxialRope2d;
-use mahbot_rlx_fusion::lower_conv_im2col::LowerConvIm2col;
-use mahbot_rlx_fusion::lower_conv_transpose2d::LowerConvTranspose2d;
-use mahbot_rlx_fusion::lower_cumulative::LowerCumulative;
-use mahbot_rlx_fusion::lower_dot_general::LowerDotGeneral;
-use mahbot_rlx_fusion::lower_dynamic_update_slice::LowerDynamicUpdateSlice;
-use mahbot_rlx_fusion::lower_fma::LowerFma;
-use mahbot_rlx_fusion::lower_histogram::LowerHistogram;
 use mahbot_rlx_fusion::lower_kv_append::LowerKvAppend;
-use mahbot_rlx_fusion::lower_logical_kernels;
 use mahbot_rlx_fusion::lower_pad::LowerPad;
-use mahbot_rlx_fusion::lower_pocketfft::LowerPocketFft;
 use mahbot_rlx_fusion::lower_reduce_axes::LowerNonLastAxisReduce;
-use mahbot_rlx_fusion::lower_roll::LowerRoll;
-use mahbot_rlx_fusion::lower_scatter_add::LowerScatterAddAxis;
-use mahbot_rlx_fusion::lower_slice::LowerSlice;
 use mahbot_rlx_fusion::lower_softmax::LowerSoftmaxAxis;
 use mahbot_rlx_fusion::lower_structural::LowerStructural;
-use mahbot_rlx_fusion::lower_vae_ops::{
-    LowerBatchNormInference, LowerGroupNorm, LowerResizeNearest2x,
-};
 use mahbot_rlx_fusion::pass::Pass;
 use mahbot_rlx_fusion::unfuse::unfuse_fused_ops;
-use mahbot_rlx_ir::logical_kernel::{KernelDispatchConfig, KernelDispatchPolicy};
 use mahbot_rlx_ir::{Graph, LowerContext, NodeId, Op, OpKind, lookup_op};
 
 use crate::legalize::legalize_for_backend;
 
-// Not all are "fused" — `AxialRope2d` is a plain op, so test the capability.
+// Test the capability, not an op list: ops `unfuse_fused_ops` decomposes carry
+// `OpCaps::FUSED` (GatedResidual stays fused, so it does not).
 fn needs_unfuse(kinds: &HashSet<OpKind>) -> bool {
     kinds.iter().any(|k| k.has(mahbot_rlx_ir::OpCaps::FUSED))
 }
@@ -98,28 +80,8 @@ pub fn lower_custom_ops(graph: Graph) -> Graph {
     out
 }
 
-pub fn rewrite_for_backend(graph: Graph, supported: &[OpKind]) -> Graph {
-    rewrite_for_backend_with_config(graph, supported, KernelDispatchConfig::default())
-}
-
-pub fn rewrite_for_backend_with_dispatch(
-    graph: Graph,
-    supported: &[OpKind],
-    dispatch: KernelDispatchPolicy,
-) -> Graph {
-    rewrite_for_backend_with_config(graph, supported, KernelDispatchConfig::new(dispatch))
-}
-
-pub fn rewrite_for_backend_with_config(
-    mut graph: Graph,
-    supported: &[OpKind],
-    config: KernelDispatchConfig,
-) -> Graph {
-    graph = lower_logical_kernels(graph, supported, config);
-
+pub fn rewrite_for_backend(mut graph: Graph, supported: &[OpKind]) -> Graph {
     graph = lower_custom_ops(graph);
-
-    graph = LowerScatterAddAxis.run(graph);
 
     graph = LowerSoftmaxAxis.run(graph);
 
@@ -137,71 +99,14 @@ pub fn rewrite_for_backend_with_config(
 
         let mut changed = false;
 
-        if bad.contains(&OpKind::GroupNorm) {
-            apply(&mut graph, &mut changed, &LowerGroupNorm);
-        }
-        if bad.contains(&OpKind::Attention) {
-            apply(&mut graph, &mut changed, &LowerAttention);
-        }
-        if bad.contains(&OpKind::BatchNormInference) {
-            apply(&mut graph, &mut changed, &LowerBatchNormInference);
-        }
-        if bad.contains(&OpKind::ResizeNearest2x) {
-            apply(&mut graph, &mut changed, &LowerResizeNearest2x);
-        }
-        if bad.contains(&OpKind::ConvTranspose2d) {
-            apply(&mut graph, &mut changed, &LowerConvTranspose2d);
-        }
-        if bad.contains(&OpKind::Conv)
-            && supported.contains(&OpKind::Im2Col)
-            && supported.contains(&OpKind::MatMul)
-        {
-            apply(&mut graph, &mut changed, &LowerConvIm2col);
-        }
         if bad.contains(&OpKind::Pad) {
             apply(&mut graph, &mut changed, &LowerPad);
-        }
-        if bad.contains(&OpKind::Slice) {
-            apply(&mut graph, &mut changed, &LowerSlice);
         }
         if bad.contains(&OpKind::KvAppend) {
             apply(&mut graph, &mut changed, &LowerKvAppend::ALL);
         }
-        if bad.contains(&OpKind::DynamicUpdateSlice) {
-            apply(&mut graph, &mut changed, &LowerDynamicUpdateSlice);
-        }
-        if bad.contains(&OpKind::Roll) {
-            apply(&mut graph, &mut changed, &LowerRoll);
-        }
-        if bad.contains(&OpKind::AxialRope2d) {
-            apply(&mut graph, &mut changed, &LowerAxialRope2d);
-        }
-        if bad.contains(&OpKind::Clamp)
-            || bad.contains(&OpKind::Tile)
-            || bad.contains(&OpKind::Trilu)
-        {
+        if bad.contains(&OpKind::Clamp) {
             apply(&mut graph, &mut changed, &LowerStructural);
-        }
-        if bad.contains(&OpKind::CumProd) || bad.contains(&OpKind::CumMax) {
-            apply(&mut graph, &mut changed, &LowerCumulative);
-        }
-        if bad.contains(&OpKind::Histogram) {
-            apply(&mut graph, &mut changed, &LowerHistogram);
-        }
-        if bad.contains(&OpKind::DotGeneral) {
-            apply(&mut graph, &mut changed, &LowerDotGeneral);
-        }
-        if bad.contains(&OpKind::FftPocketFft) {
-            apply(&mut graph, &mut changed, &LowerPocketFft);
-        }
-        if bad.contains(&OpKind::Fma) {
-            apply(&mut graph, &mut changed, &LowerFma);
-        }
-        if bad.contains(&OpKind::If) || bad.contains(&OpKind::While) {
-            apply(&mut graph, &mut changed, &LowerControlFlow);
-        }
-        if bad.contains(&OpKind::Scan) {
-            apply(&mut graph, &mut changed, &LowerScan);
         }
         if bad.contains(&OpKind::ElementwiseRegion) {
             apply(&mut graph, &mut changed, &UnfuseElementwiseRegions::FOR_CPU);
@@ -219,13 +124,6 @@ pub fn rewrite_for_backend_with_config(
         if needs_unfuse(&bad) {
             apply_fn(&mut graph, &mut changed, unfuse_fused_ops);
         }
-        if bad.contains(&OpKind::GatedDeltaNet) {
-            apply_fn(
-                &mut graph,
-                &mut changed,
-                mahbot_rlx_fusion::unfuse::unfuse_gated_delta_net_always,
-            );
-        }
 
         if !changed {
             break;
@@ -238,30 +136,10 @@ pub fn legalize_or_rewrite_for_backend(
     graph: Graph,
     supported: &[OpKind],
 ) -> Result<Graph, Vec<(mahbot_rlx_ir::NodeId, OpKind)>> {
-    legalize_or_rewrite_for_backend_with_config(graph, supported, KernelDispatchConfig::default())
-}
-
-pub fn legalize_or_rewrite_for_backend_with_dispatch(
-    graph: Graph,
-    supported: &[OpKind],
-    dispatch: KernelDispatchPolicy,
-) -> Result<Graph, Vec<(mahbot_rlx_ir::NodeId, OpKind)>> {
-    legalize_or_rewrite_for_backend_with_config(
-        graph,
-        supported,
-        KernelDispatchConfig::new(dispatch),
-    )
-}
-
-pub fn legalize_or_rewrite_for_backend_with_config(
-    graph: Graph,
-    supported: &[OpKind],
-    config: KernelDispatchConfig,
-) -> Result<Graph, Vec<(mahbot_rlx_ir::NodeId, OpKind)>> {
     if supported.is_empty() {
         return Ok(graph);
     }
-    let graph = rewrite_for_backend_with_config(graph, supported, config);
+    let graph = rewrite_for_backend(graph, supported);
     legalize_for_backend(&graph, supported).map(|()| graph)
 }
 

@@ -18,43 +18,6 @@ impl Graph {
         )
     }
 
-    /// Group normalization on NCHW.
-    pub fn group_norm(
-        &mut self,
-        input: NodeId,
-        gamma: NodeId,
-        beta: NodeId,
-        num_groups: usize,
-        eps: f32,
-    ) -> NodeId {
-        let shape = self.node(input).shape.clone();
-        self.push(
-            Op::GroupNorm { num_groups, eps },
-            vec![input, gamma, beta],
-            shape,
-            None,
-        )
-    }
-
-    /// BatchNorm inference (frozen running mean/variance).
-    pub fn batch_norm_inference(
-        &mut self,
-        input: NodeId,
-        gamma: NodeId,
-        beta: NodeId,
-        running_mean: NodeId,
-        running_var: NodeId,
-        eps: f32,
-    ) -> NodeId {
-        let shape = self.node(input).shape.clone();
-        self.push(
-            Op::BatchNormInference { eps },
-            vec![input, gamma, beta, running_mean, running_var],
-            shape,
-            None,
-        )
-    }
-
     /// Layer normalization.
     pub fn layer_norm(
         &mut self,

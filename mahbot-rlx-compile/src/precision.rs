@@ -60,13 +60,7 @@ fn op_kind(op: &Op) -> OpKind {
         | Op::FusedMatMulBiasAct { .. }
         | Op::FusedConvBiasAct { .. }
         | Op::Conv { .. }
-        | Op::Im2Col { .. }
-        | Op::DotGeneral { .. }
         | Op::Attention { .. }
-        | Op::FusedTransformerLayer { .. }
-        | Op::GroupedMatMul
-        | Op::DequantGroupedMatMul { .. }
-        | Op::DequantMoEWeights { .. }
         | Op::DequantMatMul { .. }
         | Op::ScaledMatMul { .. } => OpKind::Compute,
         Op::LayerNorm { .. }
@@ -75,28 +69,15 @@ fn op_kind(op: &Op) -> OpKind {
         | Op::FusedResidualLN { .. }
         | Op::FusedResidualRmsNorm { .. }
         | Op::Reduce { .. }
-        | Op::Cumsum { .. }
-        | Op::Sample { .. }
-        | Op::SelectiveScan { .. }
-        | Op::GatedDeltaNet { .. }
-        | Op::Lstm { .. }
-        | Op::Gru { .. }
-        | Op::Rnn { .. }
-        | Op::Mamba2 { .. }
-        | Op::GroupNorm { .. }
-        | Op::AdaLayerNorm { .. } => OpKind::Reduction,
+        | Op::Sample { .. } => OpKind::Reduction,
         Op::Activation(_)
         | Op::Binary(_)
         | Op::FusedSwiGLU { .. }
-        | Op::Compare(_)
-        | Op::Where
         | Op::ElementwiseRegion { .. }
         | Op::Quantize { .. }
         | Op::ScaledQuantize { .. }
         | Op::ScaledQuantScale { .. }
         | Op::Dequantize { .. }
-        | Op::ComplexNormSq
-        | Op::Conjugate
         | Op::GatedResidual => OpKind::Elementwise,
         Op::Gather { .. }
         | Op::Narrow { .. }
@@ -105,26 +86,10 @@ fn op_kind(op: &Op) -> OpKind {
         | Op::Concat { .. }
         | Op::Expand { .. }
         | Op::Cast { .. }
-        | Op::Rope { .. }
-        | Op::Pool { .. }
-        | Op::FusedAttentionBlock { .. }
-        | Op::TopK { .. }
-        | Op::ScatterAdd { .. }
-        | Op::ScatterNd { .. }
-        | Op::ScatterElements { .. }
-        | Op::GatherNd { .. }
-        | Op::GatherElements { .. }
-        | Op::ResizeNearest2x
-        | Op::AxialRope2d { .. } => OpKind::DataMovement,
+        | Op::Rope { .. } => OpKind::DataMovement,
         Op::Input { .. } | Op::Param { .. } | Op::Constant { .. } => OpKind::Boundary,
         Op::RoundToFormat { .. } => OpKind::Boundary,
-        Op::If { .. } | Op::While { .. } => OpKind::DataMovement,
         Op::Custom { .. } => OpKind::Compute,
-        Op::Scan { .. } => OpKind::Compute,
-        Op::CustomFn { .. } => OpKind::Compute,
-        Op::Fft { .. } => OpKind::Compute,
-        Op::FftButterflyStage { .. } => OpKind::Compute,
-        Op::LogMel => OpKind::Compute,
         _ => OpKind::Compute,
     }
 }
@@ -258,33 +223,10 @@ impl Pass for AutoMixedPrecision {
             }
 
             let force_f32 = match &node.op {
-                Op::GatedDeltaNet { .. }
-                | Op::SelectiveScan { .. }
-                | Op::Conv { .. }
-                | Op::Conv3d { .. }
-                | Op::ConvTranspose2d { .. }
-                | Op::ConvTranspose3d { .. }
-                | Op::Im2Col { .. }
-                | Op::Pool { .. } => true,
-                Op::Cumsum { .. }
-                | Op::Sample { .. }
-                | Op::Lstm { .. }
-                | Op::Gru { .. }
-                | Op::Rnn { .. }
-                | Op::Mamba2 { .. }
-                | Op::LayerNorm2d { .. }
-                | Op::GroupNorm { .. } => true,
+                Op::Conv { .. } | Op::ConvTranspose2d { .. } | Op::Sample { .. } => true,
+                Op::LayerNorm2d { .. } => true,
                 Op::Attention { .. } => !self.f16_attention,
-                Op::FusedAttentionBlock { .. }
-                | Op::TopK { .. }
-                | Op::ScatterAdd { .. }
-                | Op::ScatterNd { .. }
-                | Op::ScatterElements { .. }
-                | Op::GatherNd { .. }
-                | Op::GatherElements { .. }
-                | Op::Expand { .. }
-                | Op::ResizeNearest2x
-                | Op::AxialRope2d { .. } => true,
+                Op::Expand { .. } => true,
                 Op::DequantMatMul { .. } => true,
                 _ => false,
             };

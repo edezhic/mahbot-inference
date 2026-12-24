@@ -4,27 +4,11 @@
 
 //! Shared FKL-style benchmark / test graphs.
 
-use mahbot_rlx_ir::op::{Activation, ChainOperand, ChainStep, RegionPrologue};
+use mahbot_rlx_ir::op::{Activation, ChainOperand, ChainStep};
 use mahbot_rlx_ir::{DType, Graph, Op, Shape};
 
 pub fn nchw(n: usize, c: usize, h: usize, w: usize) -> Shape {
     Shape::new(&[n, c, h, w], DType::F32)
-}
-
-pub fn resize_activation_graph(
-    name: &str,
-    act: Activation,
-    n: usize,
-    c: usize,
-    h: usize,
-    w: usize,
-) -> Graph {
-    let mut g = Graph::new(name);
-    let x = g.input("x", nchw(n, c, h, w));
-    let up = g.add_node(Op::ResizeNearest2x, vec![x], nchw(n, c, h * 2, w * 2));
-    let out = g.add_node(Op::Activation(act), vec![up], nchw(n, c, h * 2, w * 2));
-    g.set_outputs(vec![out]);
-    g
 }
 
 pub fn batch_narrow_activation_regions_graph(
@@ -55,8 +39,6 @@ pub fn batch_narrow_activation_regions_graph(
                 num_inputs: 1,
                 scalar_input_mask: 0,
                 input_modulus: [0; 16],
-                prologue: RegionPrologue::None,
-                prologue_input: 0,
             },
             vec![sl],
             nchw(1, c, h, w),

@@ -105,27 +105,6 @@ impl BinaryOp {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CmpOp {
-    Eq,
-    Ne,
-    Lt,
-    Le,
-    Gt,
-    Ge,
-}
-
-/// ONNX ScatterND `reduction`: `none` overwrites, the rest combine with the existing value (duplicate indices).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum ScatterNdReduction {
-    #[default]
-    None,
-    Add,
-    Mul,
-    Max,
-    Min,
-}
-
 /// What kind of attention mask the kernel should apply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MaskKind {
@@ -166,23 +145,14 @@ pub enum OpKind {
     RoundToFormat,
     DoubleSingle,
     Binary,
-    Compare,
-    Where,
-    Fma,
     ElementwiseRegion,
-    TransformRegion,
     BatchElementwiseRegion,
     MatMul,
-    DotGeneral,
     LayerNorm,
     LayerNorm2d,
-    GroupNorm,
-    BatchNormInference,
     RmsNorm,
-    ResizeNearest2x,
     Attention,
     Rope,
-    AxialRope2d,
     Reshape,
     Transpose,
     Narrow,
@@ -193,75 +163,26 @@ pub enum OpKind {
     Gather,
     Reverse,
     Pad,
-    Slice,
-    Roll,
     Clamp,
-    Tile,
-    Trilu,
     Reduce,
-    Histogram,
     Softmax,
-    Cumsum,
-    CumProd,
-    CumMax,
     ArgMax,
-    ArgMin,
-    TopK,
     Sample,
-    RngNormal,
-    RngUniform,
     Conv,
-    Im2Col,
     ConvTranspose2d,
-    Conv3d,
-    ConvTranspose3d,
-    Pool,
-    ComplexNormSq,
-    Conjugate,
-    GroupedMatMul,
-    DequantGroupedMatMul,
-    DequantGroupedMatMulMlx,
-    DequantMoEWeights,
-    ScatterAdd,
-    ScatterNd,
-    ScatterElements,
-    GatherNd,
-    GatherElements,
     DequantMatMul,
     ScaledMatMul,
     ScaledQuantize,
     ScaledQuantScale,
-    SelectiveScan,
-    GatedDeltaNet,
-    Lstm,
-    Gru,
-    Rnn,
-    Mamba2,
     FusedSwiGLU,
     FusedMatMulBiasAct,
-    FusedMatMulResidual,
     FusedConvBiasAct,
     FusedResidualLN,
     FusedResidualRmsNorm,
-    FusedAttentionBlock,
-    FusedTransformerLayer,
-    If,
-    While,
-    Scan,
     /// User-registered op; the per-op identity lives in `Op::Custom::name`.
     Custom,
-    CustomFn,
-    Fft,
-    /// `Op::Fft` with pocketfft rounding — a separate kind so legalization can rewrite it for backends without the kernel.
-    FftPocketFft,
-    FftQ,
-    FftButterflyStage,
-    LogMel,
-    WelchPeaks,
     // ── Diffusion Transformer (DiT) modulation ──
-    AdaLayerNorm,
     GatedResidual,
-    DynamicUpdateSlice,
     KvUnpack,
 }
 
@@ -278,22 +199,6 @@ pub enum ChainStep {
     Activation(Activation, ChainOperand),
     Cast(DType, ChainOperand),
     Binary(BinaryOp, ChainOperand, ChainOperand),
-    Compare(CmpOp, ChainOperand, ChainOperand),
-    /// 3-input element-wise select `cond ? on_true : on_false`; `cond` is truthy above 0.5.
-    Where(ChainOperand, ChainOperand, ChainOperand),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum RegionPrologue {
-    #[default]
-    None,
-    /// Input is half-resolution NCHW; output shape is 2× H×W (nearest 2×).
-    ResizeNearest2x,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum TransformStep {
-    ResizeNearest2x(ChainOperand),
 }
 
 /// Pairing convention for `Op::Rope`: families bake the rotation into their weights differently, so the style is explicit.
@@ -302,14 +207,6 @@ pub enum RopeStyle {
     #[default]
     NeoX,
     GptJ,
-}
-
-/// Pre-modulation normalization flavor for `Op::AdaLayerNorm`; both normalize over the last axis with no affine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum AdaNormKind {
-    #[default]
-    LayerNorm,
-    RmsNorm,
 }
 
 /// An operation in the RLX IR graph.
@@ -435,28 +332,12 @@ pub enum Op {
     // ── Element-wise binary ──
     Binary(BinaryOp),
 
-    // ── Comparison ──
-    Compare(CmpOp),
-
-    Where,
-
-    /// Fused multiply-add with a SINGLE rounding: distinct from `mul` then `add`.
-    Fma,
-
     /// Fused element-wise region: an N-step chain over inputs referenced by index (graph input or region input).
     ElementwiseRegion {
         chain: Vec<ChainStep>,
         num_inputs: u32,
         scalar_input_mask: u32,
         input_modulus: [u32; 16],
-        prologue: RegionPrologue,
-        prologue_input: u32,
-    },
-
-    /// Fused transform chain (resize, crop, color); decomposed by `mahbot_rlx_fusion::DecomposeFusionRegions`.
-    TransformRegion {
-        steps: Vec<TransformStep>,
-        num_inputs: u32,
     },
 
     /// The same chain over `num_batch_inputs` planes (horizontal fusion).
@@ -465,19 +346,10 @@ pub enum Op {
         num_batch_inputs: u32,
         scalar_input_mask: u32,
         input_modulus: [u32; 16],
-        prologue: RegionPrologue,
-        prologue_input: u32,
     },
 
     // ── Linear algebra ──
     MatMul,
-
-    DotGeneral {
-        lhs_contracting: Vec<usize>,
-        rhs_contracting: Vec<usize>,
-        lhs_batch: Vec<usize>,
-        rhs_batch: Vec<usize>,
-    },
 
     // ── Normalization ──
     LayerNorm {
@@ -485,24 +357,12 @@ pub enum Op {
         eps: f32,
     },
 
-    GroupNorm {
-        num_groups: usize,
-        eps: f32,
-    },
-
     LayerNorm2d {
         eps: f32,
     },
 
-    ResizeNearest2x,
-
     RmsNorm {
         axis: i32,
-        eps: f32,
-    },
-
-    /// BatchNorm inference with frozen running statistics; inputs `x`, `gamma`, `beta`, `running_mean`, `running_var`.
-    BatchNormInference {
         eps: f32,
     },
 
@@ -527,15 +387,6 @@ pub enum Op {
         style: RopeStyle,
     },
 
-    AxialRope2d {
-        end_x: usize,
-        end_y: usize,
-        head_dim: usize,
-        num_heads: usize,
-        theta: f32,
-        repeat_factor: usize,
-    },
-
     // ── Shape manipulation ──
     Reshape {
         new_shape: Vec<i64>,
@@ -548,18 +399,7 @@ pub enum Op {
         start: usize,
         len: usize,
     },
-    /// Strided slice: output element `j` reads input index `start + j*step`.
-    Slice {
-        axis: usize,
-        start: usize,
-        len: usize,
-        step: i64,
-    },
-    /// Cyclic shift (`jnp.roll`); a negative shift is a positive shift of `len - |shift|`.
-    Roll {
-        shifts: Vec<i64>,
-        dims: Vec<usize>,
-    },
+
     Concat {
         axis: usize,
     },
@@ -599,70 +439,12 @@ pub enum Op {
         min: f32,
         max: f32,
     },
-    Tile {
-        reps: Vec<usize>,
-    },
-    /// Keep the upper or lower triangle relative to `diag`, zeroing the rest; last two axes only.
-    Trilu {
-        upper: bool,
-        diagonal: i64,
-    },
 
     // ── Reduction ──
     Reduce {
         op: ReduceOp,
         axes: Vec<usize>,
         keep_dim: bool,
-    },
-
-    /// Histogram of `x` into `bins` equal-width buckets over `[min, max]`; output is `[bins]` counts.
-    Histogram {
-        bins: usize,
-        min: f32,
-        max: f32,
-    },
-
-    /// Selective scan (Mamba-style SSM step) over `x, dt, a, b, c`.
-    SelectiveScan {
-        state_size: usize,
-    },
-
-    /// Gated DeltaNet linear-attention recurrence (Qwen3.5 trunk, Qwen3-Next, Kimi-Linear); state `S[h, i, j]` is implicit and reset per batch.
-    GatedDeltaNet {
-        state_size: usize,
-        carry_state: bool,
-        gate_per_channel: bool,
-    },
-
-    /// LSTM (PyTorch gate order i, f, g, o); inputs `[x, w_ih, w_hh, bias]` (`+ [h0, c0]` when carry).
-    Lstm {
-        hidden_size: usize,
-        num_layers: usize,
-        bidirectional: bool,
-        carry: bool,
-    },
-
-    /// GRU (PyTorch gate order r, z, n); the new-gate reset applies after the hidden bias, so `b_ih`/`b_hh` cannot be merged.
-    Gru {
-        hidden_size: usize,
-        num_layers: usize,
-        bidirectional: bool,
-        carry: bool,
-    },
-
-    /// Elman RNN; `w_ih [hidden, in]`, `w_hh [hidden, hidden]`, merged `bias [hidden]` per layer × direction.
-    Rnn {
-        hidden_size: usize,
-        num_layers: usize,
-        bidirectional: bool,
-        carry: bool,
-        relu: bool,
-    },
-
-    /// Mamba-2 / SSD scalar-decay scan; inputs `[x, dt, a, b, c]`, state zero-initialized per sequence.
-    Mamba2 {
-        head_dim: usize,
-        state_size: usize,
     },
 
     /// Fused dequant + matmul; `num_inputs()` is scheme-dependent — 4 for Int8 schemes, 2 for GGUF K-quant (scales live in the packed bytes), 4 for `Nvfp4Block`.
@@ -700,100 +482,13 @@ pub enum Op {
         seed: u64,        // 0 = backend's constant default seed
     },
 
-    /// ONNX `RandomNormalLike` / `RandomNormal`: at most one shape input.
-    RngNormal {
-        mean: f32,
-        scale: f32,
-        key: u64,
-        op_seed: Option<f32>,
-    },
-
-    RngUniform {
-        low: f32,
-        high: f32,
-        key: u64,
-        op_seed: Option<f32>,
-    },
-
-    /// Inclusive cumulative sum along an axis; same shape in and out.
-    Cumsum {
-        axis: i32,
-        exclusive: bool,
-    },
-
-    /// Inclusive cumulative product; `exclusive` shifts so output `[0]` is the identity.
-    CumProd {
-        axis: i32,
-        exclusive: bool,
-    },
-
-    /// Inclusive cumulative max; `exclusive` shifts so output `[0]` is the identity.
-    CumMax {
-        axis: i32,
-        exclusive: bool,
-    },
-
     /// Index of the max along `axis`; indices are **f32-encoded** (the IR boundary is f32-only).
     ArgMax {
         axis: usize,
         keep_dim: bool,
     },
 
-    ArgMin {
-        axis: usize,
-        keep_dim: bool,
-    },
-
     Softmax {
-        axis: i32,
-    },
-
-    /// Top-K **indices** along the last axis, f32-encoded, sorted descending.
-    TopK {
-        k: usize,
-    },
-
-    /// Indexed batched matmul — the MoE GEMM primitive; inputs `[input, weight, expert_idx]`.
-    GroupedMatMul,
-
-    /// Fused GGUF K-quant dequant + `GroupedMatMul`; `weight` is packed super-block bytes.
-    DequantGroupedMatMul {
-        scheme: crate::quant::QuantScheme,
-    },
-
-    /// MLX-affine grouped expert matmul — the MoE analogue for mlx-community checkpoints.
-    DequantGroupedMatMulMlx {
-        scheme: crate::quant::QuantScheme,
-    },
-
-    /// Dequant a packed MoE expert stack to F32 `[num_experts, K, N]`.
-    DequantMoEWeights {
-        scheme: crate::quant::QuantScheme,
-    },
-
-    /// Scatter-add along `axis` — the "unpermute" half of MoE routing; the shape is the transpose of `Op::Gather`.
-    ScatterAdd {
-        axis: usize,
-    },
-
-    /// ONNX ScatterND: copy `data`, write `updates` at the multi-index locations from `indices`.
-    ScatterNd {
-        reduction: ScatterNdReduction,
-    },
-
-    /// ONNX ScatterElements: per-element scatter along `axis`.
-    ScatterElements {
-        axis: i32,
-        reduction: ScatterNdReduction,
-    },
-
-    /// ONNX GatherND: gather slices from `data` indexed by the trailing axis of `indices`.
-    GatherNd {
-        batch_dims: i32,
-    },
-
-    /// ONNX GatherElements / `take_along_axis`: the output shape is the `indices` shape.
-    GatherElements {
         axis: i32,
     },
 
@@ -806,14 +501,6 @@ pub enum Op {
         groups: usize,
     },
 
-    /// NCHW im2col for the conv-as-matmul lowering: `[N, C, H, W]` → `[M, C·kH·kW]`.
-    Im2Col {
-        kernel_size: Vec<usize>,
-        stride: Vec<usize>,
-        padding: Vec<usize>,
-        dilation: Vec<usize>,
-    },
-
     /// Transposed 2D convolution; weight layout (PyTorch) `[C_in, C_out / groups, kH, kW]`.
     ConvTranspose2d {
         kernel_size: Vec<usize>,
@@ -824,43 +511,10 @@ pub enum Op {
         groups: usize,
     },
 
-    /// 3D convolution on NCDHW; weight layout `[C_out, C_in / groups, kD, kH, kW]`.
-    Conv3d {
-        stride: [usize; 3],
-        padding: [usize; 3],
-        dilation: [usize; 3],
-        groups: usize,
-    },
-
-    /// Transposed 3D convolution; weight layout (PyTorch) `[C_in, C_out / groups, kD, kH, kW]`.
-    ConvTranspose3d {
-        stride: [usize; 3],
-        padding: [usize; 3],
-        dilation: [usize; 3],
-        output_padding: [usize; 3],
-        groups: usize,
-    },
-
-    // ── Pooling ──
-    Pool {
-        kind: ReduceOp,
-        kernel_size: Vec<usize>,
-        stride: Vec<usize>,
-        padding: Vec<usize>,
-    },
-
-    /// Element-wise `|z|² = z.re² + z.im²`; input `C64`, output F32.
-    ComplexNormSq,
-
-    Conjugate,
-
     // ── Fused operations (created by optimization passes) ──
     FusedMatMulBiasAct {
         activation: Option<Activation>,
     },
-
-    /// Fused matmul + residual add + activation: `matmul(lhs, rhs) + residual`, one output.
-    FusedMatMulResidual,
 
     /// Fused conv + bias + activation, created from `Conv → Reshape → Expand → Add → Act`.
     FusedConvBiasAct {
@@ -890,49 +544,6 @@ pub enum Op {
         gate_first: bool,
     },
 
-    /// Fused full transformer layer: attention + residual+LN + FFN, intermediates never leave registers.
-    FusedTransformerLayer {
-        num_heads: usize,
-        head_dim: usize,
-        intermediate_size: usize,
-        eps1: f32,
-        eps2: f32,
-        activation: Activation,
-        has_bias: bool,
-    },
-
-    /// Fused attention block: QKV projection → split → [RoPE] → SDPA → output projection.
-    FusedAttentionBlock {
-        num_heads: usize,
-        head_dim: usize,
-        has_bias: bool,
-        has_rope: bool,
-    },
-
-    // ── Control flow (subgraphs as op payloads) ──
-    If {
-        then_branch: Box<crate::Graph>,
-        else_branch: Box<crate::Graph>,
-    },
-
-    /// Loop while `cond` is true over the initial loop-carried values.
-    While {
-        cond: Box<crate::Graph>,
-        body: Box<crate::Graph>,
-        max_iterations: Option<usize>,
-    },
-
-    /// Bounded-length loop with a fixed-shape carry, optional per-step inputs and optional stacked output.
-    Scan {
-        body: Box<crate::Graph>,
-        length: u32,
-        save_trajectory: bool,
-        /// Number of broadcast inputs — values constant across iterations.
-        num_bcast: u32,
-        /// Number of per-step `xs` inputs; total outer inputs are `1 + num_bcast + num_xs`.
-        num_xs: u32,
-    },
-
     /// User-registered custom op; `name` keys into `op_registry` for shape inference, lowering and verification.
     Custom {
         name: String,
@@ -940,54 +551,9 @@ pub enum Op {
         attrs: Vec<u8>,
     },
 
-    /// 1D FFT along the last axis; the algorithm, and so the rounding, is part of the op.
-    Fft {
-        inverse: bool,
-        norm: crate::fft::FftNorm,
-        algo: crate::fft::FftAlgo,
-    },
-
-    /// Fixed-point FFT over I32 in the same 2N-block layout `Op::Fft` uses for F32.
-    FftQ {
-        inverse: bool,
-        norm: crate::fft::FftNorm,
-        scale: crate::fft::FftQScale,
-    },
-
-    /// Ternary pruned radix-2 butterfly stage on interleaved complex storage.
-    FftButterflyStage {
-        stage: u32,
-        n_fft: u32,
-    },
-
-    /// Log-mel spectrogram from the block-layout FFT spectrum.
-    LogMel,
-
-    /// Top-K Welch peaks from block-layout segment spectra.
-    WelchPeaks {
-        k: usize,
-        n_segments: usize,
-    },
-
-    /// User-defined sub-graph: the caller wraps a forward computation.
-    CustomFn {
-        fwd_body: Box<crate::Graph>,
-        num_inputs: u32,
-    },
-
     // ── Diffusion Transformer (DiT) modulation ──
-    AdaLayerNorm {
-        norm: AdaNormKind,
-        eps: f32,
-    },
-
     /// Gated residual `out = x + gate * y` (the DiT post-sublayer combination).
     GatedResidual,
-
-    /// `operand` with `update` written at a runtime offset along `axis` (JAX's `dynamic_update_slice_in_dim`).
-    DynamicUpdateSlice {
-        axis: usize,
-    },
 }
 
 /// Whether an [`Op::Sample`] draw is greedy (`top_k == 1` or `temperature <= 0`), in which case
@@ -997,33 +563,6 @@ pub fn sample_is_greedy(top_k: usize, temperature: f32) -> bool {
 }
 
 impl Op {
-    /// Every nested `Graph` this op carries, in field order.
-    pub fn subgraphs(&self) -> Vec<&crate::Graph> {
-        match self {
-            Op::If {
-                then_branch,
-                else_branch,
-            } => vec![then_branch, else_branch],
-            Op::While { cond, body, .. } => vec![cond, body],
-            Op::Scan { body, .. } => vec![body],
-            Op::CustomFn { fwd_body, .. } => vec![&**fwd_body],
-            _ => Vec::new(),
-        }
-    }
-
-    pub fn subgraphs_mut(&mut self) -> Vec<&mut crate::Graph> {
-        match self {
-            Op::If {
-                then_branch,
-                else_branch,
-            } => vec![then_branch, else_branch],
-            Op::While { cond, body, .. } => vec![cond, body],
-            Op::Scan { body, .. } => vec![body],
-            Op::CustomFn { fwd_body, .. } => vec![&mut **fwd_body],
-            _ => Vec::new(),
-        }
-    }
-
     /// Parameter-free per-variant discriminant for backend-supported-set checks.
     pub fn kind(&self) -> OpKind {
         match self {
@@ -1037,23 +576,14 @@ impl Op {
             Op::RoundToFormat { .. } => OpKind::RoundToFormat,
             Op::DoubleSingle(_) => OpKind::DoubleSingle,
             Op::Binary(_) => OpKind::Binary,
-            Op::Compare(_) => OpKind::Compare,
-            Op::Where => OpKind::Where,
-            Op::Fma => OpKind::Fma,
             Op::ElementwiseRegion { .. } => OpKind::ElementwiseRegion,
-            Op::TransformRegion { .. } => OpKind::TransformRegion,
             Op::BatchElementwiseRegion { .. } => OpKind::BatchElementwiseRegion,
             Op::MatMul => OpKind::MatMul,
-            Op::DotGeneral { .. } => OpKind::DotGeneral,
             Op::LayerNorm { .. } => OpKind::LayerNorm,
             Op::LayerNorm2d { .. } => OpKind::LayerNorm2d,
-            Op::GroupNorm { .. } => OpKind::GroupNorm,
-            Op::BatchNormInference { .. } => OpKind::BatchNormInference,
             Op::RmsNorm { .. } => OpKind::RmsNorm,
-            Op::ResizeNearest2x => OpKind::ResizeNearest2x,
             Op::Attention { .. } => OpKind::Attention,
             Op::Rope { .. } => OpKind::Rope,
-            Op::AxialRope2d { .. } => OpKind::AxialRope2d,
             Op::Reshape { .. } => OpKind::Reshape,
             Op::Transpose { .. } => OpKind::Transpose,
             Op::Narrow { .. } => OpKind::Narrow,
@@ -1065,93 +595,34 @@ impl Op {
             Op::Gather { .. } => OpKind::Gather,
             Op::Reverse { .. } => OpKind::Reverse,
             Op::Pad { .. } => OpKind::Pad,
-            Op::Slice { .. } => OpKind::Slice,
-            Op::Roll { .. } => OpKind::Roll,
             Op::Clamp { .. } => OpKind::Clamp,
-            Op::Tile { .. } => OpKind::Tile,
-            Op::Trilu { .. } => OpKind::Trilu,
             Op::Reduce { .. } => OpKind::Reduce,
-            Op::Histogram { .. } => OpKind::Histogram,
             Op::Softmax { .. } => OpKind::Softmax,
-            Op::Cumsum { .. } => OpKind::Cumsum,
-            Op::CumProd { .. } => OpKind::CumProd,
-            Op::CumMax { .. } => OpKind::CumMax,
             Op::ArgMax { .. } => OpKind::ArgMax,
-            Op::ArgMin { .. } => OpKind::ArgMin,
-            Op::TopK { .. } => OpKind::TopK,
             Op::Sample { .. } => OpKind::Sample,
-            Op::RngNormal { .. } => OpKind::RngNormal,
-            Op::RngUniform { .. } => OpKind::RngUniform,
             Op::Conv { .. } => OpKind::Conv,
-            Op::Im2Col { .. } => OpKind::Im2Col,
             Op::ConvTranspose2d { .. } => OpKind::ConvTranspose2d,
-            Op::Conv3d { .. } => OpKind::Conv3d,
-            Op::ConvTranspose3d { .. } => OpKind::ConvTranspose3d,
-            Op::Pool { .. } => OpKind::Pool,
-            Op::ComplexNormSq => OpKind::ComplexNormSq,
-            Op::Conjugate => OpKind::Conjugate,
-            Op::GroupedMatMul => OpKind::GroupedMatMul,
-            Op::DequantGroupedMatMul { .. } => OpKind::DequantGroupedMatMul,
-            Op::DequantGroupedMatMulMlx { .. } => OpKind::DequantGroupedMatMulMlx,
-            Op::DequantMoEWeights { .. } => OpKind::DequantMoEWeights,
-            Op::ScatterAdd { .. } => OpKind::ScatterAdd,
-            Op::ScatterNd { .. } => OpKind::ScatterNd,
-            Op::ScatterElements { .. } => OpKind::ScatterElements,
-            Op::GatherNd { .. } => OpKind::GatherNd,
-            Op::GatherElements { .. } => OpKind::GatherElements,
             Op::DequantMatMul { .. } => OpKind::DequantMatMul,
             Op::ScaledMatMul { .. } => OpKind::ScaledMatMul,
             Op::ScaledQuantize { .. } => OpKind::ScaledQuantize,
             Op::ScaledQuantScale { .. } => OpKind::ScaledQuantScale,
-            Op::SelectiveScan { .. } => OpKind::SelectiveScan,
-            Op::GatedDeltaNet { .. } => OpKind::GatedDeltaNet,
-            Op::Lstm { .. } => OpKind::Lstm,
-            Op::Gru { .. } => OpKind::Gru,
-            Op::Rnn { .. } => OpKind::Rnn,
-            Op::Mamba2 { .. } => OpKind::Mamba2,
             Op::FusedSwiGLU { .. } => OpKind::FusedSwiGLU,
             Op::FusedMatMulBiasAct { .. } => OpKind::FusedMatMulBiasAct,
-            Op::FusedMatMulResidual => OpKind::FusedMatMulResidual,
             Op::FusedConvBiasAct { .. } => OpKind::FusedConvBiasAct,
             Op::FusedResidualLN { .. } => OpKind::FusedResidualLN,
             Op::FusedResidualRmsNorm { .. } => OpKind::FusedResidualRmsNorm,
-            Op::FusedAttentionBlock { .. } => OpKind::FusedAttentionBlock,
-            Op::FusedTransformerLayer { .. } => OpKind::FusedTransformerLayer,
-            Op::If { .. } => OpKind::If,
-            Op::While { .. } => OpKind::While,
-            Op::Scan { .. } => OpKind::Scan,
             Op::Custom { .. } => OpKind::Custom,
-            Op::CustomFn { .. } => OpKind::CustomFn,
-            Op::Fft { algo, .. } if *algo != crate::fft::FftAlgo::Native => OpKind::FftPocketFft,
-            Op::Fft { .. } => OpKind::Fft,
-            Op::FftQ { .. } => OpKind::FftQ,
-            Op::FftButterflyStage { .. } => OpKind::FftButterflyStage,
-            Op::LogMel => OpKind::LogMel,
-            Op::WelchPeaks { .. } => OpKind::WelchPeaks,
-            Op::AdaLayerNorm { .. } => OpKind::AdaLayerNorm,
             Op::GatedResidual => OpKind::GatedResidual,
-            Op::DynamicUpdateSlice { .. } => OpKind::DynamicUpdateSlice,
         }
     }
 
-    // Capability predicates (`is_elementwise`, `is_blas`, `is_fusion_boundary`, `is_reduction`, `is_transform`).
+    // Capability predicates (`is_elementwise`, `is_blas`, `is_fusion_boundary`, `is_reduction`).
 
     /// Operand count this op accepts.
     pub fn arity(&self) -> Arity {
         match self {
-            // Leaves; also caught by `verify`'s `is_leaf` check.
             Op::Input { .. } | Op::Param { .. } | Op::Constant { .. } => Arity::Exact(0),
-
-            // An optional seed/state operand.
-            Op::RngNormal { .. } | Op::RngUniform { .. } => Arity::Range { min: 0, max: 1 },
-
-            // Genuinely variadic (`Concat`, `While`).
             Op::Concat { .. } => Arity::AtLeast(1),
-            // Predicate, then the branch captures.
-            Op::If { .. } => Arity::AtLeast(1),
-            // Loop-carried values; zero is degenerate but not something this should start rejecting.
-            Op::While { .. } => Arity::AtLeast(0),
-
             _ => Arity::Exact(self.exact_num_inputs()),
         }
     }
@@ -1164,15 +635,7 @@ impl Op {
     /// The fixed-arity table; ops with optional or variadic operands are handled in `arity`.
     fn exact_num_inputs(&self) -> usize {
         match self {
-            // Handled in `arity`; left as explicit arms so the match stays exhaustive.
-            Op::Input { .. }
-            | Op::Param { .. }
-            | Op::Constant { .. }
-            | Op::RngNormal { .. }
-            | Op::RngUniform { .. }
-            | Op::Concat { .. }
-            | Op::If { .. }
-            | Op::While { .. } => {
+            Op::Input { .. } | Op::Param { .. } | Op::Constant { .. } | Op::Concat { .. } => {
                 unreachable!("{self} has a non-exact arity; see Op::arity")
             }
             Op::Activation(_)
@@ -1184,41 +647,19 @@ impl Op {
             | Op::Narrow { .. }
             | Op::Reverse { .. }
             | Op::Pad { .. }
-            | Op::Slice { .. }
-            | Op::Roll { .. }
             | Op::Clamp { .. }
-            | Op::Tile { .. }
-            | Op::Trilu { .. }
             | Op::Expand { .. }
             | Op::Reduce { .. }
-            | Op::Histogram { .. }
             | Op::Softmax { .. }
             | Op::FusedSwiGLU { .. }
-            | Op::TopK { .. }
-            | Op::Cumsum { .. }
-            | Op::CumProd { .. }
-            | Op::CumMax { .. }
             | Op::ArgMax { .. }
-            | Op::ArgMin { .. }
-            | Op::Sample { .. }
-            | Op::ResizeNearest2x => 1,
+            | Op::Sample { .. } => 1,
             Op::RoundToFormat { scaling, .. } => match scaling {
                 crate::number_format::FormatScaling::PerTensor => 2,
                 _ => 1,
             },
             Op::DoubleSingle(df) => df.num_inputs(),
-            Op::Binary(_)
-            | Op::Compare(_)
-            | Op::Gather { .. }
-            | Op::MatMul
-            | Op::ScatterAdd { .. } => 2,
-            Op::GatherNd { .. } | Op::GatherElements { .. } => 2,
-            Op::ScatterNd { .. } | Op::ScatterElements { .. } => 3, // data, indices, updates
-            Op::GroupedMatMul => 3,                                 // input, weight, expert_idx
-            Op::DequantGroupedMatMul { .. } => 3,                   // input, packed_w, expert_idx
-            Op::DequantGroupedMatMulMlx { .. } => 5, // input, w, scales, biases, expert_idx
-            Op::DequantMoEWeights { .. } => 1,       // packed_w
-            // `x, w_q, scale, zp` — or `x, packed_w_bytes` for GGUF schemes.
+            Op::Binary(_) | Op::Gather { .. } | Op::MatMul => 2,
             Op::DequantMatMul { scheme } => {
                 if scheme.is_gguf() {
                     2
@@ -1228,83 +669,38 @@ impl Op {
                     4
                 }
             }
-            Op::ScaledMatMul { .. } => 4, // lhs, rhs, lhs scale, rhs scale
-            Op::ScaledQuantize { .. } => 2, // x, scale
-            Op::ScaledQuantScale { .. } => 1, // x
-            Op::SelectiveScan { .. } => 5, // x, delta, a, b, c
-            Op::GatedDeltaNet { carry_state, .. } if *carry_state => 6, // + state in/out
-            Op::GatedDeltaNet { .. } => 5, // q, k, v, g, beta
-            Op::Lstm { carry, .. } => {
-                if *carry { 6 } else { 4 } // x, w_ih, w_hh, bias (+ h0, c0)
-            }
-            Op::Gru { carry, .. } => {
-                if *carry { 6 } else { 5 } // x, w_ih, w_hh, b_ih, b_hh (+ h0)
-            }
-            Op::Rnn { carry, .. } => {
-                if *carry { 5 } else { 4 } // x, w_ih, w_hh, bias (+ h0)
-            }
-            Op::Mamba2 { .. } => 5, // x, dt, a, b, c
-            Op::Where => 3,         // cond, on_true, on_false
-            Op::Fma => 3,           // a, b, c  (a*b + c)
+            Op::ScaledMatMul { .. } => 4,
+            Op::ScaledQuantize { .. } => 2,
+            Op::ScaledQuantScale { .. } => 1,
             Op::Attention { mask_kind, .. } => match mask_kind {
                 MaskKind::Custom | MaskKind::Bias => 4, // Q, K, V, mask
                 _ => 3,                                 // Q, K, V (mask synthesized in-kernel)
             },
-            Op::Rope { .. } => 3, // x, cos, sin
-            Op::AxialRope2d { .. } => 1,
-            Op::LayerNorm { .. }
-            | Op::LayerNorm2d { .. }
-            | Op::GroupNorm { .. }
-            | Op::RmsNorm { .. } => 3, // input, gamma, beta
-            Op::BatchNormInference { .. } => 5, // x, gamma, beta, mean, var
-            Op::FusedMatMulBiasAct { .. } => 3, // input, weight, bias
-            Op::FusedMatMulResidual => 3,       // lhs, rhs, residual
+            Op::Rope { .. } => 3,
+            Op::LayerNorm { .. } | Op::LayerNorm2d { .. } | Op::RmsNorm { .. } => 3,
+            Op::FusedMatMulBiasAct { .. } => 3,
             Op::FusedConvBiasAct {
                 has_residual: true, ..
-            } => 4, // + residual (z)
-            Op::FusedConvBiasAct { .. } => 3,   // input, weight, bias
-            Op::FusedResidualLN { has_bias: true, .. } => 5, // x, residual, bias, gamma, beta
+            } => 4,
+            Op::FusedConvBiasAct { .. } => 3,
+            Op::FusedResidualLN { has_bias: true, .. } => 5,
             Op::FusedResidualLN {
                 has_bias: false, ..
-            } => 4, // x, residual, gamma, beta
-            Op::FusedResidualRmsNorm { has_bias: true, .. } => 5, // x, residual, bias, gamma, beta
+            } => 4,
+            Op::FusedResidualRmsNorm { has_bias: true, .. } => 5,
             Op::FusedResidualRmsNorm {
                 has_bias: false, ..
-            } => 4, // x, residual, gamma, beta
-            Op::Conv { .. } | Op::ConvTranspose2d { .. } => 2, // input, weight (bias via Add)
-            Op::Conv3d { .. } | Op::ConvTranspose3d { .. } => 2, // input, weight (bias via Add)
-            Op::Im2Col { .. } => 1,
-            Op::Pool { .. } => 1,
-            Op::ComplexNormSq => 1,   // z (C64)
-            Op::Conjugate => 1,       // z (C64)
-            Op::KvAppend { .. } => 2, // cache, row
-            Op::KvPack { .. } => 1,   // the row
-            Op::KvUnpack { .. } => 1, // the packed rows
-            Op::DotGeneral { .. } => 2,
-            Op::FusedAttentionBlock {
-                has_bias, has_rope, ..
-            } => 4 + if *has_bias { 2 } else { 0 } + if *has_rope { 2 } else { 0 },
-            Op::Scan {
-                num_bcast, num_xs, ..
-            } => 1 + *num_bcast as usize + *num_xs as usize,
-            Op::FusedTransformerLayer { has_bias, .. } => {
-                // Must match `mahbot_rlx_unfuse::expand_ftl`, which is what actually reads these operands.
-                if *has_bias { 14 } else { 8 }
-            }
+            } => 4,
+            Op::Conv { .. } | Op::ConvTranspose2d { .. } => 2,
+            Op::KvAppend { .. } => 2,
+            Op::KvPack { .. } => 1,
+            Op::KvUnpack { .. } => 1,
             Op::ElementwiseRegion { num_inputs, .. } => *num_inputs as usize,
-            Op::TransformRegion { num_inputs, .. } => *num_inputs as usize,
             Op::BatchElementwiseRegion {
                 num_batch_inputs, ..
             } => *num_batch_inputs as usize,
             Op::Custom { num_inputs, .. } => *num_inputs as usize,
-            Op::CustomFn { num_inputs, .. } => *num_inputs as usize,
-            Op::Fft { .. } | Op::FftQ { .. } => 1,
-            Op::FftButterflyStage { .. } => 5,
-            Op::LogMel => 2,
-            Op::WelchPeaks { .. } => 1,
-            Op::AdaLayerNorm { .. } => 3,       // x, scale, shift
-            Op::GatedResidual => 3,             // x, y, gate
-            Op::DynamicUpdateSlice { .. } => 3, // operand, update, start
+            Op::GatedResidual => 3,
         }
     }
 }
@@ -1337,17 +733,8 @@ impl core::fmt::Display for Op {
             Op::DoubleSingle(df) => write!(f, "{df}"),
             Op::Cast { to } => write!(f, "cast({to})"),
             Op::Binary(op) => write!(f, "{op:?}"),
-            Op::Compare(op) => write!(f, "{op:?}"),
-            Op::Where => write!(f, "where"),
-            Op::Fma => write!(f, "fma"),
             Op::MatMul => write!(f, "matmul"),
-            Op::DotGeneral { .. } => write!(f, "dot_general"),
             Op::LayerNorm { eps, .. } => write!(f, "layer_norm(eps={eps})"),
-            Op::GroupNorm { num_groups, eps } => {
-                write!(f, "group_norm(groups={num_groups},eps={eps})")
-            }
-            Op::BatchNormInference { eps } => write!(f, "batch_norm_inference(eps={eps})"),
-            Op::ResizeNearest2x => write!(f, "resize_nearest_2x"),
             Op::RmsNorm { eps, .. } => write!(f, "rms_norm(eps={eps})"),
             Op::Attention {
                 num_heads,
@@ -1389,32 +776,10 @@ impl core::fmt::Display for Op {
                 n_rot,
                 style,
             } => write!(f, "rope(d={head_dim}, n_rot={n_rot}, style={style:?})"),
-            Op::AxialRope2d {
-                end_x,
-                end_y,
-                head_dim,
-                num_heads,
-                theta,
-                repeat_factor,
-            } => write!(
-                f,
-                "axial_rope2d({end_x}x{end_y},h={num_heads},d={head_dim},θ={theta},r={repeat_factor})"
-            ),
             Op::Reshape { new_shape } => write!(f, "reshape({new_shape:?})"),
             Op::Transpose { perm } => write!(f, "transpose({perm:?})"),
             Op::Narrow { axis, start, len } => write!(f, "narrow({axis},{start},{len})"),
-            Op::Slice {
-                axis,
-                start,
-                len,
-                step,
-            } => {
-                write!(f, "slice({axis},{start},{len},step={step})")
-            }
-            Op::Roll { shifts, dims } => write!(f, "roll({shifts:?},dims={dims:?})"),
             Op::Clamp { min, max } => write!(f, "clamp({min},{max})"),
-            Op::Tile { reps } => write!(f, "tile({reps:?})"),
-            Op::Trilu { upper, diagonal } => write!(f, "trilu(upper={upper},diag={diagonal})"),
             Op::Reverse { axes } => write!(f, "reverse({axes:?})"),
             Op::Pad { pads, mode } => write!(f, "pad({pads:?},{mode:?})"),
             Op::Concat { axis } => write!(f, "concat(axis={axis})"),
@@ -1424,33 +789,8 @@ impl core::fmt::Display for Op {
             Op::Expand { .. } => write!(f, "expand"),
             Op::Gather { axis } => write!(f, "gather(axis={axis})"),
             Op::Reduce { op, axes, .. } => write!(f, "reduce_{op:?}({axes:?})"),
-            Op::Histogram { bins, min, max } => {
-                write!(f, "histogram(bins={bins},[{min},{max}])")
-            }
             Op::Softmax { axis } => write!(f, "softmax(axis={axis})"),
-            Op::Cumsum { axis, exclusive } => {
-                if *exclusive {
-                    write!(f, "cumsum(axis={axis},excl)")
-                } else {
-                    write!(f, "cumsum(axis={axis})")
-                }
-            }
-            Op::CumProd { axis, exclusive } => {
-                if *exclusive {
-                    write!(f, "cumprod(axis={axis},excl)")
-                } else {
-                    write!(f, "cumprod(axis={axis})")
-                }
-            }
-            Op::CumMax { axis, exclusive } => {
-                if *exclusive {
-                    write!(f, "cummax(axis={axis},excl)")
-                } else {
-                    write!(f, "cummax(axis={axis})")
-                }
-            }
             Op::ArgMax { axis, keep_dim } => write!(f, "argmax(axis={axis},keep={keep_dim})"),
-            Op::ArgMin { axis, keep_dim } => write!(f, "argmin(axis={axis},keep={keep_dim})"),
             Op::Sample {
                 top_k,
                 top_p,
@@ -1466,39 +806,6 @@ impl core::fmt::Display for Op {
                 }
                 write!(f, ")")
             }
-            Op::RngNormal {
-                mean,
-                scale,
-                key,
-                op_seed,
-            } => {
-                write!(f, "rng_normal({mean},{scale},key={key}")?;
-                if let Some(s) = op_seed {
-                    write!(f, ",seed={s}")?;
-                }
-                write!(f, ")")
-            }
-            Op::RngUniform {
-                low,
-                high,
-                key,
-                op_seed,
-            } => {
-                write!(f, "rng_uniform({low},{high},key={key}")?;
-                if let Some(s) = op_seed {
-                    write!(f, ",seed={s}")?;
-                }
-                write!(f, ")")
-            }
-            Op::TopK { k } => write!(f, "topk(k={k})"),
-            Op::GroupedMatMul => write!(f, "grouped_matmul"),
-            Op::DequantGroupedMatMul { scheme } => {
-                write!(f, "dequant_grouped_matmul({scheme})")
-            }
-            Op::DequantGroupedMatMulMlx { scheme } => {
-                write!(f, "dequant_grouped_matmul_mlx({scheme})")
-            }
-            Op::DequantMoEWeights { scheme } => write!(f, "dequant_moe_weights({scheme})"),
             Op::DequantMatMul { scheme } => write!(f, "dequant_matmul({scheme})"),
             Op::ScaledMatMul {
                 lhs_format,
@@ -1513,77 +820,11 @@ impl core::fmt::Display for Op {
                 format,
                 scale_layout,
             } => write!(f, "scaled_quant_scale({format},{scale_layout})"),
-            Op::SelectiveScan { state_size } => write!(f, "ssm_scan(n={state_size})"),
-            Op::GatedDeltaNet {
-                state_size,
-                carry_state,
-                gate_per_channel,
-            } => {
-                let gpc = if *gate_per_channel { ",gpc" } else { "" };
-                if *carry_state {
-                    write!(f, "gated_delta_net(n={state_size},carry{gpc})")
-                } else {
-                    write!(f, "gated_delta_net(n={state_size}{gpc})")
-                }
-            }
-            Op::Lstm {
-                hidden_size,
-                num_layers,
-                bidirectional,
-                carry,
-            } => {
-                let dir = if *bidirectional { "bi" } else { "uni" };
-                let c = if *carry { ",carry" } else { "" };
-                write!(f, "lstm(h={hidden_size},layers={num_layers},{dir}{c})")
-            }
-            Op::Gru {
-                hidden_size,
-                num_layers,
-                bidirectional,
-                carry,
-            } => {
-                let dir = if *bidirectional { "bi" } else { "uni" };
-                let c = if *carry { ",carry" } else { "" };
-                write!(f, "gru(h={hidden_size},layers={num_layers},{dir}{c})")
-            }
-            Op::Rnn {
-                hidden_size,
-                num_layers,
-                bidirectional,
-                carry,
-                relu,
-            } => {
-                let dir = if *bidirectional { "bi" } else { "uni" };
-                let act = if *relu { "relu" } else { "tanh" };
-                let c = if *carry { ",carry" } else { "" };
-                write!(f, "rnn(h={hidden_size},layers={num_layers},{dir},{act}{c})")
-            }
-            Op::Mamba2 {
-                head_dim,
-                state_size,
-            } => write!(f, "mamba2(p={head_dim},n={state_size})"),
-            Op::ScatterAdd { axis } => write!(f, "scatter_add(axis={axis})"),
-            Op::ScatterNd { reduction } => write!(f, "scatter_nd({reduction:?})"),
-            Op::ScatterElements { axis, reduction } => {
-                write!(f, "scatter_elements(axis={axis},{reduction:?})")
-            }
-            Op::GatherNd { batch_dims } => write!(f, "gather_nd(batch_dims={batch_dims})"),
-            Op::GatherElements { axis } => write!(f, "gather_elements(axis={axis})"),
             Op::Conv { kernel_size, .. } => write!(f, "conv2d({kernel_size:?})"),
-            Op::Im2Col { kernel_size, .. } => write!(f, "im2col({kernel_size:?})"),
             Op::ConvTranspose2d { kernel_size, .. } => {
                 write!(f, "conv_transpose2d({kernel_size:?})")
             }
-            Op::Conv3d { stride, .. } => write!(f, "conv3d(stride={stride:?})"),
-            Op::ConvTranspose3d { stride, .. } => {
-                write!(f, "conv_transpose3d(stride={stride:?})")
-            }
             Op::LayerNorm2d { eps } => write!(f, "layer_norm2d(eps={eps})"),
-            Op::Pool {
-                kind, kernel_size, ..
-            } => write!(f, "pool_{kind:?}({kernel_size:?})"),
-            Op::ComplexNormSq => write!(f, "complex_norm_sq"),
-            Op::Conjugate => write!(f, "conjugate"),
             Op::FusedMatMulBiasAct { activation } => {
                 write!(f, "fused_mm_bias")?;
                 if let Some(a) = activation {
@@ -1591,7 +832,6 @@ impl core::fmt::Display for Op {
                 }
                 Ok(())
             }
-            Op::FusedMatMulResidual => write!(f, "fused_mm_residual"),
             Op::FusedConvBiasAct {
                 activation,
                 has_residual,
@@ -1634,91 +874,31 @@ impl core::fmt::Display for Op {
                 s.push(')');
                 write!(f, "{s}")
             }
-            Op::FusedAttentionBlock {
-                num_heads,
-                head_dim,
-                has_bias,
-                has_rope,
-            } => {
-                write!(f, "fused_attn(h={num_heads},d={head_dim}")?;
-                if *has_bias {
-                    write!(f, ",bias")?;
-                }
-                if *has_rope {
-                    write!(f, ",rope")?;
-                }
-                write!(f, ")")
-            }
-            Op::If { .. } => write!(f, "if(...)"),
-            Op::While { max_iterations, .. } => match max_iterations {
-                Some(n) => write!(f, "while(...max={n})"),
-                None => write!(f, "while(...)"),
-            },
-            Op::Scan {
-                length,
-                save_trajectory,
-                num_xs,
-                ..
-            } => {
-                let traj = if *save_trajectory { ",traj" } else { "" };
-                let xs = if *num_xs > 0 {
-                    format!(",xs={}", num_xs)
-                } else {
-                    String::new()
-                };
-                write!(f, "scan(len={length}{xs}{traj})")
-            }
-            Op::FusedTransformerLayer {
-                num_heads,
-                head_dim,
-                intermediate_size,
-                has_bias,
-                ..
-            } => {
-                write!(
-                    f,
-                    "fused_layer(h={num_heads},d={head_dim},int={intermediate_size}"
-                )?;
-                if *has_bias {
-                    write!(f, ",bias")?;
-                }
-                write!(f, ")")
-            }
             Op::ElementwiseRegion {
                 chain,
                 num_inputs,
                 scalar_input_mask,
                 input_modulus: _,
-                prologue,
-                prologue_input: _,
             } => {
-                let pro = match prologue {
-                    RegionPrologue::None => "",
-                    RegionPrologue::ResizeNearest2x => ",prologue=resize2x",
-                };
                 if *scalar_input_mask != 0 {
                     write!(
                         f,
-                        "ew_region(in={num_inputs},steps={},scalar_mask=0x{:x}{pro})",
+                        "ew_region(in={num_inputs},steps={},scalar_mask=0x{:x})",
                         chain.len(),
                         scalar_input_mask
                     )
                 } else {
-                    write!(f, "ew_region(in={num_inputs},steps={}{pro})", chain.len())
+                    write!(f, "ew_region(in={num_inputs},steps={})", chain.len())
                 }
-            }
-            Op::TransformRegion { steps, num_inputs } => {
-                write!(f, "transform_region(in={num_inputs},steps={})", steps.len())
             }
             Op::BatchElementwiseRegion {
                 chain,
                 num_batch_inputs,
                 scalar_input_mask,
-                prologue,
                 ..
             } => write!(
                 f,
-                "batch_ew_region(batch={num_batch_inputs},steps={},mask=0x{:x},prologue={prologue:?})",
+                "batch_ew_region(batch={num_batch_inputs},steps={},mask=0x{:x})",
                 chain.len(),
                 scalar_input_mask
             ),
@@ -1727,58 +907,8 @@ impl core::fmt::Display for Op {
                 num_inputs,
                 attrs,
             } => write!(f, "custom({name},in={num_inputs},attrs={}B)", attrs.len()),
-            Op::CustomFn { num_inputs, .. } => write!(f, "custom_fn(in={num_inputs})"),
-            Op::Fft {
-                inverse,
-                norm,
-                algo,
-            } => {
-                if *algo == crate::fft::FftAlgo::Native {
-                    write!(f, "fft(inverse={inverse}, norm={norm:?})")
-                } else {
-                    write!(f, "fft(inverse={inverse}, norm={norm:?}, algo={algo:?})")
-                }
-            }
-            Op::FftQ {
-                inverse,
-                norm,
-                scale,
-            } => write!(
-                f,
-                "fft_q(inverse={inverse}, norm={norm:?}, scale={scale:?})"
-            ),
-            Op::FftButterflyStage { stage, n_fft } => {
-                write!(f, "fft_butterfly_stage(stage={stage}, n_fft={n_fft})")
-            }
-            Op::LogMel => write!(f, "log_mel()"),
-            Op::WelchPeaks { k, n_segments } => {
-                write!(f, "welch_peaks(k={k}, n_segments={n_segments})")
-            }
-            Op::AdaLayerNorm { norm, eps } => write!(f, "ada_layer_norm({norm:?},eps={eps})"),
             Op::GatedResidual => write!(f, "gated_residual"),
-            Op::DynamicUpdateSlice { axis } => write!(f, "dynamic_update_slice(axis={axis})"),
         }
-    }
-}
-
-#[cfg(test)]
-mod subgraph_accessor_tests {
-
-    /// Number of boxed nested-graph fields across the enum; every recursive consumer must see them all.
-    const SUBGRAPH_FIELD_COUNT: usize = 6;
-
-    /// Drift guard: a variant that gains a nested graph must also bump this count.
-    #[test]
-    fn subgraph_accessor_covers_every_nested_graph() {
-        let src = include_str!("op.rs");
-        let needle = concat!("Box<crate::", "Graph>");
-        let declared = src.matches(needle).count();
-        assert_eq!(
-            declared, SUBGRAPH_FIELD_COUNT,
-            "an Op variant gained or lost a nested graph field ({declared} found, \
-             {SUBGRAPH_FIELD_COUNT} expected): update Op::subgraphs, \
-             Op::subgraphs_mut and SUBGRAPH_FIELD_COUNT together"
-        );
     }
 }
 
@@ -1830,44 +960,15 @@ impl core::fmt::Display for Arity {
 mod arity_tests {
     use super::*;
 
-    /// The seven ops lifted out of the fixed-arity table; their reported count must not move.
+    /// The ops lifted out of the fixed-arity table; their reported count must not move.
     #[test]
     fn lifted_ops_keep_their_reported_count() {
-        let cases: [(Op, Arity, usize); 7] = [
+        let cases: [(Op, Arity, usize); 4] = [
             (Op::Input { name: "x".into() }, Arity::Exact(0), 0),
             (Op::Param { name: "w".into() }, Arity::Exact(0), 0),
             (Op::Constant { data: vec![] }, Arity::Exact(0), 0),
-            (
-                Op::RngNormal {
-                    mean: 0.0,
-                    scale: 1.0,
-                    key: 0,
-                    op_seed: None,
-                },
-                Arity::Range { min: 0, max: 1 },
-                0,
-            ),
-            (
-                Op::RngUniform {
-                    low: 0.0,
-                    high: 1.0,
-                    key: 0,
-                    op_seed: None,
-                },
-                Arity::Range { min: 0, max: 1 },
-                0,
-            ),
             // The one intentional change: 0 → 1, since a `Concat` of nothing is not a graph anyone builds.
             (Op::Concat { axis: 0 }, Arity::AtLeast(1), 1),
-            (
-                Op::While {
-                    cond: Box::new(crate::Graph::new("c")),
-                    body: Box::new(crate::Graph::new("b")),
-                    max_iterations: Some(1),
-                },
-                Arity::AtLeast(0),
-                0,
-            ),
         ];
         for (op, want_arity, want_count) in cases {
             assert_eq!(op.arity(), want_arity, "arity for {op}");

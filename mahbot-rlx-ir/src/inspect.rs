@@ -273,9 +273,6 @@ fn hir_op_kind(op: &HirOp) -> String {
         HirOp::Attention { .. } => "Attention".into(),
         HirOp::DepthwiseConv1dCausal { .. } => "DepthwiseConv1dCausal".into(),
         HirOp::DequantMatMul { .. } => "DequantMatMul".into(),
-        HirOp::GatedDeltaNet { .. } => "GatedDeltaNet".into(),
-        HirOp::Lstm { .. } => "Lstm".into(),
-        HirOp::Gru { .. } => "Gru".into(),
         HirOp::RoPE { .. } => "RoPE".into(),
         HirOp::RmsNorm { .. } => "RmsNorm".into(),
         HirOp::Mir(_) => "Mir".into(),
@@ -328,36 +325,6 @@ fn format_hir_op(op: &HirOp) -> String {
             format!("depthwise_conv1d_causal(k={kernel_size})")
         }
         HirOp::DequantMatMul { scheme } => format!("dequant_matmul({scheme})"),
-        HirOp::GatedDeltaNet {
-            state_size,
-            carry_state,
-            gate_per_channel,
-        } => {
-            let gpc = if *gate_per_channel { ",gpc" } else { "" };
-            if *carry_state {
-                format!("gated_delta_net(n={state_size},carry{gpc})")
-            } else {
-                format!("gated_delta_net(n={state_size}{gpc})")
-            }
-        }
-        HirOp::Lstm {
-            hidden_size,
-            num_layers,
-            bidirectional,
-            ..
-        } => {
-            let dir = if *bidirectional { "bi" } else { "uni" };
-            format!("lstm(h={hidden_size},layers={num_layers},{dir})")
-        }
-        HirOp::Gru {
-            hidden_size,
-            num_layers,
-            bidirectional,
-            ..
-        } => {
-            let dir = if *bidirectional { "bi" } else { "uni" };
-            format!("gru(h={hidden_size},layers={num_layers},{dir})")
-        }
         HirOp::RoPE { head_dim, n_rot } => format!("rope(d={head_dim}, n_rot={n_rot})"),
         HirOp::RmsNorm { eps } => format!("rms_norm(eps={eps})"),
         HirOp::Mir(inner) => format!("mir({inner})"),

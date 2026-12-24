@@ -4,7 +4,7 @@
 
 // 2-D NCHW transposed conv as a phase-decomposed tiled GEMM over the arena.
 //
-// `conv_transpose3d.wgsl`'s `conv_transpose2d` entry point — the incumbent this
+// `conv_transpose2d.wgsl`'s `conv_transpose2d` entry point — the incumbent this
 // kernel is a fast path over, not a replacement for — gives one thread one
 // output element and walks *every* declared tap, letting the
 // `(o + pad − k·dil) % stride` test drop the ones that do not land: at stride
@@ -64,10 +64,6 @@ struct Params {
     dd: u32, dh: u32, dw: u32,
     groups: u32,
     in_off: u32, w_off: u32, out_off: u32,
-    // Only the fields this step reads are declared, as in the sibling gather: the Rust
-    // layout's `bias_off`/`has_bias` and the two words after them are not, since the
-    // 2-D lowering leaves them zero and this step has no bias arm.
-    _p0: u32,
 };
 
 @group(0) @binding(0) var<storage, read_write> arena: array<f32>;

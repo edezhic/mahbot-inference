@@ -92,25 +92,13 @@ pub fn derive_phases(graph: &Graph) -> PhaseSchedule {
     let mut last_sample_step: Option<usize> = None;
     for (step, node) in graph.nodes().iter().enumerate() {
         match &node.op {
-            Op::Sample { .. } | Op::TopK { .. } | Op::RngNormal { .. } | Op::RngUniform { .. } => {
+            Op::Sample { .. } => {
                 last_sample_step = Some(step);
             }
             Op::MatMul
             | Op::FusedMatMulBiasAct { .. }
             | Op::Attention { .. }
-            | Op::FusedAttentionBlock { .. }
-            | Op::FusedTransformerLayer { .. }
-            | Op::DotGeneral { .. }
-            | Op::GroupedMatMul
-            | Op::DequantGroupedMatMul { .. }
-            | Op::DequantGroupedMatMulMlx { .. }
-            | Op::DequantMoEWeights { .. }
-            | Op::DequantMatMul { .. }
-            | Op::GatedDeltaNet { .. }
-            | Op::Lstm { .. }
-            | Op::Gru { .. }
-            | Op::Rnn { .. }
-            | Op::Mamba2 { .. } => {
+            | Op::DequantMatMul { .. } => {
                 last_compute_step = Some(step);
             }
             _ => {}
@@ -120,9 +108,7 @@ pub fn derive_phases(graph: &Graph) -> PhaseSchedule {
     for (step, node) in graph.nodes().iter().enumerate() {
         let phase = match &node.op {
             Op::Input { .. } | Op::Param { .. } | Op::Constant { .. } => Phase::Prologue,
-            Op::Sample { .. } | Op::TopK { .. } | Op::RngNormal { .. } | Op::RngUniform { .. } => {
-                Phase::Epilogue
-            }
+            Op::Sample { .. } => Phase::Epilogue,
             _ => {
                 if let Some(last) = last_sample_step {
                     if step > last

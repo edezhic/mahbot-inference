@@ -11,25 +11,20 @@ use crate::graph_rewrite::Rewriter;
 use super::*;
 
 pub struct UnfuseElementwiseRegions {
-    pub unfuse_prologue: bool,
     /// When `Some(subs)`, decompose a region only if its chain carries an activation
     /// code outside `subs` (`activation_sub` numbering); a region whose every code is
     /// inside `subs` is copied through untouched. That is the selective form the
     /// region-kernel expansion uses: a code the kernel has no arm for must be
-    /// decomposed wherever it sits — prologue region included — while the regions the
-    /// default contour deliberately keeps on the kernel stay where they are. `None`
-    /// (both variants below) decomposes every region the prologue field allows, as
-    /// before.
+    /// decomposed wherever it sits, while the regions the default contour deliberately
+    /// keeps on the kernel stay where they are. `None` decomposes every region.
     pub expand_unimplemented: Option<&'static [u32]>,
 }
 
 impl UnfuseElementwiseRegions {
     pub const FOR_GPU: UnfuseElementwiseRegions = UnfuseElementwiseRegions {
-        unfuse_prologue: false,
         expand_unimplemented: None,
     };
     pub const FOR_CPU: UnfuseElementwiseRegions = UnfuseElementwiseRegions {
-        unfuse_prologue: true,
         expand_unimplemented: None,
     };
 }
@@ -63,56 +58,19 @@ impl Pass for UnfuseElementwiseRegions {
                 num_inputs: _,
                 scalar_input_mask: _,
                 input_modulus: _,
-                prologue,
-                prologue_input,
             } = &node.op
             {
                 let decompose = match self.expand_unimplemented {
                     Some(subs) => {
                         !mahbot_rlx_ir::region_encode::activation_subs_cover_chain(subs, chain)
                     }
-                    None => *prologue == RegionPrologue::None || self.unfuse_prologue,
+                    None => true,
                 };
                 if !decompose {
                     rw.copy_node(node);
                     continue;
                 }
-                let mut region_inputs: Vec<NodeId> =
-                    node.inputs.iter().map(|id| rw.map(*id)).collect();
-                if *prologue == RegionPrologue::ResizeNearest2x {
-                    // The resize reads the region input `prologue_input` names — that is the
-                    // operand `elementwise_region.wgsl`'s `region_resolve_row` sends to the
-                    // prologue row — so the step must not be materialised on the first input,
-                    // which would compute the chain from the wrong tensor.
-                    let resize_src = *prologue_input as usize;
-                    assert!(
-                        resize_src < region_inputs.len(),
-                        "ElementwiseRegion {}: prologue_input {} names no input of the {} it \
-                         has, so the resize prologue's operand cannot be reproduced",
-                        node.id,
-                        resize_src,
-                        region_inputs.len()
-                    );
-                    let in_shape = rw.new_graph.node(region_inputs[resize_src]).shape.clone();
-                    let out_shape = if in_shape.rank() == 4 {
-                        Shape::new(
-                            &[
-                                in_shape.dim(0).unwrap_static(),
-                                in_shape.dim(1).unwrap_static(),
-                                in_shape.dim(2).unwrap_static() * 2,
-                                in_shape.dim(3).unwrap_static() * 2,
-                            ],
-                            in_shape.dtype(),
-                        )
-                    } else {
-                        node.shape.clone()
-                    };
-                    region_inputs[resize_src] = rw.new_graph.add_node(
-                        Op::ResizeNearest2x,
-                        vec![region_inputs[resize_src]],
-                        out_shape,
-                    );
-                }
+                let region_inputs: Vec<NodeId> = node.inputs.iter().map(|id| rw.map(*id)).collect();
                 let mut step_ids: Vec<NodeId> = Vec::with_capacity(chain.len());
                 let mut step_dtypes: Vec<mahbot_rlx_ir::DType> = Vec::with_capacity(chain.len());
                 let dtype_of = |op: &ChainOperand,
@@ -185,54 +143,6 @@ impl Pass for UnfuseElementwiseRegions {
                             let shape = Shape::from_dims(&dims, dt);
                             (
                                 rw.new_graph.add_node(Op::Binary(*op), vec![l, r], shape),
-                                dt,
-                            )
-                        }
-                        ChainStep::Compare(op, lhs, rhs) => {
-                            let l = resolve(lhs);
-                            let r = resolve(rhs);
-                            let lhs_shape = shape_of(lhs, &region_inputs, &step_ids, &rw);
-                            let rhs_shape = shape_of(rhs, &region_inputs, &step_ids, &rw);
-                            let bcast = mahbot_rlx_ir::shape::broadcast(&lhs_shape, &rhs_shape)
-                                .unwrap_or_else(|e| {
-                                    panic!(
-                                        "unfuse_elementwise_regions: cannot broadcast \
-                                         {lhs_shape:?} ⊗ {rhs_shape:?} for Compare({op:?}): {e}"
-                                    )
-                                });
-                            let dims: Vec<_> = bcast.dims().to_vec();
-                            let shape = Shape::from_dims(&dims, mahbot_rlx_ir::DType::Bool);
-                            (
-                                rw.new_graph.add_node(Op::Compare(*op), vec![l, r], shape),
-                                mahbot_rlx_ir::DType::Bool,
-                            )
-                        }
-                        ChainStep::Where(c, x, y) => {
-                            let cn = resolve(c);
-                            let xn = resolve(x);
-                            let yn = resolve(y);
-                            let dt = dtype_of(x, &region_inputs, &step_dtypes, &rw);
-                            let c_shape = shape_of(c, &region_inputs, &step_ids, &rw);
-                            let x_shape = shape_of(x, &region_inputs, &step_ids, &rw);
-                            let y_shape = shape_of(y, &region_inputs, &step_ids, &rw);
-                            let bcast_xy = mahbot_rlx_ir::shape::broadcast(&x_shape, &y_shape)
-                                .unwrap_or_else(|e| {
-                                    panic!(
-                                        "unfuse_elementwise_regions: cannot broadcast \
-                                         then/else {x_shape:?} ⊗ {y_shape:?} for Where: {e}"
-                                    )
-                                });
-                            let bcast = mahbot_rlx_ir::shape::broadcast(&c_shape, &bcast_xy)
-                                .unwrap_or_else(|e| {
-                                    panic!(
-                                        "unfuse_elementwise_regions: cannot broadcast cond \
-                                         {c_shape:?} ⊗ {bcast_xy:?} for Where: {e}"
-                                    )
-                                });
-                            let dims: Vec<_> = bcast.dims().to_vec();
-                            let shape = Shape::from_dims(&dims, dt);
-                            (
-                                rw.new_graph.add_node(Op::Where, vec![cn, xn, yn], shape),
                                 dt,
                             )
                         }

@@ -2,18 +2,13 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Host-side `Op::Scan` / nested-body ops for wgpu arenas.
+//! Host-side structural and generic host-op steps for wgpu arenas.
 
 use crate::buffer::Arena;
 use crate::host_stage::WgpuArena;
-use mahbot_rlx_cpu::thunk::{HostOpDesc, ScanHostDesc};
+use mahbot_rlx_cpu::thunk::HostOpDesc;
 use mahbot_rlx_gpu_host::{DeviceArena, HostTensorCache};
 use std::sync::Arc;
-
-pub fn run_scan(arena: &Arena, device: &wgpu::Device, queue: &wgpu::Queue, desc: &ScanHostDesc) {
-    let mut a = WgpuArena::new(arena, device, queue);
-    mahbot_rlx_gpu_host::run_scan_span(&mut a, desc.clone());
-}
 
 /// The bound every operand read of the generic host route is checked against, at the one runner the
 /// route stages through. Only the operands `param_operands` flags are judged — the record is keyed
@@ -92,17 +87,6 @@ pub fn run_host_op_with_cache(
     // Packed staging: sharded Kitten arenas would otherwise D2H multi-GiB contiguous spans between
     // far-apart operands on every HostOp.
     mahbot_rlx_gpu_host::run_host_op_packed_cached(&mut a, desc, cache);
-}
-
-pub fn run_indexing(
-    arena: &Arena,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    thunk: &mahbot_rlx_cpu::thunk::IndexingThunk,
-) {
-    let max_buf = device.limits().max_buffer_size as usize;
-    let mut a = WgpuArena::new(arena, device, queue);
-    mahbot_rlx_gpu_host::run_indexing(&mut a, 0, thunk, max_buf);
 }
 
 fn load_f32(

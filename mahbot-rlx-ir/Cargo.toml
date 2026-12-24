@@ -16,7 +16,6 @@ name = "mahbot_rlx_ir"
 
 [dependencies]
 smallvec = "1"
-aes = "0.9.1"
 half = "2"
 
 [features]

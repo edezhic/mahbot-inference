@@ -927,31 +927,6 @@ impl CompiledGraph {
         self.inner.release_scratch();
     }
 
-    /// TIDE merged MoE placement (`mask[expert]` device-resident if any layer has it).
-    pub fn set_moe_resident_experts(&mut self, mask: &[bool]) {
-        self.inner.set_moe_resident_experts(mask);
-    }
-
-    /// Per MoE layer placement (forward order). Preferred on CPU over merged mask.
-    pub fn set_moe_resident_experts_per_layer(&mut self, masks: &[&[bool]]) {
-        self.inner.set_moe_resident_experts_per_layer(masks);
-    }
-
-    /// Capture MoE router TopK on next forward (CPU). Returns false if unsupported.
-    pub fn enable_moe_topk_capture(&mut self, num_experts: usize) -> bool {
-        self.inner.enable_moe_topk_capture(num_experts)
-    }
-
-    /// Per-layer expert indices from the last forward (MoE router TopK order).
-    pub fn take_moe_topk_capture(&mut self) -> Option<Vec<Vec<u32>>> {
-        self.inner.take_moe_topk_capture()
-    }
-
-    /// GroupedMatMul GPU/CPU token accounting from the last forward (CPU).
-    pub fn take_moe_residency_stats(&mut self) -> Option<crate::MoeResidencyStats> {
-        self.inner.take_moe_residency_stats()
-    }
-
     // ── Pipelined / async execution (Phase C) ─────────────────────────
 
     /// Encode + commit a forward pass without waiting for the device.
@@ -1113,16 +1088,6 @@ impl CompiledGraph {
         }
         self.ensure_prepared();
         self.inner.run_typed(inputs)
-    }
-
-    /// Override RNG policy for in-graph random ops without recompiling.
-    pub fn set_rng(&mut self, rng: mahbot_rlx_ir::RngOptions) {
-        self.inner.set_rng(rng);
-    }
-
-    /// Current RNG compile/execute policy.
-    pub fn rng(&self) -> mahbot_rlx_ir::RngOptions {
-        self.inner.rng()
     }
 }
 

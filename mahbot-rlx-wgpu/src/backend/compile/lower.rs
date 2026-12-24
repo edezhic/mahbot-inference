@@ -8,64 +8,38 @@ use super::super::arena_binds_whole_at_zero;
 use crate::buffer::{Arena, kv_row_bytes, kv_row_dst, kv_row_outer, plan_f32_uniform};
 use crate::device::wgpu_device;
 use crate::kernels::{
-    AdaLayerNormParams, ArgmaxParams, AttentionMaskParams, AttentionParams, AxialRope2dParams,
-    BatchElementwiseRegionParams, BatchNormInferenceParams, BinaryC64Params, BinaryParams,
-    CastParams, ComplexCastParams, ComplexWirtingerParams, ConcatManyParams, Conv1dImplicitParams,
-    Conv1dParams, Conv2dParams, Conv3dParams, CumScanParams, CumsumParams, DequantMatmulMlxParams,
-    DequantMatmulParams, ElementwiseRegionParams, ExpandParams, FftButterflyStageParams, FmaParams,
-    FramesParams, FusedConvBiasActParams, FusedResidualLnParams, FusedResidualLnTeeParams,
-    FusedResidualRmsNormParams, FusedSwiGLUParams, GatedDeltaNetParams, GatedResidualParams,
-    GatherAxisParams, GatherPackedParams, GatherParams, GroupNormParams, GroupedMatmulParams,
-    GruParams, Im2Col2dParams, IndexingNdParams, KvPackParams, KvRead, KvUnpackParams,
-    LayerNorm2dParams, LayerNormParams, LstmParams, Mamba2Params, MatmulParams, MatmulQkvParams,
-    MatmulStridedParams, NarrowConcatParams, NarrowSplitParams, NormRopeParams, Pool1dParams,
-    Pool2dParams, Pool3dParams, QUANT_I8_MAX_CHAN, QuantI8Params, ReduceParams,
-    ResizeNearest2xParams, ReverseParams, RnnParams, RopeParams, RoundToFormatParams, SampleParams,
-    ScaledLowpParams, ScatterAddParams, SelectiveScanParams, SnakeBetaParams, SoftmaxParams,
-    TopKParams, TransposeParams, UnaryParams, WelchPeaksGpuParams, WhereParams,
-    ada_layer_norm_kernel, argmax_kernel, attention_kernel, attention_mask_kernel,
-    axial_rope2d_kernel, batch_elementwise_region_kernel, batch_norm_inference_kernel,
-    binary_c64_kernel, binary_kernel, cast_f32_to_f16_kernel, cast_kernel, compare_kernel,
-    complex_cast_kernel, complex_norm_sq_kernel, concat_kernel, concat_many_kernel,
-    concat_vec4_kernel, conjugate_c64_kernel, conv_transpose2d_kernel, conv_transpose3d_kernel,
-    conv1d_implicit_kernel, conv1d_kernel, conv1d_tiled_kernel, conv2d_kernel, conv3d_kernel,
-    copy_sanitize_kernel, cum_scan_kernel, cumsum_kernel, dequant_matmul_kernel,
-    dequant_matmul_mlx_kernel, dequantize_i8_kernel, elementwise_region_kernel,
-    elementwise_region_spatial_kernel, expand_kernel, fft_butterfly_stage_kernel, fma_kernel,
-    frames_kernel, fused_conv_bias_act_kernel, fused_residual_ln_kernel,
+    ArgmaxParams, AttentionMaskParams, AttentionParams, BatchElementwiseRegionParams, BinaryParams,
+    CastParams, ConcatManyParams, Conv1dImplicitParams, Conv1dParams, Conv2dParams,
+    ConvTranspose2dParams, DequantMatmulMlxParams, DequantMatmulParams, ElementwiseRegionParams,
+    ExpandParams, FusedConvBiasActParams, FusedResidualLnParams, FusedResidualLnTeeParams,
+    FusedResidualRmsNormParams, FusedSwiGLUParams, GatedResidualParams, GatherAxisParams,
+    GatherPackedParams, GatherParams, Im2Col2dParams, KvPackParams, KvRead, KvUnpackParams,
+    LayerNorm2dParams, LayerNormParams, MatmulParams, MatmulQkvParams, MatmulStridedParams,
+    NarrowConcatParams, NarrowSplitParams, NormRopeParams, QUANT_I8_MAX_CHAN, QuantI8Params,
+    ReduceParams, ReverseParams, RopeParams, RoundToFormatParams, SampleParams, ScaledLowpParams,
+    SnakeBetaParams, SoftmaxParams, TransposeParams, UnaryParams, argmax_kernel, attention_kernel,
+    attention_mask_kernel, batch_elementwise_region_kernel, binary_kernel, cast_f32_to_f16_kernel,
+    cast_kernel, concat_kernel, concat_many_kernel, concat_vec4_kernel, conv_transpose2d_kernel,
+    conv1d_implicit_kernel, conv1d_kernel, conv1d_tiled_kernel, conv2d_kernel,
+    dequant_matmul_kernel, dequant_matmul_mlx_kernel, dequantize_i8_kernel,
+    elementwise_region_kernel, expand_kernel, fused_conv_bias_act_kernel, fused_residual_ln_kernel,
     fused_residual_ln_tee_kernel, fused_residual_ln_tee_vec4_kernel,
-    fused_residual_rms_norm_kernel, fused_swiglu_kernel, gated_delta_net_kernel,
-    gated_residual_kernel, gather_axis_kernel, gather_elements_kernel, gather_kernel,
-    gather_nd_kernel, gather_packed_kernel, group_norm_kernel, grouped_matmul_kernel, gru_kernel,
-    im2col2d_kernel, kv_pack_kernel, kv_unpack_kernel, layer_norm2d_kernel, layernorm_kernel,
-    layernorm_vec4_kernel, lead_pack_uniform, lstm_kernel, mamba2_kernel, matmul_bf16w_kernel,
+    fused_residual_rms_norm_kernel, fused_swiglu_kernel, gated_residual_kernel, gather_axis_kernel,
+    gather_kernel, gather_packed_kernel, im2col2d_kernel, kv_pack_kernel, kv_unpack_kernel,
+    layer_norm2d_kernel, layernorm_kernel, layernorm_vec4_kernel, lead_pack_uniform,
     matmul_coop_f32_active_kernel, matmul_coop16_kernel, matmul_f16_compute_kernel,
     matmul_f16w_kernel, matmul_kernel, matmul_qkv_coop_f16_vk_active_kernel,
     matmul_qkv_coop_f32_kernel, matmul_qkv_kernel, matmul_wide_active_kernel, matmul_wide_kernel,
-    narrow_kernel, narrow_split_kernel, narrow_vec4_kernel, norm_rope_kernel, pool1d_kernel,
-    pool2d_kernel, pool3d_kernel, quantize_i8_kernel, reduce_kernel, resize_nearest2x_kernel,
-    reverse_kernel, rnn_kernel, rope_kernel, round_to_format_kernel, sample_kernel,
+    narrow_kernel, narrow_split_kernel, narrow_vec4_kernel, norm_rope_kernel, quantize_i8_kernel,
+    reduce_kernel, reverse_kernel, rope_kernel, round_to_format_kernel, sample_kernel,
     scaled_matmul_decode_kernel, scaled_quant_scale_kernel, scaled_quantize_kernel,
-    scatter_add_kernel, scatter_elements_kernel, scatter_nd_reduce_kernel, selective_scan_kernel,
-    snake_beta_kernel, softmax_kernel, topk_kernel, transpose_kernel, transpose_vec4_kernel,
-    unary_kernel, welch_peaks_gpu_kernel, where_kernel,
+    snake_beta_kernel, softmax_kernel, transpose_kernel, transpose_vec4_kernel, unary_kernel,
 };
-use mahbot_rlx_gpu_dispatch::indexing::{KernelKind as IndexKind, Reduction as IndexReduction};
-use mahbot_rlx_ir::op::{Activation, AdaNormKind, ReduceOp};
+use mahbot_rlx_ir::op::Activation;
 use mahbot_rlx_ir::{Graph, NodeId, Op, ada_modulation_lead_pack};
 use std::collections::{HashMap, HashSet};
 
 use super::super::*;
-
-/// f32 clamp bounds `[lo, hi]` for a float→int Cast destination (`Op::Cast` truncate+saturate on
-/// the f32-uniform arena).
-fn elementwise_stage_slot(arena: &Arena, base: u64) -> u64 {
-    if arena.is_sharded() {
-        arena.shard_stage_off(base as usize) as u64
-    } else {
-        arena.scratch_off as u64
-    }
-}
 
 fn rebase_window_off_f32(off: u32, at: u64, base: u64) -> u32 {
     let abs = at + off as u64 * 4;
@@ -76,7 +50,7 @@ fn rebase_window_off_f32(off: u32, at: u64, base: u64) -> u32 {
     ((abs - base) / 4) as u32
 }
 
-/// Can `node` use a whole-arena host step (`Step::ConvTranspose2d`, `Step::ConvTranspose3dHost`)?
+/// Can `node` use a whole-arena host step (`Step::ConvTranspose2dHost`)?
 /// Those copy the activation arena to the host and address that copy with `u32` byte offsets.
 /// Offsets past 4 GiB truncate the same way.
 fn whole_arena_host_ok(arena: &crate::buffer::Arena, node: &mahbot_rlx_ir::Node) -> bool {
@@ -96,42 +70,17 @@ fn whole_arena_host_ok(arena: &crate::buffer::Arena, node: &mahbot_rlx_ir::Node)
 /// top of the node loop; the ops whose own arm decides what to do with such an operand — staging it
 /// or refusing it by name — are carved out by [`stages_out_of_window_operands`].
 fn lowers_to_u32_offset_host_step(op: &Op) -> bool {
-    crate::unfuse::group_norm_act(op).is_some()
-        || matches!(
-            op,
-            Op::Fft { .. }
-                | Op::FftQ { .. }
-                | Op::WelchPeaks { .. }
-                | Op::LogMel
-                | Op::Im2Col { .. }
-                | Op::RngNormal { .. }
-                | Op::RngUniform { .. }
-                | Op::Lstm { .. }
-                | Op::GroupNorm { .. }
-                | Op::LayerNorm2d { .. }
-                | Op::ResizeNearest2x
-                | Op::Reverse { .. }
-                | Op::ArgMax { .. }
-                | Op::ArgMin { .. }
-                | Op::AxialRope2d { .. }
-        )
+    matches!(
+        op,
+        Op::LayerNorm2d { .. } | Op::Reverse { .. } | Op::ArgMax { .. }
+    )
 }
 
 /// Whether `op`'s own arm decides what becomes of an operand [`whole_arena_host_ok`] rejects — a
 /// parameter parked in the weight buffer, or one past the 4 GiB a `u32` byte offset can hold —
 /// rather than the generic `HostOp` the guard would emit instead: the arm stages the operand itself.
-fn stages_out_of_window_operands(op: &Op, arena: &crate::buffer::Arena) -> bool {
-    if crate::unfuse::group_norm_act(op).is_some() {
-        return !wgpu_prefer_host_norm(arena);
-    }
-    match op {
-        Op::LayerNorm2d { .. } | Op::Reverse { .. } => true,
-        // Neither arm stages, and neither has a route that could: both refuse a parked or past-4 GiB
-        // operand by name, which is the answer the caller must be left to see.
-        Op::Fft { .. } | Op::FftQ { .. } => true,
-        Op::ResizeNearest2x | Op::AxialRope2d { .. } => !wgpu_prefer_structure_host(arena),
-        _ => false,
-    }
+fn stages_out_of_window_operands(op: &Op) -> bool {
+    matches!(op, Op::LayerNorm2d { .. } | Op::Reverse { .. })
 }
 
 /// Whether this node has to run as a generic `HostOp` — the form that stages each operand on its
@@ -143,12 +92,10 @@ fn must_run_as_generic_host_op(
     op: &Op,
     node: &mahbot_rlx_ir::Node,
     arena: &crate::buffer::Arena,
-    graph: &Graph,
 ) -> bool {
-    let u32_offsets_wrong = lowers_to_u32_offset_host_step(op)
+    lowers_to_u32_offset_host_step(op)
         && !whole_arena_host_ok(arena, node)
-        && !stages_out_of_window_operands(op, arena);
-    u32_offsets_wrong && !two_window_ok(arena, node, graph)
+        && !stages_out_of_window_operands(op)
 }
 
 fn builtin_gpu_window(
@@ -213,6 +160,8 @@ fn push_builtin_gpu_kernel(
     bind_groups.push(bg);
 }
 
+/// f32 clamp bounds `[lo, hi]` for a float→int Cast destination (`Op::Cast` truncate+saturate on
+/// the f32-uniform arena).
 fn int_range_f32(dt: mahbot_rlx_ir::DType) -> (f32, f32) {
     match dt {
         mahbot_rlx_ir::DType::I8 => (i8::MIN as f32, i8::MAX as f32),
@@ -322,7 +271,7 @@ fn patch_region_cast_subs(chain: &[mahbot_rlx_ir::op::ChainStep], chain_enc: &mu
                 panic!(
                     "mahbot-rlx-wgpu fused Cast->{to:?}: complex casts must be excluded \
                      from region fusion (mark_elementwise) and lowered as a \
-                     standalone complex_cast pass — this is a fusion-exclusion bug"
+                     standalone complex cast — this is a fusion-exclusion bug"
                 );
             }
             let idx = k * 4 + 1;
@@ -359,22 +308,6 @@ fn wgpu_prefer_host_fallback_agnostic(arena: &crate::buffer::Arena) -> bool {
         return false;
     }
     arena.is_sharded()
-}
-
-fn is_resize_nearest2x(op: &Op) -> bool {
-    match op {
-        Op::ResizeNearest2x => true,
-        Op::TransformRegion { steps, .. } => {
-            steps.len() == 1
-                && matches!(
-                    steps[0],
-                    mahbot_rlx_ir::op::TransformStep::ResizeNearest2x(
-                        mahbot_rlx_ir::op::ChainOperand::Input(0)
-                    )
-                )
-        }
-        _ => false,
-    }
 }
 
 fn wgpu_prefer_structure_host(arena: &crate::buffer::Arena) -> bool {
@@ -440,47 +373,6 @@ fn op_straddles_shards(
     true
 }
 
-fn two_window_ok(arena: &crate::buffer::Arena, node: &mahbot_rlx_ir::Node, graph: &Graph) -> bool {
-    if !arena.is_sharded() || mahbot_rlx_ir::env::flag("RLX_WGPU_NO_TWO_WINDOW") {
-        return false;
-    }
-    // the weights are staged into the input stripe's reserve: there must be a stripe beyond it (a
-    // reserve as large as the stripe overlaps the tensors — 3% of labels wrong in
-    // `folds_on_striped_arena`)
-    if crate::buffer::shard_stage_reserve() >= arena.shard_size {
-        return false;
-    }
-    let conv = crate::unfuse::conv3d_geometry(&node.op).is_some_and(|g| g.3 <= 1)
-        && node.inputs.len() >= 2;
-    let norm = crate::unfuse::group_norm_act(&node.op).is_some();
-    let one_stripe = |id: NodeId| {
-        let o = arena.offset(id);
-        crate::buffer::is_weight_off(o)
-            || arena
-                .straddles_shards(&[(o, 1), (o + arena.len_of(id).max(1) - 1, 1)])
-                .is_none()
-    };
-    let f32 = |id: NodeId| {
-        graph.node(id).shape.dtype() == mahbot_rlx_ir::DType::F32
-            || crate::unfuse::is_half(graph.node(id))
-    };
-    let clear_of_reserve = |id: NodeId| {
-        let o = arena.offset(id);
-        if crate::buffer::is_weight_off(o) {
-            return true;
-        }
-        let end = o + arena.len_of(id).max(1);
-        end <= arena.shard_stage_off(o) || o >= arena.shard_stage_end(o)
-    };
-    (conv || norm)
-        && f32(node.id)
-        && one_stripe(node.id)
-        && node
-            .inputs
-            .iter()
-            .all(|&i| f32(i) && one_stripe(i) && clear_of_reserve(i))
-}
-
 fn should_pack_host_op(
     arena: &crate::buffer::Arena,
     op: &Op,
@@ -497,10 +389,7 @@ fn should_pack_host_op(
     {
         return false;
     }
-    if arena.is_sharded()
-        && !two_window_ok(arena, node, graph)
-        && op_straddles_shards(arena, node, graph)
-    {
+    if arena.is_sharded() && op_straddles_shards(arena, node, graph) {
         return true;
     }
     if mahbot_rlx_ir::env::flag("RLX_WGPU_SHARD_GPU") {
@@ -524,10 +413,7 @@ fn should_pack_host_op(
             || crate::device::discrete_hosts_ops()
             || mahbot_rlx_ir::env::flag("RLX_WGPU_HOST_NORM");
     }
-    if matches!(
-        op,
-        Op::Binary(_) | Op::Where | Op::Fma | Op::Activation(_) | Op::GatedResidual
-    ) {
+    if matches!(op, Op::Binary(_) | Op::Activation(_) | Op::GatedResidual) {
         return wgpu_prefer_host_fallback(arena) || crate::device::discrete_hosts_ops();
     }
     false
@@ -573,11 +459,6 @@ fn assert_region_modulus_expressible(graph: &Graph, node: &mahbot_rlx_ir::Node) 
 
 /// The per-binding-ceiling rule: one rule, decided at plan time. The host route addresses memory by
 /// absolute byte range (resolving weight-buffer tags) and is window-agnostic, so the answer is
-/// right and only these ops pay — except a carry-bearing `Lstm`/`Gru`/`Rnn`, which
-/// `supported_ops::carry_lowering` splits in two: the narrow kernel's variant is refused (the host
-/// step carries a single output offset and cannot write state back into an input), and the wider
-/// one keeps its own whole-arena host step, which the rule leaves alone only while no operand is
-/// parked and the arena stays inside that step's 32-bit byte offsets.
 fn should_host_at_ceiling(
     dev: &wgpu::Device,
     arena: &Arena,
@@ -599,38 +480,6 @@ fn should_host_at_ceiling(
     let op = &node.op;
     if !crate::supported_ops::addresses_arena_by_absolute_offset(op) {
         return false;
-    }
-    match crate::supported_ops::carry_lowering(op) {
-        crate::supported_ops::CarryLowering::WindowedKernel => panic!(
-            "mahbot-rlx-wgpu: REFUSED (carry state): {:?} writes its final state back into a state input \
-             buffer, but the host route carries only one output offset, so the state would silently \
-             never advance; this op's own kernel addresses the arena by absolute offset, so it cannot \
-             be computed correctly here ({}). Avoid striping this graph, or move it to a backend that \
-             can.",
-            op.kind(),
-            unbindable()
-        ),
-        // Wider than the narrow kernel's bound: the op keeps its own whole-arena host step. That step
-        // mirrors the ACTIVATION arena only and carries 32-bit byte offsets, so a parked operand (whose
-        // weight-buffer tag is truncated away in the cast, leaving it read from the mirror) and an arena
-        // past `u32::MAX` bytes (which truncates every offset) both compute the recurrence silently wrong
-        // — and the generic host route cannot take over, because it cannot write the state back into an
-        // input.
-        crate::supported_ops::CarryLowering::WholeArenaHostStep => {
-            assert!(
-                !parked_operand && arena.size <= u32::MAX as usize,
-                "mahbot-rlx-wgpu: REFUSED (wide carry RNN): {:?} keeps its own whole-arena host step, \
-                 which mirrors the activation arena with 32-bit byte offsets — neither a \
-                 parameter parked in the weight buffer nor an arena over 2^32 bytes can be \
-                 computed through it, and the generic host route cannot write its state back \
-                 into an input ({}). Avoid parking this operand or shrinking the arena, or move \
-                 the graph to a backend that can.",
-                op.kind(),
-                unbindable()
-            );
-            return false;
-        }
-        crate::supported_ops::CarryLowering::NotCarrying => {}
     }
     if crate::supported_ops::has_generic_cpu_route(op.kind()) {
         assert_host_route_stageable(graph, arena, node);
@@ -936,7 +785,7 @@ fn assert_conv_transpose_operands_addressable(
     );
 }
 
-fn conv_transpose2d_tiled_fits(p: &Conv3dParams) -> bool {
+fn conv_transpose2d_tiled_fits(p: &ConvTranspose2dParams) -> bool {
     if p.sw < 1
         || p.n != 1
         || p.h != 1
@@ -1032,25 +881,6 @@ fn parked_operand_report(arena: &Arena) -> String {
     )
 }
 
-fn group_norm_chunks(span: u32, in_byte: usize, out_byte: usize, out_bytes: usize) -> u32 {
-    let overlap = in_byte < out_byte + out_bytes && out_byte < in_byte + out_bytes;
-    if overlap || mahbot_rlx_ir::env::flag("RLX_WGPU_GROUP_NORM_ONE_WG") {
-        return 1;
-    }
-    span.div_ceil(16 << 10).clamp(1, 256)
-}
-
-/// Whether `Op::GroupNorm` must fall back to the whole-arena host step. Mirrors the
-/// LayerNorm/RmsNorm policy in [`wgpu_prefer_host_fallback`]: virtually-sharded arenas keep the
-/// host path (the native kernel binds a single arena window).
-fn wgpu_prefer_host_norm(arena: &crate::buffer::Arena) -> bool {
-    if mahbot_rlx_ir::env::flag("RLX_WGPU_GPU_NORM") {
-        return false;
-    }
-    wgpu_prefer_host_fallback(arena) || mahbot_rlx_ir::env::flag("RLX_WGPU_HOST_NORM")
-}
-
-/// Whether `Op::LayerNorm2d` must fall back to the whole-arena host step.
 fn wgpu_prefer_host_norm2d(arena: &crate::buffer::Arena) -> bool {
     if mahbot_rlx_ir::env::flag("RLX_WGPU_GPU_NORM") {
         return false;
@@ -1062,12 +892,7 @@ fn wgpu_prefer_conv_host(arena: &crate::buffer::Arena) -> bool {
     wgpu_prefer_structure_host(arena) || mahbot_rlx_ir::env::flag("RLX_WGPU_CONV_HOST")
 }
 
-thread_local! {
-    static FOLDED_HOSTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 fn host_op_step(graph: &Graph, node: &mahbot_rlx_ir::Node, arena: &Arena) -> Step {
-    note_host_reads(graph, node);
     Step::HostOp {
         desc: mahbot_rlx_cpu::rlx_host_op_desc!(graph, node, |id| arena.offset(id)),
         param_operands: node
@@ -1078,266 +903,15 @@ fn host_op_step(graph: &Graph, node: &mahbot_rlx_ir::Node, arena: &Arena) -> Ste
     }
 }
 
-/// One `Op::Concat{axis: 0}` recognised as the mel front-end's framing: its rows are
-/// `narrow`(+`reshape`) frames sliced at a uniform `hop` out of one source, which is one strided
-/// read of that source and needs no index table to say so.
-#[derive(Debug, Clone, Copy)]
-struct FramesPlan {
-    src: NodeId,
-    /// The source's last-axis length, the stride between one frame and the next inside a leading-dims
-    /// slice.
-    t: u32,
-    frame_len: u32,
-    hop: u32,
-    n_frames: u32,
-    outer: u32,
-}
-
-/// Recognise per-frame framing (`narrow` per frame + one `concat`), returning the narrow/reshape
-/// nodes to elide and, per `concat`, the geometry the single `Step::Frames` dispatch needs. The
-/// fold is worth it because the per-frame form is one step per frame on both sides of the copy
-/// (`Step::Narrow` and one `Step::Concat` input each): 200 dispatches for 100 frames of 400
-/// samples, where one strided read of the same source does it in one.
-fn detect_frames_pattern(
-    graph: &Graph,
-    arena: &Arena,
-    dev: &crate::device::WgpuDevice,
-    node_pos: &HashMap<NodeId, usize>,
-    last_use: &HashMap<NodeId, usize>,
-    split_qkv_parents: &HashSet<NodeId>,
-    static_weight_memo: &mut HashMap<NodeId, bool>,
-) -> (HashSet<NodeId>, HashMap<NodeId, FramesPlan>) {
-    let mut skip: HashSet<NodeId> = HashSet::new();
-    let mut plans: HashMap<NodeId, FramesPlan> = HashMap::new();
-
-    let mut users: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
-    for node in graph.nodes() {
-        for &input in &node.inputs {
-            users.entry(input).or_default().push(node.id);
-        }
-    }
-    let sole_user = |id: NodeId, user: NodeId| -> bool {
-        matches!(users.get(&id).map(Vec::as_slice), Some([only]) if *only == user)
-    };
-
-    // The kernel addresses the activation arena by ABSOLUTE word offset, so the whole arena has to be
-    // bound at base zero (`bind_op_output_window` refuses anything else outright) and the source has
-    // to live in that arena: a source parked in the weight buffer is a different binding, and the tag
-    // is dropped on the way into the uniform.
-    let max_binding = dev.device.limits().max_storage_buffer_binding_size;
-    if arena.is_sharded()
-        || !arena.binds_whole_at_base_zero(max_binding)
-        || wgpu_prefer_structure_host(arena)
-        || mahbot_rlx_ir::env::flag("RLX_WGPU_CONCAT_HOST")
-    {
-        return (skip, plans);
-    }
-
-    'concat: for node in graph.nodes() {
-        let Op::Concat { axis: 0 } = &node.op else {
-            continue;
-        };
-        if node.inputs.len() < 2 {
-            continue;
-        }
-        let mut rows: Vec<u32> = Vec::with_capacity(node.inputs.len());
-        let mut elide: Vec<NodeId> = Vec::with_capacity(node.inputs.len());
-        let mut src: Option<NodeId> = None;
-        let mut frame_len: Option<u32> = None;
-        for &row in &node.inputs {
-            let reshaped = match &graph.node(row).op {
-                Op::Narrow { .. } => None,
-                Op::Reshape { .. } if graph.node(row).inputs.len() == 1 => Some(row),
-                _ => continue 'concat,
-            };
-            let narrow = match reshaped {
-                Some(r) => graph.node(r).inputs[0],
-                None => row,
-            };
-            let Op::Narrow { axis, start, len } = &graph.node(narrow).op else {
-                continue 'concat;
-            };
-            let in_id = graph.node(narrow).inputs[0];
-            if graph.outputs.contains(&narrow)
-                || reshaped.is_some_and(|r| graph.outputs.contains(&r))
-            {
-                continue 'concat;
-            }
-            // The narrow must slice the source's LAST axis: that is what makes a frame's words one contiguous
-            // run of the source, which is the whole reason this is a strided read rather than a gather.
-            if *axis + 1 != graph.node(in_id).shape.rank() {
-                continue 'concat;
-            }
-            if let Some(r) = reshaped {
-                let reshaped_shape = &graph.node(r).shape;
-                let last = reshaped_shape.dims().last().and_then(|d| d.static_value());
-                if last != Some(*len)
-                    || reshaped_shape.num_elements() != graph.node(narrow).shape.num_elements()
-                {
-                    continue 'concat;
-                }
-                if !sole_user(narrow, r) || !sole_user(r, node.id) {
-                    continue 'concat;
-                }
-            } else if !sole_user(narrow, node.id) {
-                continue 'concat;
-            }
-            if src.is_some_and(|s| s != in_id) || frame_len.is_some_and(|fl| fl != *len as u32) {
-                continue 'concat;
-            }
-            src = Some(in_id);
-            frame_len = Some(*len as u32);
-            rows.push(*start as u32);
-            elide.push(narrow);
-            if let Some(r) = reshaped {
-                elide.push(r);
-            }
-        }
-        let (Some(src), Some(frame_len)) = (src, frame_len) else {
-            continue;
-        };
-        if rows[0] != 0 {
-            continue;
-        }
-        let hop = rows[1] - rows[0];
-        if hop == 0 || rows.iter().enumerate().any(|(f, &s)| s != f as u32 * hop) {
-            continue;
-        }
-        // The source's own step may not exist any more. The split-QKV fold elides an
-        // `FusedMatMulBiasAct`'s step (replacing it with `MatmulQkv`) and writes Q/K/V into the *narrow*
-        // slots, never the parent's own slot — and three last-axis narrows of a parent, re-joined by a
-        // concat, are exactly this fold's pattern.
-        if split_qkv_parents.contains(&src) {
-            continue;
-        }
-        if !graph.node(src).shape.is_static() {
-            continue;
-        }
-        let src_dims = graph.node(src).shape.dims();
-        let t = src_dims[src_dims.len() - 1].unwrap_static() as u32;
-        let n_frames = node.inputs.len() as u32;
-        if (n_frames - 1) * hop + frame_len > t
-            || !arena.has(src)
-            || !arena.has(node.id)
-            || crate::buffer::is_weight_off(arena.offset(src))
-        {
-            continue;
-        }
-        // `frames.wgsl` moves one arena word per element, which is what the narrow/concat steps it
-        // replaces do for every non-complex dtype — and is wrong for a complex one, whose elements are 2
-        // or 4 contiguous lanes. Complex framing would be half-written rather than refused, so refuse.
-        if graph.node(src).shape.dtype().is_complex() || node.shape.dtype().is_complex() {
-            continue;
-        }
-        // A framing the concat arm bakes as a static weight tensor (`once` / `slot_is_exclusive`, at
-        // `Op::Concat` below) is dispatched once ever there; the folded step has no such bake, so it would
-        // dispatch that matrix once per call instead. Leaving those concats to the arm that knows how to
-        // bake them needs both of its conditions, so this refusal stands on the destination's provenance
-        // alone and is strictly wider than that arm's decision — conservative on purpose.
-        if is_static_weight_tensor(graph, node.id, static_weight_memo) {
-            continue;
-        }
-        // The fold reads the source at the concat's step, while the plan's liveness for it ends at its
-        // last reader (`last_use`, above). Reached by a source of one row whose last-axis narrows are
-        // copies — an inner-axis narrow never aliases its source, whatever the hop; only axis-0 narrows
-        // are views — so the source dies at its last narrow while the fold still reads it.
-        let last_read = last_use.get(&src).copied().unwrap_or(0);
-        let concat_pos = node_pos[&node.id];
-        if graph.nodes().iter().any(|n| {
-            node_pos[&n.id] > last_read
-                && node_pos[&n.id] <= concat_pos
-                && !elide.contains(&n.id)
-                && arena.has(n.id)
-                && arena_tensors_overlap(arena, src, n.id)
-        }) {
-            continue;
-        }
-
-        // The mode's trim is a row axis, and the only rows this step presents are the frames — so the fold
-        // is taken only where the source has no row axis of its own to compete with them. With a leading
-        // dim of its own (`outer` > 1) the per-frame steps this fold replaces trimmed the *source's* rows,
-        // so a caller bucketing those rows must keep them: the fold stands down and leaves those steps —
-        // and the mode, which scales them correctly — in place.
-        let outer = src_dims[..src_dims.len() - 1]
-            .iter()
-            .map(|d| d.unwrap_static() as u32)
-            .product::<u32>();
-        if outer != 1 {
-            continue;
-        }
-        skip.extend(elide);
-        plans.insert(
-            node.id,
-            FramesPlan {
-                src,
-                t,
-                frame_len,
-                hop,
-                n_frames,
-                outer,
-            },
-        );
-    }
-
-    (skip, plans)
-}
-
-fn note_host_reads(graph: &Graph, node: &mahbot_rlx_ir::Node) {
-    let half = crate::unfuse::is_half(node)
-        || node
-            .inputs
-            .iter()
-            .any(|&i| crate::unfuse::is_half(graph.node(i)));
-    if half {
-        if mahbot_rlx_ir::env::flag("RLX_WGPU_STRIPE_VERBOSE") {
-            eprintln!(
-                "[mahbot-rlx-wgpu] half-packed {:?} node {} would host",
-                node.op.kind(),
-                node.id.0
-            );
-        }
-        FOLDED_HOSTED.with(|f| f.set(true));
-    }
-    if crate::unfuse::is_folded(node) {
-        if mahbot_rlx_ir::env::flag("RLX_WGPU_STRIPE_VERBOSE") {
-            eprintln!(
-                "[mahbot-rlx-wgpu] folded {:?} node {} would host",
-                node.op.kind(),
-                node.id.0
-            );
-        }
-        FOLDED_HOSTED.with(|f| f.set(true));
-    }
-}
-
 pub(crate) fn compile_static_inner(
     graph: Graph,
-    rng: std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
     gemm_coop: bool,
 ) -> crate::backend::WgpuExecutable {
     let _bracket = crate::compile_report::Bracket::open();
-    FOLDED_HOSTED.with(|f| f.set(false));
-    let exe = compile_static_with(graph.clone(), rng.clone(), gemm_coop, true);
-    if FOLDED_HOSTED.with(|f| f.replace(false)) {
-        if mahbot_rlx_ir::env::flag("RLX_WGPU_STRIPE_VERBOSE") {
-            eprintln!(
-                "[mahbot-rlx-wgpu] a folded activation would run on the host: compiling without folds"
-            );
-        }
-        crate::compile_report::restart();
-        drop(exe);
-        compile_static_with(graph, rng, gemm_coop, false)
-    } else {
-        exe
-    }
+    compile_static_with(graph, gemm_coop)
 }
 
-fn compile_static_with(
-    graph: Graph,
-    rng: std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    gemm_coop: bool,
-    folds: bool,
-) -> crate::backend::WgpuExecutable {
+fn compile_static_with(graph: Graph, gemm_coop: bool) -> crate::backend::WgpuExecutable {
     let dev = wgpu_device().expect("mahbot-rlx-wgpu: no compatible adapter found");
 
     // The one-row packed multiply's subgroup width is read by a one-shot dispatch and fence. Read it
@@ -1353,7 +927,7 @@ fn compile_static_with(
     }
     let mut mark = crate::compile_report::Phase::start("unfuse");
 
-    let graph = crate::unfuse::unfuse_with(graph, folds);
+    let graph = crate::unfuse::unfuse_with(graph);
     let graph = crate::unfuse::expand_unimplemented_regions(graph);
     let graph = crate::unfuse::collapse_reshapes(graph);
     let graph = crate::unfuse::fold_expand_into_binary(graph);
@@ -1380,12 +954,6 @@ fn compile_static_with(
         eprintln!("mahbot-rlx-wgpu op histogram: {sorted:?}");
     }
 
-    let graph = if folds {
-        crate::unfuse::maybe_pack_half(graph)
-    } else {
-        crate::unfuse::set_half_packed(false);
-        graph
-    };
     let max_bind = dev.device.limits().max_storage_buffer_binding_size;
     let shares_params = crate::buffer::param_sharing_declared()
         && graph
@@ -1394,21 +962,13 @@ fn compile_static_with(
             .any(|node| matches!(&node.op, mahbot_rlx_ir::Op::DequantMatMul { .. }));
     let split_at = max_bind.min(crate::buffer::WEIGHT_BUF_TAG as u64);
     let dequant_scratch = crate::gguf_gpu::dequant_gguf_scratch_bytes(&graph);
-    // Ephemeral GatedDeltaNet state (`carry_state=false`) — shared across layers. Host fallback
-    // allocates on the CPU heap.
-    let gdn_scratch = gdn_ephemeral_state_bytes(&graph);
-    let rnn_gru_scratch = rnn_gru_scratch_bytes(&graph);
     let packed_in_place = !mahbot_rlx_ir::env::flag("RLX_WGPU_PACKED_IN_ARENA")
         && dequant_scratch == 0
-        && gdn_scratch == 0
-        && rnn_gru_scratch == 0
         && crate::gguf_gpu::packed_weights_bind_in_place(&graph);
     let split_shared = mahbot_rlx_ir::env::flag("RLX_WGPU_ALL_PARAMS_WEIGHT") || shares_params;
     let flag_split = split_shared || packed_in_place;
     let mut plan = if flag_split {
         crate::buffer::compact_plan(&graph)
-    } else if crate::unfuse::half_packed() {
-        crate::buffer::plan_hybrid(&graph, 16)
     } else {
         plan_f32_uniform(&graph, 16)
     };
@@ -1477,8 +1037,6 @@ fn compile_static_with(
         }
     };
     let slab_off = tail_zone(dequant_scratch);
-    let gdn_scratch_off = tail_zone(gdn_scratch);
-    let rnn_gru_scratch_off = tail_zone(rnn_gru_scratch);
     if !flag_split {
         plan.arena_size = tail;
     }
@@ -1515,15 +1073,6 @@ fn compile_static_with(
     let mut arena = if split {
         // A stated residual: no in-tree graph reaches this refusal, and such a graph has no way to keep a
         // sharing scope.
-        if gdn_scratch > 0 || rnn_gru_scratch > 0 {
-            panic!(
-                "mahbot-rlx-wgpu: this graph needs {gdn_scratch} B of gated-delta state and \
-                 {rnn_gru_scratch} B of GRU/RNN ping-pong scratch in the arena tail, and a \
-                 split arena has none — the run would write past the buffer. Such a graph \
-                 needs the flat arena: keep it out of a parameter sharing scope and off \
-                 RLX_WGPU_ALL_PARAMS_WEIGHT, and small enough for one storage-buffer binding."
-            );
-        }
         let base = if flag_split {
             plan
         } else {
@@ -1570,9 +1119,7 @@ fn compile_static_with(
     // pure views (which share their root's bytes), `Cast` (a row's narrow or widen), `KvAppend` (the
     // row feed), `KvPack` (a row packed into its codes and scales), `Concat` (packed rows at word
     // granularity), `Attention` (K/V through `kv_at`), and the graph's own inputs and outputs. The
-    // unfuse half-activation pack is the one path whose ops read halves without saying so here, and
-    // it declares itself (`crate::unfuse::half_packed`).
-    if !crate::unfuse::half_packed() {
+    {
         for node in graph.nodes() {
             let narrow = arena.is_half(node.id)
                 || arena.is_packed(node.id)
@@ -1679,16 +1226,12 @@ fn compile_static_with(
     let mm_w = matmul_wide_kernel(&dev.device);
     let _mm_w_active = matmul_wide_active_kernel(&dev.device);
     let mm_f16w = matmul_f16w_kernel(&dev.device);
-    let mm_bf16w = matmul_bf16w_kernel(&dev.device);
     let mm_f16c = matmul_f16_compute_kernel(&dev.device);
     let mm_coop = matmul_coop16_kernel(&dev.device);
     let mm_coop_f32 = matmul_coop_f32_active_kernel(&dev.device);
     let mm_cast = cast_f32_to_f16_kernel(&dev.device);
     let bk = binary_kernel(&dev.device);
     let uk = unary_kernel(&dev.device);
-    let ck = compare_kernel(&dev.device);
-    let wk = where_kernel(&dev.device);
-    let fk = fma_kernel(&dev.device);
 
     let mut schedule = Vec::new();
     let mut uniforms = Vec::new();
@@ -1795,20 +1338,7 @@ fn compile_static_with(
         .flat_map(|&(q, k, v)| [q, k, v])
         .collect();
 
-    // Mel front-end framing: one `narrow`(+`reshape`) per frame, stacked by one `concat`. On device
-    // that is two steps per frame for a single strided read of the source, so the whole matrix is
-    // folded into one `Step::Frames`.
-    let split_qkv_parents: HashSet<NodeId> = qkv_split.keys().copied().collect();
     let mut static_weight_memo: HashMap<NodeId, bool> = HashMap::new();
-    let (frames_skip, frames_plans) = detect_frames_pattern(
-        &graph,
-        &arena,
-        dev,
-        &node_pos,
-        &last_use,
-        &split_qkv_parents,
-        &mut static_weight_memo,
-    );
 
     // EEG-DINO / packed QKV: Match CPU `compile_thunks` fused_strided_attn: read Q/K/V from the packed
     // parent with seq stride 3·H·D instead of materializing narrows.
@@ -2195,7 +1725,7 @@ fn compile_static_with(
         // A parked param's offset carries `WEIGHT_BUF_TAG` (bit 62) and a past-4 GiB activation's does not
         // fit a `u32` either, so a step that keeps the offset as a word drops the high bits and reads
         // whatever sits at the remainder.
-        if must_run_as_generic_host_op(&node.op, node, &arena, &graph) {
+        if must_run_as_generic_host_op(&node.op, node, &arena) {
             schedule.push(host_op_step(&graph, node, &arena));
             continue;
         }
@@ -2341,16 +1871,7 @@ fn compile_static_with(
                 {
                     compute_precision = MatmulCompute::F16;
                 }
-                if b_is_param
-                    && compute_precision == MatmulCompute::F32
-                    && matches!(graph.node(b_id).shape.dtype(), mahbot_rlx_ir::DType::BF16)
-                    && arena.bf16_packed_eligible(&dev.device, b_id)
-                {
-                    arena.register_bf16_packed(&dev.device, b_id);
-                    compute_precision = MatmulCompute::Bf16Packed;
-                }
-                let b_in_arena = !matmul_b_from_f16(compute_precision, b_is_param)
-                    && !matmul_b_from_packed_bf16(compute_precision, b_is_param);
+                let b_in_arena = !matmul_b_from_f16(compute_precision, b_is_param);
                 let (mut base, mut size, param_anchor) = arena_matmul_bind_window(
                     &dev.device,
                     &arena,
@@ -2448,14 +1969,11 @@ fn compile_static_with(
                     compute_precision,
                 });
                 let b_off_global = (arena.offset(b_id) / 4) as u32;
-                let b_off_bind = if b_is_param && compute_precision == MatmulCompute::Bf16Packed {
-                    (arena.offset(b_id) / 2) as u32
-                } else if b_is_param
+                let b_off_bind = if b_is_param
                     && matches!(
                         compute_precision,
                         MatmulCompute::Coop16 | MatmulCompute::CoopF16Vk | MatmulCompute::F16
-                    )
-                {
+                    ) {
                     b_off_global
                 } else {
                     b_off_f32
@@ -2478,7 +1996,6 @@ fn compile_static_with(
                     mm_k,
                     mm_w,
                     &mm_f16w,
-                    mm_bf16w,
                     &mm_f16c,
                     &mm_coop,
                     &mm_coop_f32,
@@ -2522,78 +2039,17 @@ fn compile_static_with(
                     continue;
                 }
                 let out_dt = node.shape.dtype();
-                if out_dt.is_complex() {
-                    if out_dt == mahbot_rlx_ir::DType::C128 {
-                        panic!(
-                            "mahbot-rlx-wgpu Binary on C128: complex-f64 arithmetic is \
-                             unsupported (mahbot-rlx-cpu has none either) — only C64 \
-                             add/sub/mul/div are wired"
-                        );
-                    }
-                    let op_code = binary_op_id(*bop);
-                    if op_code > 3 {
-                        panic!(
-                            "mahbot-rlx-wgpu C64 Binary: {bop:?} is undefined for complex \
-                             (only Add/Sub/Mul/Div); matches mahbot-rlx-cpu rejection"
-                        );
-                    }
-                    let a_id = node.inputs[0];
-                    let b_id = node.inputs[1];
-                    let (base, size, offs) = window_offsets(
-                        &dev.device,
-                        &arena,
-                        &graph,
-                        &param_offsets,
-                        &mut schedule,
-                        &[node.id, a_id, b_id],
-                        &[a_id, b_id, node.id],
-                    );
-                    let a_off = offs[0];
-                    let b_off = offs[1];
-                    let c_off = offs[2];
-                    let n_a = graph.node(a_id).shape.num_elements().unwrap_or(0) as u32;
-                    let n_b = graph.node(b_id).shape.num_elements().unwrap_or(0) as u32;
-                    let p = BinaryC64Params {
-                        n: elems,
-                        a_off,
-                        b_off,
-                        c_off,
-                        op: op_code,
-                        n_a: n_a.max(1),
-                        n_b: n_b.max(1),
-                        _p0: 0,
-                    };
-                    schedule.push(Step::BinaryC64 { params: p });
-                    let out_src = arena.offset(node.id) as u64;
-                    if !arena_tensor_in_window(&arena, node.id, base, size) {
-                        let staged_dst = base + (c_off as u64) * 4;
-                        schedule.push(Step::BufferCopy {
-                            src_byte_off: staged_dst,
-                            dst_byte_off: out_src,
-                            bytes: arena.len_of(node.id) as u32,
-                        });
-                    }
-                    let u = emit_uniform(std::mem::size_of::<BinaryC64Params>());
-                    let bg = bind_arena_window(
-                        &dev.device,
-                        binary_c64_kernel(&dev.device),
-                        &arena,
-                        base,
-                        size,
-                        &u,
-                    );
-                    uniforms.push(u);
-                    bind_groups.push(bg);
-                    continue;
-                }
+                assert!(
+                    !out_dt.is_complex(),
+                    "mahbot-rlx-wgpu: complex Binary is unsupported; C64 storage only"
+                );
                 for &id in &node.inputs {
                     let src = &graph.node(id).shape;
                     assert!(
                         src.num_elements() == node.shape.num_elements()
                             || mahbot_rlx_unfuse::simple_broadcast(&node.shape, src).is_some(),
                         "mahbot-rlx-wgpu Binary: operand {:?} broadcasts to {:?} in a way \
-                         `(i/rep)%len` cannot express and no Expand prologue was \
-                         inserted",
+                         `(i/rep)%len` cannot express",
                         src.dims(),
                         node.shape.dims(),
                     );
@@ -2650,83 +2106,6 @@ fn compile_static_with(
                 uniforms.push(u);
                 bind_groups.push(bg);
             }
-            Op::Compare(cop) => {
-                require_equal_shapes(&graph, &node.inputs, "Compare");
-                let (mut base, size) = arena_window_for_nodes(&dev.device, &arena, &[node.id]);
-                let a_id = node.inputs[0];
-                let b_id = node.inputs[1];
-                let a_src = arena.offset(a_id) as u64;
-                let b_src = arena.offset(b_id) as u64;
-                let a_len = arena.len_of(a_id) as u64;
-                let b_len = arena.len_of(b_id) as u64;
-                let a_in = a_src >= base && a_src + a_len <= base + size;
-                let b_in = b_src >= base && b_src + b_len <= base + size;
-                let a_dst = elementwise_stage_slot(&arena, base);
-                let a_aligned = a_len.div_ceil(256) * 256;
-                let b_dst = a_dst + a_aligned;
-                if (!a_in || !b_in)
-                    && !arena.is_sharded()
-                    && (a_dst < base || b_dst + b_len > base + size)
-                {
-                    base = (arena.size as u64).saturating_sub(size);
-                    base = (base / 256) * 256;
-                }
-                if (!a_in || !b_in) && arena.is_sharded() {
-                    assert!(
-                        b_dst + b_len <= arena.shard_stage_end(base as usize) as u64,
-                        "mahbot-rlx-wgpu: Compare staging overruns the stripe's stage reserve"
-                    );
-                }
-                let a_off = if a_in {
-                    arena_local_off_elems(&arena, a_id, base)
-                } else {
-                    if a_len > crate::buffer::STAGED_OPERAND_MAX as u64 {
-                        panic!(
-                            "mahbot-rlx-wgpu: Compare staging operand A too large ({a_len} bytes)"
-                        );
-                    }
-                    schedule.push(Step::BufferCopy {
-                        src_byte_off: a_src,
-                        dst_byte_off: a_dst,
-                        bytes: a_len as u32,
-                    });
-                    ((a_dst.saturating_sub(base)) / 4) as u32
-                };
-                let b_off = if b_in {
-                    arena_local_off_elems(&arena, b_id, base)
-                } else {
-                    if b_len > crate::buffer::STAGED_OPERAND_MAX as u64 {
-                        panic!(
-                            "mahbot-rlx-wgpu: Compare staging operand B too large ({b_len} bytes)"
-                        );
-                    }
-                    schedule.push(Step::BufferCopy {
-                        src_byte_off: b_src,
-                        dst_byte_off: b_dst,
-                        bytes: b_len as u32,
-                    });
-                    ((b_dst.saturating_sub(base)) / 4) as u32
-                };
-                let p = BinaryParams {
-                    n: elems,
-                    a_off,
-                    b_off,
-                    c_off: arena_local_off_elems(&arena, node.id, base),
-                    op: compare_op_id(*cop),
-                    a_rep: 1,
-                    a_len: 0,
-                    b_rep: 1,
-                    b_len: 0,
-                    _p0: 0,
-                    _p1: 0,
-                    _p2: 0,
-                };
-                schedule.push(Step::Compare { params: p });
-                let u = emit_uniform(std::mem::size_of::<BinaryParams>());
-                let bg = bind_arena_window(&dev.device, ck, &arena, base, size, &u);
-                uniforms.push(u);
-                bind_groups.push(bg);
-            }
             Op::Activation(act) => {
                 if coop_f16_vk_mirror_acts.contains(&node.id) {
                     let src_name = tensor_host_name(&input_offsets, &param_offsets, node.inputs[0]);
@@ -2773,189 +2152,11 @@ fn compile_static_with(
                 uniforms.push(u);
                 bind_groups.push(bg);
             }
-            Op::Where => {
-                let (mut base, size) = arena_window_for_nodes(&dev.device, &arena, &[node.id]);
-                let cond_id = node.inputs[0];
-                let x_id = node.inputs[1];
-                let y_id = node.inputs[2];
-                let cond_src = arena.offset(cond_id) as u64;
-                let x_src = arena.offset(x_id) as u64;
-                let y_src = arena.offset(y_id) as u64;
-                let cond_len = arena.len_of(cond_id) as u64;
-                let x_len = arena.len_of(x_id) as u64;
-                let y_len = arena.len_of(y_id) as u64;
-                let cond_in = cond_src >= base && cond_src + cond_len <= base + size;
-                let x_in = x_src >= base && x_src + x_len <= base + size;
-                let y_in = y_src >= base && y_src + y_len <= base + size;
-                let cond_dst = elementwise_stage_slot(&arena, base);
-                let cond_aligned = cond_len.div_ceil(256) * 256;
-                let x_dst = cond_dst + cond_aligned;
-                let x_aligned = x_len.div_ceil(256) * 256;
-                let y_dst = x_dst + x_aligned;
-                if (!cond_in || !x_in || !y_in)
-                    && !arena.is_sharded()
-                    && (cond_dst < base || y_dst + y_len > base + size)
-                {
-                    base = (arena.size as u64).saturating_sub(size);
-                    base = (base / 256) * 256;
-                }
-                if (!cond_in || !x_in || !y_in) && arena.is_sharded() {
-                    assert!(
-                        y_dst + y_len <= arena.shard_stage_end(base as usize) as u64,
-                        "mahbot-rlx-wgpu: Where staging overruns the stripe's stage reserve"
-                    );
-                }
-                let cond_off = if cond_in {
-                    arena_local_off_elems(&arena, cond_id, base)
-                } else {
-                    if cond_len > crate::buffer::STAGED_OPERAND_MAX as u64 {
-                        panic!("mahbot-rlx-wgpu: Where staging cond too large ({cond_len} bytes)");
-                    }
-                    schedule.push(Step::BufferCopy {
-                        src_byte_off: cond_src,
-                        dst_byte_off: cond_dst,
-                        bytes: cond_len as u32,
-                    });
-                    ((cond_dst.saturating_sub(base)) / 4) as u32
-                };
-                let x_off = if x_in {
-                    arena_local_off_elems(&arena, x_id, base)
-                } else {
-                    if x_len > crate::buffer::STAGED_OPERAND_MAX as u64 {
-                        panic!("mahbot-rlx-wgpu: Where staging x too large ({x_len} bytes)");
-                    }
-                    schedule.push(Step::BufferCopy {
-                        src_byte_off: x_src,
-                        dst_byte_off: x_dst,
-                        bytes: x_len as u32,
-                    });
-                    ((x_dst.saturating_sub(base)) / 4) as u32
-                };
-                let y_off = if y_in {
-                    arena_local_off_elems(&arena, y_id, base)
-                } else {
-                    if y_len > crate::buffer::STAGED_OPERAND_MAX as u64 {
-                        panic!("mahbot-rlx-wgpu: Where staging y too large ({y_len} bytes)");
-                    }
-                    schedule.push(Step::BufferCopy {
-                        src_byte_off: y_src,
-                        dst_byte_off: y_dst,
-                        bytes: y_len as u32,
-                    });
-                    ((y_dst.saturating_sub(base)) / 4) as u32
-                };
-                let p = WhereParams {
-                    n: elems,
-                    cond_off,
-                    x_off,
-                    y_off,
-                    out_off: arena_local_off_elems(&arena, node.id, base),
-                    _p0: 0,
-                    _p1: 0,
-                    _p2: 0,
-                };
-                schedule.push(Step::Where { params: p });
-                let u = emit_uniform(std::mem::size_of::<WhereParams>());
-                let bg = bind_arena_window(&dev.device, wk, &arena, base, size, &u);
-                uniforms.push(u);
-                bind_groups.push(bg);
-            }
-
-            Op::Fma => {
-                let (mut base, size) = arena_window_for_nodes(&dev.device, &arena, &[node.id]);
-                let a_id = node.inputs[0];
-                let b_id = node.inputs[1];
-                let c_id = node.inputs[2];
-                let a_src = arena.offset(a_id) as u64;
-                let b_src = arena.offset(b_id) as u64;
-                let c_src = arena.offset(c_id) as u64;
-                let a_len = arena.len_of(a_id) as u64;
-                let b_len = arena.len_of(b_id) as u64;
-                let c_len = arena.len_of(c_id) as u64;
-                let a_in = a_src >= base && a_src + a_len <= base + size;
-                let b_in = b_src >= base && b_src + b_len <= base + size;
-                let c_in = c_src >= base && c_src + c_len <= base + size;
-                let a_dst = elementwise_stage_slot(&arena, base);
-                let a_aligned = a_len.div_ceil(256) * 256;
-                let b_dst = a_dst + a_aligned;
-                let b_aligned = b_len.div_ceil(256) * 256;
-                let c_dst = b_dst + b_aligned;
-                if (!a_in || !b_in || !c_in)
-                    && !arena.is_sharded()
-                    && (a_dst < base || c_dst + c_len > base + size)
-                {
-                    base = (arena.size as u64).saturating_sub(size);
-                    base = (base / 256) * 256;
-                }
-                if (!a_in || !b_in || !c_in) && arena.is_sharded() {
-                    assert!(
-                        c_dst + c_len <= arena.shard_stage_end(base as usize) as u64,
-                        "mahbot-rlx-wgpu: Fma staging overruns the stripe's stage reserve"
-                    );
-                }
-                let a_off = if a_in {
-                    arena_local_off_elems(&arena, a_id, base)
-                } else {
-                    if a_len > crate::buffer::STAGED_OPERAND_MAX as u64 {
-                        panic!("mahbot-rlx-wgpu: Fma staging a too large ({a_len} bytes)");
-                    }
-                    schedule.push(Step::BufferCopy {
-                        src_byte_off: a_src,
-                        dst_byte_off: a_dst,
-                        bytes: a_len as u32,
-                    });
-                    ((a_dst.saturating_sub(base)) / 4) as u32
-                };
-                let b_off = if b_in {
-                    arena_local_off_elems(&arena, b_id, base)
-                } else {
-                    if b_len > crate::buffer::STAGED_OPERAND_MAX as u64 {
-                        panic!("mahbot-rlx-wgpu: Fma staging b too large ({b_len} bytes)");
-                    }
-                    schedule.push(Step::BufferCopy {
-                        src_byte_off: b_src,
-                        dst_byte_off: b_dst,
-                        bytes: b_len as u32,
-                    });
-                    ((b_dst.saturating_sub(base)) / 4) as u32
-                };
-                let c_off = if c_in {
-                    arena_local_off_elems(&arena, c_id, base)
-                } else {
-                    if c_len > crate::buffer::STAGED_OPERAND_MAX as u64 {
-                        panic!("mahbot-rlx-wgpu: Fma staging c too large ({c_len} bytes)");
-                    }
-                    schedule.push(Step::BufferCopy {
-                        src_byte_off: c_src,
-                        dst_byte_off: c_dst,
-                        bytes: c_len as u32,
-                    });
-                    ((c_dst.saturating_sub(base)) / 4) as u32
-                };
-                let p = FmaParams {
-                    n: elems,
-                    a_off,
-                    b_off,
-                    c_off,
-                    out_off: arena_local_off_elems(&arena, node.id, base),
-                    _p0: 0,
-                    _p1: 0,
-                    _p2: 0,
-                };
-                schedule.push(Step::Fma { params: p });
-                let u = emit_uniform(std::mem::size_of::<FmaParams>());
-                let bg = bind_arena_window(&dev.device, fk, &arena, base, size, &u);
-                uniforms.push(u);
-                bind_groups.push(bg);
-            }
-
             Op::BatchElementwiseRegion {
                 chain,
                 num_batch_inputs,
                 scalar_input_mask,
                 input_modulus,
-                prologue,
-                prologue_input,
             } => {
                 assert_region_activations_implemented(node, chain);
                 let n = *num_batch_inputs as usize;
@@ -2979,7 +2180,6 @@ fn compile_static_with(
                     operands = node.inputs.len(),
                     last = n - 1,
                 );
-                let slice_shape = mahbot_rlx_ir::batch_region_slice_shape(&node.shape);
                 assert_region_modulus_expressible(&graph, node);
                 let slice_elems = mahbot_rlx_ir::batch_region_slice_elems(&node.shape, n)
                     .expect("batch region static shape");
@@ -3002,10 +2202,8 @@ fn compile_static_with(
                 }
                 let mut chain_enc = mahbot_rlx_ir::encode_chain_steps(chain);
                 patch_region_cast_subs(chain, &mut chain_enc);
-                let tail =
-                    mahbot_rlx_ir::encode_prologue_tail(*prologue, &slice_shape, *prologue_input);
                 let base_dst = arena_local_off_elems(&arena, node.id, base);
-                let use_single = mahbot_rlx_ir::fk_batch_use_single_launch(n, *prologue);
+                let use_single = mahbot_rlx_ir::fk_batch_use_single_launch(n);
                 if use_single {
                     let mut batch_input_offs = [0u32; 64];
                     for i in 0..n {
@@ -3044,12 +2242,7 @@ fn compile_static_with(
                     uniforms.push(u);
                     bind_groups.push(bg);
                 } else {
-                    let spatial = tail[0] == mahbot_rlx_ir::REGION_PROLOGUE_RESIZE_NEAREST_2X_NCHW;
-                    let ek = if spatial {
-                        elementwise_region_spatial_kernel(&dev.device)
-                    } else {
-                        elementwise_region_kernel(&dev.device)
-                    };
+                    let ek = elementwise_region_kernel(&dev.device);
                     for i in 0..n {
                         let mut input_offs = [0u32; 16];
                         input_offs[0] = arena_off_in_bind_window(
@@ -3075,12 +2268,6 @@ fn compile_static_with(
                             input_offs,
                             chain: chain_enc,
                             scalar_input_mask: *scalar_input_mask,
-                            prologue: tail[0],
-                            out_n: tail[1],
-                            out_c: tail[2],
-                            out_h: tail[3],
-                            out_w: tail[4],
-                            prologue_input: tail[5],
                             input_modulus: *input_modulus,
                         };
                         schedule.push(Step::ElementwiseRegion { params: p });
@@ -3101,8 +2288,6 @@ fn compile_static_with(
                 num_inputs,
                 scalar_input_mask,
                 input_modulus,
-                prologue,
-                prologue_input,
             } => {
                 let n = *num_inputs as usize;
                 if n > 16 || chain.len() > 32 {
@@ -3147,8 +2332,6 @@ fn compile_static_with(
                 }
                 let mut chain_enc = mahbot_rlx_ir::encode_chain_steps(chain);
                 patch_region_cast_subs(chain, &mut chain_enc);
-                let tail =
-                    mahbot_rlx_ir::encode_prologue_tail(*prologue, &node.shape, *prologue_input);
                 let p = ElementwiseRegionParams {
                     len: elems,
                     num_inputs: *num_inputs,
@@ -3157,20 +2340,10 @@ fn compile_static_with(
                     input_offs,
                     chain: chain_enc,
                     scalar_input_mask: *scalar_input_mask,
-                    prologue: tail[0],
-                    out_n: tail[1],
-                    out_c: tail[2],
-                    out_h: tail[3],
-                    out_w: tail[4],
-                    prologue_input: tail[5],
                     input_modulus: *input_modulus,
                 };
                 schedule.push(Step::ElementwiseRegion { params: p });
-                let ek = if p.prologue == mahbot_rlx_ir::REGION_PROLOGUE_RESIZE_NEAREST_2X_NCHW {
-                    elementwise_region_spatial_kernel(&dev.device)
-                } else {
-                    elementwise_region_kernel(&dev.device)
-                };
+                let ek = elementwise_region_kernel(&dev.device);
                 // STORAGE (not UNIFORM) — the WGSL params struct contains `array<u32, N>` arrays whose 4-byte
                 // stride violates uniform's 16-byte stride rule.
                 let u = dev.device.create_buffer(&wgpu::BufferDescriptor {
@@ -3505,11 +2678,6 @@ fn compile_static_with(
             }
 
             Op::Reshape { .. } => {
-                // A row of the mel front-end's framing: a view of a frame narrow whose value `Step::Frames` writes
-                // into the concat's slot directly, so the row's own slot is never read.
-                if frames_skip.contains(&node.id) {
-                    continue;
-                }
                 // Normally a view-alias (planner / from_plan_split). If the output lands on a distinct slot, copy
                 // like Cast — otherwise the slot stays zero and Expand/Add of Param biases die.
                 let in_id = node.inputs[0];
@@ -3636,78 +2804,20 @@ fn compile_static_with(
                     continue;
                 }
                 if src_dt.is_complex() || dst_dt.is_complex() {
-                    if src_dt == dst_dt {
-                        let src = arena.offset(in_id);
-                        let dst = arena.offset(node.id);
-                        if src != dst {
-                            let bytes = arena.len_of(in_id).min(arena.len_of(node.id));
-                            schedule.push(Step::BufferCopy {
-                                src_byte_off: src as u64,
-                                dst_byte_off: dst as u64,
-                                bytes: bytes as u32,
-                            });
-                        }
-                        continue;
+                    assert!(
+                        src_dt == dst_dt,
+                        "mahbot-rlx-wgpu: complex cast {src_dt:?}->{dst_dt:?} is unsupported; C64                          storage only"
+                    );
+                    let src = arena.offset(in_id);
+                    let dst = arena.offset(node.id);
+                    if src != dst {
+                        let bytes = arena.len_of(in_id).min(arena.len_of(node.id));
+                        schedule.push(Step::BufferCopy {
+                            src_byte_off: src as u64,
+                            dst_byte_off: dst as u64,
+                            bytes: bytes as u32,
+                        });
                     }
-                    let mode: u32 = match (src_dt, dst_dt) {
-                        (s, mahbot_rlx_ir::DType::C64) if !s.is_complex() => 0, // real → C64
-                        (mahbot_rlx_ir::DType::C64, d) if !d.is_complex() => 1, // C64 → real
-                        (s, mahbot_rlx_ir::DType::C128) if !s.is_complex() => 2, // real → C128
-                        (mahbot_rlx_ir::DType::C128, d) if !d.is_complex() => 3, // C128 → real
-                        (mahbot_rlx_ir::DType::C64, mahbot_rlx_ir::DType::C128) => 4,
-                        (mahbot_rlx_ir::DType::C128, mahbot_rlx_ir::DType::C64) => 5,
-                        _ => unreachable!("complex cast {src_dt:?}->{dst_dt:?} unclassified"),
-                    };
-                    let win_ids = [node.id, in_id];
-                    let max_binding = dev.device.limits().max_storage_buffer_binding_size;
-                    let fits = arena_span_bytes(&arena, &win_ids) <= max_binding;
-                    let mut scratch = arena.scratch_off as u64;
-                    let (mut base, mut size, param_anchor) = arena_multi_op_window(
-                        &dev.device,
-                        &arena,
-                        &graph,
-                        &param_offsets,
-                        &mut scratch,
-                        &win_ids,
-                    );
-                    if !fits && !param_anchor {
-                        base = arena_bind_window_covering_scratch_if_needed(
-                            &arena, base, size, scratch,
-                        );
-                    }
-                    let in_off = arena_off_in_bind_window(
-                        &graph,
-                        &param_offsets,
-                        &dev.device,
-                        &arena,
-                        &mut schedule,
-                        &mut scratch,
-                        in_id,
-                        &mut base,
-                        &mut size,
-                    );
-                    let p = ComplexCastParams {
-                        n: elems,
-                        in_off,
-                        out_off: arena_local_off_elems(&arena, node.id, base),
-                        mode,
-                        _p0: 0,
-                        _p1: 0,
-                        _p2: 0,
-                        _p3: 0,
-                    };
-                    schedule.push(Step::ComplexCast { params: p });
-                    let u = emit_uniform(std::mem::size_of::<ComplexCastParams>());
-                    let bg = bind_arena_window(
-                        &dev.device,
-                        complex_cast_kernel(&dev.device),
-                        &arena,
-                        base,
-                        size,
-                        &u,
-                    );
-                    uniforms.push(u);
-                    bind_groups.push(bg);
                     continue;
                 }
                 let (mode, lo, hi) = if dst_dt == mahbot_rlx_ir::DType::Bool {
@@ -3928,7 +3038,6 @@ fn compile_static_with(
             Op::Narrow { axis, start, len } => {
                 if qkv_skip_narrows.contains(&node.id)
                     || packed_bshd_skip_narrows.contains(&node.id)
-                    || frames_skip.contains(&node.id)
                     || narrow_split_skip.contains(&node.id)
                 {
                     continue;
@@ -4287,29 +3396,6 @@ fn compile_static_with(
                 bind_groups.push(bg);
             }
             Op::Concat { axis } => {
-                // Mel front-end framing: every input is a frame narrow (or a view of one) sliced out of one source
-                // at a uniform hop, so the whole concat is one strided read of that source.
-                if let Some(plan) = frames_plans.get(&node.id) {
-                    let p = FramesParams {
-                        src_off: (arena.offset(plan.src) / 4) as u32,
-                        dst_off: (arena.offset(node.id) / 4) as u32,
-                        t: plan.t,
-                        outer: plan.outer,
-                        frame_len: plan.frame_len,
-                        hop: plan.hop,
-                        total: plan.outer * plan.n_frames * plan.frame_len,
-                        _p0: 0,
-                    };
-                    schedule.push(Step::Frames { params: p });
-                    let fk = frames_kernel(&dev.device);
-                    let u = emit_uniform(std::mem::size_of::<FramesParams>());
-                    // Whole-arena bind: `detect_frames_pattern` refuses a sharded arena or one past the binding
-                    // ceiling precisely so these absolute word offsets address the arena they were taken in.
-                    let bg = bind_op_output_window(&dev.device, fk, &arena, node.id, &u);
-                    uniforms.push(u);
-                    bind_groups.push(bg);
-                    continue;
-                }
                 let out_shape = node.shape.dims();
                 let outer: u32 = out_shape[..*axis]
                     .iter()
@@ -5008,7 +4094,6 @@ fn compile_static_with(
                                 mm_k,
                                 mm_w,
                                 &mm_f16w,
-                                mm_bf16w,
                                 &mm_f16c,
                                 &mm_coop,
                                 &mm_coop_f32,
@@ -5276,7 +4361,6 @@ fn compile_static_with(
                             mm_k,
                             mm_w,
                             &mm_f16w,
-                            mm_bf16w,
                             &mm_f16c,
                             &mm_coop,
                             &mm_coop_f32,
@@ -6519,7 +5603,6 @@ fn compile_static_with(
                         mm_k,
                         mm_w,
                         &mm_f16w,
-                        mm_bf16w,
                         &mm_f16c,
                         &mm_coop,
                         &mm_coop_f32,
@@ -6558,13 +5641,6 @@ fn compile_static_with(
                         );
                     }
                 }
-            }
-
-            Op::DotGeneral { .. } => {
-                panic!(
-                    "mahbot-rlx-wgpu DotGeneral: leaked past unfusion pass — \
-                        check unfuse.rs::expand_dot_general for missing patterns"
-                );
             }
 
             Op::Sample {
@@ -6620,115 +5696,6 @@ fn compile_static_with(
                     let bg = bind_op_output_window(&dev.device, sk, &arena, node.id, &u);
                     uniforms.push(u);
                     bind_groups.push(bg);
-                }
-            }
-
-            Op::Pool {
-                kind,
-                kernel_size,
-                stride,
-                padding,
-            } => {
-                let in_shape = graph.node(node.inputs[0]).shape.dims();
-                let out_shape = node.shape.dims();
-                let op_id: u32 = match kind {
-                    ReduceOp::Sum => 0,
-                    ReduceOp::Mean => 1,
-                    ReduceOp::Max => 2,
-                    ReduceOp::Min => 3,
-                    ReduceOp::Prod => 4,
-                };
-                match (kernel_size.len(), in_shape.len(), out_shape.len()) {
-                    (1, 3, 3) => {
-                        let p = Pool1dParams {
-                            n: in_shape[0].unwrap_static() as u32,
-                            c: in_shape[1].unwrap_static() as u32,
-                            l: in_shape[2].unwrap_static() as u32,
-                            l_out: out_shape[2].unwrap_static() as u32,
-                            kl: kernel_size[0] as u32,
-                            sl: stride.first().copied().unwrap_or(1) as u32,
-                            pl: padding.first().copied().unwrap_or(0) as u32,
-                            op: op_id,
-                            in_off: (arena.offset(node.inputs[0]) / 4) as u32,
-                            out_off: (arena.offset(node.id) / 4) as u32,
-                            _p0: 0,
-                            _p1: 0,
-                            _p2: 0,
-                            _p3: 0,
-                            _p4: 0,
-                            _p5: 0,
-                        };
-                        schedule.push(Step::Pool1d { params: p });
-                        let pk = pool1d_kernel(&dev.device);
-                        let u = emit_uniform(std::mem::size_of::<Pool1dParams>());
-                        let bg = bind_op_output_window(&dev.device, pk, &arena, node.id, &u);
-                        uniforms.push(u);
-                        bind_groups.push(bg);
-                    }
-                    (2, 4, 4) => {
-                        let p = Pool2dParams {
-                            n: in_shape[0].unwrap_static() as u32,
-                            c: in_shape[1].unwrap_static() as u32,
-                            h: in_shape[2].unwrap_static() as u32,
-                            w: in_shape[3].unwrap_static() as u32,
-                            h_out: out_shape[2].unwrap_static() as u32,
-                            w_out: out_shape[3].unwrap_static() as u32,
-                            kh: kernel_size[0] as u32,
-                            kw: kernel_size[1] as u32,
-                            sh: stride.first().copied().unwrap_or(1) as u32,
-                            sw: stride.get(1).copied().unwrap_or(1) as u32,
-                            ph: padding.first().copied().unwrap_or(0) as u32,
-                            pw: padding.get(1).copied().unwrap_or(0) as u32,
-                            op: op_id,
-                            in_off: (arena.offset(node.inputs[0]) / 4) as u32,
-                            out_off: (arena.offset(node.id) / 4) as u32,
-                            _p0: 0,
-                            _p1: 0,
-                            _p2: 0,
-                        };
-                        schedule.push(Step::Pool2d { params: p });
-                        let pk = pool2d_kernel(&dev.device);
-                        let u = emit_uniform(std::mem::size_of::<Pool2dParams>());
-                        let bg = bind_op_output_window(&dev.device, pk, &arena, node.id, &u);
-                        uniforms.push(u);
-                        bind_groups.push(bg);
-                    }
-                    (3, 5, 5) => {
-                        let p = Pool3dParams {
-                            n: in_shape[0].unwrap_static() as u32,
-                            c: in_shape[1].unwrap_static() as u32,
-                            d: in_shape[2].unwrap_static() as u32,
-                            h: in_shape[3].unwrap_static() as u32,
-                            w: in_shape[4].unwrap_static() as u32,
-                            d_out: out_shape[2].unwrap_static() as u32,
-                            h_out: out_shape[3].unwrap_static() as u32,
-                            w_out: out_shape[4].unwrap_static() as u32,
-                            kd: kernel_size[0] as u32,
-                            kh: kernel_size[1] as u32,
-                            kw: kernel_size[2] as u32,
-                            sd: stride.first().copied().unwrap_or(1) as u32,
-                            sh: stride.get(1).copied().unwrap_or(1) as u32,
-                            sw: stride.get(2).copied().unwrap_or(1) as u32,
-                            pd: padding.first().copied().unwrap_or(0) as u32,
-                            ph: padding.get(1).copied().unwrap_or(0) as u32,
-                            pw: padding.get(2).copied().unwrap_or(0) as u32,
-                            op: op_id,
-                            in_off: (arena.offset(node.inputs[0]) / 4) as u32,
-                            out_off: (arena.offset(node.id) / 4) as u32,
-                            _p0: 0,
-                            _p1: 0,
-                        };
-                        schedule.push(Step::Pool3d { params: p });
-                        let pk = pool3d_kernel(&dev.device);
-                        let u = emit_uniform(std::mem::size_of::<Pool3dParams>());
-                        let bg = bind_op_output_window(&dev.device, pk, &arena, node.id, &u);
-                        uniforms.push(u);
-                        bind_groups.push(bg);
-                    }
-                    (k, n, m) => panic!(
-                        "mahbot-rlx-wgpu Pool: kernel-rank {k} with input rank {n} / \
-                         output rank {m} not supported (use 1D/2D/3D NCHW)"
-                    ),
                 }
             }
 
@@ -7214,66 +6181,6 @@ fn compile_static_with(
                             }
                         }
                     }
-                    (3, 5, 5, 5) => {
-                        let (bias_off, has_bias) = match node.inputs.get(2) {
-                            Some(&b) => (
-                                arena_off_in_bind_window(
-                                    &graph,
-                                    &param_offsets,
-                                    &dev.device,
-                                    &arena,
-                                    &mut schedule,
-                                    &mut scratch,
-                                    b,
-                                    &mut base,
-                                    &mut size,
-                                ),
-                                1u32,
-                            ),
-                            None => (0u32, 0u32),
-                        };
-                        let p3 = Conv3dParams {
-                            n: in_shape[0].unwrap_static() as u32,
-                            c_in: in_shape[1].unwrap_static() as u32,
-                            c_out: out_shape[1].unwrap_static() as u32,
-                            d: in_shape[2].unwrap_static() as u32,
-                            h: in_shape[3].unwrap_static() as u32,
-                            w: in_shape[4].unwrap_static() as u32,
-                            d_out: out_shape[2].unwrap_static() as u32,
-                            h_out: out_shape[3].unwrap_static() as u32,
-                            w_out: out_shape[4].unwrap_static() as u32,
-                            kd: kernel_size[0] as u32,
-                            kh: kernel_size[1] as u32,
-                            kw: kernel_size[2] as u32,
-                            sd: s(0),
-                            sh: s(1),
-                            sw: s(2),
-                            pd: p(0),
-                            ph: p(1),
-                            pw: p(2),
-                            dd: d(0),
-                            dh: d(1),
-                            dw: d(2),
-                            groups: *groups as u32,
-                            in_off,
-                            w_off,
-                            out_off,
-                            bias_off,
-                            has_bias,
-                            act: 0,
-                            alpha: 0,
-                            split: 0,
-                            half: 0,
-                            res_max: 0,
-                            res_off: 0,
-                        };
-                        schedule.push(Step::Conv3d { params: p3 });
-                        let ck = conv3d_kernel(&dev.device);
-                        let u = emit_uniform(std::mem::size_of::<Conv3dParams>());
-                        let bg = bind_arena_window(&dev.device, ck, &arena, base, size, &u);
-                        uniforms.push(u);
-                        bind_groups.push(bg);
-                    }
                     (k, ni, wi, mi) => panic!(
                         "mahbot-rlx-wgpu Conv: rank kernel={k} in={ni} weight={wi} out={mi} \
                          not supported (use 1D/2D/3D NCHW)"
@@ -7393,862 +6300,6 @@ fn compile_static_with(
                 bind_groups.push(bg);
             }
 
-            Op::Im2Col {
-                kernel_size,
-                stride,
-                padding,
-                dilation,
-            } => {
-                let x_shape = &graph.node(node.inputs[0]).shape;
-                if kernel_size.len() != 2 || x_shape.rank() != 4 {
-                    panic!("mahbot-rlx-wgpu Im2Col: 2D NCHW only");
-                }
-                let n = match x_shape.dim(0) {
-                    mahbot_rlx_ir::shape::Dim::Static(v) => v as u32,
-                    _ => 0,
-                };
-                let c_in = x_shape.dim(1).unwrap_static() as u32;
-                let h = x_shape.dim(2).unwrap_static() as u32;
-                let w = x_shape.dim(3).unwrap_static() as u32;
-                let kh = kernel_size[0] as u32;
-                let kw = kernel_size[1] as u32;
-                let sh = stride.first().copied().unwrap_or(1) as u32;
-                let sw = stride.get(1).copied().unwrap_or(1) as u32;
-                let ph = padding.first().copied().unwrap_or(0) as u32;
-                let pw = padding.get(1).copied().unwrap_or(0) as u32;
-                let dh = dilation.first().copied().unwrap_or(1) as u32;
-                let dw_dil = dilation.get(1).copied().unwrap_or(1) as u32;
-                let h_out = mahbot_rlx_ir::shape::conv2d_spatial_output(
-                    h as usize,
-                    kh as usize,
-                    sh as usize,
-                    ph as usize,
-                    dh as usize,
-                ) as u32;
-                let w_out = mahbot_rlx_ir::shape::conv2d_spatial_output(
-                    w as usize,
-                    kw as usize,
-                    sw as usize,
-                    pw as usize,
-                    dw_dil as usize,
-                ) as u32;
-                schedule.push(Step::Im2ColHost {
-                    x_byte_off: arena.offset(node.inputs[0]) as u32,
-                    col_byte_off: arena.offset(node.id) as u32,
-                    n,
-                    c_in,
-                    h,
-                    w,
-                    h_out,
-                    w_out,
-                    kh,
-                    kw,
-                    sh,
-                    sw,
-                    ph,
-                    pw,
-                    dh,
-                    dw_dil,
-                });
-            }
-
-            Op::Cumsum { axis, exclusive } => {
-                let in_id = node.inputs[0];
-                let in_shape = graph.node(in_id).shape.dims();
-                let last = (in_shape.len() - 1) as i32;
-                if *axis != -1 && *axis != last {
-                    schedule.push(host_op_step(&graph, node, &arena));
-                    continue;
-                }
-                let inner = in_shape[in_shape.len() - 1].unwrap_static() as u32;
-                let total: u32 = in_shape.iter().map(|d| d.unwrap_static() as u32).product();
-                let outer = total / inner.max(1);
-                let p = CumsumParams {
-                    outer,
-                    inner,
-                    in_off: (arena.offset(in_id) / 4) as u32,
-                    out_off: (arena.offset(node.id) / 4) as u32,
-                    exclusive: if *exclusive { 1 } else { 0 },
-                    _p0: 0,
-                    _p1: 0,
-                    _p2: 0,
-                };
-                schedule.push(Step::Cumsum { params: p });
-                let ck2 = cumsum_kernel(&dev.device);
-                let u = emit_uniform(std::mem::size_of::<CumsumParams>());
-                let bg = bind_op_output_window(&dev.device, ck2, &arena, node.id, &u);
-                uniforms.push(u);
-                bind_groups.push(bg);
-            }
-            Op::CumProd { axis, exclusive } | Op::CumMax { axis, exclusive } => {
-                let in_id = node.inputs[0];
-                let in_shape = graph.node(in_id).shape.dims();
-                let last = (in_shape.len() - 1) as i32;
-                if *axis != -1 && *axis != last {
-                    schedule.push(host_op_step(&graph, node, &arena));
-                    continue;
-                }
-                let inner = in_shape[in_shape.len() - 1].unwrap_static() as u32;
-                let total: u32 = in_shape.iter().map(|d| d.unwrap_static() as u32).product();
-                let outer = total / inner.max(1);
-                let p = CumScanParams {
-                    outer,
-                    inner,
-                    in_off: (arena.offset(in_id) / 4) as u32,
-                    out_off: (arena.offset(node.id) / 4) as u32,
-                    exclusive: if *exclusive { 1 } else { 0 },
-                    is_max: matches!(node.op, Op::CumMax { .. }) as u32,
-                    _p0: 0,
-                    _p1: 0,
-                };
-                schedule.push(Step::CumScan { params: p });
-                let ck2 = cum_scan_kernel(&dev.device);
-                let u = emit_uniform(std::mem::size_of::<CumScanParams>());
-                let bg = bind_op_output_window(&dev.device, ck2, &arena, node.id, &u);
-                uniforms.push(u);
-                bind_groups.push(bg);
-            }
-            Op::Fft { inverse, norm, .. } => {
-                let in_id = node.inputs[0];
-                let in_shape = graph.node(in_id).shape.clone();
-                let meta = mahbot_rlx_ir::fft::fft_meta(&in_shape);
-                let dtype = in_shape.dtype();
-                // The wgpu arena is f32-uniform (4 bytes/elem — see the Constant upload path). f64/c64 tensors get
-                // half-sized slots and are silently truncated to garbage; the FFT-host fallback can't read them
-                // back either.
-                assert!(
-                    matches!(dtype, mahbot_rlx_ir::DType::F32),
-                    "mahbot-rlx-wgpu Op::Fft: only f32 is supported on the wgpu backend \
-                     (the arena is f32-uniform); got {dtype:?}. Run f64/c64 FFT on CPU."
-                );
-                // A parameter operand parked in the separate weight buffer cannot be addressed here at all: No
-                // in-tree graph feeds `Fft` a parameter — this is structural — so refuse loudly rather than leave
-                // a route that would read the wrong buffer silently.
-                assert!(
-                    !any_parked_operand(&arena, node),
-                    "mahbot-rlx-wgpu: REFUSED (parked FFT operand): Op::Fft reads {in_id:?} parked in the \
-                     weight buffer ({}); its host step carries offsets that drop the parked tag. \
-                     Avoid parking this operand, or move the graph to a backend that can address it.",
-                    parked_operand_report(&arena)
-                );
-                assert!(
-                    arena.size <= u32::MAX as usize,
-                    "mahbot-rlx-wgpu: REFUSED (FFT arena too large): Op::Fft's host step carries 32-bit \
-                     byte offsets and this arena is {} bytes, so its offsets would truncate. \
-                     Shrink the arena, or run the transform on a backend that can address it.",
-                    arena.size
-                );
-                schedule.push(Step::FftHost {
-                    src_byte_off: arena.offset(in_id) as u32,
-                    dst_byte_off: arena.offset(node.id) as u32,
-                    outer: meta.outer as u32,
-                    n_complex: meta.n_complex as u32,
-                    inverse: *inverse,
-                    norm_tag: norm.tag(),
-                    dtype_tag: fft_dtype_tag(dtype),
-                });
-            }
-            Op::FftQ {
-                inverse,
-                norm,
-                scale,
-            } => {
-                // Host fallback. `Step::FftQHost` carries those byte offsets in `u32` and resolves no
-                // weight-buffer tag, so it is the same class of geometry the `Op::Fft` arm above refuses: a
-                // parameter parked in the weight buffer (its tag dropped by the cast) or an arena past the 32-bit
-                // byte range (every offset truncated) reads and writes the wrong slots.
-                let in_id = node.inputs[0];
-                assert!(
-                    !any_parked_operand(&arena, node) && arena.size <= u32::MAX as usize,
-                    "mahbot-rlx-wgpu: REFUSED (FftQ geometry): Op::FftQ's only route carries 32-bit byte \
-                     offsets and resolves no parked tag, so a parameter parked in the weight \
-                     buffer or an arena over 2^32 bytes (arena {} B, parked={}) would read the \
-                     wrong slots. Avoid parking this operand or shrink the arena.",
-                    arena.size,
-                    any_parked_operand(&arena, node)
-                );
-                let in_shape = graph.node(in_id).shape.clone();
-                let meta = mahbot_rlx_ir::fft::fft_meta(&in_shape);
-                schedule.push(Step::FftQHost {
-                    src_byte_off: arena.offset(in_id) as u32,
-                    dst_byte_off: arena.offset(node.id) as u32,
-                    outer: meta.outer as u32,
-                    n_complex: meta.n_complex as u32,
-                    inverse: *inverse,
-                    norm_tag: norm.tag(),
-                    scale_tag: scale.tag(),
-                });
-            }
-            Op::WelchPeaks { k, n_segments } => {
-                let spec_shape = graph.node(node.inputs[0]).shape.clone();
-                let meta = mahbot_rlx_ir::audio::welch_peaks_meta(&spec_shape, *k, *n_segments)
-                    .unwrap_or_else(|e| panic!("Op::WelchPeaks: {e}"));
-                let use_gpu = mahbot_rlx_ir::audio::welch_peaks_gpu_native_eligible(
-                    &spec_shape,
-                    *k,
-                    *n_segments,
-                )
-                .unwrap_or(false);
-                if use_gpu {
-                    let p = WelchPeaksGpuParams {
-                        spec_off: (arena.offset(node.inputs[0]) / 4) as u32,
-                        dst_off: (arena.offset(node.id) / 4) as u32,
-                        welch_batch: meta.welch_batch as u32,
-                        n_fft: meta.n_fft as u32,
-                        n_segments: meta.n_segments as u32,
-                        k: meta.k as u32,
-                        n_bins: meta.n_bins as u32,
-                        _p0: 0,
-                        _p1: 0,
-                    };
-                    schedule.push(Step::WelchPeaksGpu { params: p });
-                    let wk = welch_peaks_gpu_kernel(&dev.device);
-                    let u = emit_uniform(std::mem::size_of::<WelchPeaksGpuParams>());
-                    let bg = bind_op_output_window(&dev.device, wk, &arena, node.id, &u);
-                    uniforms.push(u);
-                    bind_groups.push(bg);
-                } else {
-                    schedule.push(Step::WelchPeaksHost {
-                        spec_byte_off: arena.offset(node.inputs[0]) as u32,
-                        dst_byte_off: arena.offset(node.id) as u32,
-                        welch_batch: meta.welch_batch as u32,
-                        n_fft: meta.n_fft as u32,
-                        n_segments: meta.n_segments as u32,
-                        k: meta.k as u32,
-                    });
-                }
-            }
-            Op::LogMel => {
-                let spec_shape = graph.node(node.inputs[0]).shape.clone();
-                let filt_shape = graph.node(node.inputs[1]).shape.clone();
-                let meta = mahbot_rlx_ir::audio::log_mel_meta(&spec_shape, &filt_shape)
-                    .unwrap_or_else(|e| panic!("Op::LogMel: {e}"));
-                schedule.push(Step::LogMelHost {
-                    spec_byte_off: arena.offset(node.inputs[0]) as u32,
-                    filt_byte_off: arena.offset(node.inputs[1]) as u32,
-                    dst_byte_off: arena.offset(node.id) as u32,
-                    outer: meta.outer as u32,
-                    n_fft: meta.n_fft as u32,
-                    n_bins: meta.n_bins as u32,
-                    n_mels: meta.n_mels as u32,
-                });
-            }
-            Op::SelectiveScan { state_size } => {
-                if *state_size > 256 {
-                    panic!(
-                        "mahbot-rlx-wgpu SelectiveScan: state_size {} exceeds compile-time \
-                            cap of 256 (kernel uses fixed-size private array)",
-                        state_size
-                    );
-                }
-                let x_id = node.inputs[0];
-                let dt_id = node.inputs[1];
-                let a_id = node.inputs[2];
-                let b_id = node.inputs[3];
-                let c_id = node.inputs[4];
-                let in_dims = graph.node(x_id).shape.dims();
-                let seq = in_dims[1].unwrap_static() as u32;
-                let p = SelectiveScanParams {
-                    batch: in_dims[0].unwrap_static() as u32,
-                    seq,
-                    hidden: in_dims[2].unwrap_static() as u32,
-                    state_size: *state_size as u32,
-                    x_off: (arena.offset(x_id) / 4) as u32,
-                    delta_off: (arena.offset(dt_id) / 4) as u32,
-                    a_off: (arena.offset(a_id) / 4) as u32,
-                    b_off: (arena.offset(b_id) / 4) as u32,
-                    c_off: (arena.offset(c_id) / 4) as u32,
-                    out_off: (arena.offset(node.id) / 4) as u32,
-                    // PLAN L1: full-extent stride; safe under active-extent scaling of params.seq.
-                    seq_stride: seq,
-                    _p1: 0,
-                    _p2: 0,
-                    _p3: 0,
-                    _p4: 0,
-                    _p5: 0,
-                };
-                schedule.push(Step::SelectiveScan { params: p });
-                let ssk = selective_scan_kernel(&dev.device);
-                let u = emit_uniform(std::mem::size_of::<SelectiveScanParams>());
-                let bg = bind_op_output_window(&dev.device, ssk, &arena, node.id, &u);
-                uniforms.push(u);
-                bind_groups.push(bg);
-            }
-            Op::Mamba2 {
-                head_dim,
-                state_size,
-            } => {
-                if *state_size > 256 {
-                    panic!(
-                        "mahbot-rlx-wgpu Mamba2: state_size {} exceeds compile-time cap of 256",
-                        state_size
-                    );
-                }
-                let x_id = node.inputs[0];
-                let in_dims = graph.node(x_id).shape.dims(); // [B,S,H,P]
-                let seq = in_dims[1].unwrap_static() as u32;
-                let p = Mamba2Params {
-                    batch: in_dims[0].unwrap_static() as u32,
-                    seq,
-                    heads: in_dims[2].unwrap_static() as u32,
-                    head_dim: *head_dim as u32,
-                    state_size: *state_size as u32,
-                    x_off: (arena.offset(x_id) / 4) as u32,
-                    dt_off: (arena.offset(node.inputs[1]) / 4) as u32,
-                    a_off: (arena.offset(node.inputs[2]) / 4) as u32,
-                    b_off: (arena.offset(node.inputs[3]) / 4) as u32,
-                    c_off: (arena.offset(node.inputs[4]) / 4) as u32,
-                    out_off: (arena.offset(node.id) / 4) as u32,
-                    seq_stride: seq,
-                    _p1: 0,
-                    _p2: 0,
-                    _p3: 0,
-                    _p4: 0,
-                };
-                schedule.push(Step::Mamba2 { params: p });
-                let mk = mamba2_kernel(&dev.device);
-                let u = emit_uniform(std::mem::size_of::<Mamba2Params>());
-                let bg = bind_op_output_window(&dev.device, mk, &arena, node.id, &u);
-                uniforms.push(u);
-                bind_groups.push(bg);
-            }
-            Op::Gru {
-                hidden_size,
-                num_layers,
-                bidirectional,
-                carry,
-            } => {
-                let x_id = node.inputs[0];
-                let in_dims = graph.node(x_id).shape.dims(); // [B,S,In]
-                let batch = in_dims[0].unwrap_static() as u32;
-                let seq = in_dims[1].unwrap_static() as u32;
-                let input_size = in_dims[2].unwrap_static() as u32;
-                let hidden = *hidden_size as u32;
-                if hidden <= crate::supported_ops::NARROW_RNN_HIDDEN_MAX {
-                    let dirs = if *bidirectional { 2u32 } else { 1u32 };
-                    let three_h = 3 * hidden;
-                    let out_width = dirs * hidden;
-                    let layer_elems = batch * seq * out_width;
-                    let scratch_w = (rnn_gru_scratch_off / 4) as u32;
-                    let dst_w = (arena.offset(node.id) / 4) as u32;
-                    let wih_w = (arena.offset(node.inputs[1]) / 4) as u32;
-                    let whh_w = (arena.offset(node.inputs[2]) / 4) as u32;
-                    let bih_w = (arena.offset(node.inputs[3]) / 4) as u32;
-                    let bhh_w = (arena.offset(node.inputs[4]) / 4) as u32;
-                    let h0_w = if *carry {
-                        (arena.offset(node.inputs[5]) / 4) as u32
-                    } else {
-                        0
-                    };
-
-                    let mut in_l = input_size;
-                    let mut wih_cursor = 0u32;
-                    let mut in_off = (arena.offset(x_id) / 4) as u32;
-                    for l in 0..*num_layers as u32 {
-                        let last = l + 1 == *num_layers as u32;
-                        let out_off = if last {
-                            dst_w
-                        } else {
-                            scratch_w + (l % 2) * layer_elems
-                        };
-                        let wih_block = three_h * in_l;
-                        for dir in 0..dirs {
-                            let ld = l * dirs + dir;
-                            let p = GruParams {
-                                batch,
-                                seq,
-                                input_size: in_l,
-                                hidden,
-                                x_off: in_off,
-                                wih_off: wih_w + wih_cursor + dir * wih_block,
-                                whh_off: whh_w + ld * three_h * hidden,
-                                bih_off: bih_w + ld * three_h,
-                                bhh_off: bhh_w + ld * three_h,
-                                out_off,
-                                seq_stride: seq,
-                                h0_off: if *carry {
-                                    h0_w + ld * batch * hidden
-                                } else {
-                                    0
-                                },
-                                out_width,
-                                dir_off: dir * hidden,
-                                reverse: u32::from(dir == 1),
-                                _p5: 0,
-                            };
-                            schedule.push(Step::Gru { params: p });
-                            let gk = gru_kernel(&dev.device);
-                            let u = emit_uniform(std::mem::size_of::<GruParams>());
-                            let bg = bind_op_output_window(&dev.device, gk, &arena, node.id, &u);
-                            uniforms.push(u);
-                            bind_groups.push(bg);
-                        }
-                        wih_cursor += dirs * wih_block;
-                        in_l = out_width;
-                        in_off = scratch_w + (l % 2) * layer_elems;
-                    }
-                } else {
-                    let h0 = if *carry {
-                        arena.offset(node.inputs[5]) as u32
-                    } else {
-                        0
-                    };
-                    schedule.push(Step::GruHost {
-                        x: arena.offset(x_id) as u32,
-                        w_ih: arena.offset(node.inputs[1]) as u32,
-                        w_hh: arena.offset(node.inputs[2]) as u32,
-                        b_ih: arena.offset(node.inputs[3]) as u32,
-                        b_hh: arena.offset(node.inputs[4]) as u32,
-                        h0,
-                        dst: arena.offset(node.id) as u32,
-                        batch,
-                        seq,
-                        input_size,
-                        hidden,
-                        num_layers: *num_layers as u32,
-                        bidirectional: *bidirectional,
-                        carry: *carry,
-                    });
-                }
-            }
-            Op::Rnn {
-                hidden_size,
-                num_layers,
-                bidirectional,
-                carry,
-                relu,
-            } => {
-                let x_id = node.inputs[0];
-                let in_dims = graph.node(x_id).shape.dims();
-                let batch = in_dims[0].unwrap_static() as u32;
-                let seq = in_dims[1].unwrap_static() as u32;
-                let input_size = in_dims[2].unwrap_static() as u32;
-                let hidden = *hidden_size as u32;
-                if hidden <= crate::supported_ops::NARROW_RNN_HIDDEN_MAX {
-                    let dirs = if *bidirectional { 2u32 } else { 1u32 };
-                    let out_width = dirs * hidden;
-                    let layer_elems = batch * seq * out_width;
-                    let scratch_w = (rnn_gru_scratch_off / 4) as u32;
-                    let dst_w = (arena.offset(node.id) / 4) as u32;
-                    let wih_w = (arena.offset(node.inputs[1]) / 4) as u32;
-                    let whh_w = (arena.offset(node.inputs[2]) / 4) as u32;
-                    let bias_w = (arena.offset(node.inputs[3]) / 4) as u32;
-                    let h0_w = if *carry {
-                        (arena.offset(node.inputs[4]) / 4) as u32
-                    } else {
-                        0
-                    };
-
-                    let mut in_l = input_size;
-                    let mut wih_cursor = 0u32;
-                    let mut in_off = (arena.offset(x_id) / 4) as u32;
-                    for l in 0..*num_layers as u32 {
-                        let last = l + 1 == *num_layers as u32;
-                        let out_off = if last {
-                            dst_w
-                        } else {
-                            scratch_w + (l % 2) * layer_elems
-                        };
-                        let wih_block = hidden * in_l;
-                        for dir in 0..dirs {
-                            let ld = l * dirs + dir;
-                            let p = RnnParams {
-                                batch,
-                                seq,
-                                input_size: in_l,
-                                hidden,
-                                x_off: in_off,
-                                wih_off: wih_w + wih_cursor + dir * wih_block,
-                                whh_off: whh_w + ld * hidden * hidden,
-                                bias_off: bias_w + ld * hidden,
-                                out_off,
-                                seq_stride: seq,
-                                relu: u32::from(*relu),
-                                h0_off: if *carry {
-                                    h0_w + ld * batch * hidden
-                                } else {
-                                    0
-                                },
-                                out_width,
-                                dir_off: dir * hidden,
-                                reverse: u32::from(dir == 1),
-                            };
-                            schedule.push(Step::Rnn { params: p });
-                            let rk = rnn_kernel(&dev.device);
-                            let u = emit_uniform(std::mem::size_of::<RnnParams>());
-                            let bg = bind_op_output_window(&dev.device, rk, &arena, node.id, &u);
-                            uniforms.push(u);
-                            bind_groups.push(bg);
-                        }
-                        wih_cursor += dirs * wih_block;
-                        in_l = out_width;
-                        in_off = scratch_w + (l % 2) * layer_elems;
-                    }
-                } else {
-                    let h0 = if *carry {
-                        arena.offset(node.inputs[4]) as u32
-                    } else {
-                        0
-                    };
-                    schedule.push(Step::RnnHost {
-                        x: arena.offset(x_id) as u32,
-                        w_ih: arena.offset(node.inputs[1]) as u32,
-                        w_hh: arena.offset(node.inputs[2]) as u32,
-                        bias: arena.offset(node.inputs[3]) as u32,
-                        h0,
-                        dst: arena.offset(node.id) as u32,
-                        batch,
-                        seq,
-                        input_size,
-                        hidden,
-                        num_layers: *num_layers as u32,
-                        bidirectional: *bidirectional,
-                        carry: *carry,
-                        relu: *relu,
-                    });
-                }
-            }
-            Op::GatedDeltaNet {
-                state_size,
-                carry_state,
-                gate_per_channel,
-            } => {
-                if *state_size > mahbot_rlx_cpu::gdn::GDN_MAX_STATE {
-                    panic!(
-                        "mahbot-rlx-wgpu GatedDeltaNet: state_size {state_size} > {}",
-                        mahbot_rlx_cpu::gdn::GDN_MAX_STATE
-                    );
-                }
-                let q_id = node.inputs[0];
-                let k_id = node.inputs[1];
-                let v_id = node.inputs[2];
-                let g_id = node.inputs[3];
-                let beta_id = node.inputs[4];
-                let q_shape = &graph.node(q_id).shape;
-                let batch = q_shape.dim(0).unwrap_static() as u32;
-                let seq = q_shape.dim(1).unwrap_static() as u32;
-                let heads = q_shape.dim(2).unwrap_static() as u32;
-                let n = *state_size as u32;
-                let q_byte = arena.offset(q_id) as u64;
-                let k_byte = arena.offset(k_id) as u64;
-                let v_byte = arena.offset(v_id) as u64;
-                let g_byte = arena.offset(g_id) as u64;
-                let beta_byte = arena.offset(beta_id) as u64;
-                let dst_byte = arena.offset(node.id) as u64;
-                let q_len = arena.len_of(q_id) as u64;
-                let k_len = arena.len_of(k_id) as u64;
-                let v_len = arena.len_of(v_id) as u64;
-                let g_len = arena.len_of(g_id) as u64;
-                let beta_len = arena.len_of(beta_id) as u64;
-                let dst_len = arena.len_of(node.id) as u64;
-                let state_len = (batch as u64) * (heads as u64) * (n as u64) * (n as u64) * 4;
-                let mut gdn_ids = vec![q_id, k_id, v_id, g_id, beta_id, node.id];
-                let carry_id = if *carry_state {
-                    gdn_ids.push(node.inputs[5]);
-                    Some(node.inputs[5])
-                } else {
-                    None
-                };
-                let max_binding = dev.device.limits().max_storage_buffer_binding_size;
-                let colocated = arena_span_bytes(&arena, &gdn_ids) <= max_binding
-                    && !arena_span_crosses_shard(&arena, &gdn_ids);
-                // Pack working set into the output stripe's stage reserve when Q/K/V/… are split across shards
-                // (common on >4 GiB arenas).
-                let pack_bytes = q_len
-                    + k_len
-                    + v_len
-                    + g_len
-                    + beta_len
-                    + dst_len
-                    + if *carry_state {
-                        arena.len_of(node.inputs[5]) as u64
-                    } else {
-                        state_len
-                    };
-                let can_pack = arena.is_sharded()
-                    && !colocated
-                    && pack_bytes <= crate::buffer::shard_stage_reserve() as u64;
-                let use_gpu = !mahbot_rlx_ir::env::flag("RLX_WGPU_GDN_HOST")
-                    && (colocated || can_pack)
-                    && (*carry_state || gdn_scratch_off > 0 || arena.is_sharded() || can_pack);
-
-                let (
-                    bind_base,
-                    bind_size,
-                    q_off_w,
-                    k_off_w,
-                    v_off_w,
-                    g_off_w,
-                    beta_off_w,
-                    state_off_w,
-                    out_off_w,
-                    packed_out_byte,
-                    packed_state_byte,
-                ) = if use_gpu && colocated {
-                    let (base, size) = arena_window_for_nodes(&dev.device, &arena, &gdn_ids);
-                    let reb = base / 4;
-                    let state_byte = if let Some(sid) = carry_id {
-                        arena.offset(sid) as u64
-                    } else if arena.is_sharded() {
-                        arena.shard_stage_off(arena.offset(q_id)) as u64
-                    } else {
-                        gdn_scratch_off as u64
-                    };
-                    (
-                        base,
-                        size,
-                        (q_byte / 4) - reb,
-                        (k_byte / 4) - reb,
-                        (v_byte / 4) - reb,
-                        (g_byte / 4) - reb,
-                        (beta_byte / 4) - reb,
-                        (state_byte / 4) - reb,
-                        (dst_byte / 4) - reb,
-                        None,
-                        None,
-                    )
-                } else if use_gpu && can_pack {
-                    let stage = arena.shard_stage_off(arena.offset(node.id)) as u64;
-                    let (bind_base, bind_size) =
-                        arena_window_for_nodes(&dev.device, &arena, &[node.id]);
-                    let mut cur = stage;
-                    let align = |c: u64| c.div_ceil(256) * 256;
-                    let mut place = |cur: &mut u64, src: u64, len: u64| {
-                        *cur = align(*cur);
-                        let dst = *cur;
-                        schedule.push(Step::BufferCopy {
-                            src_byte_off: src,
-                            dst_byte_off: dst,
-                            bytes: len as u32,
-                        });
-                        *cur = dst + len;
-                        dst
-                    };
-                    let q_s = place(&mut cur, q_byte, q_len);
-                    let k_s = place(&mut cur, k_byte, k_len);
-                    let v_s = place(&mut cur, v_byte, v_len);
-                    let g_s = place(&mut cur, g_byte, g_len);
-                    let beta_s = place(&mut cur, beta_byte, beta_len);
-                    let out_s = {
-                        cur = align(cur);
-                        let d = cur;
-                        cur = d + dst_len;
-                        d
-                    };
-                    let (state_s, packed_state) = if let Some(sid) = carry_id {
-                        let s = place(&mut cur, arena.offset(sid) as u64, arena.len_of(sid) as u64);
-                        (s, Some(s))
-                    } else {
-                        cur = align(cur);
-                        let d = cur;
-                        cur = d + state_len;
-                        (d, None)
-                    };
-                    assert!(
-                        cur <= stage + crate::buffer::shard_stage_reserve() as u64,
-                        "mahbot-rlx-wgpu GDN pack overflowed shard stage reserve"
-                    );
-                    let reb = bind_base / 4;
-                    (
-                        bind_base,
-                        bind_size,
-                        (q_s / 4) - reb,
-                        (k_s / 4) - reb,
-                        (v_s / 4) - reb,
-                        (g_s / 4) - reb,
-                        (beta_s / 4) - reb,
-                        (state_s / 4) - reb,
-                        (out_s / 4) - reb,
-                        Some(out_s),
-                        packed_state,
-                    )
-                } else {
-                    (0u64, 0u64, 0, 0, 0, 0, 0, 0, 0, None, None)
-                };
-
-                let p = GatedDeltaNetParams {
-                    batch,
-                    seq,
-                    heads,
-                    state_size: n,
-                    q_off: q_off_w as u32,
-                    k_off: k_off_w as u32,
-                    v_off: v_off_w as u32,
-                    g_off: g_off_w as u32,
-                    beta_off: beta_off_w as u32,
-                    state_off: state_off_w as u32,
-                    out_off: out_off_w as u32,
-                    use_carry: if *carry_state { 1 } else { 0 },
-                    seq_stride: seq,
-                    gate_per_channel: if *gate_per_channel { 1 } else { 0 },
-                    _p2: 0,
-                    _p3: 0,
-                };
-                schedule.push(Step::GatedDeltaNet {
-                    params: p,
-                    q_byte_off: q_byte,
-                    k_byte_off: k_byte,
-                    v_byte_off: v_byte,
-                    g_byte_off: g_byte,
-                    beta_byte_off: beta_byte,
-                    state_byte_off: if *carry_state {
-                        arena.offset(node.inputs[5]) as u64
-                    } else {
-                        0
-                    },
-                    dst_byte_off: dst_byte,
-                    use_gpu,
-                });
-                if use_gpu {
-                    let gk = gated_delta_net_kernel(&dev.device);
-                    let u = emit_uniform(std::mem::size_of::<GatedDeltaNetParams>());
-                    let bg = bind_arena_window(&dev.device, gk, &arena, bind_base, bind_size, &u);
-                    uniforms.push(u);
-                    bind_groups.push(bg);
-                    if let Some(packed_out) = packed_out_byte {
-                        schedule.push(Step::BufferCopy {
-                            src_byte_off: packed_out,
-                            dst_byte_off: dst_byte,
-                            bytes: dst_len as u32,
-                        });
-                    }
-                    if let (Some(sid), Some(state_src)) = (carry_id, packed_state_byte) {
-                        schedule.push(Step::BufferCopy {
-                            src_byte_off: state_src,
-                            dst_byte_off: arena.offset(sid) as u64,
-                            bytes: arena.len_of(sid) as u32,
-                        });
-                    }
-                }
-                // Schedule-only (no uniform/bind_group): gpu_ui/gpu_bi are indexed by GPU-step
-                // count, so pushing here would shift every later GPU op's lane.
-            }
-            Op::Lstm {
-                hidden_size,
-                num_layers,
-                bidirectional,
-                carry,
-            } => {
-                let x_shape = &graph.node(node.inputs[0]).shape;
-                let batch = x_shape.dim(0).unwrap_static() as u32;
-                let seq = x_shape.dim(1).unwrap_static() as u32;
-                let input_size = x_shape.dim(2).unwrap_static() as u32;
-                let hidden = *hidden_size as u32;
-                // `hidden <= 256` is the workgroup-size bound; wider goes to the
-                // host `Step::Lstm` below.
-                //
-                // This was briefly clamped to 32 on Apple adapters: Metal's fast
-                // `exp`/`tanh` are not accurate enough for this recurrence, and
-                // past hidden 32 the error compounded through the cell state
-                // until units collapsed to exactly 0.0. The kernel now uses its
-                // own range-reduced `rlx_exp_precise` (see `lstm.wgsl`) instead
-                // of relying on the backend's fast transcendentals, so the bound
-                // is back to the real limit on every adapter.
-                if hidden <= crate::supported_ops::NARROW_RNN_HIDDEN_MAX {
-                    // One dispatch per (layer, direction); intermediate layer
-                    // outputs ping-pong through the in-arena scratch pair. Bit-
-                    // for-bit mirror of `execute_lstm_f32` (gate order i,f,g,o;
-                    // single merged bias).
-                    let dirs = if *bidirectional { 2u32 } else { 1u32 };
-                    let four_h = 4 * hidden;
-                    let out_width = dirs * hidden;
-                    let layer_elems = batch * seq * out_width;
-                    let scratch_w = (rnn_gru_scratch_off / 4) as u32;
-                    let dst_w = (arena.offset(node.id) / 4) as u32;
-                    let wih_w = (arena.offset(node.inputs[1]) / 4) as u32;
-                    let whh_w = (arena.offset(node.inputs[2]) / 4) as u32;
-                    let bias_w = (arena.offset(node.inputs[3]) / 4) as u32;
-                    let (h0_w, c0_w) = if *carry {
-                        (
-                            (arena.offset(node.inputs[4]) / 4) as u32,
-                            (arena.offset(node.inputs[5]) / 4) as u32,
-                        )
-                    } else {
-                        (0, 0)
-                    };
-
-                    let mut in_l = input_size;
-                    let mut wih_cursor = 0u32;
-                    let mut in_off = (arena.offset(node.inputs[0]) / 4) as u32;
-                    for l in 0..*num_layers as u32 {
-                        let last = l + 1 == *num_layers as u32;
-                        let out_off = if last {
-                            dst_w
-                        } else {
-                            scratch_w + (l % 2) * layer_elems
-                        };
-                        let wih_block = four_h * in_l;
-                        for dir in 0..dirs {
-                            let ld = l * dirs + dir;
-                            let p = LstmParams {
-                                batch,
-                                seq,
-                                input_size: in_l,
-                                hidden,
-                                x_off: in_off,
-                                wih_off: wih_w + wih_cursor + dir * wih_block,
-                                whh_off: whh_w + ld * four_h * hidden,
-                                bias_off: bias_w + ld * four_h,
-                                out_off,
-                                seq_stride: seq,
-                                h0_off: if *carry {
-                                    h0_w + ld * batch * hidden
-                                } else {
-                                    0
-                                },
-                                c0_off: if *carry {
-                                    c0_w + ld * batch * hidden
-                                } else {
-                                    0
-                                },
-                                out_width,
-                                dir_off: dir * hidden,
-                                reverse: u32::from(dir == 1),
-                                carry: u32::from(*carry),
-                            };
-                            schedule.push(Step::LstmGpu { params: p });
-                            let lk = lstm_kernel(&dev.device);
-                            let u = emit_uniform(std::mem::size_of::<LstmParams>());
-                            let bg = bind_op_output_window(&dev.device, lk, &arena, node.id, &u);
-                            uniforms.push(u);
-                            bind_groups.push(bg);
-                        }
-                        wih_cursor += dirs * wih_block;
-                        in_l = out_width;
-                        in_off = scratch_w + (l % 2) * layer_elems;
-                    }
-                } else {
-                    let (h0, c0) = if *carry {
-                        (
-                            arena.offset(node.inputs[4]) as u32,
-                            arena.offset(node.inputs[5]) as u32,
-                        )
-                    } else {
-                        (0u32, 0u32)
-                    };
-                    schedule.push(Step::Lstm {
-                        x_byte_off: arena.offset(node.inputs[0]) as u32,
-                        w_ih_byte_off: arena.offset(node.inputs[1]) as u32,
-                        w_hh_byte_off: arena.offset(node.inputs[2]) as u32,
-                        bias_byte_off: arena.offset(node.inputs[3]) as u32,
-                        h0_byte_off: h0,
-                        c0_byte_off: c0,
-                        dst_byte_off: arena.offset(node.id) as u32,
-                        batch,
-                        seq,
-                        input_size,
-                        hidden,
-                        num_layers: *num_layers as u32,
-                        bidirectional: *bidirectional,
-                        carry: *carry,
-                    });
-                    // `Step::Lstm` is a host step: BOTH run loops skip it (the
-                    // uniform pre-pass `continue`s, the compute pass `break`s), so
-                    // it must push NEITHER a uniform NOR a bind_group — otherwise
-                    // every later GPU step's `gpu_ui`/`gpu_bi` index is off by one
-                    // and a downstream matmul reads a wrong-sized uniform.
-                }
-            }
             Op::ConvTranspose2d {
                 kernel_size,
                 stride,
@@ -8417,7 +6468,7 @@ fn compile_static_with(
                         &mut base,
                         &mut size,
                     );
-                    let p2 = Conv3dParams {
+                    let p2 = ConvTranspose2dParams {
                         n: in_shape.dim(0).unwrap_static() as u32,
                         c_in,
                         c_out: out_shape.dim(1).unwrap_static() as u32,
@@ -8443,14 +6494,6 @@ fn compile_static_with(
                         in_off,
                         w_off,
                         out_off: arena_local_off_elems(&arena, node.id, base),
-                        bias_off: 0,
-                        has_bias: 0,
-                        act: 0,
-                        alpha: 0,
-                        split: 0,
-                        half: 0,
-                        res_max: 0,
-                        res_off: 0,
                     };
                     let tiled = conv_transpose2d_tiled_fits(&p2);
                     schedule.push(if tiled {
@@ -8463,495 +6506,8 @@ fn compile_static_with(
                     } else {
                         conv_transpose2d_kernel(&dev.device)
                     };
-                    let u = emit_uniform(std::mem::size_of::<Conv3dParams>());
+                    let u = emit_uniform(std::mem::size_of::<ConvTranspose2dParams>());
                     let bg = bind_arena_window(&dev.device, ck, &arena, base, size, &u);
-                    uniforms.push(u);
-                    bind_groups.push(bg);
-                }
-            }
-            op @ (Op::Conv3d { .. } | Op::FusedConvBiasAct { .. } | Op::Custom { .. })
-                if crate::unfuse::conv3d_geometry(op).is_some() =>
-            {
-                let (stride, padding, dilation, groups, act, alpha) =
-                    crate::unfuse::conv3d_geometry(op).unwrap();
-                let res_id = crate::unfuse::conv3d_max_residual(op).then(|| node.inputs[3]);
-                let (stride, padding, dilation, groups) = (&stride, &padding, &dilation, &groups);
-                let in_id = node.inputs[0];
-                let w_id = node.inputs[1];
-                let max_binding = dev.device.limits().max_storage_buffer_binding_size;
-                let span: Vec<NodeId> = [node.id, in_id, w_id].into_iter().chain(res_id).collect();
-                let acts: Vec<NodeId> = [node.id, in_id].into_iter().chain(res_id).collect();
-                let fits = arena_span_bytes(&arena, &span) <= max_binding
-                    && !arena_span_crosses_shard(&arena, &acts);
-                if res_id.is_some() && !fits {
-                    FOLDED_HOSTED.with(|f| f.set(true));
-                    continue;
-                }
-                let two = !fits && res_id.is_none() && two_window_ok(&arena, node, &graph);
-                if mahbot_rlx_ir::env::flag("RLX_WGPU_STRIPE_VERBOSE") {
-                    eprintln!(
-                        "[mahbot-rlx-wgpu] conv3d node {}: fits {fits} two {two} in@{} out@{} sharded {}",
-                        node.id.0,
-                        arena.offset(in_id),
-                        arena.offset(node.id),
-                        arena.is_sharded()
-                    );
-                }
-                let win_ids: Vec<NodeId> = if two { vec![in_id, w_id] } else { span.clone() };
-                let mut scratch = arena.scratch_off as u64;
-                let (mut base, mut size, param_anchor) = arena_multi_op_window(
-                    &dev.device,
-                    &arena,
-                    &graph,
-                    &param_offsets,
-                    &mut scratch,
-                    &win_ids,
-                );
-                if two {
-                    (base, size) = arena_window_for_nodes(&dev.device, &arena, &[in_id]);
-                    arena_ensure_scratch_for_window(&arena, &mut scratch, base, size);
-                } else {
-                    arena_expand_bind_window(&arena, &win_ids, &mut base, &mut size, max_binding);
-                }
-                if !fits && !param_anchor && !two {
-                    base =
-                        arena_bind_window_covering_scratch_if_needed(&arena, base, size, scratch);
-                }
-                let in_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    in_id,
-                    &mut base,
-                    &mut size,
-                );
-                let w_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    w_id,
-                    &mut base,
-                    &mut size,
-                );
-                let out_win = two.then(|| arena_window_for_nodes(&dev.device, &arena, &[node.id]));
-                let in_shape = graph.node(in_id).shape.dims();
-                let w_shape = graph.node(w_id).shape.dims();
-                let out_shape = node.shape.dims();
-                let argmax = act == crate::unfuse::ARGMAX_ACT;
-                let topk = act == crate::unfuse::TOPK_ACT;
-                let (c_out, out_sp) = if argmax {
-                    (w_shape[0], &out_shape[1..4])
-                } else if topk {
-                    (w_shape[0], &out_shape[2..5])
-                } else {
-                    (out_shape[1], &out_shape[2..5])
-                };
-                let (bias_off, has_bias) = match node.inputs.get(2) {
-                    Some(&b) => (
-                        arena_off_in_bind_window(
-                            &graph,
-                            &param_offsets,
-                            &dev.device,
-                            &arena,
-                            &mut schedule,
-                            &mut scratch,
-                            b,
-                            &mut base,
-                            &mut size,
-                        ),
-                        1u32,
-                    ),
-                    None => (0u32, 0u32),
-                };
-                let in_off = if two && arena_tensor_in_window(&arena, in_id, base, size) {
-                    arena_local_off_elems(&arena, in_id, base)
-                } else {
-                    in_off
-                };
-                let res_off = res_id.map(|r| {
-                    arena_off_in_bind_window(
-                        &graph,
-                        &param_offsets,
-                        &dev.device,
-                        &arena,
-                        &mut schedule,
-                        &mut scratch,
-                        r,
-                        &mut base,
-                        &mut size,
-                    )
-                });
-                let out_off = match out_win {
-                    Some((b1, _)) => arena_local_off_elems(&arena, node.id, b1),
-                    None => arena_local_off_elems(&arena, node.id, base),
-                };
-                let p3 = Conv3dParams {
-                    n: in_shape[0].unwrap_static() as u32,
-                    c_in: in_shape[1].unwrap_static() as u32,
-                    c_out: c_out.unwrap_static() as u32,
-                    d: in_shape[2].unwrap_static() as u32,
-                    h: in_shape[3].unwrap_static() as u32,
-                    w: in_shape[4].unwrap_static() as u32,
-                    d_out: out_sp[0].unwrap_static() as u32,
-                    h_out: out_sp[1].unwrap_static() as u32,
-                    w_out: out_sp[2].unwrap_static() as u32,
-                    kd: w_shape[2].unwrap_static() as u32,
-                    kh: w_shape[3].unwrap_static() as u32,
-                    kw: w_shape[4].unwrap_static() as u32,
-                    sd: stride[0] as u32,
-                    sh: stride[1] as u32,
-                    sw: stride[2] as u32,
-                    pd: padding[0] as u32,
-                    ph: padding[1] as u32,
-                    pw: padding[2] as u32,
-                    dd: dilation[0] as u32,
-                    dh: dilation[1] as u32,
-                    dw: dilation[2] as u32,
-                    groups: (*groups).max(1) as u32,
-                    in_off,
-                    w_off,
-                    out_off,
-                    bias_off,
-                    has_bias,
-                    act,
-                    alpha: alpha.to_bits(),
-                    split: two as u32,
-                    half: crate::unfuse::is_half(graph.node(in_id)) as u32
-                        | (crate::unfuse::is_half(node) as u32) << 1,
-                    res_max: res_off.is_some() as u32,
-                    res_off: res_off.unwrap_or(0),
-                };
-                schedule.push(Step::Conv3d { params: p3 });
-                let u = emit_uniform(std::mem::size_of::<Conv3dParams>());
-                let bg = match out_win {
-                    Some((b1, s1)) => {
-                        let k = crate::kernels::two_window_kernel(&dev.device, "conv3d_ctile_w4");
-                        bind_two_windows(&dev.device, k, &arena, (base, size), (b1, s1), &u)
-                    }
-                    None => {
-                        let ck = conv3d_kernel(&dev.device);
-                        bind_arena_window(&dev.device, ck, &arena, base, size, &u)
-                    }
-                };
-                uniforms.push(u);
-                bind_groups.push(bg);
-            }
-            Op::ConvTranspose3d {
-                stride,
-                padding,
-                dilation,
-                output_padding: _,
-                groups,
-            } => {
-                let in_id = node.inputs[0];
-                let w_id = node.inputs[1];
-                let in_shape = &graph.node(in_id).shape;
-                let w_shape = &graph.node(w_id).shape;
-                let out_shape = &node.shape;
-                let n = in_shape.dim(0).unwrap_static() as u32;
-                let c_in = in_shape.dim(1).unwrap_static() as u32;
-                let d = in_shape.dim(2).unwrap_static() as u32;
-                let h = in_shape.dim(3).unwrap_static() as u32;
-                let w_in = in_shape.dim(4).unwrap_static() as u32;
-                let c_out = out_shape.dim(1).unwrap_static() as u32;
-                let d_out = out_shape.dim(2).unwrap_static() as u32;
-                let h_out = out_shape.dim(3).unwrap_static() as u32;
-                let w_out = out_shape.dim(4).unwrap_static() as u32;
-                let kd = w_shape.dim(2).unwrap_static() as u32;
-                let kh = w_shape.dim(3).unwrap_static() as u32;
-                let kw = w_shape.dim(4).unwrap_static() as u32;
-                let sd = stride[0] as u32;
-                let sh = stride[1] as u32;
-                let sw = stride[2] as u32;
-                let pd = padding[0] as u32;
-                let ph = padding[1] as u32;
-                let pw = padding[2] as u32;
-                let dd = dilation[0] as u32;
-                let dh = dilation[1] as u32;
-                let dw = dilation[2] as u32;
-                let groups_u = (*groups).max(1) as u32;
-
-                if wgpu_prefer_conv_host(&arena) && !whole_arena_host_ok(&arena, node) {
-                    schedule.push(host_op_step(&graph, node, &arena));
-                } else if wgpu_prefer_conv_host(&arena) {
-                    schedule.push(Step::ConvTranspose3dHost {
-                        src_byte_off: arena.offset(in_id) as u32,
-                        weight_byte_off: arena.offset(w_id) as u32,
-                        dst_byte_off: arena.offset(node.id) as u32,
-                        n,
-                        c_in,
-                        d,
-                        h,
-                        w_in,
-                        c_out,
-                        d_out,
-                        h_out,
-                        w_out,
-                        kd,
-                        kh,
-                        kw,
-                        sd,
-                        sh,
-                        sw,
-                        pd,
-                        ph,
-                        pw,
-                        dd,
-                        dh,
-                        dw,
-                        groups: groups_u,
-                    });
-                } else {
-                    let ct_win = vec![node.id, in_id, w_id];
-                    let max_binding = dev.device.limits().max_storage_buffer_binding_size;
-                    let ct_fits = arena_span_bytes(&arena, &ct_win) <= max_binding;
-                    let mut scratch = arena.scratch_off as u64;
-                    let (mut base, mut size, param_anchor) = arena_multi_op_window(
-                        &dev.device,
-                        &arena,
-                        &graph,
-                        &param_offsets,
-                        &mut scratch,
-                        &ct_win,
-                    );
-                    if !ct_fits && !param_anchor {
-                        base = arena_bind_window_covering_scratch_if_needed(
-                            &arena, base, size, scratch,
-                        );
-                    }
-                    let in_off = arena_off_in_bind_window(
-                        &graph,
-                        &param_offsets,
-                        &dev.device,
-                        &arena,
-                        &mut schedule,
-                        &mut scratch,
-                        in_id,
-                        &mut base,
-                        &mut size,
-                    );
-                    let w_off = arena_off_in_bind_window(
-                        &graph,
-                        &param_offsets,
-                        &dev.device,
-                        &arena,
-                        &mut schedule,
-                        &mut scratch,
-                        w_id,
-                        &mut base,
-                        &mut size,
-                    );
-                    let p3 = Conv3dParams {
-                        n,
-                        c_in,
-                        c_out,
-                        d,
-                        h,
-                        w: w_in,
-                        d_out,
-                        h_out,
-                        w_out,
-                        kd,
-                        kh,
-                        kw,
-                        sd,
-                        sh,
-                        sw,
-                        pd,
-                        ph,
-                        pw,
-                        dd,
-                        dh,
-                        dw,
-                        groups: groups_u,
-                        in_off,
-                        w_off,
-                        out_off: arena_local_off_elems(&arena, node.id, base),
-                        bias_off: 0,
-                        has_bias: 0,
-                        act: 0,
-                        alpha: 0,
-                        split: 0,
-                        half: 0,
-                        res_max: 0,
-                        res_off: 0,
-                    };
-                    schedule.push(Step::ConvTranspose3d { params: p3 });
-                    let sk = conv_transpose3d_kernel(&dev.device);
-                    let u = emit_uniform(std::mem::size_of::<Conv3dParams>());
-                    let bg = bind_arena_window(&dev.device, sk, &arena, base, size, &u);
-                    uniforms.push(u);
-                    bind_groups.push(bg);
-                }
-            }
-            op @ (Op::GroupNorm { .. } | Op::Custom { .. })
-                if crate::unfuse::group_norm_act(op).is_some()
-                    && (!wgpu_prefer_host_norm(&arena) || two_window_ok(&arena, node, &graph)) =>
-            {
-                let (num_groups, eps, act) = crate::unfuse::group_norm_act(op).unwrap();
-                let (num_groups, eps) = (&num_groups, &eps);
-                let in_id = node.inputs[0];
-                let gamma_id = node.inputs[1];
-                let beta_id = node.inputs[2];
-                let dims = graph.node(in_id).shape.dims();
-                let n = dims[0].unwrap_static() as u32;
-                let c = dims[1].unwrap_static() as u32;
-                let h = dims[2].unwrap_static() as u32;
-                let w = dims[3].unwrap_static() as u32;
-                let g = (*num_groups).max(1) as u32;
-
-                let gamma_is_param = tensor_is_graph_param(&graph, &param_offsets, gamma_id);
-                let gamma_bytes = arena.len_of(gamma_id) as u64;
-                let gn_win: Vec<NodeId> = if gamma_is_param && gamma_bytes > arena_stage_cap() {
-                    vec![gamma_id, node.id, in_id]
-                } else {
-                    let mut v = vec![node.id, in_id];
-                    if gamma_is_param {
-                        v.push(gamma_id);
-                        v.push(beta_id);
-                    }
-                    v
-                };
-                let max_binding = dev.device.limits().max_storage_buffer_binding_size;
-                let gn_fits = arena_span_bytes(&arena, &gn_win) <= max_binding
-                    && !arena_span_crosses_shard(&arena, &[node.id, in_id]);
-                let two = !gn_fits && two_window_ok(&arena, node, &graph);
-                let gn_win: Vec<NodeId> = if two {
-                    gn_win.into_iter().filter(|&i| i != node.id).collect()
-                } else {
-                    gn_win
-                };
-                let mut scratch = arena.scratch_off as u64;
-                let (mut base, mut size, param_anchor) = arena_multi_op_window(
-                    &dev.device,
-                    &arena,
-                    &graph,
-                    &param_offsets,
-                    &mut scratch,
-                    &gn_win,
-                );
-                if two {
-                    (base, size) = arena_window_for_nodes(&dev.device, &arena, &[in_id]);
-                    arena_ensure_scratch_for_window(&arena, &mut scratch, base, size);
-                }
-                if !gn_fits && !param_anchor && !two {
-                    base =
-                        arena_bind_window_covering_scratch_if_needed(&arena, base, size, scratch);
-                }
-                let in_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    in_id,
-                    &mut base,
-                    &mut size,
-                );
-                let gamma_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    gamma_id,
-                    &mut base,
-                    &mut size,
-                );
-                let beta_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    beta_id,
-                    &mut base,
-                    &mut size,
-                );
-                // Same stale-offset trap as LayerNorm: staging gamma/beta can relocate or widen `base` after
-                // `in_off` was resolved, leaving it pointing into the wrong stripe.
-                let in_off = in_window_off(&arena, in_id, base, size, in_off);
-                let gamma_off = in_window_off(&arena, gamma_id, base, size, gamma_off);
-                let beta_off = in_window_off(&arena, beta_id, base, size, beta_off);
-                let out_win = two.then(|| arena_window_for_nodes(&dev.device, &arena, &[node.id]));
-                let p = GroupNormParams {
-                    groups_total: n * g,
-                    group_elems: (c / g) * h * w,
-                    in_off,
-                    out_off: arena_local_off_elems(&arena, node.id, out_win.map_or(base, |w| w.0)),
-                    gamma_off,
-                    beta_off,
-                    eps_bits: eps.to_bits(),
-                    num_groups: g,
-                    c,
-                    hw: h * w,
-                    act: act.map_or(0, |a| activation_op_id(a) + 1),
-                    chunks: group_norm_chunks(
-                        (c / g) * h * w,
-                        arena.offset(in_id),
-                        arena.offset(node.id),
-                        arena.len_of(node.id),
-                    ),
-                    split: two as u32,
-                    half: crate::unfuse::is_half(graph.node(in_id)) as u32
-                        | (crate::unfuse::is_half(node) as u32) << 1,
-                };
-                schedule.push(Step::GroupNorm { params: p });
-                let u = emit_uniform(std::mem::size_of::<GroupNormParams>());
-                let bg = match out_win {
-                    Some(w1) => {
-                        let k = crate::kernels::two_window_kernel(&dev.device, "group_norm");
-                        bind_two_windows(&dev.device, k, &arena, (base, size), w1, &u)
-                    }
-                    None => {
-                        let gk = group_norm_kernel(&dev.device);
-                        bind_arena_window(&dev.device, gk, &arena, base, size, &u)
-                    }
-                };
-                uniforms.push(u);
-                bind_groups.push(bg);
-            }
-            op @ (Op::GroupNorm { .. } | Op::Custom { .. })
-                if crate::unfuse::group_norm_act(op).is_some() =>
-            {
-                let (num_groups, eps, act) = crate::unfuse::group_norm_act(op).unwrap();
-                let (num_groups, eps) = (&num_groups, &eps);
-                note_host_reads(&graph, node);
-                let in_shape = &graph.node(node.inputs[0]).shape;
-                schedule.push(Step::GroupNormHost {
-                    src_byte_off: arena.offset(node.inputs[0]) as u32,
-                    gamma_byte_off: arena.offset(node.inputs[1]) as u32,
-                    beta_byte_off: arena.offset(node.inputs[2]) as u32,
-                    dst_byte_off: arena.offset(node.id) as u32,
-                    n: in_shape.dim(0).unwrap_static() as u32,
-                    c: in_shape.dim(1).unwrap_static() as u32,
-                    h: in_shape.dim(2).unwrap_static() as u32,
-                    w: in_shape.dim(3).unwrap_static() as u32,
-                    num_groups: *num_groups as u32,
-                    eps: *eps,
-                });
-                if let Some(a) = act {
-                    let (base, size) = arena_window_for_nodes(&dev.device, &arena, &[node.id]);
-                    let off = arena_local_off_elems(&arena, node.id, base);
-                    schedule.push(Step::Unary {
-                        params: UnaryParams {
-                            n: elems,
-                            in_off: off,
-                            out_off: off,
-                            op: activation_op_id(a),
-                        },
-                    });
-                    let u = emit_uniform(std::mem::size_of::<UnaryParams>());
-                    let bg = bind_arena_window(&dev.device, uk, &arena, base, size, &u);
                     uniforms.push(u);
                     bind_groups.push(bg);
                 }
@@ -9063,69 +6619,6 @@ fn compile_static_with(
                     w: in_shape.dim(3).unwrap_static() as u32,
                     eps: *eps,
                 });
-            }
-            Op::ResizeNearest2x | Op::TransformRegion { .. } if is_resize_nearest2x(&node.op) => {
-                let in_id = node.inputs[0];
-                let in_shape = &graph.node(in_id).shape;
-                let n = in_shape.dim(0).unwrap_static() as u32;
-                let c = in_shape.dim(1).unwrap_static() as u32;
-                let h = in_shape.dim(2).unwrap_static() as u32;
-                let w = in_shape.dim(3).unwrap_static() as u32;
-                if wgpu_prefer_structure_host(&arena) {
-                    schedule.push(Step::ResizeNearest2xHost {
-                        src_byte_off: arena.offset(in_id) as u32,
-                        dst_byte_off: arena.offset(node.id) as u32,
-                        n,
-                        c,
-                        h,
-                        w,
-                    });
-                } else {
-                    let win = vec![node.id, in_id];
-                    let max_binding = dev.device.limits().max_storage_buffer_binding_size;
-                    let fits = arena_span_bytes(&arena, &win) <= max_binding;
-                    let mut scratch = arena.scratch_off as u64;
-                    let (mut base, mut size, param_anchor) = arena_multi_op_window(
-                        &dev.device,
-                        &arena,
-                        &graph,
-                        &param_offsets,
-                        &mut scratch,
-                        &win,
-                    );
-                    if !fits && !param_anchor {
-                        base = arena_bind_window_covering_scratch_if_needed(
-                            &arena, base, size, scratch,
-                        );
-                    }
-                    let in_off = arena_off_in_bind_window(
-                        &graph,
-                        &param_offsets,
-                        &dev.device,
-                        &arena,
-                        &mut schedule,
-                        &mut scratch,
-                        in_id,
-                        &mut base,
-                        &mut size,
-                    );
-                    let p = ResizeNearest2xParams {
-                        n_total: n * c * 4 * h * w,
-                        planes: n * c,
-                        h,
-                        w,
-                        in_off,
-                        out_off: arena_local_off_elems(&arena, node.id, base),
-                        _p0: 0,
-                        _p1: 0,
-                    };
-                    schedule.push(Step::ResizeNearest2x { params: p });
-                    let sk = resize_nearest2x_kernel(&dev.device);
-                    let u = emit_uniform(std::mem::size_of::<ResizeNearest2xParams>());
-                    let bg = bind_arena_window(&dev.device, sk, &arena, base, size, &u);
-                    uniforms.push(u);
-                    bind_groups.push(bg);
-                }
             }
             Op::Reverse { axes } => {
                 let in_id = node.inputs[0];
@@ -9257,7 +6750,7 @@ fn compile_static_with(
                     elem_bytes: host_dtype.size_bytes() as u32,
                 });
             }
-            Op::ArgMax { axis, keep_dim: _ } | Op::ArgMin { axis, keep_dim: _ } => {
+            Op::ArgMax { axis, keep_dim: _ } => {
                 let in_shape = &graph.node(node.inputs[0]).shape;
                 let rank = in_shape.rank();
                 let outer: usize = (0..*axis)
@@ -9274,7 +6767,6 @@ fn compile_static_with(
                 {
                     let rel = |id: NodeId| ((arena.offset(id) as u64 - base) / 4) as u32;
                     let n = (outer * inner) as u32;
-                    let is_max = matches!(node.op, Op::ArgMax { .. }) as u32;
                     let params = [
                         rel(node.id),
                         n,
@@ -9285,7 +6777,6 @@ fn compile_static_with(
                         outer as u32,
                         reduced as u32,
                         inner as u32,
-                        is_max,
                     ];
                     push_builtin_gpu_kernel(
                         &dev.device,
@@ -9307,112 +6798,7 @@ fn compile_static_with(
                     outer: outer as u32,
                     reduced: reduced as u32,
                     inner: inner as u32,
-                    is_max: matches!(node.op, Op::ArgMax { .. }),
                 });
-            }
-            Op::AxialRope2d {
-                end_x,
-                end_y,
-                head_dim,
-                num_heads,
-                theta,
-                repeat_factor,
-            } => {
-                let in_id = node.inputs[0];
-                let in_shape = &graph.node(in_id).shape;
-                let batch = in_shape.dim(0).unwrap_static() as u32;
-                let seq = in_shape.dim(1).unwrap_static() as u32;
-                let hidden = in_shape.dim(2).unwrap_static() as u32;
-                if wgpu_prefer_structure_host(&arena) {
-                    schedule.push(Step::AxialRope2dHost {
-                        src_byte_off: arena.offset(in_id) as u32,
-                        dst_byte_off: arena.offset(node.id) as u32,
-                        batch,
-                        seq,
-                        hidden,
-                        end_x: *end_x as u32,
-                        end_y: *end_y as u32,
-                        head_dim: *head_dim as u32,
-                        num_heads: *num_heads as u32,
-                        theta: *theta,
-                        repeat_factor: *repeat_factor as u32,
-                    });
-                } else {
-                    let win = vec![node.id, in_id];
-                    let max_binding = dev.device.limits().max_storage_buffer_binding_size;
-                    let fits = arena_span_bytes(&arena, &win) <= max_binding;
-                    let mut scratch = arena.scratch_off as u64;
-                    let (mut base, mut size, param_anchor) = arena_multi_op_window(
-                        &dev.device,
-                        &arena,
-                        &graph,
-                        &param_offsets,
-                        &mut scratch,
-                        &win,
-                    );
-                    if !fits && !param_anchor {
-                        base = arena_bind_window_covering_scratch_if_needed(
-                            &arena, base, size, scratch,
-                        );
-                    }
-                    let in_off = arena_off_in_bind_window(
-                        &graph,
-                        &param_offsets,
-                        &dev.device,
-                        &arena,
-                        &mut schedule,
-                        &mut scratch,
-                        in_id,
-                        &mut base,
-                        &mut size,
-                    );
-                    let p = AxialRope2dParams {
-                        batch,
-                        seq,
-                        hidden,
-                        end_x: *end_x as u32,
-                        end_y: *end_y as u32,
-                        head_dim: *head_dim as u32,
-                        num_heads: *num_heads as u32,
-                        repeat_factor: *repeat_factor as u32,
-                        theta: *theta,
-                        in_off,
-                        out_off: arena_local_off_elems(&arena, node.id, base),
-                        n_total: batch * seq * hidden,
-                    };
-                    schedule.push(Step::AxialRope2d { params: p });
-                    let sk = axial_rope2d_kernel(&dev.device);
-                    let u = emit_uniform(std::mem::size_of::<AxialRope2dParams>());
-                    let bg = bind_arena_window(&dev.device, sk, &arena, base, size, &u);
-                    uniforms.push(u);
-                    bind_groups.push(bg);
-                }
-            }
-            Op::BatchNormInference { eps } if arena_binds_whole_at_zero(&dev.device, &arena) => {
-                let x = node.inputs[0];
-                let xd = node.shape.dims();
-                let channels = xd.last().map_or(1, |d| d.unwrap_static() as u32);
-                let n: u32 = xd.iter().map(|d| d.unwrap_static() as u32).product();
-                let p = BatchNormInferenceParams {
-                    n,
-                    channels,
-                    eps: *eps,
-                    src_off: (arena.offset(x) / 4) as u32,
-                    gamma_off: (arena.offset(node.inputs[1]) / 4) as u32,
-                    beta_off: (arena.offset(node.inputs[2]) / 4) as u32,
-                    mean_off: (arena.offset(node.inputs[3]) / 4) as u32,
-                    var_off: (arena.offset(node.inputs[4]) / 4) as u32,
-                    dst_off: (arena.offset(node.id) / 4) as u32,
-                };
-                schedule.push(Step::BatchNormInference {
-                    params: p,
-                    threads: n,
-                });
-                let sk = batch_norm_inference_kernel(&dev.device);
-                let u = emit_uniform(std::mem::size_of::<BatchNormInferenceParams>());
-                let bg = bind_op_output_window(&dev.device, sk, &arena, node.id, &u);
-                uniforms.push(u);
-                bind_groups.push(bg);
             }
 
             // ── Native int8 `Quantize` / `Dequantize` path (`quant_i8.wgsl`) ── The affine table is
@@ -9621,146 +7007,6 @@ fn compile_static_with(
             other if crate::supported_ops::routes_to_cpu_host(other) => {
                 schedule.push(host_op_step(&graph, node, &arena));
             }
-            Op::FftButterflyStage { stage, n_fft } => {
-                let state = node.inputs[0];
-                let state_shape = &graph.node(state).shape;
-                assert_eq!(
-                    state_shape.dtype(),
-                    mahbot_rlx_ir::DType::F32,
-                    "mahbot-rlx-wgpu Op::FftButterflyStage requires F32 state"
-                );
-                let gate = node.inputs[1];
-                let rev = node.inputs[2];
-                let tw_re = node.inputs[3];
-                let tw_im = node.inputs[4];
-                let (base, size, offs) = window_offsets(
-                    &dev.device,
-                    &arena,
-                    &graph,
-                    &param_offsets,
-                    &mut schedule,
-                    &[node.id, state, gate, rev, tw_re, tw_im],
-                    &[state, gate, rev, tw_re, tw_im, node.id],
-                );
-                let state_off = offs[0];
-                let gate_off = offs[1];
-                let rev_off = offs[2];
-                let tw_re_off = offs[3];
-                let tw_im_off = offs[4];
-                let out_off = offs[5];
-                let batch = state_shape.dim(0).unwrap_static() as u32;
-                let half = *n_fft / 2;
-                let p = FftButterflyStageParams {
-                    batch,
-                    n_fft: *n_fft,
-                    stage: *stage,
-                    half,
-                    state_off,
-                    out_off,
-                    gate_off,
-                    rev_off,
-                    tw_re_off,
-                    tw_im_off,
-                    _p0: 0,
-                    _p1: 0,
-                };
-                schedule.push(Step::FftButterflyStage { params: p });
-                let u = emit_uniform(std::mem::size_of::<FftButterflyStageParams>());
-                let bg = bind_arena_window(
-                    &dev.device,
-                    fft_butterfly_stage_kernel(&dev.device),
-                    &arena,
-                    base,
-                    size,
-                    &u,
-                );
-                uniforms.push(u);
-                bind_groups.push(bg);
-            }
-            Op::ComplexNormSq => {
-                let src = node.inputs[0];
-                if graph.node(src).shape.dtype() != mahbot_rlx_ir::DType::C64 {
-                    panic!(
-                        "mahbot-rlx-wgpu ComplexNormSq: expected C64 input, got {:?}",
-                        graph.node(src).shape.dtype()
-                    );
-                }
-                let (base, size, offs) = window_offsets(
-                    &dev.device,
-                    &arena,
-                    &graph,
-                    &param_offsets,
-                    &mut schedule,
-                    &[node.id, src],
-                    &[src, node.id],
-                );
-                let src_off = offs[0];
-                let dst_off = offs[1];
-                let p = ComplexWirtingerParams {
-                    n: elems,
-                    a_off: src_off,
-                    b_off: 0,
-                    c_off: dst_off,
-                    _p0: 0,
-                    _p1: 0,
-                    _p2: 0,
-                    _p3: 0,
-                };
-                schedule.push(Step::ComplexNormSq { params: p });
-                let u = emit_uniform(std::mem::size_of::<ComplexWirtingerParams>());
-                let bg = bind_arena_window(
-                    &dev.device,
-                    complex_norm_sq_kernel(&dev.device),
-                    &arena,
-                    base,
-                    size,
-                    &u,
-                );
-                uniforms.push(u);
-                bind_groups.push(bg);
-            }
-            Op::Conjugate => {
-                let src = node.inputs[0];
-                if graph.node(src).shape.dtype() != mahbot_rlx_ir::DType::C64 {
-                    panic!(
-                        "mahbot-rlx-wgpu Conjugate: expected C64 input, got {:?}",
-                        graph.node(src).shape.dtype()
-                    );
-                }
-                let (base, size, offs) = window_offsets(
-                    &dev.device,
-                    &arena,
-                    &graph,
-                    &param_offsets,
-                    &mut schedule,
-                    &[node.id, src],
-                    &[src, node.id],
-                );
-                let src_off = offs[0];
-                let dst_off = offs[1];
-                let p = ComplexWirtingerParams {
-                    n: elems,
-                    a_off: src_off,
-                    b_off: 0,
-                    c_off: dst_off,
-                    _p0: 0,
-                    _p1: 0,
-                    _p2: 0,
-                    _p3: 0,
-                };
-                schedule.push(Step::ConjugateC64 { params: p });
-                let u = emit_uniform(std::mem::size_of::<ComplexWirtingerParams>());
-                let bg = bind_arena_window(
-                    &dev.device,
-                    conjugate_c64_kernel(&dev.device),
-                    &arena,
-                    base,
-                    size,
-                    &u,
-                );
-                uniforms.push(u);
-                bind_groups.push(bg);
-            }
             Op::DoubleSingle(op) => {
                 let ins: Vec<Vec<usize>> = node
                     .inputs
@@ -9883,186 +7129,6 @@ fn compile_static_with(
                 let bg = bind_arena_window(&dev.device, sk, &arena, base, size, &u);
                 uniforms.push(u);
                 bind_groups.push(bg);
-            }
-            Op::Scan { .. } => {
-                // Host fallback (no unified memory): compile the body once, loop it on the CPU against a readback
-                // of the arena span.
-                schedule.push(Step::ScanHost {
-                    desc: mahbot_rlx_cpu::rlx_scan_host_desc!(graph, node, |id| arena.offset(id)),
-                });
-            }
-            Op::While { .. } => {
-                schedule.push(host_op_step(&graph, node, &arena));
-            }
-            Op::ScatterNd { .. }
-            | Op::ScatterElements { .. }
-            | Op::GatherNd { .. }
-            | Op::GatherElements { .. } => {
-                let thunk = mahbot_rlx_cpu::rlx_indexing_thunk!(graph, node, |id| arena.offset(id))
-                    .force_indices_f32();
-
-                let is_scatter =
-                    matches!(node.op, Op::ScatterNd { .. } | Op::ScatterElements { .. });
-                let data_id = node.inputs[0];
-                let idx_id = node.inputs[1];
-                let upd_id = if is_scatter { node.inputs[2] } else { data_id };
-
-                let planned = if mahbot_rlx_ir::env::flag("RLX_WGPU_INDEXING_HOST") {
-                    None
-                } else {
-                    mahbot_rlx_gpu_host::indexing_plan::plan_indexing(&thunk)
-                };
-                let planned = planned.filter(|l| {
-                    !matches!(
-                        l.kind,
-                        IndexKind::ScatterElements {
-                            reduction: IndexReduction::Add,
-                            ..
-                        } | IndexKind::ScatterNd {
-                            reduction: IndexReduction::Add,
-                            ..
-                        }
-                    )
-                });
-
-                let Some(l) = planned else {
-                    schedule.push(Step::CpuIndexing { thunk });
-                    continue;
-                };
-
-                // Bind window over every operand: an absolute offset with an output-only binding is how
-                // FusedResidualLN wrote all zeros on F5-scale arenas. All four must land inside one window.
-                let (base, size, offs) = window_offsets(
-                    &dev.device,
-                    &arena,
-                    &graph,
-                    &param_offsets,
-                    &mut schedule,
-                    &[node.id, data_id, idx_id, upd_id],
-                    &[data_id, idx_id, upd_id, node.id],
-                );
-                let data_off = offs[0];
-                let idx_off = offs[1];
-                let upd_off = offs[2];
-                let dst_off = offs[3];
-
-                let meta_buf = dev.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("mahbot-rlx-wgpu indexing_nd meta"),
-                    size: (l.meta.len() * 4).max(4) as u64,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-                dev.queue
-                    .write_buffer(&meta_buf, 0, bytemuck::cast_slice(&l.meta));
-                let base_params = IndexingNdParams {
-                    n: l.n,
-                    data_off,
-                    idx_off,
-                    upd_off,
-                    dst_off,
-                    dst_len: l.dst_len,
-                    rank: 0,
-                    axis: 0,
-                    axis_dim: 0,
-                    k: 0,
-                    slice: 0,
-                    tuples_per_batch: 0,
-                    batch_stride: 0,
-                    reduction: 0,
-                    src_len: 0,
-                    flags: 0,
-                };
-
-                let mut emit = |params: IndexingNdParams, which: IndexingNdKernel| {
-                    let k = match which {
-                        IndexingNdKernel::GatherNd => gather_nd_kernel(&dev.device),
-                        IndexingNdKernel::GatherElements => gather_elements_kernel(&dev.device),
-                        IndexingNdKernel::ScatterElements => scatter_elements_kernel(&dev.device),
-                        IndexingNdKernel::ScatterNd => scatter_nd_reduce_kernel(&dev.device),
-                        IndexingNdKernel::CopySanitize => copy_sanitize_kernel(&dev.device),
-                    };
-                    let u = emit_uniform(std::mem::size_of::<IndexingNdParams>());
-                    let bg = dev.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("mahbot-rlx-wgpu indexing_nd bg"),
-                        layout: &k.bgl,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                    buffer: arena_bind_buf(&arena, base).0,
-                                    offset: arena_bind_buf(&arena, base).1,
-                                    size: {
-                                        let (b, lg) = arena_bind_buf(&arena, base);
-                                        aligned_bind_size(size, lg, b.size())
-                                    },
-                                }),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: u.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: meta_buf.as_entire_binding(),
-                            },
-                        ],
-                    });
-                    schedule.push(Step::IndexingNd {
-                        params,
-                        kernel: which,
-                    });
-                    uniforms.push(u);
-                    bind_groups.push(bg);
-                };
-
-                if let Some(pro) = l.prologue
-                    && l.dst_len > 0
-                {
-                    let mut p = base_params;
-                    p.n = l.dst_len;
-                    p.src_len = pro.src_len;
-                    p.flags = (pro.do_copy & 1) | ((pro.do_sanitize & 1) << 1);
-                    emit(p, IndexingNdKernel::CopySanitize);
-                }
-
-                let mut p = base_params;
-                let which = match l.kind {
-                    IndexKind::GatherNd {
-                        k,
-                        slice,
-                        tuples_per_batch,
-                        batch_stride,
-                    } => {
-                        p.k = k;
-                        p.slice = slice;
-                        p.tuples_per_batch = tuples_per_batch;
-                        p.batch_stride = batch_stride;
-                        IndexingNdKernel::GatherNd
-                    }
-                    IndexKind::GatherElements {
-                        rank,
-                        axis,
-                        axis_dim,
-                        data_len,
-                    } => {
-                        p.rank = rank;
-                        p.axis = axis;
-                        p.axis_dim = axis_dim;
-                        p.dst_len = data_len;
-                        IndexingNdKernel::GatherElements
-                    }
-                    IndexKind::ScatterElements { rank, axis, .. } => {
-                        p.rank = rank;
-                        p.axis = axis;
-                        IndexingNdKernel::ScatterElements
-                    }
-                    IndexKind::ScatterNd { k, slice, .. } => {
-                        p.k = k;
-                        p.slice = slice;
-                        IndexingNdKernel::ScatterNd
-                    }
-                };
-                emit(p, which);
             }
             Op::Custom { name, attrs, .. } => match name.as_str() {
                 crate::unfuse::STRIDED_BMM => {
@@ -10340,156 +7406,6 @@ fn compile_static_with(
                 }
                 other => panic!("mahbot-rlx-wgpu: unsupported Op::Custom('{other}')"),
             },
-            Op::GroupedMatMul => {
-                let in_id = node.inputs[0];
-                let w_id = node.inputs[1];
-                let idx_id = node.inputs[2];
-                let gd = mahbot_rlx_ir::shape::grouped_matmul_dims(
-                    &graph.node(in_id).shape,
-                    &graph.node(w_id).shape,
-                    Some(&node.shape),
-                )
-                .unwrap_or_else(|e| panic!("mahbot-rlx-wgpu: node {:?}: {e}", node.id));
-                let (m, k, n, ne) = (gd.m as u32, gd.k as u32, gd.n as u32, gd.num_experts as u32);
-                let p = GroupedMatmulParams {
-                    m,
-                    k,
-                    n,
-                    num_experts: ne,
-                    in_off: (arena.offset(in_id) / 4) as u32,
-                    w_off: (arena.offset(w_id) / 4) as u32,
-                    idx_off: (arena.offset(idx_id) / 4) as u32,
-                    out_off: (arena.offset(node.id) / 4) as u32,
-                };
-                schedule.push(Step::GroupedMatmul { params: p });
-                let gk = grouped_matmul_kernel(&dev.device);
-                let u = emit_uniform(std::mem::size_of::<GroupedMatmulParams>());
-                let bg = bind_op_output_window(&dev.device, gk, &arena, node.id, &u);
-                uniforms.push(u);
-                bind_groups.push(bg);
-            }
-            Op::DequantGroupedMatMul { scheme } => {
-                let in_id = node.inputs[0];
-                let w_id = node.inputs[1];
-                let idx_id = node.inputs[2];
-                let in_dims = graph.node(in_id).shape.dims();
-                let out_dims = node.shape.dims();
-                let m = in_dims[0].unwrap_static() as u32;
-                let k = in_dims[1].unwrap_static() as u32;
-                let n = out_dims[out_dims.len() - 1].unwrap_static() as u32;
-                let block_elems = scheme.gguf_block_size() as usize;
-                let block_bytes = scheme.gguf_block_bytes() as usize;
-                let slab_bytes = (k as usize * n as usize) / block_elems * block_bytes;
-                let total_bytes = graph.node(w_id).shape.num_elements().unwrap();
-                let ne = (total_bytes / slab_bytes.max(1)) as u32;
-                schedule.push(Step::DequantGroupedMatmulGguf {
-                    m,
-                    k,
-                    n,
-                    num_experts: ne,
-                    scheme_id: crate::gguf_host::gguf_scheme_id(*scheme),
-                    x_byte_off: arena.offset(in_id) as u64,
-                    w_byte_off: arena.offset(w_id) as u64,
-                    idx_byte_off: arena.offset(idx_id) as u64,
-                    out_byte_off: arena.offset(node.id) as u64,
-                });
-            }
-            Op::DequantGroupedMatMulMlx { scheme } => {
-                let in_id = node.inputs[0];
-                let in_dims = graph.node(in_id).shape.dims();
-                let out_dims = node.shape.dims();
-                let m = in_dims[in_dims.len() - 2].unwrap_static() as u32;
-                let k = in_dims[in_dims.len() - 1].unwrap_static() as u32;
-                let n = out_dims[out_dims.len() - 1].unwrap_static() as u32;
-                let ne = graph.node(node.inputs[2]).shape.dims()[0].unwrap_static() as u32;
-                schedule.push(Step::DequantGroupedMatmulMlxHost {
-                    m,
-                    k,
-                    n,
-                    num_experts: ne,
-                    scheme: *scheme,
-                    x_byte_off: arena.offset(in_id) as u64,
-                    w_byte_off: arena.offset(node.inputs[1]) as u64,
-                    scale_byte_off: arena.offset(node.inputs[2]) as u64,
-                    zp_byte_off: arena.offset(node.inputs[3]) as u64,
-                    idx_byte_off: arena.offset(node.inputs[4]) as u64,
-                    out_byte_off: arena.offset(node.id) as u64,
-                    scale_bf16: graph.node(node.inputs[2]).shape.dtype()
-                        == mahbot_rlx_ir::DType::BF16,
-                });
-            }
-            Op::TopK { k } => {
-                let in_id = node.inputs[0];
-                let in_dims = graph.node(in_id).shape.dims();
-                let inner = in_dims.last().unwrap().unwrap_static() as u32;
-                let outer: u32 = in_dims[..in_dims.len() - 1]
-                    .iter()
-                    .map(|d| d.unwrap_static() as u32)
-                    .product::<u32>()
-                    .max(1);
-                let p = TopKParams {
-                    outer,
-                    inner,
-                    k: *k as u32,
-                    in_off: (arena.offset(in_id) / 4) as u32,
-                    out_off: (arena.offset(node.id) / 4) as u32,
-                    _p0: 0,
-                    _p1: 0,
-                    _p2: 0,
-                };
-                schedule.push(Step::TopK { params: p });
-                let tk = topk_kernel(&dev.device);
-                let u = emit_uniform(std::mem::size_of::<TopKParams>());
-                let bg = bind_op_output_window(&dev.device, tk, &arena, node.id, &u);
-                uniforms.push(u);
-                bind_groups.push(bg);
-            }
-            Op::ScatterAdd { axis } => {
-                assert_eq!(
-                    *axis, 0,
-                    "mahbot-rlx-wgpu: ScatterAdd axis {{axis}} reached the backend; \
-                 LowerScatterAddAxis must run first"
-                );
-                let upd_id = node.inputs[0];
-                let idx_id = node.inputs[1];
-                let upd_dims = graph.node(upd_id).shape.dims();
-                let out_dims = node.shape.dims();
-                let num_updates = upd_dims[0].unwrap_static() as u32;
-                let trailing: u32 = upd_dims
-                    .iter()
-                    .skip(1)
-                    .map(|d| d.unwrap_static() as u32)
-                    .product::<u32>()
-                    .max(1);
-                let out_dim = out_dims[0].unwrap_static() as u32;
-                let out_total = out_dim * trailing;
-
-                let common = ScatterAddParams {
-                    op: 0,
-                    out_off: (arena.offset(node.id) / 4) as u32,
-                    upd_off: (arena.offset(upd_id) / 4) as u32,
-                    idx_off: (arena.offset(idx_id) / 4) as u32,
-                    out_total,
-                    num_updates,
-                    trailing,
-                    out_dim,
-                };
-                let sk = scatter_add_kernel(&dev.device);
-
-                schedule.push(Step::ScatterAdd { params: common });
-                let u0 = emit_uniform(std::mem::size_of::<ScatterAddParams>());
-                let bg0 = bind_op_output_window(&dev.device, sk, &arena, node.id, &u0);
-                uniforms.push(u0);
-                bind_groups.push(bg0);
-
-                let mut acc = common;
-                acc.op = 1;
-                schedule.push(Step::ScatterAdd { params: acc });
-                let u1 = emit_uniform(std::mem::size_of::<ScatterAddParams>());
-                let bg1 = bind_op_output_window(&dev.device, sk, &arena, node.id, &u1);
-                uniforms.push(u1);
-                bind_groups.push(bg1);
-            }
             Op::FusedResidualLN { has_bias, eps } => {
                 let x_id = node.inputs[0];
                 let r_id = node.inputs[1];
@@ -10583,48 +7499,6 @@ fn compile_static_with(
                 let frk = fused_residual_rms_norm_kernel(&dev.device);
                 let u = emit_uniform(std::mem::size_of::<FusedResidualRmsNormParams>());
                 let bg = bind_arena_window(&dev.device, frk, &arena, base, size, &u);
-                uniforms.push(u);
-                bind_groups.push(bg);
-            }
-            Op::AdaLayerNorm { norm, eps } => {
-                let x_id = node.inputs[0];
-                let scale_id = node.inputs[1];
-                let shift_id = node.inputs[2];
-                let in_dims = node.shape.dims();
-                let inner = in_dims[in_dims.len() - 1].unwrap_static() as u32;
-                let total: u32 = in_dims.iter().map(|d| d.unwrap_static() as u32).product();
-                let outer = total / inner.max(1);
-                let x_dims: Vec<usize> = node.shape.static_dims();
-                let mod_dims: Vec<usize> = graph.node(scale_id).shape.static_dims();
-                let lead_pack = ada_modulation_lead_pack(&x_dims, &mod_dims);
-                let (base, size, offs) = window_offsets(
-                    &dev.device,
-                    &arena,
-                    &graph,
-                    &param_offsets,
-                    &mut schedule,
-                    &[node.id, x_id, scale_id, shift_id],
-                    &[x_id, scale_id, shift_id],
-                );
-                let in_off = offs[0];
-                let scale_off = offs[1];
-                let shift_off = offs[2];
-                let out_off = arena_local_off_elems(&arena, node.id, base);
-                let p = AdaLayerNormParams {
-                    outer,
-                    inner,
-                    in_off,
-                    scale_off,
-                    shift_off,
-                    out_off,
-                    eps_bits: eps.to_bits(),
-                    layer_norm: u32::from(matches!(norm, AdaNormKind::LayerNorm)),
-                    lead_pack: lead_pack_uniform(lead_pack),
-                };
-                schedule.push(Step::AdaLayerNorm { params: p });
-                let ak = ada_layer_norm_kernel(&dev.device);
-                let u = emit_uniform(std::mem::size_of::<AdaLayerNormParams>());
-                let bg = bind_arena_window(&dev.device, ak, &arena, base, size, &u);
                 uniforms.push(u);
                 bind_groups.push(bg);
             }
@@ -10827,64 +7701,23 @@ fn compile_static_with(
                     }
                 }
             }
-            Op::If { .. } => {
-                panic!("mahbot-rlx-wgpu: Op::If leaked past LowerIf");
-            }
-            Op::RngNormal {
-                mean,
-                scale,
-                key,
-                op_seed,
-            } => {
-                let len = node.shape.num_elements().unwrap_or(0) as u32;
-                schedule.push(Step::RngNormalHost {
-                    dst_byte_off: arena.offset(node.id) as u32,
-                    len,
-                    mean: *mean,
-                    scale: *scale,
-                    key: *key,
-                    op_seed: *op_seed,
-                });
-            }
-            Op::RngUniform {
-                low,
-                high,
-                key,
-                op_seed,
-            } => {
-                let len = node.shape.num_elements().unwrap_or(0) as u32;
-                schedule.push(Step::RngUniformHost {
-                    dst_byte_off: arena.offset(node.id) as u32,
-                    len,
-                    low: *low,
-                    high: *high,
-                    key: *key,
-                    op_seed: *op_seed,
-                });
-            }
             other => panic!(
                 "mahbot-rlx-wgpu: op {other:?} not yet lowered (v2 covers Matmul, \
-                 Binary, Compare, Activation, Where — fall back to CPU/Metal/MLX)"
+                 Binary, Activation — fall back to CPU/Metal/MLX)"
             ),
         }
     }
 
-    if mahbot_rlx_ir::env::flag("RLX_WGPU_SCHEDULE")
-        || mahbot_rlx_ir::env::flag("RLX_DISPATCH_REPORT")
-    {
+    if mahbot_rlx_ir::env::flag("RLX_WGPU_SCHEDULE") {
         let mut counts: std::collections::BTreeMap<&'static str, usize> =
             std::collections::BTreeMap::new();
-        let mut fft_host = 0usize;
         for s in &schedule {
             *counts.entry(step_name(s)).or_insert(0) += 1;
-            if matches!(s, Step::FftHost { .. }) {
-                fft_host += 1;
-            }
         }
         let arena_mb = arena.size as f64 / (1u64 << 20) as f64;
         eprintln!(
             "[mahbot-rlx-wgpu] schedule: {} steps, arena={arena_mb:.1} MiB, \
-             fft_host={fft_host}, ceiling_hosted={ceiling_hosted}",
+             ceiling_hosted={ceiling_hosted}",
             schedule.len()
         );
         if ceiling_hosted > 0 {
@@ -10962,9 +7795,6 @@ fn compile_static_with(
             step_nodes.push(prev);
         }
     }
-    // The schedule's one placement invariant, checked before anything runs: see
-    // `assert_hosted_audio_step_placement`.
-    assert_hosted_audio_step_placement(&schedule);
     let coop_f16_vk = schedule_uses_coop_f16_vk(&schedule);
     drop(mark);
 
@@ -10972,7 +7802,6 @@ fn compile_static_with(
         graph,
         arena,
         dequant_slab: slab,
-        gdn_scratch_off,
         schedule,
         step_nodes,
         in_snapshot: false,
@@ -11009,7 +7838,6 @@ fn compile_static_with(
         state_feeds: Vec::new(),
         copy_staging: None,
         pending_read_indices: None,
-        rng,
         static_once_steps,
         gemv_setup: crate::gguf_gpu::GemvSetupCache::default(),
         static_once_done: false,

@@ -10,7 +10,7 @@
 
 use mahbot_rlx_fusion::pass::Pass;
 use mahbot_rlx_ir::bytes::{decode_le_vec, encode_le_vec};
-use mahbot_rlx_ir::op::{Activation, BinaryOp, CmpOp};
+use mahbot_rlx_ir::op::{Activation, BinaryOp};
 use mahbot_rlx_ir::{DType, Graph, NodeId, Op};
 use std::collections::{HashMap, HashSet};
 
@@ -152,23 +152,6 @@ pub(crate) fn evaluate(
                     BinaryOp::Shl => ((lhs[i] as i64) << (rhs[i] as i64)) as f32,
                     BinaryOp::Shr => ((lhs[i] as i64) >> (rhs[i] as i64)) as f32,
                 };
-            }
-            Some(out)
-        }
-        Op::Compare(op) => {
-            let out_dims = node.shape.try_static_dims()?;
-            let lhs = broadcast_to(inputs[0], &in_dims[0], &out_dims)?;
-            let rhs = broadcast_to(inputs[1], &in_dims[1], &out_dims)?;
-            for i in 0..total {
-                let t = match op {
-                    CmpOp::Eq => lhs[i] == rhs[i],
-                    CmpOp::Ne => lhs[i] != rhs[i],
-                    CmpOp::Lt => lhs[i] < rhs[i],
-                    CmpOp::Le => lhs[i] <= rhs[i],
-                    CmpOp::Gt => lhs[i] > rhs[i],
-                    CmpOp::Ge => lhs[i] >= rhs[i],
-                };
-                out[i] = if t { 1.0 } else { 0.0 };
             }
             Some(out)
         }

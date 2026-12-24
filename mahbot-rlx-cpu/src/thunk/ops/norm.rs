@@ -46,39 +46,6 @@ pub(crate) fn broadcast_row_offsets(x_dims: &[usize], mod_dims_in: &[usize], h: 
     offs
 }
 
-pub(crate) fn compile_ada_layer_norm(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
-    let CompileCtx { graph, arena, .. } = *cx;
-    let Op::AdaLayerNorm { norm, eps } = &node.op else {
-        unreachable!()
-    };
-    {
-        let h = node.shape.dim(node.shape.rank() - 1).unwrap_static();
-        let total = node.shape.num_elements().unwrap();
-        let x_dims = graph.node(node.inputs[0]).shape.static_dims();
-        let scale_shape = &graph.node(node.inputs[1]).shape;
-        debug_assert_eq!(
-            scale_shape.dims(),
-            graph.node(node.inputs[2]).shape.dims(),
-            "AdaLayerNorm: scale and shift must share a shape"
-        );
-        let mod_dims = scale_shape.static_dims();
-        let mod_len = mod_dims.iter().product::<usize>();
-        let mod_off = broadcast_row_offsets(&x_dims, &mod_dims, h);
-        Thunk::AdaLayerNorm {
-            src: node_offset(arena, node.inputs[0]),
-            scale: node_offset(arena, node.inputs[1]),
-            shift: node_offset(arena, node.inputs[2]),
-            dst: node_offset(arena, node.id),
-            rows: (total / h) as u32,
-            h: h as u32,
-            eps: *eps,
-            layer_norm: matches!(norm, mahbot_rlx_ir::op::AdaNormKind::LayerNorm),
-            mod_len: mod_len as u32,
-            mod_off,
-        }
-    }
-}
-
 pub(crate) fn compile_gated_residual(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     debug_assert!(matches!(node.op, Op::GatedResidual));
@@ -201,57 +168,6 @@ pub(crate) fn compile_layer_norm(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>
     }
 }
 
-pub(crate) fn compile_group_norm(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
-    let CompileCtx { graph, arena, .. } = *cx;
-    let Op::GroupNorm { num_groups, eps } = &node.op else {
-        unreachable!()
-    };
-    {
-        let in_shape = &graph.node(node.inputs[0]).shape;
-        let (n, c, h, w) = conv_nchw_dims(in_shape);
-        Thunk::GroupNorm {
-            src: node_offset(arena, node.inputs[0]),
-            g: node_offset(arena, node.inputs[1]),
-            b: node_offset(arena, node.inputs[2]),
-            dst: node_offset(arena, node.id),
-            n,
-            c,
-            h,
-            w,
-            num_groups: *num_groups as u32,
-            eps: *eps,
-        }
-    }
-}
-
-pub(crate) fn compile_batch_norm_inference(
-    node: &mahbot_rlx_ir::Node,
-    cx: &CompileCtx<'_>,
-) -> Thunk {
-    let CompileCtx { graph, arena, .. } = *cx;
-    let Op::BatchNormInference { eps } = &node.op else {
-        unreachable!()
-    };
-    {
-        let in_shape = &graph.node(node.inputs[0]).shape;
-        let rank = in_shape.rank();
-        let channels = in_shape.dim(rank - 1).unwrap_static();
-        let total = in_shape.num_elements().unwrap_or(0);
-        let count = (total / channels.max(1)) as u32;
-        Thunk::BatchNormInference {
-            src: node_offset(arena, node.inputs[0]),
-            g: node_offset(arena, node.inputs[1]),
-            b: node_offset(arena, node.inputs[2]),
-            mean: node_offset(arena, node.inputs[3]),
-            var: node_offset(arena, node.inputs[4]),
-            dst: node_offset(arena, node.id),
-            count,
-            channels: channels as u32,
-            eps: *eps,
-        }
-    }
-}
-
 pub(crate) fn compile_layer_norm2d(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::LayerNorm2d { eps } = &node.op else {
@@ -337,87 +253,6 @@ pub(crate) fn exec_layer_norm(t: &Thunk, base: *mut u8) {
 }
 
 #[inline(always)]
-pub(crate) fn exec_group_norm(t: &Thunk, base: *mut u8) {
-    let Thunk::GroupNorm {
-        src,
-        g,
-        b,
-        dst,
-        n,
-        c,
-        h,
-        w,
-        num_groups,
-        eps,
-    } = t
-    else {
-        unreachable!()
-    };
-    {
-        let (n, c, h, w) = (*n as usize, *c as usize, *h as usize, *w as usize);
-        let plane = c * h * w;
-        unsafe {
-            // Per-batch plane stride is `plane` *f32 elements*; `base` is a byte pointer, so advance by `plane *
-            // size_of::<f32>()`.
-            let stride = plane * std::mem::size_of::<f32>();
-            for ni in 0..n {
-                let input = sl(*src, base.add(ni * stride), plane);
-                let gamma = sl(*g, base, c);
-                let beta = sl(*b, base, c);
-                let output = sl_mut(*dst, base.add(ni * stride), plane);
-                crate::kernels::group_norm_nchw(
-                    input,
-                    gamma,
-                    beta,
-                    output,
-                    1,
-                    c,
-                    h,
-                    w,
-                    *num_groups as usize,
-                    *eps,
-                );
-            }
-        }
-    }
-}
-
-#[inline(always)]
-pub(crate) fn exec_batch_norm_inference(t: &Thunk, base: *mut u8) {
-    let Thunk::BatchNormInference {
-        src,
-        g,
-        b,
-        mean,
-        var,
-        dst,
-        count,
-        channels,
-        eps,
-    } = t
-    else {
-        unreachable!()
-    };
-    {
-        let count = *count as usize;
-        let c = *channels as usize;
-        let n = count * c;
-        unsafe {
-            crate::kernels::batch_norm_inference(
-                sl(*src, base, n),
-                sl(*g, base, c),
-                sl(*b, base, c),
-                sl(*mean, base, c),
-                sl(*var, base, c),
-                sl_mut(*dst, base, n),
-                c,
-                *eps,
-            );
-        }
-    }
-}
-
-#[inline(always)]
 pub(crate) fn exec_layer_norm2d(t: &Thunk, base: *mut u8) {
     let Thunk::LayerNorm2d {
         src,
@@ -468,114 +303,6 @@ pub(crate) fn exec_rms_norm(t: &Thunk, base: *mut u8) {
             let beta = sl(*b, base, h);
             let output = sl_mut(*dst, base, rows * h);
             crate::kernels::rms_norm_rows(input, gamma, beta, output, rows, h, *eps);
-        }
-    }
-}
-
-/// One row of DiT adaLN-Zero modulation: `out = norm(in)·(1+scale)+shift`.
-#[inline(always)]
-fn ada_modulate_row(
-    in_row: &[f32],
-    scale: &[f32],
-    shift: &[f32],
-    out_row: &mut [f32],
-    h: usize,
-    eps: f32,
-    layer_norm: bool,
-) {
-    let inv_h = 1.0 / h as f32;
-    let (mean, inv) = if layer_norm {
-        let mut sum = 0f32;
-        let mut sumsq = 0f32;
-        for &v in in_row {
-            sum += v;
-            sumsq += v * v;
-        }
-        let mean = sum * inv_h;
-        let var = (sumsq * inv_h - mean * mean).max(0.0);
-        (mean, (var + eps).sqrt().recip())
-    } else {
-        let mut sumsq = 0f32;
-        for &v in in_row {
-            sumsq += v * v;
-        }
-        (0.0, (sumsq * inv_h + eps).sqrt().recip())
-    };
-    for i in 0..h {
-        let n = (in_row[i] - mean) * inv;
-        out_row[i] = n * (1.0 + scale[i]) + shift[i];
-    }
-}
-
-/// DiT adaLN-Zero modulation `out = norm(x)·(1+scale)+shift` (row-parallel).
-#[inline(always)]
-pub(crate) fn exec_ada_layer_norm(t: &Thunk, base: *mut u8) {
-    let Thunk::AdaLayerNorm {
-        src,
-        scale,
-        shift,
-        dst,
-        rows,
-        h,
-        eps,
-        layer_norm,
-        mod_len,
-        mod_off,
-    } = t
-    else {
-        unreachable!()
-    };
-    {
-        let (nrows, h) = (*rows as usize, *h as usize);
-        let eps = *eps;
-        let ln = *layer_norm;
-        let mlen = *mod_len as usize;
-        unsafe {
-            let input = sl(*src, base, nrows * h);
-            let output = sl_mut(*dst, base, nrows * h);
-            let scale_s = sl(*scale, base, mlen);
-            let shift_s = sl(*shift, base, mlen);
-            if nrows >= 4 && nrows * h >= 30_000 {
-                let i_ptr = input.as_ptr() as usize;
-                let o_ptr = output.as_mut_ptr() as usize;
-                let sc_ptr = scale_s.as_ptr() as usize;
-                let sh_ptr = shift_s.as_ptr() as usize;
-                let mo_ptr = mod_off.as_ptr() as usize;
-                crate::pool::par_for(nrows, 4, &|off, cnt| {
-                    let inp =
-                        std::slice::from_raw_parts((i_ptr as *const f32).add(off * h), cnt * h);
-                    let out =
-                        std::slice::from_raw_parts_mut((o_ptr as *mut f32).add(off * h), cnt * h);
-                    let sc_all = std::slice::from_raw_parts(sc_ptr as *const f32, mlen);
-                    let sh_all = std::slice::from_raw_parts(sh_ptr as *const f32, mlen);
-                    let mo = std::slice::from_raw_parts(mo_ptr as *const u32, nrows);
-                    for row in 0..cnt {
-                        let mo_i = mo[off + row] as usize;
-                        ada_modulate_row(
-                            &inp[row * h..(row + 1) * h],
-                            &sc_all[mo_i..mo_i + h],
-                            &sh_all[mo_i..mo_i + h],
-                            &mut out[row * h..(row + 1) * h],
-                            h,
-                            eps,
-                            ln,
-                        );
-                    }
-                });
-            } else {
-                for row in 0..nrows {
-                    let mo_i = mod_off[row] as usize;
-                    ada_modulate_row(
-                        &input[row * h..(row + 1) * h],
-                        &scale_s[mo_i..mo_i + h],
-                        &shift_s[mo_i..mo_i + h],
-                        &mut output[row * h..(row + 1) * h],
-                        h,
-                        eps,
-                        ln,
-                    );
-                }
-            }
         }
     }
 }
@@ -646,30 +373,6 @@ pub(crate) fn exec_gated_residual(t: &Thunk, base: *mut u8) {
                 }
             }
         }
-    }
-}
-
-/// Host fallback for NCHW group norm (unified-memory arena).
-pub unsafe fn execute_group_norm_nchw_f32(
-    src: usize,
-    g: usize,
-    b: usize,
-    dst: usize,
-    n: usize,
-    c: usize,
-    h: usize,
-    w: usize,
-    num_groups: usize,
-    eps: f32,
-    base: *mut u8,
-) {
-    let plane = c * h * w;
-    for ni in 0..n {
-        let input = unsafe { sl(src + ni * plane * std::mem::size_of::<f32>(), base, plane) };
-        let gamma = unsafe { sl(g, base, c) };
-        let beta = unsafe { sl(b, base, c) };
-        let output = unsafe { sl_mut(dst + ni * plane * std::mem::size_of::<f32>(), base, plane) };
-        crate::kernels::group_norm_nchw(input, gamma, beta, output, 1, c, h, w, num_groups, eps);
     }
 }
 

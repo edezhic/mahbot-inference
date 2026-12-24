@@ -156,10 +156,8 @@ fn classify_gate_y(
     mul_id: NodeId,
     is_output: &HashMap<NodeId, ()>,
 ) -> Option<Match> {
-    // DiT gated residual is `x + gate·y` with distinct streams. Rejecting
-    // `y == x` is required so we do not absorb AdaLayerNorm's unfuse
-    // middle `n + n·expand(scale)` (which would otherwise look like
-    // GatedResidual(n, n, scale) / GatedResidual(n, expand(scale), n)).
+    // DiT gated residual is `x + gate·y` with distinct streams; `y == x`
+    // would fold a residual add into a gated residual instead.
     if y_side == x_id {
         return None;
     }

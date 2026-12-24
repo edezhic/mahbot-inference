@@ -12,8 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// loaded. Keyed by **backend and adapter**, not just the chip: wgpu runs over Metal, Vulkan, DX12
 /// and GL, and which matmul path wins differs per backend at least as much as per GPU — Metal's
 /// `simdgroup_float8x8` CoopF32 and the portable 8×8 CoopF32 a discrete Vulkan adapter reaches are
-/// different kernels with different eligibility, and a bf16 weight param keeps the packed path on
-/// Metal.
+/// different kernels with different eligibility.
 pub fn gpu_arch() -> &'static mahbot_rlx_gpu_dispatch::dispatch::GpuArch {
     static ARCH: OnceLock<mahbot_rlx_gpu_dispatch::dispatch::GpuArch> = OnceLock::new();
     ARCH.get_or_init(|| {

@@ -2,13 +2,9 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// 3D NCDHW transposed conv (output-centric gather).
-// Weight: [c_in, c_out/groups, kd, kh, kw] (PyTorch ConvTranspose3d).
-//
-// This module carries both transposed-conv entry points and the gather they
-// share: `conv_transpose3d` and `conv_transpose2d`, the latter being the same
-// gather with the depth axis pinned to one (see its comment below). The file
-// keeps its `3d` name so that a path upstream has no reason to move stays put.
+// 2-D NCHW transposed conv (output-centric gather), entry point
+// `conv_transpose2d`.
+// Weight: [c_in, c_out/groups, kh, kw] (PyTorch ConvTranspose2d).
 
 struct Params {
     n: u32, c_in: u32, c_out: u32,
@@ -20,14 +16,13 @@ struct Params {
     dd: u32, dh: u32, dw: u32,
     groups: u32,
     in_off: u32, w_off: u32, out_off: u32,
-    _p0: u32,
 };
 
 @group(0) @binding(0) var<storage, read_write> arena: array<f32>;
 @group(0) @binding(1) var<uniform>              params: Params;
 
 // Output-centric gather over the flattened [n, c_out, d_out, h_out, w_out]
-// output; the two entry points below share this body.
+// output; `conv_transpose2d` below is its 2-D NCHW entry point.
 fn conv_transpose_gather(i: u32) {
     let wo = i % params.w_out;
     let q1 = i / params.w_out;
@@ -74,21 +69,11 @@ fn conv_transpose_gather(i: u32) {
     arena[params.out_off + i] = acc;
 }
 
-@compute @workgroup_size(64)
-fn conv_transpose3d(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) ngs: vec3<u32>) {
-    let total = params.n * params.c_out * params.d_out * params.h_out * params.w_out;
-    let i = gid.x + gid.y * ngs.x * 64u;
-    if (i >= total) { return; }
-    conv_transpose_gather(i);
-}
-
-// The 2-D NCHW form is this same gather with the depth axis pinned to one
-// (`d = d_out = kd = sd = 1`, `pd = 0`, `dd = 1`), which is how
-// `Op::ConvTranspose2d` is lowered outside the family
+// The 2-D NCHW transposed conv entry point: the gather above with the depth
+// axis pinned to one (`d = d_out = kd = sd = 1`, `pd = 0`, `dd = 1`), which is
+// how `Op::ConvTranspose2d` is lowered outside the family
 // `conv_transpose2d_tiled.wgsl` serves (`lower.rs`'s
-// `conv_transpose2d_tiled_fits` is that boundary). Its own entry point (and so
-// its own pipeline) keeps the 3-D name out of every route report of that
-// operation.
+// `conv_transpose2d_tiled_fits` is that boundary).
 @compute @workgroup_size(64)
 fn conv_transpose2d(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) ngs: vec3<u32>) {
     let total = params.n * params.c_out * params.d_out * params.h_out * params.w_out;

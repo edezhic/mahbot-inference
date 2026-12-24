@@ -88,7 +88,7 @@ pub fn promote_to_f64(g: &Graph) -> PromotedF64 {
 
 fn index_operands(op: &Op) -> &'static [usize] {
     match op {
-        Op::Gather { .. } | Op::GatherElements { .. } | Op::GatherNd { .. } => &[1],
+        Op::Gather { .. } => &[1],
         _ => &[],
     }
 }

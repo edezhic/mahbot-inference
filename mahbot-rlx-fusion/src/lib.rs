@@ -5,82 +5,38 @@
 //! MIR fusion passes and fused-op decomposition.
 
 pub mod analysis;
-pub mod control_flow;
 pub mod fk_fusion;
 pub mod fk_graphs;
 pub mod fusion;
-pub mod fusion_fragment;
 pub mod fusion_report;
 pub mod graph_rewrite;
 pub mod limits;
-pub mod lower_attention;
-pub mod lower_axial_rope2d;
-pub mod lower_conv_im2col;
-pub mod lower_conv_transpose2d;
-pub mod lower_cumulative;
-pub mod lower_dot_general;
-pub mod lower_dynamic_update_slice;
-pub mod lower_fma;
-pub mod lower_histogram;
 pub mod lower_kv_append;
-pub mod lower_logical_kernels;
 pub mod lower_pad;
-pub mod lower_pocketfft;
 pub mod lower_reduce_axes;
-pub mod lower_roll;
-pub mod lower_scatter_add;
-pub mod lower_slice;
 pub mod lower_softmax;
 pub mod lower_structural;
-pub mod lower_vae_ops;
 pub mod pass;
 pub mod region_kernel;
 pub mod rewriter;
 pub mod unfuse;
 
-pub use control_flow::{
-    LowerControlFlow, LowerIf, LowerScan, inline_if, inline_subgraph_into,
-    inline_subgraph_into_outputs, maybe_unroll_scans, maybe_unroll_scans_budget, unroll_scan,
-    unroll_while,
-};
-pub use fk_fusion::{
-    DecomposeFusionRegions, FuseBatchPreprocess, FuseRegionPrologue, MarkBatchSliceRegions,
-    MarkTransformRegions,
-};
+pub use fk_fusion::{DecomposeFusionRegions, FuseBatchPreprocess, MarkBatchSliceRegions};
 pub use fk_graphs::nchw;
 pub use fusion::{
-    FuseAdaLayerNorm, FuseAttentionBlock, FuseConvAffineAct, FuseConvBiasAct, FuseGatedResidual,
-    FuseMatMulBiasAct, FuseMatMulResidual, FuseResidualLN, FuseResidualRmsNorm, FuseRmsNormReshape,
-    FuseSharedInputMatMul, FuseSwiGLU, FuseSwiGLUDualMatmul, FuseTransformerLayer,
-    MarkElementwiseRegions, UnfuseElementwiseRegions, clip_elementwise_regions,
-    fusible_conv_activation,
-};
-pub use fusion_fragment::{
-    FusionFragment, FusionRole, fusion_fragments, is_registered_transform_op,
-    prologue_for_transform_op, register_fusion_fragment, transform_chain_eligible,
+    FuseConvAffineAct, FuseConvBiasAct, FuseGatedResidual, FuseMatMulBiasAct, FuseResidualLN,
+    FuseResidualRmsNorm, FuseRmsNormReshape, FuseSharedInputMatMul, FuseSwiGLU,
+    FuseSwiGLUDualMatmul, MarkElementwiseRegions, UnfuseElementwiseRegions,
+    clip_elementwise_regions, fusible_conv_activation,
 };
 pub use fusion_report::{FusionReport, MissReason, MissedFusion};
 pub use limits::{FusionLimits, active_fusion_limits, with_fusion_limits};
-pub use lower_axial_rope2d::{LowerAxialRope2d, lower_axial_rope2d};
-pub use lower_conv_im2col::{LowerConvIm2col, lower_conv_im2col};
-pub use lower_conv_transpose2d::{LowerConvTranspose2d, lower_conv_transpose2d};
-pub use lower_cumulative::LowerCumulative;
-pub use lower_dot_general::LowerDotGeneral;
-pub use lower_fma::LowerFma;
-pub use lower_histogram::{LowerHistogram, lower_histogram};
-pub use lower_logical_kernels::lower_logical_kernels;
 pub use lower_pad::{LowerPad, lower_pad};
 pub use lower_reduce_axes::LowerNonLastAxisReduce;
-pub use lower_roll::{LowerRoll, lower_roll};
-pub use lower_scatter_add::{LowerScatterAddAxis, lower_scatter_add};
-pub use lower_slice::{LowerSlice, lower_slice};
 pub use lower_softmax::{LowerSoftmaxAxis, lower_softmax};
 pub use lower_structural::LowerStructural;
-pub use lower_vae_ops::{LowerBatchNormInference, LowerGroupNorm, LowerResizeNearest2x};
 pub use pass::{
     Pass, register_ir_pass, registered_ir_passes, run_passes, run_registered_ir_passes,
 };
 pub use region_kernel::with_region_kernel_activation_subs;
-pub use unfuse::{
-    inline_unfused_op, unfuse_dit_modulation, unfuse_fused_ops, unfuse_gated_delta_net_always,
-};
+pub use unfuse::{inline_unfused_op, unfuse_fused_ops};

@@ -45,7 +45,7 @@ impl Pass for MarkElementwiseRegions {
                     a.region_fusable() && crate::region_kernel::region_kernel_honours_activation(*a)
                 }
                 Op::Binary(b) => b.region_fusable(),
-                Op::Cast { .. } | Op::Compare(_) | Op::Where => true,
+                Op::Cast { .. } => true,
                 _ => false,
             }
         };
@@ -86,7 +86,7 @@ impl Pass for MarkElementwiseRegions {
             // Each input must be either the output's own shape or a strict trailing
             // broadcast of it (`mahbot_rlx_ir::region_encode::region_input_modulus` is the
             // rule and says what a mid-axis singleton does). Anything the encoding
-            // cannot express stays an ordinary Binary/Compare/Where node, which the
+            // cannot express stays an ordinary Binary node, which the
             // backend computes correctly. Judged per node as well as per region, so a
             // node the encoding cannot express breaks the chain instead of being
             // carried into a region the analysis check below would decline whole —
@@ -313,14 +313,6 @@ impl Pass for MarkElementwiseRegions {
                             Op::Binary(op) => {
                                 ChainStep::Binary(*op, resolve(n.inputs[0]), resolve(n.inputs[1]))
                             }
-                            Op::Compare(op) => {
-                                ChainStep::Compare(*op, resolve(n.inputs[0]), resolve(n.inputs[1]))
-                            }
-                            Op::Where => ChainStep::Where(
-                                resolve(n.inputs[0]),
-                                resolve(n.inputs[1]),
-                                resolve(n.inputs[2]),
-                            ),
                             _ => unreachable!("non-chain-eligible op in region"),
                         };
                         chain.push(step);
@@ -361,8 +353,6 @@ impl Pass for MarkElementwiseRegions {
                             num_inputs: external_inputs.len() as u32,
                             scalar_input_mask,
                             input_modulus,
-                            prologue: RegionPrologue::None,
-                            prologue_input: 0,
                         },
                         &external_inputs,
                         graph.node(tail).shape.clone(),
@@ -401,7 +391,7 @@ impl Pass for MarkElementwiseRegions {
 // ── PLAN L2 fallback: UnfuseElementwiseRegions ───────────────────────
 //
 // Decompose `Op::ElementwiseRegion` back into its constituent atomic
-// ops (Activation / Cast / Binary / Compare). The output of the
+// ops (Activation / Cast / Binary). The output of the
 // region is replaced with the result of the chain's last step;
 // internal step results become individual nodes wired into the rest
 // of the graph. Used by backends that don't have a native region

@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use mahbot_rlx_ir::op::{Activation, BinaryOp, CmpOp, ReduceOp};
+use mahbot_rlx_ir::op::{Activation, BinaryOp, ReduceOp};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MatmulCompute {
@@ -16,7 +16,6 @@ pub(crate) enum MatmulCompute {
     CoopF16Vk,
     CoopF16F32Acc,
     CoopF16F32AccScratch,
-    Bf16Packed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,29 +25,7 @@ pub(crate) enum MatmulQkvKind {
     CoopF16Vk,
 }
 
-pub(crate) fn fft_dtype_tag(dtype: mahbot_rlx_ir::DType) -> u32 {
-    match dtype {
-        mahbot_rlx_ir::DType::F32 => 0,
-        mahbot_rlx_ir::DType::F64 => 1,
-        mahbot_rlx_ir::DType::C64 => 2,
-        other => panic!("mahbot-rlx-wgpu Op::Fft: unsupported dtype {other:?}"),
-    }
-}
-
-pub(crate) fn fft_dtype_from_tag(tag: u32) -> mahbot_rlx_ir::DType {
-    match tag {
-        0 => mahbot_rlx_ir::DType::F32,
-        1 => mahbot_rlx_ir::DType::F64,
-        2 => mahbot_rlx_ir::DType::C64,
-        other => panic!("mahbot-rlx-wgpu Op::Fft: bad dtype tag {other}"),
-    }
-}
-
 pub(crate) fn binary_op_id(op: BinaryOp) -> u32 {
-    op.opcode()
-}
-
-pub(crate) fn compare_op_id(op: CmpOp) -> u32 {
     op.opcode()
 }
 
@@ -75,13 +52,6 @@ pub(crate) fn matmul_b_from_f16(precision: MatmulCompute, b_is_param: bool) -> b
                     | MatmulCompute::CoopF16Vk
                     | MatmulCompute::CoopF16F32Acc
             ))
-}
-
-/// True when a matmul reads its weight `B` from the packed-BF16 side buffer (`bf16_weight_buffer`)
-/// instead of the arena — so the arena window must cover only the activation + output, never the
-/// weight.
-pub(crate) fn matmul_b_from_packed_bf16(precision: MatmulCompute, b_is_param: bool) -> bool {
-    b_is_param && precision == MatmulCompute::Bf16Packed
 }
 
 /// The geometry `matmul_coop_f16_f32acc` admits, `(m, n, k)`: a cooperative store cannot be masked

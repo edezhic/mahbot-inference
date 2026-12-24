@@ -11,8 +11,6 @@ use mahbot_rlx_ir::lir::LirModule;
 #[cfg(feature = "cpu")]
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
-#[cfg(feature = "cpu")]
-use std::sync::Arc;
 
 use crate::cpu_low_precision;
 
@@ -163,7 +161,6 @@ mod capabilities_tests {
         let exec = be.compile(g, &CompileOptions::default());
         let caps = exec.capabilities();
         assert!(caps.clone);
-        assert!(caps.moe);
         assert!(caps.persistent_handles);
         assert!(caps.typed_io);
         assert!(caps.active_extent);
@@ -173,7 +170,6 @@ mod capabilities_tests {
             caps.enabled_names(),
             vec![
                 "clone",
-                "moe",
                 "persistent_handles",
                 "gpu_handles",
                 "kv_resident",
@@ -283,37 +279,6 @@ pub trait ExecutableGraph: Send {
     }
 
     fn release_scratch(&mut self) {}
-
-    /// Override RNG policy for in-graph random ops without recompiling.
-    fn set_rng(&mut self, rng: mahbot_rlx_ir::RngOptions) {
-        let _ = rng;
-    }
-
-    /// Current RNG policy (default when the backend does not override).
-    fn rng(&self) -> mahbot_rlx_ir::RngOptions {
-        mahbot_rlx_ir::RngOptions::default()
-    }
-
-    /// TIDE merged placement mask (union across MoE layers). CPU: stats + host path.
-    fn set_moe_resident_experts(&mut self, _mask: &[bool]) {}
-
-    /// Per MoE layer placement (`masks[layer][expert]`). Preferred over merged on CPU.
-    fn set_moe_resident_experts_per_layer(&mut self, _masks: &[&[bool]]) {}
-
-    /// Capture MoE router TopK indices on the next CPU forward (TIDE refresh).
-    fn enable_moe_topk_capture(&mut self, _num_experts: usize) -> bool {
-        false
-    }
-
-    /// Take captured per-layer expert indices (one vec per MoE TopK in order).
-    fn take_moe_topk_capture(&mut self) -> Option<Vec<Vec<u32>>> {
-        None
-    }
-
-    /// MoE GroupedMatMul residency accounting from the last forward (CPU).
-    fn take_moe_residency_stats(&mut self) -> Option<crate::MoeResidencyStats> {
-        None
-    }
 
     /// Bind a persistent buffer handle (KV-cache, training state, etc.).
     /// The buffer lives across run() calls and is not in the arena.
@@ -705,37 +670,19 @@ fn prepare_fused_graph(
     supported_ops: &[mahbot_rlx_ir::OpKind],
     backend_name: &str,
 ) -> Graph {
-    let (mut graph, report) = mahbot_rlx_compile::prepare_graph_for_backend_with_report(
-        graph,
-        backend_name,
-        supported_ops,
-        options.kernel_dispatch,
-    );
-    mahbot_rlx_compile::maybe_log_dispatch_report(&report);
-    if !report.compile_ready {
+    let graph = mahbot_rlx_compile::rewrite_for_backend(graph, supported_ops);
+    if let Err(errors) = mahbot_rlx_compile::legalize_for_backend(&graph, supported_ops) {
         panic!(
-            "{}\n{}",
-            mahbot_rlx_compile::format_legalize_error(backend_name, &report.still_unsupported),
-            mahbot_rlx_compile::format_dispatch_report(&report)
+            "{}",
+            mahbot_rlx_compile::format_legalize_error(backend_name, &errors)
         );
     }
-    if supported_ops.contains(&mahbot_rlx_ir::OpKind::Scan) {
-        graph = apply_scan_device_preference(graph, options);
-    }
-    graph = crate::precompile::post_fusion_cleanup(graph, options);
+    let mut graph = crate::precompile::post_fusion_cleanup(graph, options);
     if let Some(p) = options.policy.clone() {
         use mahbot_rlx_fusion::Pass as _;
         graph = mahbot_rlx_compile::AutoMixedPrecision::new(p).run(graph);
     }
     graph
-}
-
-/// Short-length + small-budget Scan unroll so GPU backends run the body on-device.
-#[cfg_attr(not(feature = "cpu"), allow(unused_variables))]
-fn apply_scan_device_preference(graph: Graph, options: &CompileOptions) -> Graph {
-    #[cfg(feature = "cpu")]
-    let graph = mahbot_rlx_cpu::rlx_maybe_unroll_scans!(graph, options.scan_unroll_max_length);
-    mahbot_rlx_fusion::maybe_unroll_scans_budget(graph, 4096)
 }
 
 #[allow(dead_code)]

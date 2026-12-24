@@ -18,11 +18,9 @@ members = [
     # Model-file and weight-format readers.
     "mahbot-rlx-gguf",
     "mahbot-rlx-mlx-io",
-    # The numerics the graphs use: exp/log/tanh, libm, the FFT, argmax/top-k.
+    # The numerics the graphs use: exp/log/tanh, libm, argmax.
     "mahbot-rlx-fastmath",
     "mahbot-rlx-libm",
-    "mahbot-rlx-linux-ref",
-    "mahbot-rlx-pocketfft",
     # The warm-tier activation kernels both devices link.
     "mahbot-rlxsl",
     # The `libm` that naga and num-traits answer through (`[patch.crates-io]`).
@@ -54,8 +52,6 @@ mahbot-rlx-gguf = { path = "mahbot-rlx-gguf", version = "0.4.0" }
 mahbot-rlx-mlx-io = { path = "mahbot-rlx-mlx-io", version = "0.4.0" }  # shared host dequant
 mahbot-rlx-fastmath = { path = "mahbot-rlx-fastmath", version = "0.4.0" }
 mahbot-rlx-libm = { path = "mahbot-rlx-libm", version = "0.4.0" }
-mahbot-rlx-linux-ref = { path = "mahbot-rlx-linux-ref", version = "0.4.0" }
-mahbot-rlx-pocketfft = { path = "mahbot-rlx-pocketfft", version = "0.4.0" }
 mahbot-rlxsl = { path = "mahbot-rlxsl", version = "0.4.0" }
 
 [workspace.lints.rust]

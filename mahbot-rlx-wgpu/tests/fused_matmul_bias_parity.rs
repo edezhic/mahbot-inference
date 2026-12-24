@@ -68,7 +68,7 @@ fn fused_matmul_bias_matches_cpu_at_trunk_shapes() {
         (vec![2, 320], 768, 768, false),
         (vec![2, 320], 768, 3072, true),
         (vec![2, 320], 3072, 768, false),
-        (vec![2], 768, 768, false), // adaLN-style: a 2-row conditioning vector
+        (vec![2], 768, 768, false), // conditioning-style: a 2-row vector
     ] {
         let Some((r1, r2)) = case(&lead, k, n, gelu) else {
             return;

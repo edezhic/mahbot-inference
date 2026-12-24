@@ -113,7 +113,7 @@ fn ref_layer_norm_one_pass(
 }
 
 #[cfg(feature = "gpu")]
-fn argreduce(dims: &[usize], axis: usize, keep: bool, is_max: bool) -> Graph {
+fn argreduce(dims: &[usize], axis: usize, keep: bool) -> Graph {
     let mut g = Graph::new("argreduce");
     let i = g.input("x", Shape::new(dims, F));
     let mut out = dims.to_vec();
@@ -122,18 +122,14 @@ fn argreduce(dims: &[usize], axis: usize, keep: bool, is_max: bool) -> Graph {
     } else {
         out.remove(axis);
     }
-    let op = if is_max {
+    let y = g.add_node(
         Op::ArgMax {
             axis,
             keep_dim: keep,
-        }
-    } else {
-        Op::ArgMin {
-            axis,
-            keep_dim: keep,
-        }
-    };
-    let y = g.add_node(op, vec![i], Shape::new(&out, F));
+        },
+        vec![i],
+        Shape::new(&out, F),
+    );
     g.set_outputs(vec![y]);
     g
 }
@@ -159,24 +155,21 @@ fn argreduce_matches_cpu_across_axes_and_ties() {
 
     let mut bad = Vec::new();
     for axis in 0..3 {
-        for is_max in [true, false] {
-            for keep in [false, true] {
-                let g = argreduce(&dims, axis, keep, is_max);
-                assert_eq!(
-                    host_steps(&g),
-                    None,
-                    "argreduce axis {axis} keep={keep} still has host steps"
-                );
-                let (a, b) = (
-                    run(Device::Gpu, g.clone(), &[("x", &x)]),
-                    run(Device::Cpu, g, &[("x", &x)]),
-                );
-                if a.iter().zip(&b).any(|(p, q)| p.to_bits() != q.to_bits()) {
-                    bad.push(format!(
-                        "arg{} axis {axis} keep={keep}: gpu {a:?} cpu {b:?}",
-                        if is_max { "max" } else { "min" }
-                    ));
-                }
+        for keep in [false, true] {
+            let g = argreduce(&dims, axis, keep);
+            assert_eq!(
+                host_steps(&g),
+                None,
+                "argreduce axis {axis} keep={keep} still has host steps"
+            );
+            let (a, b) = (
+                run(Device::Gpu, g.clone(), &[("x", &x)]),
+                run(Device::Cpu, g, &[("x", &x)]),
+            );
+            if a.iter().zip(&b).any(|(p, q)| p.to_bits() != q.to_bits()) {
+                bad.push(format!(
+                    "argmax axis {axis} keep={keep}: gpu {a:?} cpu {b:?}"
+                ));
             }
         }
     }

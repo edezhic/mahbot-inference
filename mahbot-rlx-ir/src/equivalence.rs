@@ -59,42 +59,26 @@ impl<H: Hasher> std::fmt::Write for HashWriter<'_, H> {
 /// alike, which is exactly how a renamed node could collide with a rewired one.
 const SEP: u8 = 0xff;
 
-/// Hash one [`Op`] (including any nested bodies) into `h`.
-pub fn hash_op_into<H: Hasher>(op: &Op, cfg: IgnoreConfig, h: &mut H) {
-    // Leaf, so no body handling. `Quantize`'s `scales` would pay the same cost;
-    // it keeps its rendering because nothing builds a large one.
+/// Hash one [`Op`] into `h`.
+pub fn hash_op_into<H: Hasher>(op: &Op, h: &mut H) {
+    // `Constant` payloads are hashed as bytes; rendering a large one through
+    // `Debug` would allocate a string proportional to its size. `Quantize`'s
+    // `scales` would pay the same cost, but it keeps its rendering because
+    // nothing builds a large one.
     if let Op::Constant { data } = op {
         h.write(b"Constant");
         data.hash(h);
         h.write_u8(SEP);
         return;
     }
-    let bodies = op.subgraphs();
-    if bodies.is_empty() {
-        // Fast path — no clone, no allocation, whole payload via Debug.
-        let _ = write!(HashWriter(h), "{op:?}");
-    } else {
-        // Blank the bodies so `Debug` renders only this op's own fields, then
-        // recurse into the real bodies where the ignore flags still apply.
-        let mut surrogate = op.clone();
-        for body in surrogate.subgraphs_mut() {
-            *body = Graph::new("");
-        }
-        let _ = write!(HashWriter(h), "{surrogate:?}");
-        h.write_u8(SEP);
-        (bodies.len() as u64).hash(h);
-        for body in bodies {
-            hash_graph_into(body, cfg, h);
-            h.write_u8(SEP);
-        }
-    }
+    let _ = write!(HashWriter(h), "{op:?}");
     h.write_u8(SEP);
 }
 
 /// Hash one [`Node`] into `h`, honouring `cfg`.
 fn hash_node_into<H: Hasher>(node: &Node, cfg: IgnoreConfig, h: &mut H) {
     node.id.0.hash(h);
-    hash_op_into(&node.op, cfg, h);
+    hash_op_into(&node.op, h);
     node.inputs.len().hash(h);
     for input in &node.inputs {
         input.0.hash(h);
@@ -140,7 +124,7 @@ pub fn fingerprint(graph: &Graph) -> u64 {
 
 pub fn node_value_key(op: &Op, remapped_inputs: &[NodeId], shape: &Shape) -> u64 {
     let mut hasher = DefaultHasher::new();
-    hash_op_into(op, IgnoreConfig::SEMANTIC, &mut hasher);
+    hash_op_into(op, &mut hasher);
     remapped_inputs.len().hash(&mut hasher);
     for input in remapped_inputs {
         input.0.hash(&mut hasher);
@@ -149,36 +133,12 @@ pub fn node_value_key(op: &Op, remapped_inputs: &[NodeId], shape: &Shape) -> u64
     hasher.finish()
 }
 
-pub fn ops_deep_eq(a: &Op, b: &Op, cfg: IgnoreConfig) -> bool {
-    // Cheap reject first. The derived `PartialEq` is shallow for bodies, so a
-    // `true` here proves nothing — but a `false` does prove inequality.
+pub fn ops_deep_eq(a: &Op, b: &Op) -> bool {
+    // Cheap reject first.
     if a.kind() != b.kind() {
         return false;
     }
-
-    let (a_bodies, b_bodies) = (a.subgraphs(), b.subgraphs());
-    if a_bodies.len() != b_bodies.len() {
-        return false;
-    }
-
-    if a_bodies.is_empty() {
-        return format!("{a:?}") == format!("{b:?}");
-    }
-
-    let blank = |op: &Op| {
-        let mut surrogate = op.clone();
-        for body in surrogate.subgraphs_mut() {
-            *body = Graph::new("");
-        }
-        format!("{surrogate:?}")
-    };
-    if blank(a) != blank(b) {
-        return false;
-    }
-    a_bodies
-        .iter()
-        .zip(b_bodies.iter())
-        .all(|(x, y)| structurally_eq(x, y, cfg))
+    format!("{a:?}") == format!("{b:?}")
 }
 
 pub fn structurally_eq(a: &Graph, b: &Graph, cfg: IgnoreConfig) -> bool {
@@ -199,7 +159,7 @@ pub fn structurally_eq(a: &Graph, b: &Graph, cfg: IgnoreConfig) -> bool {
         if !cfg.origins && format!("{:?}", x.origin) != format!("{:?}", y.origin) {
             return false;
         }
-        if !ops_deep_eq(&x.op, &y.op, cfg) {
+        if !ops_deep_eq(&x.op, &y.op) {
             return false;
         }
     }
@@ -254,79 +214,6 @@ mod tests {
             structural_hash(&a, IgnoreConfig::EXACT),
             structural_hash(&b, IgnoreConfig::EXACT)
         );
-        assert!(!a.structurally_eq(&b, IgnoreConfig::EXACT));
-    }
-
-    #[test]
-    fn nested_bodies_participate() {
-        let scan = |act: Activation| {
-            let mut body = Graph::new("body");
-            let c = body.input("carry", Shape::new(&[4], DType::F32));
-            let y = body.add_node(Op::Activation(act), vec![c], Shape::new(&[4], DType::F32));
-            body.set_outputs(vec![y]);
-
-            let mut g = Graph::new("outer");
-            let init = g.input("init", Shape::new(&[4], DType::F32));
-            let s = g.add_node(
-                Op::Scan {
-                    body: Box::new(body),
-                    length: 8,
-                    save_trajectory: false,
-                    num_bcast: 0,
-                    num_xs: 0,
-                },
-                vec![init],
-                Shape::new(&[4], DType::F32),
-            );
-            g.set_outputs(vec![s]);
-            g
-        };
-
-        let a = scan(Activation::Gelu);
-        let b = scan(Activation::Gelu);
-        let c = scan(Activation::Relu);
-
-        assert_eq!(a.fingerprint(), b.fingerprint());
-        assert!(a.structurally_eq(&b, IgnoreConfig::SEMANTIC));
-
-        assert_ne!(a.fingerprint(), c.fingerprint());
-        assert!(!a.structurally_eq(&c, IgnoreConfig::SEMANTIC));
-    }
-
-    #[test]
-    fn ignore_flags_reach_into_nested_bodies() {
-        let build = |body_node_name: &str| {
-            let mut body = Graph::new("body");
-            let c = body.input("carry", Shape::new(&[4], DType::F32));
-            let y = body.add_node(
-                Op::Activation(Activation::Gelu),
-                vec![c],
-                Shape::new(&[4], DType::F32),
-            );
-            body.node_mut(y).name = Some(body_node_name.to_string());
-            body.set_outputs(vec![y]);
-
-            let mut g = Graph::new("outer");
-            let init = g.input("init", Shape::new(&[4], DType::F32));
-            let s = g.add_node(
-                Op::Scan {
-                    body: Box::new(body),
-                    length: 8,
-                    save_trajectory: false,
-                    num_bcast: 0,
-                    num_xs: 0,
-                },
-                vec![init],
-                Shape::new(&[4], DType::F32),
-            );
-            g.set_outputs(vec![s]);
-            g
-        };
-
-        let a = build("before");
-        let b = build("after");
-        assert_eq!(a.fingerprint(), b.fingerprint());
-        assert!(a.structurally_eq(&b, IgnoreConfig::SEMANTIC));
         assert!(!a.structurally_eq(&b, IgnoreConfig::EXACT));
     }
 }

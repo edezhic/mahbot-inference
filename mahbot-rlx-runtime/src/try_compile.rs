@@ -115,7 +115,7 @@ impl Session {
         if !crate::is_available(device) {
             return Err(unavailable(device));
         }
-        if let Some((idx, op)) = crate::first_unsupported_op_with_options(device, &graph, options) {
+        if let Some((idx, op)) = crate::first_unsupported_op(device, &graph) {
             let node = &graph.nodes()[idx];
             return Err(CompileError::Unsupported {
                 device,

@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Reduction builders: reduce, softmax, cumsum, sample.
+//! Reduction builders: reduce, softmax, sample.
 
 use crate::op::ReduceOp;
 use crate::{Graph, NodeId, Op, Shape};
@@ -55,11 +55,6 @@ impl Graph {
     /// Softmax.
     pub fn softmax(&mut self, input: NodeId, axis: i32, shape: Shape) -> NodeId {
         self.push(Op::Softmax { axis }, vec![input], shape, None)
-    }
-
-    /// Cumulative sum along an axis (output shape == input shape).
-    pub fn cumsum(&mut self, input: NodeId, axis: i32, exclusive: bool, shape: Shape) -> NodeId {
-        self.push(Op::Cumsum { axis, exclusive }, vec![input], shape, None)
     }
 
     /// Index of the max along `axis` (f32-encoded indices).

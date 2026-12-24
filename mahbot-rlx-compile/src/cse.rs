@@ -34,11 +34,7 @@ impl Pass for CommonSubexpressionElimination {
                         let c = new_graph.node(cand);
                         c.inputs == new_inputs
                             && c.shape == node.shape
-                            && mahbot_rlx_ir::ops_deep_eq(
-                                &c.op,
-                                &node.op,
-                                mahbot_rlx_ir::IgnoreConfig::SEMANTIC,
-                            )
+                            && mahbot_rlx_ir::ops_deep_eq(&c.op, &node.op)
                     })
                 });
                 if let Some(existing) = existing {

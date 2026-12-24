@@ -5,9 +5,7 @@
 //! A producer that is also a graph output must not be absorbed: "one consumer"
 //! says nothing about outputs, so the check is `has_single_use`.
 
-use mahbot_rlx_fusion::fusion::{
-    FuseConvAffineAct, FuseConvBiasAct, FuseMatMulBiasAct, FuseMatMulResidual,
-};
+use mahbot_rlx_fusion::fusion::{FuseConvAffineAct, FuseConvBiasAct, FuseMatMulBiasAct};
 use mahbot_rlx_fusion::pass::Pass;
 use mahbot_rlx_ir::op::{Activation, BinaryOp};
 use mahbot_rlx_ir::{DType, Graph, NodeId, Op, OpKind, Shape};
@@ -30,18 +28,6 @@ fn mm_bias_act(export: fn(&[NodeId; 2]) -> Option<NodeId>) -> Graph {
     let mut outs = vec![r];
     outs.extend(export(&[m, a]));
     g.set_outputs(outs);
-    g
-}
-
-fn mm_residual(export_mm: bool) -> Graph {
-    let mut g = Graph::new("mm_residual");
-    let x = g.input("x", Shape::new(&[2, 3], F));
-    let h = g.input("h", Shape::new(&[2, 4], F));
-    let w = g.param("w", Shape::new(&[3, 4], F));
-    let s = Shape::new(&[2, 4], F);
-    let m = g.matmul(x, w, s.clone());
-    let y = g.binary(BinaryOp::Add, m, h, s);
-    g.set_outputs(if export_mm { vec![y, m] } else { vec![y] });
     g
 }
 
@@ -137,15 +123,6 @@ fn an_exported_interior_value_keeps_its_op() {
         1,
         OpKind::MatMul,
         OpKind::FusedMatMulBiasAct,
-    );
-    check(
-        "matmul+residual",
-        mm_residual(false),
-        mm_residual(true),
-        &FuseMatMulResidual,
-        1,
-        OpKind::MatMul,
-        OpKind::FusedMatMulResidual,
     );
     check(
         "conv+bias+act",

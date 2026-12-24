@@ -55,23 +55,6 @@ unsafe extern "C" {
         y: *mut f32,
         incy: i32,
     );
-
-    #[link_name = "cblas_sger"]
-    fn vendor_cblas_sger(
-        order: i32,
-        m: i32,
-        n: i32,
-        alpha: f32,
-        x: *const f32,
-        incx: i32,
-        y: *const f32,
-        incy: i32,
-        a: *mut f32,
-        lda: i32,
-    );
-
-    #[link_name = "cblas_sscal"]
-    fn vendor_cblas_sscal(n: i32, alpha: f32, x: *mut f32, incx: i32);
 }
 
 // ── Vendor / portable dispatch ─────────────────────────────────────────
@@ -115,37 +98,6 @@ unsafe fn cblas_sgemv(
 
 #[cfg(rlx_cpu_blas)]
 #[inline]
-unsafe fn cblas_sger(
-    order: i32,
-    m: i32,
-    n: i32,
-    alpha: f32,
-    x: *const f32,
-    incx: i32,
-    y: *const f32,
-    incy: i32,
-    a: *mut f32,
-    lda: i32,
-) {
-    if vendor_blas_allowed() {
-        unsafe { vendor_cblas_sger(order, m, n, alpha, x, incx, y, incy, a, lda) }
-    } else {
-        unsafe { fb_cblas_sger(order, m, n, alpha, x, incx, y, incy, a, lda) }
-    }
-}
-
-#[cfg(rlx_cpu_blas)]
-#[inline]
-unsafe fn cblas_sscal(n: i32, alpha: f32, x: *mut f32, incx: i32) {
-    if vendor_blas_allowed() {
-        unsafe { vendor_cblas_sscal(n, alpha, x, incx) }
-    } else {
-        unsafe { fb_cblas_sscal(n, alpha, x, incx) }
-    }
-}
-
-#[cfg(rlx_cpu_blas)]
-#[inline]
 unsafe fn cblas_dgemm(
     order: i32,
     transa: i32,
@@ -180,7 +132,6 @@ unsafe fn cblas_dgemm(
 #[cfg(not(rlx_cpu_blas))]
 use self::{
     fb_cblas_dgemm as cblas_dgemm, fb_cblas_sgemm as cblas_sgemm, fb_cblas_sgemv as cblas_sgemv,
-    fb_cblas_sger as cblas_sger, fb_cblas_sscal as cblas_sscal,
 };
 
 /// Empty-dim-guarded wrapper over vendor `cblas_sgemm`.
@@ -1090,45 +1041,6 @@ unsafe fn fb_cblas_sgemv(
     }
 }
 
-#[allow(non_snake_case)]
-#[inline]
-unsafe fn fb_cblas_sger(
-    _order: i32,
-    m: i32,
-    n: i32,
-    alpha: f32,
-    x: *const f32,
-    _incx: i32,
-    y: *const f32,
-    _incy: i32,
-    a: *mut f32,
-    lda: i32,
-) {
-    let m = m as usize;
-    let n = n as usize;
-    let lda = lda as usize;
-    for i in 0..m {
-        let xi = unsafe { *x.add(i) };
-        for j in 0..n {
-            let yj = unsafe { *y.add(j) };
-            let ap = unsafe { a.add(i * lda + j) };
-            unsafe {
-                *ap += alpha * xi * yj;
-            }
-        }
-    }
-}
-
-#[inline]
-unsafe fn fb_cblas_sscal(n: i32, alpha: f32, x: *mut f32, _incx: i32) {
-    for i in 0..n as usize {
-        let xp = unsafe { x.add(i) };
-        unsafe {
-            *xp *= alpha;
-        }
-    }
-}
-
 // ── f64 BLAS ──────────────────────────────────────────────────
 
 #[cfg(rlx_cpu_blas)]
@@ -1435,57 +1347,6 @@ pub fn sgemv_nn(a: &[f32], x: &[f32], y: &mut [f32], n: usize, k: usize, alpha: 
             y.as_mut_ptr(),
             1,
         );
-    }
-}
-
-/// `y = alpha * A^T @ x + beta * y` with `A` stored row-major `[n,n]`.
-#[inline]
-pub fn sgemv_at(a: &[f32], x: &[f32], y: &mut [f32], n: usize, alpha: f32, beta: f32) {
-    unsafe {
-        cblas_sgemv(
-            ROW_MAJOR,
-            TRANS,
-            n as i32,
-            n as i32,
-            alpha,
-            a.as_ptr(),
-            n as i32,
-            x.as_ptr(),
-            1,
-            beta,
-            y.as_mut_ptr(),
-            1,
-        );
-    }
-}
-
-/// Rank-1 update: `A += alpha * x @ y^T`, `A` row-major `[n,n]`.
-#[inline]
-pub fn sger(a: &mut [f32], x: &[f32], y: &[f32], n: usize, alpha: f32) {
-    unsafe {
-        cblas_sger(
-            ROW_MAJOR,
-            n as i32,
-            n as i32,
-            alpha,
-            x.as_ptr(),
-            1,
-            y.as_ptr(),
-            1,
-            a.as_mut_ptr(),
-            n as i32,
-        );
-    }
-}
-
-/// In-place scale: `x *= alpha`.
-#[inline]
-pub fn sscal(x: &mut [f32], alpha: f32) {
-    if x.is_empty() {
-        return;
-    }
-    unsafe {
-        cblas_sscal(x.len() as i32, alpha, x.as_mut_ptr(), 1);
     }
 }
 

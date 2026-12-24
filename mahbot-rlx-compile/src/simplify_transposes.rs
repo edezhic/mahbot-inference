@@ -58,10 +58,7 @@ fn is_identity(p: &[usize]) -> bool {
 }
 
 fn is_elementwise(op: &Op) -> bool {
-    matches!(
-        op,
-        Op::Activation(_) | Op::Binary(_) | Op::Compare(_) | Op::Where | Op::Cast { .. }
-    )
+    matches!(op, Op::Activation(_) | Op::Binary(_) | Op::Cast { .. })
 }
 
 fn is_scalar(s: &Shape) -> bool {

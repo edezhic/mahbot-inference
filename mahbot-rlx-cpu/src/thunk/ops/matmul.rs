@@ -57,205 +57,134 @@ pub(crate) fn compile_mat_mul(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -
         let rank = eff.rank().max(2);
         let n = eff.dim(rank - 1).unwrap_static();
         let k_dim = a_shape.dim(a_shape.rank().max(2) - 1).unwrap_static();
-        if shape.dtype() == mahbot_rlx_ir::DType::C64 {
-            // Complex GEMM (interleaved re/im). Handles 2D and 3D×2D (flatten M); both-operand batched C64 is not
-            // yet wired.
-            let both = a_shape.rank() >= 3 && b_shape.rank() >= 3;
-            assert!(!both, "batched (both-operand) C64 matmul not yet supported");
-            let m: usize = if a_shape.rank() >= 3 {
-                (0..a_shape.rank() - 1)
-                    .map(|d| a_shape.dim(d).unwrap_static())
-                    .product()
-            } else {
-                a_shape.dim(a_shape.rank() - 2).unwrap_static()
-            };
-            Thunk::CgemmC64 {
+        // Batched GEMM when both operands carry batch dimensions.
+        let both_batched = a_shape.rank() >= 3 && b_shape.rank() >= 3;
+        // ...and when only `b` is batched. `matmul_shape` broadcasts a rank-2 lhs across the rhs's batch, so
+        // the output IS batched — but the 2-D flatten below cannot express that.
+        let lhs_bcast_batched = a_shape.rank() < 3 && b_shape.rank() >= 3;
+        let batched_3d =
+            rank >= 3 && (both_batched && a_shape.rank() + b_shape.rank() > 4 || lhs_bcast_batched);
+        // Per-operand batch counts: an operand whose batch product is 1 (while the output batch is > 1) is
+        // BROADCAST across the batch.
+        let a_batch: usize = (0..a_shape.rank().saturating_sub(2))
+            .map(|d| a_shape.dim(d).unwrap_static())
+            .product();
+        let b_batch: usize = (0..b_shape.rank().saturating_sub(2))
+            .map(|d| b_shape.dim(d).unwrap_static())
+            .product();
+        if batched_3d && shape.dtype() == mahbot_rlx_ir::DType::F64 {
+            let mut batch_prod = 1usize;
+            for d in 0..rank - 2 {
+                batch_prod *= eff.dim(d).unwrap_static();
+            }
+            let m_dim = eff.dim(rank - 2).unwrap_static();
+            Thunk::BatchedDgemmF64 {
                 a: node_offset(arena, node.inputs[0]),
                 b: node_offset(arena, node.inputs[1]),
                 c: node_offset(arena, node.id),
-                m: m as u32,
+                batch: batch_prod as u32,
+                m: m_dim as u32,
                 k: k_dim as u32,
                 n: n as u32,
+                a_bcast: a_batch == 1 && batch_prod > 1,
+                b_bcast: b_batch == 1 && batch_prod > 1,
+            }
+        } else if batched_3d && shape.dtype() == mahbot_rlx_ir::DType::F32 {
+            let mut batch_prod = 1usize;
+            for d in 0..rank - 2 {
+                batch_prod *= eff.dim(d).unwrap_static();
+            }
+            let m_dim = eff.dim(rank - 2).unwrap_static();
+            Thunk::BatchedSgemm {
+                a: node_offset(arena, node.inputs[0]),
+                b: node_offset(arena, node.inputs[1]),
+                c: node_offset(arena, node.id),
+                batch: batch_prod as u32,
+                m: m_dim as u32,
+                k: k_dim as u32,
+                n: n as u32,
+                a_bcast: a_batch == 1 && batch_prod > 1,
+                b_bcast: b_batch == 1 && batch_prod > 1,
             }
         } else {
-            // Batched GEMM when both operands carry batch dimensions.
-            let both_batched = a_shape.rank() >= 3 && b_shape.rank() >= 3;
-            // ...and when only `b` is batched. `matmul_shape` broadcasts a rank-2 lhs across the rhs's batch, so
-            // the output IS batched — but the 2-D flatten below cannot express that.
-            let lhs_bcast_batched = a_shape.rank() < 3 && b_shape.rank() >= 3;
-            let batched_3d = rank >= 3
-                && (both_batched && a_shape.rank() + b_shape.rank() > 4 || lhs_bcast_batched);
-            // Per-operand batch counts: an operand whose batch product is 1 (while the output batch is > 1) is
-            // BROADCAST across the batch.
-            let a_batch: usize = (0..a_shape.rank().saturating_sub(2))
-                .map(|d| a_shape.dim(d).unwrap_static())
-                .product();
-            let b_batch: usize = (0..b_shape.rank().saturating_sub(2))
-                .map(|d| b_shape.dim(d).unwrap_static())
-                .product();
-            if batched_3d && shape.dtype() == mahbot_rlx_ir::DType::F64 {
-                let mut batch_prod = 1usize;
-                for d in 0..rank - 2 {
-                    batch_prod *= eff.dim(d).unwrap_static();
+            let m = if a_shape.rank() >= 3 && b_shape.rank() <= 2 {
+                let mut m_prod = 1usize;
+                for d in 0..a_shape.rank() - 1 {
+                    m_prod *= a_shape.dim(d).unwrap_static();
                 }
-                let m_dim = eff.dim(rank - 2).unwrap_static();
-                Thunk::BatchedDgemmF64 {
-                    a: node_offset(arena, node.inputs[0]),
-                    b: node_offset(arena, node.inputs[1]),
-                    c: node_offset(arena, node.id),
-                    batch: batch_prod as u32,
-                    m: m_dim as u32,
-                    k: k_dim as u32,
-                    n: n as u32,
-                    a_bcast: a_batch == 1 && batch_prod > 1,
-                    b_bcast: b_batch == 1 && batch_prod > 1,
-                }
-            } else if batched_3d && shape.dtype() == mahbot_rlx_ir::DType::F32 {
-                let mut batch_prod = 1usize;
-                for d in 0..rank - 2 {
-                    batch_prod *= eff.dim(d).unwrap_static();
-                }
-                let m_dim = eff.dim(rank - 2).unwrap_static();
-                Thunk::BatchedSgemm {
-                    a: node_offset(arena, node.inputs[0]),
-                    b: node_offset(arena, node.inputs[1]),
-                    c: node_offset(arena, node.id),
-                    batch: batch_prod as u32,
-                    m: m_dim as u32,
-                    k: k_dim as u32,
-                    n: n as u32,
-                    a_bcast: a_batch == 1 && batch_prod > 1,
-                    b_bcast: b_batch == 1 && batch_prod > 1,
-                }
+                m_prod
+            } else if a_shape.rank() >= 2 {
+                a_shape.dim(a_shape.rank() - 2).unwrap_static()
             } else {
-                let m = if a_shape.rank() >= 3 && b_shape.rank() <= 2 {
-                    let mut m_prod = 1usize;
-                    for d in 0..a_shape.rank() - 1 {
-                        m_prod *= a_shape.dim(d).unwrap_static();
-                    }
-                    m_prod
-                } else if a_shape.rank() >= 2 {
-                    a_shape.dim(a_shape.rank() - 2).unwrap_static()
-                } else {
-                    eff.num_elements().unwrap_or(1) / n.max(1)
+                eff.num_elements().unwrap_or(1) / n.max(1)
+            };
+            // The dequant-on-the-fly GEMM is correct for exactly one layout: `A` and `C` f32-wide, `B` packed
+            // half.
+            let a_kind = super::elementwise::half_slot(graph, arena, node.inputs[0]);
+            let b_kind = super::elementwise::half_slot(graph, arena, node.inputs[1]);
+            let c_kind = super::elementwise::half_slot(graph, arena, node.id);
+            let use_packed_rhs = b_kind.packed() && !a_kind.packed() && !c_kind.packed();
+            // F16 weight (rhs) with f32 output → dequant-on-the-fly GEMM (else the F16 bytes are read as f32
+            // garbage — the qwen35 vision F16-weight regression).
+            if use_packed_rhs && b_shape.dtype() == mahbot_rlx_ir::DType::F16 {
+                return Thunk::SgemmF16 {
+                    a: node_offset(arena, node.inputs[0]),
+                    b: node_offset(arena, node.inputs[1]),
+                    c: node_offset(arena, node.id),
+                    m: m as u32,
+                    k: k_dim as u32,
+                    n: n as u32,
                 };
-                // The dequant-on-the-fly GEMM is correct for exactly one layout: `A` and `C` f32-wide, `B` packed
-                // half.
-                let a_kind = super::elementwise::half_slot(graph, arena, node.inputs[0]);
-                let b_kind = super::elementwise::half_slot(graph, arena, node.inputs[1]);
-                let c_kind = super::elementwise::half_slot(graph, arena, node.id);
-                let use_packed_rhs = b_kind.packed() && !a_kind.packed() && !c_kind.packed();
-                // BF16 weight (rhs) with f32 output → dequant-on-the-fly GEMM (bf16-resident LM head: half the weight
-                // memory traffic).
-                if use_packed_rhs && b_shape.dtype() == mahbot_rlx_ir::DType::BF16 {
-                    return Thunk::SgemmBf16 {
-                        a: node_offset(arena, node.inputs[0]),
-                        b: node_offset(arena, node.inputs[1]),
-                        c: node_offset(arena, node.id),
-                        m: m as u32,
-                        k: k_dim as u32,
-                        n: n as u32,
-                    };
-                }
-                // F16 weight (rhs) with f32 output → dequant-on-the-fly GEMM, IEEE-half twin of the BF16 path (else
-                // the F16 bytes are read as f32 garbage — the qwen35 vision F16-weight regression).
-                if use_packed_rhs && b_shape.dtype() == mahbot_rlx_ir::DType::F16 {
-                    return Thunk::SgemmF16 {
-                        a: node_offset(arena, node.inputs[0]),
-                        b: node_offset(arena, node.inputs[1]),
-                        c: node_offset(arena, node.id),
-                        m: m as u32,
-                        k: k_dim as u32,
-                        n: n as u32,
-                    };
-                }
-                // Any remaining packed-half operand (a half ACTIVATION the planner left at 2 B, a packed LHS, or a
-                // packed destination) goes through the general widen→f32-GEMM→round path.
-                if a_kind.packed() || b_kind.packed() || c_kind.packed() {
-                    return Thunk::SgemmHalf {
-                        a: node_offset(arena, node.inputs[0]),
-                        b: node_offset(arena, node.inputs[1]),
-                        c: node_offset(arena, node.id),
-                        m: m as u32,
-                        k: k_dim as u32,
-                        n: n as u32,
-                        a_kind,
-                        b_kind,
-                        c_kind,
-                    };
-                }
-                match shape.dtype() {
-                    mahbot_rlx_ir::DType::F64 => Thunk::Dgemm {
-                        a: node_offset(arena, node.inputs[0]),
-                        b: node_offset(arena, node.inputs[1]),
-                        c: node_offset(arena, node.id),
-                        m: m as u32,
-                        k: k_dim as u32,
-                        n: n as u32,
-                    },
-                    _ => {
-                        if let Some(&(asrc, ta, bsrc, tb)) = matmul_fold.get(&node.id) {
-                            // Folded Transpose→MatMul: read pre-transpose operands, do the transpose via cblas flags.
-                            Thunk::SgemmT {
-                                a: node_offset(arena, asrc),
-                                b: node_offset(arena, bsrc),
-                                c: node_offset(arena, node.id),
-                                m: m as u32,
-                                k: k_dim as u32,
-                                n: n as u32,
-                                ta,
-                                tb,
-                            }
-                        } else {
-                            Thunk::Sgemm {
-                                a: node_offset(arena, node.inputs[0]),
-                                b: node_offset(arena, node.inputs[1]),
-                                c: node_offset(arena, node.id),
-                                m: m as u32,
-                                k: k_dim as u32,
-                                n: n as u32,
-                            }
+            }
+            // Any remaining packed-half operand (a half ACTIVATION the planner left at 2 B, a packed LHS, or a
+            // packed destination) goes through the general widen→f32-GEMM→round path.
+            if a_kind.packed() || b_kind.packed() || c_kind.packed() {
+                return Thunk::SgemmHalf {
+                    a: node_offset(arena, node.inputs[0]),
+                    b: node_offset(arena, node.inputs[1]),
+                    c: node_offset(arena, node.id),
+                    m: m as u32,
+                    k: k_dim as u32,
+                    n: n as u32,
+                    a_kind,
+                    b_kind,
+                    c_kind,
+                };
+            }
+            match shape.dtype() {
+                mahbot_rlx_ir::DType::F64 => Thunk::Dgemm {
+                    a: node_offset(arena, node.inputs[0]),
+                    b: node_offset(arena, node.inputs[1]),
+                    c: node_offset(arena, node.id),
+                    m: m as u32,
+                    k: k_dim as u32,
+                    n: n as u32,
+                },
+                _ => {
+                    if let Some(&(asrc, ta, bsrc, tb)) = matmul_fold.get(&node.id) {
+                        // Folded Transpose→MatMul: read pre-transpose operands, do the transpose via cblas flags.
+                        Thunk::SgemmT {
+                            a: node_offset(arena, asrc),
+                            b: node_offset(arena, bsrc),
+                            c: node_offset(arena, node.id),
+                            m: m as u32,
+                            k: k_dim as u32,
+                            n: n as u32,
+                            ta,
+                            tb,
+                        }
+                    } else {
+                        Thunk::Sgemm {
+                            a: node_offset(arena, node.inputs[0]),
+                            b: node_offset(arena, node.inputs[1]),
+                            c: node_offset(arena, node.id),
+                            m: m as u32,
+                            k: k_dim as u32,
+                            n: n as u32,
                         }
                     }
                 }
             }
-        }
-    }
-}
-
-pub(crate) fn compile_grouped_mat_mul(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
-    let CompileCtx {
-        graph,
-        arena,
-        matmul_fold,
-        ..
-    } = *cx;
-    let Op::GroupedMatMul = &node.op else {
-        unreachable!()
-    };
-    {
-        // Inputs: [input(M, K), weight(E, K, N), expert_idx(M)].
-        let in_shape = &graph.node(node.inputs[0]).shape;
-        let w_shape = &graph.node(node.inputs[1]).shape;
-        let dims = mahbot_rlx_ir::shape::grouped_matmul_dims(in_shape, w_shape, Some(&node.shape))
-            .unwrap_or_else(|e| panic!("mahbot-rlx-cpu: node {:?}: {e}", node.id));
-        let (m, k_dim, n, num_experts) = (dims.m, dims.k, dims.n, dims.num_experts);
-        // A folded `Transpose(bank, [0, 2, 1])`: read the bank in its `[E, N, K]` form and let the GEMM
-        // transpose B, instead of copying the whole bank.
-        let (weight, w_transposed) = match matmul_fold.get(&node.id) {
-            Some(&(_, _, bsrc, true)) => (node_offset(arena, bsrc), true),
-            _ => (node_offset(arena, node.inputs[1]), false),
-        };
-        Thunk::GroupedMatMul {
-            input: node_offset(arena, node.inputs[0]),
-            weight,
-            expert_idx: node_offset(arena, node.inputs[2]),
-            dst: node_offset(arena, node.id),
-            m: m as u32,
-            k_dim: k_dim as u32,
-            n: n as u32,
-            num_experts: num_experts as u32,
-            w_transposed,
         }
     }
 }

@@ -39,7 +39,7 @@ fn a_window_that_cannot_bind_whole_at_base_zero_is_refused_loudly() {
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         exe.test_windowed_bind_for_nodes(
             device,
-            mahbot_rlx_wgpu::kernels::cumsum_kernel(device),
+            mahbot_rlx_wgpu::kernels::reverse_kernel(device),
             &[id],
         )
     }));

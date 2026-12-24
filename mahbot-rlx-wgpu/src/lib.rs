@@ -6,7 +6,6 @@
 
 pub mod backend;
 
-pub use backend::bf16_packed_dispatch_count;
 pub use backend::coop_f16_f32acc_admits;
 pub use backend::coop_f16_f32acc_dispatch_count;
 pub use backend::coop_f32_direct_dispatch_count;
@@ -31,28 +30,20 @@ pub use config::{
 pub mod conv_bwd_host;
 pub mod conv_host;
 pub mod conv_transpose2d_host;
-pub mod conv_transpose3d_host;
 pub mod coop_f16_vk;
 pub mod coop_probe;
 pub mod custom_host;
 pub mod device;
 pub use device::{fast_math, set_fast_math};
-pub mod fft_host;
-pub mod gdn_host;
 pub mod gguf_gpu;
 pub mod gguf_host;
 pub mod host_stage;
-pub mod im2col_host;
 pub mod int8_host;
 pub mod iq_grid;
 pub mod kernels;
-pub mod log_mel_host;
-pub mod lstm_host;
-pub mod rng_host;
 pub mod scan_host;
 pub mod unfuse;
 pub mod vision_host;
-pub mod welch_peaks_host;
 pub mod wgpu_gpu_custom;
 
 pub fn is_available() -> bool {

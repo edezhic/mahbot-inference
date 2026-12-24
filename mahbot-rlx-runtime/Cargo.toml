@@ -96,10 +96,6 @@ name = "elementwise_parity"
 required-features = ["hand-run"]
 
 [[test]]
-name = "indexing_parity"
-required-features = ["hand-run"]
-
-[[test]]
 name = "kv_parity"
 required-features = ["hand-run"]
 

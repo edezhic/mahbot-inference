@@ -7,8 +7,6 @@
 use crate::Device;
 use mahbot_rlx_ir::{Graph, Op};
 
-use crate::CompileOptions;
-
 /// Preferred probe order for ML workloads (highest throughput first).
 pub(crate) const DEVICE_PRIORITY: &[Device] = &[Device::Gpu, Device::Cpu];
 
@@ -75,26 +73,14 @@ pub fn supports(device: Device, op: &Op) -> bool {
 
 /// Is every op in `graph` lowerable by `device`?
 pub fn supports_graph(device: Device, graph: &Graph) -> bool {
-    supports_graph_with_options(device, graph, &CompileOptions::default())
-}
-
-/// Like [`supports_graph`] with explicit [`CompileOptions::kernel_dispatch`].
-pub fn supports_graph_with_options(
-    device: Device,
-    graph: &Graph,
-    options: &CompileOptions,
-) -> bool {
     if !is_available(device) {
         return false;
     }
     if let Some(backend) = crate::registry::backend_for(device) {
-        let (_, report) = mahbot_rlx_compile::prepare_graph_for_backend_with_report(
-            graph.clone(),
-            device.name(),
-            backend.supported_ops(),
-            options.kernel_dispatch,
-        );
-        return report.compile_ready;
+        let rewritten =
+            mahbot_rlx_compile::rewrite_for_backend(graph.clone(), backend.supported_ops());
+        return mahbot_rlx_compile::legalize_for_backend(&rewritten, backend.supported_ops())
+            .is_ok();
     }
     graph.nodes().iter().all(|n| supports(device, &n.op))
 }
@@ -103,26 +89,16 @@ pub fn supports_graph_with_options(
 ///
 /// Prefer the backend claim-set probe when registered; otherwise [`supports`].
 pub fn first_unsupported_op(device: Device, graph: &Graph) -> Option<(usize, &Op)> {
-    first_unsupported_op_with_options(device, graph, &CompileOptions::default())
-}
-
-/// Like [`first_unsupported_op`] with explicit [`CompileOptions::kernel_dispatch`].
-pub fn first_unsupported_op_with_options<'a>(
-    device: Device,
-    graph: &'a Graph,
-    options: &CompileOptions,
-) -> Option<(usize, &'a Op)> {
     if !is_available(device) {
         return graph.nodes().first().map(|n| (0, &n.op));
     }
     if let Some(backend) = crate::registry::backend_for(device) {
-        let (_, report) = mahbot_rlx_compile::prepare_graph_for_backend_with_report(
-            graph.clone(),
-            device.name(),
-            backend.supported_ops(),
-            options.kernel_dispatch,
-        );
-        if let Some((id, kind)) = report.still_unsupported.first() {
+        let rewritten =
+            mahbot_rlx_compile::rewrite_for_backend(graph.clone(), backend.supported_ops());
+        if let Err(errors) =
+            mahbot_rlx_compile::legalize_for_backend(&rewritten, backend.supported_ops())
+            && let Some((id, _kind)) = errors.first()
+        {
             let idx = graph.nodes().iter().position(|n| n.id == *id).unwrap_or(0);
             let op = graph
                 .nodes()
@@ -130,7 +106,6 @@ pub fn first_unsupported_op_with_options<'a>(
                 .find(|n| n.id == *id)
                 .map(|n| &n.op)
                 .unwrap_or(&graph.nodes()[0].op);
-            let _ = kind;
             return Some((idx, op));
         }
         return None;

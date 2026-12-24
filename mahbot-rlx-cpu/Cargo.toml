@@ -27,14 +27,13 @@ mahbot-rlx-ir = { workspace = true }
 mahbot-rlx-compile = { workspace = true }
 mahbot-rlx-fusion = { workspace = true }
 mahbot-rlx-fastmath = { workspace = true }
-mahbot-rlx-pocketfft = { workspace = true }
-# glibc 2.43's libm in pure Rust: the FFT twiddles' sin/cos and `erf`, so a
-# result does not depend on the host's libm.
+# glibc 2.43's libm in pure Rust: `erf` and `tanhf`, so a result does not
+# depend on the host's libm.
 mahbot-rlx-libm = { workspace = true }
 # Double-single (df) host arithmetic — the reference every df kernel matches.
 mahbot-rlxsl = { workspace = true }
 # `simple_broadcast` — the per-operand `(rep, len)` a broadcast reads through.
-# The host route (`thunk::scan::eval_single_op_f32`) needs it to compute the same
+# The host route (`thunk::eval_single_op_f32`) needs it to compute the same
 # index a GPU backend's elementwise kernel does; single source for the form.
 mahbot-rlx-unfuse = { workspace = true }
 # GGUF K-quant block decoders — used by Op::DequantMatMul's GGUF
@@ -69,10 +68,6 @@ all-features   = false
 
 [[test]]
 name = "gguf_single_row_cache_pressure"
-required-features = ["hand-run"]
-
-[[test]]
-name = "rope_style_fusion"
 required-features = ["hand-run"]
 
 [[test]]

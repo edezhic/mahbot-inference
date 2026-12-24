@@ -227,11 +227,7 @@ fn norm_inputs(graph: &Graph) -> std::collections::HashSet<NodeId> {
         .filter(|n| {
             matches!(
                 n.op.kind(),
-                OpKind::RmsNorm
-                    | OpKind::LayerNorm
-                    | OpKind::LayerNorm2d
-                    | OpKind::GroupNorm
-                    | OpKind::BatchNormInference
+                OpKind::RmsNorm | OpKind::LayerNorm | OpKind::LayerNorm2d
             )
         })
         .filter_map(|n| {

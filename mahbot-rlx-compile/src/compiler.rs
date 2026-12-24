@@ -18,15 +18,13 @@ use crate::debug_assert_graph;
 use crate::fusion_pipeline::{
     DEFAULT_SUPPORTED, FusionOptions, FusionTarget, fusion_passes_for_supported,
 };
-use crate::fusion_target::with_fusion_context;
 use crate::legalize::{format_legalize_error, legalize_for_backend};
 use crate::memory::{self, MemoryPlan};
-use crate::rewrite::rewrite_for_backend_with_config;
+use crate::rewrite::rewrite_for_backend;
 use mahbot_rlx_fusion::fusion_report::FusionReport;
 use mahbot_rlx_fusion::pass::run_passes;
 use mahbot_rlx_fusion::{clip_elementwise_regions, with_fusion_limits};
 use mahbot_rlx_ir::OpKind;
-use mahbot_rlx_ir::logical_kernel::KernelDispatchConfig;
 
 #[derive(Debug, Clone)]
 pub struct CompileResult {
@@ -63,7 +61,6 @@ pub struct CompilePipeline {
     pub assert_fusion_clean: bool,
     pub supported_ops: Option<&'static [OpKind]>,
     pub backend_label: Option<&'static str>,
-    pub kernel_dispatch: KernelDispatchConfig,
     pub lint_numerics: bool,
     pub fusion_report: bool,
 }
@@ -77,7 +74,6 @@ impl Default for CompilePipeline {
             assert_fusion_clean: false,
             supported_ops: None,
             backend_label: None,
-            kernel_dispatch: KernelDispatchConfig::from_env(),
             lint_numerics: mahbot_rlx_ir::env_registry::flag("RLX_LINT_NUMERICS"),
             fusion_report: mahbot_rlx_ir::env_registry::flag("RLX_FUSION_REPORT"),
         }
@@ -172,9 +168,10 @@ impl CompilePipeline {
         let opts = self.opts;
         let passes = fusion_passes_for_supported(self.effective_supported(), opts, self.target);
         let limits = self.opts.fusion_limits;
-        let graph = with_fusion_context(self.target, self.opts, || {
-            with_fusion_limits(limits, || run_passes(mir.into_graph(), &passes, false))
-        });
+        let graph = mahbot_rlx_fusion::with_region_kernel_activation_subs(
+            self.opts.region_kernel_activation_subs,
+            || with_fusion_limits(limits, || run_passes(mir.into_graph(), &passes, false)),
+        );
         let graph = clip_elementwise_regions(graph, limits);
         debug_assert_graph!(&graph, "fusion");
         let graph = mahbot_rlx_fusion::pass::run_registered_ir_passes(graph);
@@ -197,18 +194,12 @@ impl CompilePipeline {
 
     pub(crate) fn legalize_after_fusion(&self, graph: Graph) -> Graph {
         let Some(supported) = self.supported_ops else {
-            if self.kernel_dispatch.force_common_kinds.is_empty()
-                && self.kernel_dispatch.policy
-                    == mahbot_rlx_ir::logical_kernel::KernelDispatchPolicy::PreferNative
-            {
-                return graph;
-            }
-            return rewrite_for_backend_with_config(graph, &[], self.kernel_dispatch);
+            return graph;
         };
         if supported.is_empty() {
             return graph;
         }
-        let graph = rewrite_for_backend_with_config(graph, supported, self.kernel_dispatch);
+        let graph = rewrite_for_backend(graph, supported);
         if let Err(errors) = legalize_for_backend(&graph, supported) {
             panic!("{}", format_legalize_error(self.backend_name(), &errors));
         }

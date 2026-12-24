@@ -40,7 +40,6 @@ pub fn pipeline_for(device: Device, options: &CompileOptions) -> CompilePipeline
     }
     let mut pipe = CompilePipeline::new(target);
     pipe.opts = opts;
-    pipe.opts = pipe.opts.apply_native_fk_defaults(target);
     pipe.opts.region_kernel_activation_subs = region_kernel_activation_subs_for(device);
     pipe.opts.fusion_limits =
         mahbot_rlx_compile::fusion_pipeline::resolve_fusion_limits(target, &pipe.opts);
@@ -55,12 +54,10 @@ pub fn pipeline_for(device: Device, options: &CompileOptions) -> CompilePipeline
             pipe.supported_ops = Some(ops);
         }
     }
-    pipe.kernel_dispatch = options.kernel_dispatch;
     pipe.lint_numerics = options.lint_numerics;
     pipe.fusion_report = options.fusion_report;
-    // These two `CompileOptions` fields win over env values merged above; other keys still merge.
+    // This `CompileOptions` field wins over env values merged above; other keys still merge.
     pipe.opts.disable_conv_bias_act_fusion = options.disable_conv_bias_act_fusion;
-    pipe.opts.no_io_peaks_output = options.no_io_peaks_output;
     pipe
 }
 

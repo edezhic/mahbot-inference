@@ -273,7 +273,7 @@ pub fn run_passes_tracked(
     // The per-pass check below runs only after a pass that changed the IR, so
     // an invalid *input* graph used to be reported as broken "after pass X" —
     // whichever pass fired first. Record what was already wrong on entry (not
-    // fatal: lowering passes legitimately repair some inputs, e.g. `LowerIf`)
+    // fatal: lowering passes legitimately repair some inputs)
     // so a failure that predates every pass is attributed to the input.
     #[cfg(debug_assertions)]
     let input_errors: Vec<String> = if passes.is_empty() {

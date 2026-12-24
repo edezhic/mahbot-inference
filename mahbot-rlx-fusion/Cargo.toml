@@ -22,8 +22,6 @@ hand-run = []
 
 [dependencies]
 mahbot-rlx-ir = { workspace = true }
-# `lower_pocketfft`: the pocketfft plan (factors, twiddles) the GPU lowering replays.
-mahbot-rlx-pocketfft = { workspace = true }
 
 [dev-dependencies]
 # The integration tests build their graphs on mahbot-rlx-ir.

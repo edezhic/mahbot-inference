@@ -7,14 +7,13 @@
 //! Each activation is one [`Sx`] expression tree and the emitters render it to
 //! shader source, so the math exists once instead of in every shader language.
 //! Scope is the standalone (un-fused) elementwise surface — activations,
-//! [`binary`], [`compare`] — plus the double-word prelude ([`dw`]).
+//! [`binary`] — plus the double-word prelude ([`dw`]).
 //!
 //! The [`eval`] interpreter walks the same tree, so the manifest is checkable
 //! numerically against the hand-written CPU kernel, and the case order follows
 //! [`Activation::opcode_relu_first`] so codegen and dispatch cannot disagree.
 
 pub mod binary;
-pub mod compare;
 pub mod dw;
 pub mod exact;
 
@@ -690,10 +689,6 @@ mod tests {
         validate(
             &binary::wgsl_binary_module(),
             "o[gid.x] = rlx_binary_apply(gid.x, o[gid.x], o[gid.x]);",
-        );
-        validate(
-            &compare::wgsl_compare_module(),
-            "o[gid.x] = rlx_compare_apply(gid.x, o[gid.x], o[gid.x]);",
         );
     }
 

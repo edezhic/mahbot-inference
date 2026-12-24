@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 
-use mahbot_rlx_ir::op::{Activation, BinaryOp, CmpOp, MaskKind, ReduceOp, RopeStyle};
+use mahbot_rlx_ir::op::{Activation, BinaryOp, MaskKind, ReduceOp, RopeStyle};
 use mahbot_rlx_ir::{DType, Graph, NodeId, Op, Shape};
 
 pub fn decompose_f64(g: &Graph) -> Result<Graph, String> {
@@ -543,20 +543,13 @@ impl B {
                     vec![m],
                     Shape::new(&md, DType::F32),
                 );
-                let half = self.g.add_node(
-                    Op::Constant {
-                        data: 0.5f32.to_le_bytes().to_vec(),
-                    },
-                    vec![],
-                    Shape::new(&[1], DType::F32),
+                let keep = self.g.add_node(
+                    Op::Clamp { min: 0.0, max: 1.0 },
+                    vec![m32],
+                    Shape::new(&md, DType::F32),
                 );
                 let keep = self.g.add_node(
-                    Op::Compare(CmpOp::Ge),
-                    vec![m32, half],
-                    Shape::new(&md, DType::Bool),
-                );
-                let keep = self.g.add_node(
-                    Op::Cast { to: DType::F32 },
+                    Op::Activation(Activation::Round),
                     vec![keep],
                     Shape::new(&md, DType::F32),
                 );

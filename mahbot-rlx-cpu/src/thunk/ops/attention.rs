@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![allow(unsafe_op_in_unsafe_fn)]
 
-//! Attention: the SDPA thunk's mask synthesis and key span, and the fused attention block.
+//! Attention: the SDPA thunk's mask synthesis and key span.
 //!
 //! Every route the product can take stops at the keys its mask hides, and the bound is that same
 //! mask: a `SlidingWindow(w)` kind reaches back `w` keys from the row, and a `Custom` mask's first
@@ -15,11 +15,8 @@
 //! is bounded by the block rather than by the query's square — a whole-context prompt that reads
 //! every key would otherwise be the largest term on the processor. A `Bias` mask keeps its
 //! `q_s × k_s` matrix — its branch adds the whole bias in one piece — and so does a window at least
-//! as wide as the query, which the window bounds. Three paths also read every key: the f64 reference
-//! kernels (`src/f64_kernels.rs`, the reproducible path); `Op::FusedAttentionBlock`, the prefill-only
-//! fused-qkv layout this family never emits; and `Thunk::FusedAttnBlock`, the thunk-level prefill
-//! fusion that rebuilds a matching QKV→rope→attention chain and asks for no span — none of them is a
-//! route a windowed layer takes.
+//! as wide as the query, which the window bounds. One path also reads every key: the f64 reference
+//! kernels (`src/f64_kernels.rs`, the reproducible path) — not a route a windowed layer takes.
 //!
 //! A bound changes how a row's summation groups — a block's span is one gemm and one softmax — but
 //! every key it leaves out is one the mask hides, and a hidden key's weight is exactly zero, so the
@@ -121,40 +118,6 @@ pub(crate) fn apply_synthetic_mask_row(
         mahbot_rlx_ir::op::MaskKind::Window(w) => {
             row[..abs_q.saturating_sub(w).min(k_seq)].fill(neg);
             row[(abs_q + w + 1).min(k_seq)..].fill(neg);
-        }
-    }
-}
-
-pub(crate) fn compile_axial_rope2d(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
-    let CompileCtx { graph, arena, .. } = *cx;
-    let Op::AxialRope2d {
-        end_x,
-        end_y,
-        head_dim,
-        num_heads,
-        theta,
-        repeat_factor,
-    } = &node.op
-    else {
-        unreachable!()
-    };
-    {
-        let in_shape = &graph.node(node.inputs[0]).shape;
-        let batch = in_shape.dim(0).unwrap_static() as u32;
-        let seq = in_shape.dim(1).unwrap_static() as u32;
-        let hidden = in_shape.dim(2).unwrap_static() as u32;
-        Thunk::AxialRope2d {
-            src: node_offset(arena, node.inputs[0]),
-            dst: node_offset(arena, node.id),
-            batch,
-            seq,
-            hidden,
-            end_x: *end_x as u32,
-            end_y: *end_y as u32,
-            head_dim: *head_dim as u32,
-            num_heads: *num_heads as u32,
-            theta: *theta,
-            repeat_factor: *repeat_factor as u32,
         }
     }
 }
@@ -361,82 +324,6 @@ pub(crate) fn compile_attention(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>)
     }
 }
 
-pub(crate) fn compile_fused_attention_block(
-    node: &mahbot_rlx_ir::Node,
-    cx: &CompileCtx<'_>,
-) -> Thunk {
-    let CompileCtx { graph, arena, .. } = *cx;
-    let Op::FusedAttentionBlock {
-        num_heads,
-        head_dim,
-        has_bias,
-        has_rope,
-    } = &node.op
-    else {
-        unreachable!()
-    };
-    {
-        let x_shape = &graph.node(node.inputs[0]).shape;
-        let (batch, seq) = if x_shape.rank() >= 3 {
-            (
-                x_shape.dim(0).unwrap_static(),
-                x_shape.dim(1).unwrap_static(),
-            )
-        } else {
-            let total = x_shape.num_elements().unwrap();
-            let s = x_shape.dim(x_shape.rank() - 2).unwrap_static();
-            (total / (s * num_heads * head_dim), s)
-        };
-        let hs = (*num_heads * *head_dim) as u32;
-        // Inputs: hidden, qkv_w, out_w, mask, [qkv_b, out_b], [cos, sin]
-        let mut idx = 4;
-        let (qkv_b_off, out_b_off) = if *has_bias {
-            let qb = node_offset(arena, node.inputs[idx]);
-            let ob = node_offset(arena, node.inputs[idx + 1]);
-            idx += 2;
-            (qb, ob)
-        } else {
-            (0, 0)
-        };
-        let (cos_off, sin_off, cl) = if *has_rope {
-            let c = node_offset(arena, node.inputs[idx]);
-            let s = node_offset(arena, node.inputs[idx + 1]);
-            let clen = get_len(graph, node.inputs[idx]);
-            (c, s, clen as u32)
-        } else {
-            (0, 0, 0)
-        };
-
-        Thunk::FusedAttnBlock {
-            hidden: node_offset(arena, node.inputs[0]),
-            qkv_w: node_offset(arena, node.inputs[1]),
-            out_w: node_offset(arena, node.inputs[2]),
-            mask: node_offset(arena, node.inputs[3]),
-            // The MIR `Op::FusedAttentionBlock` is emitted only for the BERT-style per-key padding mask (the MIR
-            // fusion pass is `Custom`-only), so the buffer mask is authoritative here.
-            mask_kind: mahbot_rlx_ir::op::MaskKind::Custom,
-            out: node_offset(arena, node.id),
-            qkv_b: qkv_b_off,
-            out_b: out_b_off,
-            cos: cos_off,
-            sin: sin_off,
-            cos_len: cl,
-            batch: batch as u32,
-            seq: seq as u32,
-            hs,
-            nh: *num_heads as u32,
-            dh: *head_dim as u32,
-            // The MIR `Op::FusedAttentionBlock` is BERT-shaped: hidden == hs.
-            in_dim: hs,
-            out_dim: hs,
-            has_bias: *has_bias,
-            has_rope: *has_rope,
-            // The MIR `Op::FusedAttentionBlock` is BERT-only (NeoX rope).
-            interleaved: false,
-        }
-    }
-}
-
 pub(crate) fn compile_rope(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::Rope {
@@ -510,52 +397,6 @@ pub(crate) fn compile_fused_swi_g_l_u(node: &mahbot_rlx_ir::Node, cx: &CompileCt
             n_half: n_half as u32,
             total: total as u32,
             gate_first: *gate_first,
-        }
-    }
-}
-
-#[inline(always)]
-pub(crate) fn exec_axial_rope2d(t: &Thunk, base: *mut u8) {
-    let Thunk::AxialRope2d {
-        src,
-        dst,
-        batch,
-        seq,
-        hidden,
-        end_x,
-        end_y,
-        head_dim,
-        num_heads,
-        theta,
-        repeat_factor,
-    } = t
-    else {
-        unreachable!()
-    };
-    {
-        let b = *batch as usize;
-        let s = *seq as usize;
-        let hdim = *head_dim as usize;
-        let nh = *num_heads as usize;
-        let plane = s * (*hidden as usize);
-        // `base` is a byte pointer; advance per-batch by element-stride bytes.
-        let plane_bytes = plane * std::mem::size_of::<f32>();
-        unsafe {
-            for bi in 0..b {
-                let input = sl(*src, base.add(bi * plane_bytes), plane);
-                let output = sl_mut(*dst, base.add(bi * plane_bytes), plane);
-                let rotated = mahbot_rlx_ir::ops::axial_rope2d::apply_axial_rope2d(
-                    input,
-                    nh,
-                    s,
-                    hdim,
-                    *end_x as usize,
-                    *end_y as usize,
-                    *theta,
-                    *repeat_factor as usize,
-                );
-                output.copy_from_slice(&rotated);
-            }
         }
     }
 }
@@ -677,41 +518,5 @@ pub(crate) fn exec_fused_swi_g_l_u(t: &Thunk, base: *mut u8) {
             let out = sl_mut(*dst, base, t);
             crate::kernels::swiglu_rows(inp, out, outer, n, gate_first);
         }
-    }
-}
-
-/// Host axial 2-D RoPE for the unified-memory host fallback.
-pub unsafe fn execute_axial_rope2d_f32(
-    src: usize,
-    dst: usize,
-    batch: usize,
-    seq: usize,
-    hidden: usize,
-    end_x: usize,
-    end_y: usize,
-    head_dim: usize,
-    num_heads: usize,
-    theta: f32,
-    repeat_factor: usize,
-    base: *mut u8,
-) {
-    let plane = seq * hidden;
-    let plane_bytes = plane * std::mem::size_of::<f32>();
-    for bi in 0..batch {
-        let in_off = src + bi * plane_bytes;
-        let input = unsafe { sl(in_off, base, plane) };
-        let rotated = mahbot_rlx_ir::ops::axial_rope2d::apply_axial_rope2d(
-            input,
-            num_heads,
-            seq,
-            head_dim,
-            end_x,
-            end_y,
-            theta,
-            repeat_factor,
-        );
-        let out_off = dst + bi * plane_bytes;
-        let output = unsafe { sl_mut(out_off, base, plane) };
-        output.copy_from_slice(&rotated);
     }
 }

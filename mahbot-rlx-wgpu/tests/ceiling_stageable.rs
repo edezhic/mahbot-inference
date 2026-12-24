@@ -5,7 +5,7 @@
 //! What the ceiling rule's host route may stage, in its own process.
 
 mod common;
-use mahbot_rlx_ir::{DType, Graph, Shape};
+use mahbot_rlx_ir::{DType, Graph, Op, Shape};
 use mahbot_rlx_runtime::{Device, Session};
 use mahbot_rlx_wgpu::backend::WgpuExecutable;
 
@@ -18,9 +18,15 @@ fn a_packed_parameter_is_refused_and_a_widened_one_is_staged() {
         return;
     }
     unsafe { std::env::set_var("RLX_WGPU_ALL_PARAMS_WEIGHT", "1") };
+    let sample_op = || Op::Sample {
+        top_k: 0,
+        top_p: 1.0,
+        temperature: 0.0,
+        seed: 0,
+    };
     let mut gp = Graph::new("parked-packed");
     let p = gp.param("p", Shape::new(&[ROWS, COLS], DType::U8));
-    let cp = gp.cumsum(p, -1, false, Shape::new(&[ROWS, COLS], DType::U8));
+    let cp = gp.add_node(sample_op(), vec![p], Shape::new(&[ROWS], DType::F32));
     gp.set_outputs(vec![cp]);
     let caught =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| WgpuExecutable::compile(gp)));
@@ -47,18 +53,11 @@ fn a_packed_parameter_is_refused_and_a_widened_one_is_staged() {
     );
     let v: Vec<f32> = (0..ROWS * COLS).map(|i| (i % 16) as f32 * 0.25).collect();
     let f16: Vec<f32> = v.iter().map(|x| half::f16::from_f32(*x).to_f32()).collect();
-    let mut want = vec![0.0f32; f16.len()];
-    for r in 0..ROWS {
-        let mut acc = 0.0f32;
-        for c in 0..COLS {
-            acc += f16[r * COLS + c];
-            want[r * COLS + c] = acc;
-        }
-    }
+    let want = vec![15.0f32; ROWS];
     let build = |name: &str| {
         let mut g = Graph::new(name);
         let p = g.param("p", Shape::new(&[ROWS, COLS], DType::F16));
-        let c = g.cumsum(p, -1, false, Shape::new(&[ROWS, COLS], DType::F16));
+        let c = g.add_node(sample_op(), vec![p], Shape::new(&[ROWS], DType::F32));
         g.set_outputs(vec![c]);
         g
     };
@@ -79,6 +78,6 @@ fn a_packed_parameter_is_refused_and_a_widened_one_is_staged() {
     assert_eq!(
         exe.run(&[])[0],
         want,
-        "hosted running sum over a parked f16 parameter must read the widened values"
+        "hosted sample over a parked f16 parameter must read the widened values"
     );
 }

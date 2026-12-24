@@ -4,7 +4,6 @@
 
 //! Graph verification — catches IR bugs early.
 
-use crate::capability::OpCaps;
 use crate::graph::{Graph, Node, NodeId};
 use crate::infer_shape;
 use crate::op::Op;
@@ -66,15 +65,6 @@ pub fn verify(graph: &Graph) -> Vec<VerifyError> {
 
         // Op-local invariants, reported at the node that violates them.
         errors.extend(verify_op(graph, node));
-
-        for (i, body) in node.op.subgraphs().iter().enumerate() {
-            for err in verify_all(body) {
-                errors.push(VerifyError {
-                    node: Some(node.id),
-                    message: format!("in {:?} body #{i}: {err}", node.op.kind()),
-                });
-            }
-        }
     }
 
     // Check outputs reference valid nodes.
@@ -137,98 +127,10 @@ pub fn verify_op(graph: &Graph, node: &Node) -> Vec<VerifyError> {
             node.inputs.len()
         ));
     }
-    if node.op.kind().has(OpCaps::NESTED_BODY) {
-        for (i, body) in node.op.subgraphs().iter().enumerate() {
-            if body.outputs.is_empty() {
-                err(format!("{} body #{i} declares no outputs", node.op));
-            }
-        }
-    }
 
     // Ops whose attributes and body signature must agree. These are the
     // configurations that are cheap to state and expensive to debug later.
     match &node.op {
-        Op::Scan {
-            body,
-            num_bcast,
-            num_xs,
-            ..
-        } => {
-            let expected_outer = 1 + *num_bcast as usize + *num_xs as usize;
-            if node.inputs.len() != expected_outer {
-                err(format!(
-                    "Scan takes 1 carry + {num_bcast} broadcast + {num_xs} per-step inputs \
-                     = {expected_outer}, got {}",
-                    node.inputs.len()
-                ));
-            }
-            let body_inputs = body
-                .nodes()
-                .iter()
-                .filter(|n| matches!(n.op, Op::Input { .. }))
-                .count();
-            if body_inputs != expected_outer {
-                err(format!(
-                    "Scan body must declare {expected_outer} Op::Inputs \
-                     (carry + {num_bcast} broadcast + {num_xs} per-step), got {body_inputs}"
-                ));
-            }
-            if body.outputs.len() != 1 {
-                err(format!(
-                    "Scan body must produce exactly one output (the next carry), got {}",
-                    body.outputs.len()
-                ));
-            }
-        }
-        Op::If {
-            then_branch,
-            else_branch,
-        } => {
-            if then_branch.outputs.len() != else_branch.outputs.len() {
-                err(format!(
-                    "If branches disagree on output count: then={} else={}",
-                    then_branch.outputs.len(),
-                    else_branch.outputs.len()
-                ));
-            }
-            if node.inputs.is_empty() {
-                err("If takes a predicate as its first operand, got none".to_string());
-            }
-        }
-        Op::While { cond, body, .. } => {
-            if cond.outputs.len() != 1 {
-                err(format!(
-                    "While cond must produce exactly one Bool output, got {}",
-                    cond.outputs.len()
-                ));
-            }
-            if body.outputs.len() != node.inputs.len() {
-                err(format!(
-                    "While body must produce one value per loop-carried input \
-                     ({} expected), got {}",
-                    node.inputs.len(),
-                    body.outputs.len()
-                ));
-            }
-        }
-        Op::CustomFn {
-            fwd_body,
-            num_inputs,
-            ..
-        } => {
-            if node.inputs.len() != *num_inputs as usize {
-                err(format!(
-                    "CustomFn declares num_inputs={num_inputs} but has {} operand(s)",
-                    node.inputs.len()
-                ));
-            }
-            if fwd_body.outputs.len() != 1 {
-                err(format!(
-                    "CustomFn fwd_body must produce exactly one output, got {}",
-                    fwd_body.outputs.len()
-                ));
-            }
-        }
         Op::ElementwiseRegion { .. } | Op::BatchElementwiseRegion { .. } => {
             for reason in crate::region_encode::region_modulus_refusals(graph, node) {
                 err(reason);
@@ -555,27 +457,6 @@ pub fn verify_op(graph: &Graph, node: &Node) -> Vec<VerifyError> {
                 }
             }
         }
-        Op::DynamicUpdateSlice { axis } if node.inputs.len() == 3 => {
-            let (operand, update, start) = (node.inputs[0], node.inputs[1], node.inputs[2]);
-            if [operand, update, start]
-                .iter()
-                .all(|i| (i.0 as usize) < graph.len())
-            {
-                if let Err(message) = crate::shape::dynamic_update_slice_shape(
-                    graph.shape(operand),
-                    graph.shape(update),
-                    *axis,
-                ) {
-                    err(message);
-                }
-                if graph.shape(start).num_elements() != Some(1) {
-                    err(format!(
-                        "dynamic_update_slice: start is {}, not one element",
-                        graph.shape(start)
-                    ));
-                }
-            }
-        }
         Op::KvAppend { axis, pos } if node.inputs.len() == 2 => {
             let (cache, row) = (node.inputs[0], node.inputs[1]);
             if (cache.0 as usize) < graph.len() && (row.0 as usize) < graph.len() {
@@ -612,6 +493,16 @@ pub fn verify_op(graph: &Graph, node: &Node) -> Vec<VerifyError> {
                         err(format!("{name}: {message}"));
                     }
                 }
+            }
+        }
+        Op::FusedConvBiasAct { .. } if !node.inputs.is_empty() => {
+            let x = node.inputs[0];
+            if let Some(rank) = static_rank(graph, x)
+                && rank != 4
+            {
+                err(format!(
+                    "FusedConvBiasAct expects a 2-D NCHW input (rank 4), got rank {rank}"
+                ));
             }
         }
         _ => {}
@@ -749,54 +640,6 @@ mod tests {
         let errs = verify_shapes(&g);
         assert_eq!(errs.len(), 1);
         assert!(errs[0].message.contains("shape mismatch"));
-    }
-
-    fn scan_graph(num_xs: u32, body_inputs: u32, outer_inputs: usize) -> Graph {
-        let shape = f32s(&[4]);
-        let mut body = Graph::new("body");
-        let mut last = body.input("carry", shape.clone());
-        for i in 1..body_inputs {
-            last = body.input(format!("x{i}"), shape.clone());
-        }
-        body.set_outputs(vec![last]);
-        let mut g = Graph::new("outer");
-        let inputs: Vec<_> = (0..outer_inputs)
-            .map(|i| g.input(format!("in{i}"), shape.clone()))
-            .collect();
-        let s = g.add_node(
-            Op::Scan {
-                body: Box::new(body),
-                length: 8,
-                save_trajectory: false,
-                num_bcast: 0,
-                num_xs,
-            },
-            inputs,
-            shape,
-        );
-        g.set_outputs(vec![s]);
-        g
-    }
-
-    #[test]
-    fn scan_body_and_arity_mismatches_are_caught_at_the_scan_node() {
-        assert!(verify(&scan_graph(1, 2, 2)).is_empty());
-        let errs = verify(&scan_graph(1, 1, 2));
-        assert_eq!(errs.len(), 1, "{errs:?}");
-        assert!(
-            errs[0]
-                .message
-                .contains("Scan body must declare 2 Op::Inputs"),
-            "{errs:?}"
-        );
-        assert!(errs[0].node.is_some(), "must localize to the Scan node");
-        assert!(
-            verify(&scan_graph(2, 3, 2))
-                .iter()
-                .any(|e| e.message.contains("Scan takes 1 carry + 0 broadcast + 2")),
-            "{:?}",
-            verify(&scan_graph(2, 3, 2))
-        );
     }
 
     /// The pack's geometry: a block that straddles a head, and a row that is not whole heads, are
@@ -1156,54 +999,6 @@ mod tests {
         );
     }
 
-    fn rng_node(operands: usize) -> Graph {
-        let shape = f32s(&[4]);
-        let mut g = Graph::new("rng");
-        let ins: Vec<_> = (0..operands)
-            .map(|i| g.input(format!("i{i}"), shape.clone()))
-            .collect();
-        let r = g.add_node(
-            Op::RngNormal {
-                mean: 0.0,
-                scale: 1.0,
-                key: 0,
-                op_seed: None,
-            },
-            ins,
-            shape,
-        );
-        g.set_outputs(vec![r]);
-        g
-    }
-
-    fn if_node(pred: bool, captures: usize) -> Graph {
-        let shape = f32s(&[4]);
-        let branch = || {
-            let mut b = Graph::new("br");
-            let c = b.input("c0", shape.clone());
-            b.set_outputs(vec![c]);
-            Box::new(b)
-        };
-        let mut g = Graph::new("if");
-        let mut ins = Vec::new();
-        if pred {
-            ins.push(g.input("pred", f32s(&[1])));
-        }
-        for i in 0..captures {
-            ins.push(g.input(format!("x{i}"), shape.clone()));
-        }
-        let n = g.add_node(
-            Op::If {
-                then_branch: branch(),
-                else_branch: branch(),
-            },
-            ins,
-            shape,
-        );
-        g.set_outputs(vec![n]);
-        g
-    }
-
     fn arity_errors(g: &Graph) -> String {
         verify(g)
             .into_iter()
@@ -1243,29 +1038,6 @@ mod tests {
             !arity_errors(&concat).contains("expects"),
             "{}",
             arity_errors(&concat)
-        );
-
-        for n in [0usize, 1] {
-            assert!(
-                !arity_errors(&rng_node(n)).contains("expects"),
-                "{n} operand(s) should verify: {}",
-                arity_errors(&rng_node(n))
-            );
-        }
-        assert!(
-            arity_errors(&rng_node(2)).contains("expects 0 to 1 inputs, got 2"),
-            "{}",
-            arity_errors(&rng_node(2))
-        );
-        assert!(
-            !arity_errors(&if_node(true, 1)).contains("expects"),
-            "{}",
-            arity_errors(&if_node(true, 1))
-        );
-        assert!(
-            arity_errors(&if_node(false, 0)).contains("expects at least 1 inputs, got 0"),
-            "{}",
-            arity_errors(&if_node(false, 0))
         );
     }
 

@@ -10,7 +10,6 @@ use std::sync::{Mutex, OnceLock};
 
 use bytemuck::{Pod, Zeroable};
 pub const MATMUL_WGSL: &str = include_str!("matmul.wgsl");
-pub const MATMUL_BF16W_WGSL: &str = include_str!("matmul_bf16w.wgsl");
 pub const MATMUL_GEMV_WGSL: &str = include_str!("matmul_gemv.wgsl");
 pub const MATMUL_WIDE_WGSL: &str = include_str!("matmul_wide.wgsl");
 pub const MATMUL_WIDE_NV_WGSL: &str = include_str!("matmul_wide_nv.wgsl");
@@ -44,14 +43,10 @@ pub const CAST_F32_TO_F16_WGSL: &str = include_str!("cast_f32_to_f16.wgsl");
 pub const CAST_ARENA_HALF_WGSL: &str = include_str!("cast_arena_half.wgsl");
 pub const KV_PACK_WGSL: &str = include_str!("kv_pack.wgsl");
 pub const KV_UNPACK_WGSL: &str = include_str!("kv_unpack.wgsl");
-pub const RNG_PHILOX_WGSL: &str = include_str!("rng_philox.wgsl");
 pub const FUSED_SWIGLU_WGSL: &str = include_str!("fused_swiglu.wgsl");
 pub const FUSED_CONV_BIAS_ACT_WGSL: &str = include_str!("fused_conv_bias_act.wgsl");
 pub const BINARY_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/binary.wgsl"));
 pub const UNARY_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/unary.wgsl"));
-pub const COMPARE_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/compare.wgsl"));
-pub const WHERE_WGSL: &str = include_str!("where.wgsl");
-pub const FMA_WGSL: &str = include_str!("fma.wgsl");
 pub const REDUCE_WGSL: &str = include_str!("reduce.wgsl");
 pub const SOFTMAX_WGSL: &str = include_str!("softmax.wgsl");
 pub const LAYERNORM_WGSL: &str = include_str!("layernorm.wgsl");
@@ -59,19 +54,12 @@ pub const LAYERNORM_VEC4_WGSL: &str = include_str!("layernorm_vec4.wgsl");
 pub const NORM_ROPE_WGSL: &str = include_str!("norm_rope.wgsl");
 pub const NARROW_SPLIT_WGSL: &str = include_str!("narrow_split.wgsl");
 pub const CONCAT_MANY_WGSL: &str = include_str!("concat_many.wgsl");
-pub const GROUP_NORM_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/group_norm.wgsl"));
 pub const LAYER_NORM2D_WGSL: &str = include_str!("layer_norm2d.wgsl");
-pub const CUMSUM_WGSL: &str = include_str!("cumsum.wgsl");
-pub const CUM_SCAN_WGSL: &str = include_str!("cum_scan.wgsl");
 pub const COPY_WGSL: &str = include_str!("copy.wgsl");
 pub const COPY_VEC4_WGSL: &str = include_str!("copy_vec4.wgsl");
 pub const COPY_FROM_SLAB_WGSL: &str = include_str!("copy_from_slab.wgsl");
 pub const COPY_FROM_SLAB_VEC4_WGSL: &str = include_str!("copy_from_slab_vec4.wgsl");
 pub const CAST_WGSL: &str = include_str!("cast.wgsl");
-pub const COMPLEX_CAST_WGSL: &str = include_str!("complex_cast.wgsl");
-pub const BINARY_C64_WGSL: &str = include_str!("binary_c64.wgsl");
-pub const COMPLEX_WIRINGER_WGSL: &str = include_str!("complex_wirtinger.wgsl");
-pub const FFT_BUTTERFLY_STAGE_WGSL: &str = include_str!("fft_butterfly_stage.wgsl");
 pub const ELEMENTWISE_REGION_WGSL: &str =
     include_str!(concat!(env!("OUT_DIR"), "/elementwise_region.wgsl"));
 pub const TRANSPOSE_WGSL: &str = include_str!("transpose.wgsl");
@@ -80,9 +68,6 @@ pub const NARROW_WGSL: &str = include_str!("narrow.wgsl");
 pub const NARROW_VEC4_WGSL: &str = include_str!("narrow_vec4.wgsl");
 pub const CONCAT_WGSL: &str = include_str!("concat.wgsl");
 pub const CONCAT_VEC4_WGSL: &str = include_str!("concat_vec4.wgsl");
-pub const FRAMES_WGSL: &str = include_str!("frames.wgsl");
-
-pub const FRAMES_WORKGROUP: u32 = 64;
 pub const GATHER_WGSL: &str = include_str!("gather.wgsl");
 pub const GATHER_SPLIT_WGSL: &str = include_str!("gather_split.wgsl");
 pub const GATHER_AXIS_WGSL: &str = include_str!("gather_axis.wgsl");
@@ -100,27 +85,14 @@ pub const ATTENTION_BAND_WGSL: &str = include_str!("attention_band.wgsl");
 pub const ROPE_WGSL: &str = include_str!("rope.wgsl");
 pub const EXPAND_WGSL: &str = include_str!("expand.wgsl");
 pub const REVERSE_WGSL: &str = include_str!("reverse.wgsl");
-/// On-device ONNX ND indexing (GatherND / GatherElements / ScatterElements / ScatterND + the
-/// scatter prologue). Five entry points over one 3-binding layout: arena, `Params`, and the `meta`
-/// shape/stride buffer.
-pub const INDEXING_ND_WGSL: &str = include_str!("indexing_nd.wgsl");
 pub const SCALED_LOWP_WGSL: &str = include_str!("scaled_lowp.wgsl");
 pub const QUANT_I8_WGSL: &str = include_str!("quant_i8.wgsl");
-pub const BATCH_NORM_INFERENCE_WGSL: &str =
-    include_str!(concat!(env!("OUT_DIR"), "/batch_norm_inference.wgsl"));
 pub const ARGMAX_WGSL: &str = include_str!("argmax.wgsl");
-pub const POOL2D_WGSL: &str = include_str!("pool2d.wgsl");
 pub const CONV2D_WGSL: &str = include_str!("conv2d.wgsl");
 pub const CONV1D_TILED_WGSL: &str = include_str!("conv1d_tiled.wgsl");
 pub const IM2COL2D_WGSL: &str = include_str!("im2col2d.wgsl");
 pub const CONV1D_IMPLICIT_WGSL: &str = include_str!("conv1d_implicit.wgsl");
-pub const POOL1D_WGSL: &str = include_str!("pool1d.wgsl");
-pub const POOL3D_WGSL: &str = include_str!("pool3d.wgsl");
 pub const CONV1D_WGSL: &str = include_str!("conv1d.wgsl");
-pub const CONV3D_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/conv3d.wgsl"));
-pub const CONV3D_CTILE_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/conv3d_ctile.wgsl"));
-pub const CONV3D_CTILE_SPLIT_WGSL: &str =
-    include_str!(concat!(env!("OUT_DIR"), "/conv3d_ctile_split.wgsl"));
 /// The `Params` layout is shared with `copy.wgsl` so one Rust struct feeds both kernels; this
 /// shader reads `n`/`in_off`/`out_off` and is only ever fed one row.
 pub const COPY_TWO_WINDOW_WGSL: &str = r#"
@@ -135,9 +107,7 @@ fn copy(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
     dst[params.out_off + i] = arena[params.in_off + i];
 }
 "#;
-pub const GROUP_NORM_SPLIT_WGSL: &str =
-    include_str!(concat!(env!("OUT_DIR"), "/group_norm_split.wgsl"));
-pub const CONV_TRANSPOSE3D_WGSL: &str = include_str!("conv_transpose3d.wgsl");
+pub const CONV_TRANSPOSE2D_WGSL: &str = include_str!("conv_transpose2d.wgsl");
 pub const CONV_TRANSPOSE2D_TILED_WGSL: &str = include_str!("conv_transpose2d_tiled.wgsl");
 
 const TILED_TILE_U: u32 = 64;
@@ -151,26 +121,14 @@ pub(crate) fn conv_transpose2d_tiled_grid(w_out: u32, sw: u32, c_out: u32) -> [u
     ]
 }
 
-pub const AXIAL_ROPE2D_WGSL: &str = include_str!("axial_rope2d.wgsl");
-pub const RESIZE_NEAREST2X_WGSL: &str = include_str!("resize_nearest2x.wgsl");
 pub const ROUND_TO_FORMAT_WGSL: &str = include_str!("round_to_format.wgsl");
 pub const DOUBLE_SINGLE_WGSL: &str = include_str!("double_single.wgsl");
-pub const SCATTER_ADD_WGSL: &str = include_str!("scatter_add.wgsl");
-pub const TOPK_WGSL: &str = include_str!("topk.wgsl");
-pub const WELCH_PEAKS_GPU_WGSL: &str = include_str!("welch_peaks_gpu.wgsl");
-pub const GROUPED_MATMUL_WGSL: &str = include_str!("grouped_matmul.wgsl");
 /// The sample kernel's workgroup width. `sample.wgsl` spreads a one-row draw across it and the
 /// dispatch is computed with it, so the two must be the same number — a shader wider than its
 /// dispatch would leave part of the reduction unset.
 pub const SAMPLE_LANES: u32 = 64;
 pub const SAMPLE_STAGE: u32 = 2048;
 pub const SAMPLE_WGSL: &str = include_str!("sample.wgsl");
-pub const SELECTIVE_SCAN_WGSL: &str = include_str!("selective_scan.wgsl");
-pub const GATED_DELTA_NET_WGSL: &str = include_str!("gated_delta_net.wgsl");
-pub const MAMBA2_WGSL: &str = include_str!("mamba2.wgsl");
-pub const GRU_WGSL: &str = include_str!("gru.wgsl");
-pub const RNN_WGSL: &str = include_str!("rnn.wgsl");
-pub const LSTM_WGSL: &str = include_str!("lstm.wgsl");
 pub const DEQUANT_MATMUL_WGSL: &str = include_str!("dequant_matmul.wgsl");
 pub const DEQUANT_MATMUL_MLX_WGSL: &str = include_str!("dequant_matmul_mlx.wgsl");
 pub const DEQUANT_GGUF_WGSL: &str = include_str!("dequant_gguf.wgsl");
@@ -324,7 +282,6 @@ pub const FUSED_RESIDUAL_LN_WGSL: &str = include_str!("fused_residual_ln.wgsl");
 pub const FUSED_RESIDUAL_LN_TEE_VEC4_WGSL: &str = include_str!("fused_residual_ln_tee_vec4.wgsl");
 pub const FUSED_RESIDUAL_LN_TEE_WGSL: &str = include_str!("fused_residual_ln_tee.wgsl");
 pub const FUSED_RESIDUAL_RMS_NORM_WGSL: &str = include_str!("fused_residual_rms_norm.wgsl");
-pub const ADA_LAYER_NORM_WGSL: &str = include_str!("ada_layer_norm.wgsl");
 pub const GATED_RESIDUAL_WGSL: &str = include_str!("gated_residual.wgsl");
 pub const MATMUL_QKV_WGSL: &str = include_str!("matmul_qkv.wgsl");
 pub const MATMUL_QKV_COOP_F32_WGSL: &str = include_str!("matmul_qkv_coop_f32.wgsl");
@@ -398,32 +355,6 @@ pub struct UnaryParams {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct WhereParams {
-    pub n: u32,
-    pub cond_off: u32,
-    pub x_off: u32,
-    pub y_off: u32,
-    pub out_off: u32,
-    pub _p0: u32,
-    pub _p1: u32,
-    pub _p2: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct FmaParams {
-    pub n: u32,
-    pub a_off: u32,
-    pub b_off: u32,
-    pub c_off: u32,
-    pub out_off: u32,
-    pub _p0: u32,
-    pub _p1: u32,
-    pub _p2: u32,
-}
-
-#[repr(C)]
 pub struct ReduceParams {
     pub outer: u32,
     pub reduce_dim: u32,
@@ -494,36 +425,6 @@ pub struct AttentionMaskParams {
     pub logit_softcap_bits: u32,
     pub _p1: u32,
     pub _p2: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct ResizeNearest2xParams {
-    pub n_total: u32,
-    pub planes: u32,
-    pub h: u32,
-    pub w: u32,
-    pub in_off: u32,
-    pub out_off: u32,
-    pub _p0: u32,
-    pub _p1: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct AxialRope2dParams {
-    pub batch: u32,
-    pub seq: u32,
-    pub hidden: u32,
-    pub end_x: u32,
-    pub end_y: u32,
-    pub head_dim: u32,
-    pub num_heads: u32,
-    pub repeat_factor: u32,
-    pub theta: f32,
-    pub in_off: u32,
-    pub out_off: u32,
-    pub n_total: u32,
 }
 
 #[repr(C)]
@@ -647,25 +548,6 @@ impl RoundToFormatParams {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct GroupNormParams {
-    pub groups_total: u32,
-    pub group_elems: u32,
-    pub in_off: u32,
-    pub out_off: u32,
-    pub gamma_off: u32,
-    pub beta_off: u32,
-    pub eps_bits: u32,
-    pub num_groups: u32,
-    pub c: u32,
-    pub hw: u32,
-    pub act: u32,
-    pub chunks: u32,
-    pub split: u32,
-    pub half: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct LayerNorm2dParams {
     pub positions: u32,
     pub c: u32,
@@ -715,32 +597,6 @@ pub struct NormRopeParams {
     pub sin_off: u32,
 }
 
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct CumsumParams {
-    pub outer: u32,
-    pub inner: u32,
-    pub in_off: u32,
-    pub out_off: u32,
-    pub exclusive: u32,
-    pub _p0: u32,
-    pub _p1: u32,
-    pub _p2: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct CumScanParams {
-    pub outer: u32,
-    pub inner: u32,
-    pub in_off: u32,
-    pub out_off: u32,
-    pub exclusive: u32,
-    pub is_max: u32,
-    pub _p0: u32,
-    pub _p1: u32,
-}
-
 /// PLAN L2 — interpreted N-ary element-wise region. Fixed cap at 32 steps + 16 inputs (ample for
 /// chains rlx produces). 12 padding bytes after `scalar_input_mask` align the next array on WGSL's
 /// 16-byte uniform alignment boundary.
@@ -754,12 +610,6 @@ pub struct ElementwiseRegionParams {
     pub input_offs: [u32; 16],
     pub chain: [u32; 128], // 32 steps * 4 u32s
     pub scalar_input_mask: u32,
-    pub prologue: u32,
-    pub out_n: u32,
-    pub out_c: u32,
-    pub out_h: u32,
-    pub out_w: u32,
-    pub prologue_input: u32,
     pub input_modulus: [u32; 16],
 }
 
@@ -788,62 +638,6 @@ pub struct CastParams {
     pub mode: u32,
     pub lo_bits: u32,
     pub hi_bits: u32,
-    pub _p0: u32,
-    pub _p1: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct ComplexCastParams {
-    pub n: u32,
-    pub in_off: u32,
-    pub out_off: u32,
-    pub mode: u32,
-    pub _p0: u32,
-    pub _p1: u32,
-    pub _p2: u32,
-    pub _p3: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct BinaryC64Params {
-    pub n: u32,
-    pub a_off: u32,
-    pub b_off: u32,
-    pub c_off: u32,
-    pub op: u32,
-    pub n_a: u32,
-    pub n_b: u32,
-    pub _p0: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct ComplexWirtingerParams {
-    pub n: u32,
-    pub a_off: u32,
-    pub b_off: u32,
-    pub c_off: u32,
-    pub _p0: u32,
-    pub _p1: u32,
-    pub _p2: u32,
-    pub _p3: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct FftButterflyStageParams {
-    pub batch: u32,
-    pub n_fft: u32,
-    pub stage: u32,
-    pub half: u32,
-    pub state_off: u32,
-    pub out_off: u32,
-    pub gate_off: u32,
-    pub rev_off: u32,
-    pub tw_re_off: u32,
-    pub tw_im_off: u32,
     pub _p0: u32,
     pub _p1: u32,
 }
@@ -902,19 +696,6 @@ pub struct CopyFromSlabParams {
     pub in_off: u32,
     pub out_off: u32,
     pub _p0: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct RngParams {
-    pub n: u32,
-    pub out_off: u32,
-    pub a: f32,
-    pub b: f32,
-    pub seed_lo: u32,
-    pub seed_hi: u32,
-    pub _p0: u32,
-    pub _p1: u32,
 }
 
 #[repr(C)]
@@ -1015,23 +796,6 @@ pub struct ConcatManyParams {
     pub _pad: u32,
     /// `(in_off, axis_len, start)` per input, in output order. `.w` is the `vec4` stride's spare lane.
     pub ins: [[u32; 4]; CONCAT_MANY_MAX],
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct FramesParams {
-    pub src_off: u32,
-    pub dst_off: u32,
-    pub t: u32,
-    /// The source's leading-dims product, which the destination keeps as its middle axis — and `1` in
-    /// every schedule this fold emits: a source with rows of its own keeps its per-frame steps instead
-    /// (`detect_frames_pattern`), because the mode the step scales trims a row axis.
-    pub outer: u32,
-    pub frame_len: u32,
-    pub hop: u32,
-    pub total: u32,
-    /// Uniform stride padding, as in this crate's other param structs.
-    pub _p0: u32,
 }
 
 #[repr(C)]
@@ -1209,20 +973,6 @@ pub const QUANT_I8_MAX_CHAN: usize = 12;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct BatchNormInferenceParams {
-    pub n: u32,
-    pub channels: u32,
-    pub eps: f32,
-    pub src_off: u32,
-    pub gamma_off: u32,
-    pub beta_off: u32,
-    pub mean_off: u32,
-    pub var_off: u32,
-    pub dst_off: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct ScaledLowpParams {
     pub a_byte_off: u32,
     pub b_byte_off: u32,
@@ -1242,29 +992,6 @@ pub struct ScaledLowpParams {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct IndexingNdParams {
-    pub n: u32,
-    pub data_off: u32,
-    pub idx_off: u32,
-    pub upd_off: u32,
-    pub dst_off: u32,
-    pub dst_len: u32,
-    pub rank: u32,
-    pub axis: u32,
-    /// GatherElements wrap/clamp bound.
-    pub axis_dim: i32,
-    pub k: u32,
-    pub slice: u32,
-    pub tuples_per_batch: u32,
-    pub batch_stride: u32,
-    /// Always 0 on wgpu — the WGSL scatters are overwrite-only because core WGSL has no f32 atomics.
-    pub reduction: u32,
-    pub src_len: u32,
-    pub flags: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct ArgmaxParams {
     pub outer: u32,
     pub inner: u32,
@@ -1274,29 +1001,6 @@ pub struct ArgmaxParams {
     pub _p1: u32,
     pub _p2: u32,
     pub _p3: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct Pool2dParams {
-    pub n: u32,
-    pub c: u32,
-    pub h: u32,
-    pub w: u32,
-    pub h_out: u32,
-    pub w_out: u32,
-    pub kh: u32,
-    pub kw: u32,
-    pub sh: u32,
-    pub sw: u32,
-    pub ph: u32,
-    pub pw: u32,
-    pub op: u32,
-    pub in_off: u32,
-    pub out_off: u32,
-    pub _p0: u32,
-    pub _p1: u32,
-    pub _p2: u32,
 }
 
 #[repr(C)]
@@ -1315,6 +1019,38 @@ pub struct Conv2dParams {
     pub sw: u32,
     pub ph: u32,
     pub pw: u32,
+    pub dh: u32,
+    pub dw: u32,
+    pub groups: u32,
+    pub in_off: u32,
+    pub w_off: u32,
+    pub out_off: u32,
+}
+
+/// Layout for the 2-D NCHW transposed conv (`conv_transpose2d.wgsl` /
+/// `conv_transpose2d_tiled.wgsl`). 100 bytes (25 u32).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct ConvTranspose2dParams {
+    pub n: u32,
+    pub c_in: u32,
+    pub c_out: u32,
+    pub d: u32,
+    pub h: u32,
+    pub w: u32,
+    pub d_out: u32,
+    pub h_out: u32,
+    pub w_out: u32,
+    pub kd: u32,
+    pub kh: u32,
+    pub kw: u32,
+    pub sd: u32,
+    pub sh: u32,
+    pub sw: u32,
+    pub pd: u32,
+    pub ph: u32,
+    pub pw: u32,
+    pub dd: u32,
     pub dh: u32,
     pub dw: u32,
     pub groups: u32,
@@ -1350,54 +1086,6 @@ pub struct Im2Col2dParams {
     pub s0: u32,
     pub _p1: u32,
     pub _p2: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct Pool1dParams {
-    pub n: u32,
-    pub c: u32,
-    pub l: u32,
-    pub l_out: u32,
-    pub kl: u32,
-    pub sl: u32,
-    pub pl: u32,
-    pub op: u32,
-    pub in_off: u32,
-    pub out_off: u32,
-    pub _p0: u32,
-    pub _p1: u32,
-    pub _p2: u32,
-    pub _p3: u32,
-    pub _p4: u32,
-    pub _p5: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct Pool3dParams {
-    pub n: u32,
-    pub c: u32,
-    pub d: u32,
-    pub h: u32,
-    pub w: u32,
-    pub d_out: u32,
-    pub h_out: u32,
-    pub w_out: u32,
-    pub kd: u32,
-    pub kh: u32,
-    pub kw: u32,
-    pub sd: u32,
-    pub sh: u32,
-    pub sw: u32,
-    pub pd: u32,
-    pub ph: u32,
-    pub pw: u32,
-    pub op: u32,
-    pub in_off: u32,
-    pub out_off: u32,
-    pub _p0: u32,
-    pub _p1: u32,
 }
 
 #[repr(C)]
@@ -1580,22 +1268,6 @@ pub struct MatmulStridedParams {
 
 pub type FusedResidualRmsNormParams = FusedResidualLnParams;
 
-/// Layout for AdaLayerNorm. 112 bytes (28 u32s). Prefixed by 8 scalar u32s (32 bytes) so the vec4
-/// array is naturally 16-byte aligned — no implicit WGSL padding.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct AdaLayerNormParams {
-    pub outer: u32,
-    pub inner: u32,
-    pub in_off: u32,
-    pub scale_off: u32,
-    pub shift_off: u32,
-    pub out_off: u32,
-    pub eps_bits: u32,
-    pub layer_norm: u32,
-    pub lead_pack: [u32; 20],
-}
-
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct GatedResidualParams {
@@ -1640,135 +1312,6 @@ pub struct FusedResidualLnParams {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct Mamba2Params {
-    pub batch: u32,
-    pub seq: u32,
-    pub heads: u32,
-    pub head_dim: u32,
-    pub state_size: u32,
-    pub x_off: u32,
-    pub dt_off: u32,
-    pub a_off: u32,
-    pub b_off: u32,
-    pub c_off: u32,
-    pub out_off: u32,
-    pub seq_stride: u32,
-    pub _p1: u32,
-    pub _p2: u32,
-    pub _p3: u32,
-    pub _p4: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct GruParams {
-    pub batch: u32,
-    pub seq: u32,
-    pub input_size: u32,
-    pub hidden: u32,
-    pub x_off: u32,
-    pub wih_off: u32,
-    pub whh_off: u32,
-    pub bih_off: u32,
-    pub bhh_off: u32,
-    pub out_off: u32,
-    pub seq_stride: u32,
-    pub h0_off: u32,
-    pub out_width: u32,
-    pub dir_off: u32,
-    pub reverse: u32,
-    pub _p5: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct RnnParams {
-    pub batch: u32,
-    pub seq: u32,
-    pub input_size: u32,
-    pub hidden: u32,
-    pub x_off: u32,
-    pub wih_off: u32,
-    pub whh_off: u32,
-    pub bias_off: u32,
-    pub out_off: u32,
-    pub seq_stride: u32,
-    pub relu: u32,
-    pub h0_off: u32,
-    pub out_width: u32,
-    pub dir_off: u32,
-    pub reverse: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct LstmParams {
-    pub batch: u32,
-    pub seq: u32,
-    pub input_size: u32,
-    pub hidden: u32,
-    pub x_off: u32,
-    pub wih_off: u32,
-    pub whh_off: u32,
-    pub bias_off: u32,
-    pub out_off: u32,
-    pub seq_stride: u32,
-    pub h0_off: u32,
-    pub c0_off: u32,
-    pub out_width: u32,
-    pub dir_off: u32,
-    pub reverse: u32,
-    /// 1 → write the final `hn`/`cn` back into `h0_off`/`c0_off` in place. Explicit rather than
-    /// inferred from `h0_off != 0`, because arena offset 0 is a legal placement for the state tensor.
-    pub carry: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct SelectiveScanParams {
-    pub batch: u32,
-    pub seq: u32,
-    pub hidden: u32,
-    pub state_size: u32,
-    pub x_off: u32,
-    pub delta_off: u32,
-    pub a_off: u32,
-    pub b_off: u32,
-    pub c_off: u32,
-    pub out_off: u32,
-    /// PLAN L1 — full-extent seq stride for per-batch offset math.
-    pub seq_stride: u32,
-    pub _p1: u32,
-    pub _p2: u32,
-    pub _p3: u32,
-    pub _p4: u32,
-    pub _p5: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct GatedDeltaNetParams {
-    pub batch: u32,
-    pub seq: u32,
-    pub heads: u32,
-    pub state_size: u32,
-    pub q_off: u32,
-    pub k_off: u32,
-    pub v_off: u32,
-    pub g_off: u32,
-    pub beta_off: u32,
-    pub state_off: u32,
-    pub out_off: u32,
-    pub use_carry: u32,
-    /// PLAN L1 — full-extent seq stride for per-batch offset math.
-    pub seq_stride: u32,
-    pub gate_per_channel: u32,
-    pub _p2: u32,
-    pub _p3: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct SampleParams {
     pub outer: u32,
     pub inner: u32,
@@ -1782,108 +1325,6 @@ pub struct SampleParams {
     pub scratch_off: u32,
     pub _p1: u32,
     pub _p2: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct GroupedMatmulParams {
-    pub m: u32,
-    pub k: u32,
-    pub n: u32,
-    pub num_experts: u32,
-    pub in_off: u32,
-    pub w_off: u32,
-    pub idx_off: u32,
-    pub out_off: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct TopKParams {
-    pub outer: u32,
-    pub inner: u32,
-    pub k: u32,
-    pub in_off: u32,
-    pub out_off: u32,
-    pub _p0: u32,
-    pub _p1: u32,
-    pub _p2: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct WelchPeaksGpuParams {
-    pub spec_off: u32,
-    pub dst_off: u32,
-    pub welch_batch: u32,
-    pub n_fft: u32,
-    pub n_segments: u32,
-    pub k: u32,
-    pub n_bins: u32,
-    pub _p0: u32,
-    pub _p1: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct ScatterAddParams {
-    pub op: u32, // 0 = zero phase, 1 = accumulate phase
-    pub out_off: u32,
-    pub upd_off: u32,
-    pub idx_off: u32,
-    pub out_total: u32,
-    pub num_updates: u32,
-    pub trailing: u32,
-    pub out_dim: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct Conv3dParams {
-    pub n: u32,
-    pub c_in: u32,
-    pub c_out: u32,
-    pub d: u32,
-    pub h: u32,
-    pub w: u32,
-    pub d_out: u32,
-    pub h_out: u32,
-    pub w_out: u32,
-    pub kd: u32,
-    pub kh: u32,
-    pub kw: u32,
-    pub sd: u32,
-    pub sh: u32,
-    pub sw: u32,
-    pub pd: u32,
-    pub ph: u32,
-    pub pw: u32,
-    pub dd: u32,
-    pub dh: u32,
-    pub dw: u32,
-    pub groups: u32,
-    pub in_off: u32,
-    pub w_off: u32,
-    pub out_off: u32,
-    pub bias_off: u32,
-    pub has_bias: u32,
-    pub act: u32,
-    pub alpha: u32,
-    pub split: u32,
-    pub half: u32,
-    pub res_max: u32,
-    pub res_off: u32,
-}
-
-impl Conv3dParams {
-    pub fn is_k3(&self) -> bool {
-        (self.kd, self.kh, self.kw) == (1, 3, 3)
-            && (self.sd, self.sh, self.sw) == (1, 1, 1)
-            && (self.dd, self.dh, self.dw) == (1, 1, 1)
-            && (self.pd, self.ph, self.pw) == (0, 1, 1)
-            && self.groups <= 1
-            && self.c_out > 4
-    }
 }
 
 pub struct Kernel {
@@ -2229,7 +1670,6 @@ static MATMUL: OnceLock<Kernel> = OnceLock::new();
 static MATMUL_WIDE: OnceLock<Kernel> = OnceLock::new();
 static MATMUL_WIDE_NV: OnceLock<Kernel> = OnceLock::new();
 static MATMUL_F16W: OnceLock<Kernel> = OnceLock::new();
-static MATMUL_BF16W: OnceLock<Kernel> = OnceLock::new();
 static MATMUL_F16_COMPUTE: OnceLock<Kernel> = OnceLock::new();
 static MATMUL_COOP16: OnceLock<Option<Kernel>> = OnceLock::new();
 static MATMUL_COOP_F16_F32ACC: OnceLock<Option<Kernel>> = OnceLock::new();
@@ -2247,19 +1687,9 @@ static CAST_F32_TO_F16: OnceLock<Kernel> = OnceLock::new();
 static CAST_ARENA_HALF: OnceLock<Kernel> = OnceLock::new();
 static BINARY: OnceLock<Kernel> = OnceLock::new();
 static SNAKE_BETA: OnceLock<Kernel> = OnceLock::new();
-static BINARY_C64: OnceLock<Kernel> = OnceLock::new();
-static COMPLEX_CAST: OnceLock<Kernel> = OnceLock::new();
-static COMPLEX_NORM_SQ: OnceLock<Kernel> = OnceLock::new();
-static CONJUGATE_C64: OnceLock<Kernel> = OnceLock::new();
-static FFT_BUTTERFLY_STAGE: OnceLock<Kernel> = OnceLock::new();
 static UNARY: OnceLock<Kernel> = OnceLock::new();
-static COMPARE: OnceLock<Kernel> = OnceLock::new();
-static WHEREK: OnceLock<Kernel> = OnceLock::new();
-static FMAK: OnceLock<Kernel> = OnceLock::new();
 static REDUCE: OnceLock<Kernel> = OnceLock::new();
 static SOFTMAX: OnceLock<Kernel> = OnceLock::new();
-static AXIAL_ROPE2D: OnceLock<Kernel> = OnceLock::new();
-static RESIZE_NEAREST2X: OnceLock<Kernel> = OnceLock::new();
 static ROUND_TO_FORMAT: OnceLock<Kernel> = OnceLock::new();
 static DOUBLE_SINGLE: OnceLock<Kernel> = OnceLock::new();
 static LAYERNORM: OnceLock<Kernel> = OnceLock::new();
@@ -2267,25 +1697,19 @@ static LAYERNORM_VEC4: OnceLock<Kernel> = OnceLock::new();
 static NORM_ROPE: OnceLock<Kernel> = OnceLock::new();
 static NARROW_SPLIT: OnceLock<Kernel> = OnceLock::new();
 static CONCAT_MANY: OnceLock<Kernel> = OnceLock::new();
-static GROUP_NORM: OnceLock<Kernel> = OnceLock::new();
-static GROUP_NORM_SPLIT: OnceLock<[Kernel; 3]> = OnceLock::new();
 static LAYER_NORM2D: OnceLock<Kernel> = OnceLock::new();
-static CUMSUM: OnceLock<Kernel> = OnceLock::new();
-static CUM_SCAN: OnceLock<Kernel> = OnceLock::new();
 static COPY: OnceLock<Kernel> = OnceLock::new();
 static COPY_VEC4: OnceLock<Kernel> = OnceLock::new();
 static COPY_FROM_SLAB: OnceLock<Kernel> = OnceLock::new();
 static COPY_FROM_SLAB_VEC4: OnceLock<Kernel> = OnceLock::new();
 static CAST: OnceLock<Kernel> = OnceLock::new();
 static ELEMENTWISE_REGION: OnceLock<Kernel> = OnceLock::new();
-static ELEMENTWISE_REGION_SPATIAL: OnceLock<Kernel> = OnceLock::new();
 static TRANSPOSE: OnceLock<Kernel> = OnceLock::new();
 static TRANSPOSE_VEC4: OnceLock<Kernel> = OnceLock::new();
 static NARROW: OnceLock<Kernel> = OnceLock::new();
 static NARROW_VEC4: OnceLock<Kernel> = OnceLock::new();
 static CONCAT: OnceLock<Kernel> = OnceLock::new();
 static CONCAT_VEC4: OnceLock<Kernel> = OnceLock::new();
-static FRAMES: OnceLock<Kernel> = OnceLock::new();
 static GATHER: OnceLock<Kernel> = OnceLock::new();
 static GATHER_SPLIT: OnceLock<Kernel> = OnceLock::new();
 static GATHER_AXIS: OnceLock<Kernel> = OnceLock::new();
@@ -2311,46 +1735,18 @@ static EXPAND: OnceLock<Kernel> = OnceLock::new();
 static REVERSE: OnceLock<Kernel> = OnceLock::new();
 static QUANTIZE_I8: OnceLock<Kernel> = OnceLock::new();
 static DEQUANTIZE_I8: OnceLock<Kernel> = OnceLock::new();
-static BN_INFER: OnceLock<Kernel> = OnceLock::new();
 static SCALED_QUANT_SCALE: OnceLock<Kernel> = OnceLock::new();
 static SCALED_QUANTIZE: OnceLock<Kernel> = OnceLock::new();
 static SCALED_MATMUL_DECODE: OnceLock<Kernel> = OnceLock::new();
-static GATHER_ND: OnceLock<Kernel> = OnceLock::new();
-static GATHER_ELEMENTS: OnceLock<Kernel> = OnceLock::new();
-static SCATTER_ELEMENTS: OnceLock<Kernel> = OnceLock::new();
-static SCATTER_ND_REDUCE: OnceLock<Kernel> = OnceLock::new();
-static COPY_SANITIZE: OnceLock<Kernel> = OnceLock::new();
 static ARGMAX: OnceLock<Kernel> = OnceLock::new();
-static POOL2D: OnceLock<Kernel> = OnceLock::new();
 static CONV2D: OnceLock<Kernel> = OnceLock::new();
 static CONV1D_TILED: OnceLock<Kernel> = OnceLock::new();
 static IM2COL2D: OnceLock<Kernel> = OnceLock::new();
 static CONV1D_IMPLICIT: OnceLock<Option<Kernel>> = OnceLock::new();
-static POOL1D: OnceLock<Kernel> = OnceLock::new();
-static POOL3D: OnceLock<Kernel> = OnceLock::new();
 static CONV1D: OnceLock<Kernel> = OnceLock::new();
-static CONV3D: OnceLock<Kernel> = OnceLock::new();
-static CONV3D_CTILE: OnceLock<Kernel> = OnceLock::new();
-static CONV3D_CTILE_W2: OnceLock<Kernel> = OnceLock::new();
-static CONV3D_CTILE_W4: OnceLock<Kernel> = OnceLock::new();
-static CONV3D_CTILE_W4C8: OnceLock<Kernel> = OnceLock::new();
-static CONV3D_K3_C8: OnceLock<Kernel> = OnceLock::new();
-static CONV3D_ARGMAX: OnceLock<Kernel> = OnceLock::new();
-static CONV3D_TOPK: OnceLock<Kernel> = OnceLock::new();
-static CONV_TRANSPOSE3D: OnceLock<Kernel> = OnceLock::new();
 static CONV_TRANSPOSE2D: OnceLock<Kernel> = OnceLock::new();
 static CONV_TRANSPOSE2D_TILED: OnceLock<Kernel> = OnceLock::new();
-static SCATTER_ADD: OnceLock<Kernel> = OnceLock::new();
-static TOPK: OnceLock<Kernel> = OnceLock::new();
-static WELCH_PEAKS_GPU: OnceLock<Kernel> = OnceLock::new();
-static GROUPED_MATMUL: OnceLock<Kernel> = OnceLock::new();
 static SAMPLE: OnceLock<Kernel> = OnceLock::new();
-static SELECTIVE_SCAN: OnceLock<Kernel> = OnceLock::new();
-static GATED_DELTA_NET: OnceLock<Kernel> = OnceLock::new();
-static MAMBA2: OnceLock<Kernel> = OnceLock::new();
-static GRU: OnceLock<Kernel> = OnceLock::new();
-static RNN: OnceLock<Kernel> = OnceLock::new();
-static LSTM: OnceLock<Kernel> = OnceLock::new();
 static DEQUANT_MATMUL: OnceLock<Kernel> = OnceLock::new();
 static DEQUANT_MATMUL_MLX: OnceLock<Kernel> = OnceLock::new();
 static DEQUANT_GGUF: OnceLock<Kernel> = OnceLock::new();
@@ -2372,7 +1768,6 @@ static FUSED_RESIDUAL_LN: OnceLock<Kernel> = OnceLock::new();
 static FUSED_RESIDUAL_LN_TEE: OnceLock<Kernel> = OnceLock::new();
 static FUSED_RESIDUAL_LN_TEE_VEC4: OnceLock<Kernel> = OnceLock::new();
 static FUSED_RESIDUAL_RMS_NORM: OnceLock<Kernel> = OnceLock::new();
-static ADA_LAYER_NORM: OnceLock<Kernel> = OnceLock::new();
 static GATED_RESIDUAL: OnceLock<Kernel> = OnceLock::new();
 static MATMUL_QKV: OnceLock<Kernel> = OnceLock::new();
 static MATMUL_QKV_COOP_F32: OnceLock<Option<Kernel>> = OnceLock::new();
@@ -2501,17 +1896,6 @@ pub fn matmul_f16w_kernel(device: &wgpu::Device) -> Option<&'static Kernel> {
             "matmul_f16w",
         )
     }))
-}
-
-pub fn matmul_bf16w_kernel(device: &wgpu::Device) -> &'static Kernel {
-    MATMUL_BF16W.get_or_init(|| {
-        build_kernel_3(
-            device,
-            "mahbot-rlx-wgpu matmul_bf16w",
-            MATMUL_BF16W_WGSL,
-            "matmul_bf16w",
-        )
-    })
 }
 
 pub fn matmul_f16_compute_kernel(device: &wgpu::Device) -> Option<&'static Kernel> {
@@ -3017,75 +2401,8 @@ pub fn snake_beta_kernel(device: &wgpu::Device) -> &'static Kernel {
     })
 }
 
-pub fn binary_c64_kernel(device: &wgpu::Device) -> &'static Kernel {
-    BINARY_C64.get_or_init(|| {
-        build_kernel(
-            device,
-            "mahbot-rlx-wgpu binary_c64",
-            BINARY_C64_WGSL,
-            "binary_c64_main",
-        )
-    })
-}
-
-pub fn complex_cast_kernel(device: &wgpu::Device) -> &'static Kernel {
-    COMPLEX_CAST.get_or_init(|| {
-        build_kernel(
-            device,
-            "mahbot-rlx-wgpu complex_cast",
-            COMPLEX_CAST_WGSL,
-            "complex_cast_main",
-        )
-    })
-}
-
-pub fn complex_norm_sq_kernel(device: &wgpu::Device) -> &'static Kernel {
-    COMPLEX_NORM_SQ.get_or_init(|| {
-        build_kernel(
-            device,
-            "mahbot-rlx-wgpu complex_norm_sq",
-            COMPLEX_WIRINGER_WGSL,
-            "complex_norm_sq",
-        )
-    })
-}
-
-pub fn conjugate_c64_kernel(device: &wgpu::Device) -> &'static Kernel {
-    CONJUGATE_C64.get_or_init(|| {
-        build_kernel(
-            device,
-            "mahbot-rlx-wgpu conjugate_c64",
-            COMPLEX_WIRINGER_WGSL,
-            "conjugate_c64",
-        )
-    })
-}
-
-pub fn fft_butterfly_stage_kernel(device: &wgpu::Device) -> &'static Kernel {
-    FFT_BUTTERFLY_STAGE.get_or_init(|| {
-        build_kernel(
-            device,
-            "mahbot-rlx-wgpu fft_butterfly_stage",
-            FFT_BUTTERFLY_STAGE_WGSL,
-            "fft_butterfly_stage",
-        )
-    })
-}
-
 pub fn unary_kernel(device: &wgpu::Device) -> &'static Kernel {
     UNARY.get_or_init(|| build_kernel(device, "mahbot-rlx-wgpu unary", UNARY_WGSL, "unary"))
-}
-
-pub fn compare_kernel(device: &wgpu::Device) -> &'static Kernel {
-    COMPARE.get_or_init(|| build_kernel(device, "mahbot-rlx-wgpu compare", COMPARE_WGSL, "compare"))
-}
-
-pub fn where_kernel(device: &wgpu::Device) -> &'static Kernel {
-    WHEREK.get_or_init(|| build_kernel(device, "mahbot-rlx-wgpu where", WHERE_WGSL, "where_select"))
-}
-
-pub fn fma_kernel(device: &wgpu::Device) -> &'static Kernel {
-    FMAK.get_or_init(|| build_kernel(device, "mahbot-rlx-wgpu fma", FMA_WGSL, "fma_main"))
 }
 
 pub fn reduce_kernel(device: &wgpu::Device) -> &'static Kernel {
@@ -3094,28 +2411,6 @@ pub fn reduce_kernel(device: &wgpu::Device) -> &'static Kernel {
 
 pub fn softmax_kernel(device: &wgpu::Device) -> &'static Kernel {
     SOFTMAX.get_or_init(|| build_kernel(device, "mahbot-rlx-wgpu softmax", SOFTMAX_WGSL, "softmax"))
-}
-
-pub fn resize_nearest2x_kernel(device: &wgpu::Device) -> &'static Kernel {
-    RESIZE_NEAREST2X.get_or_init(|| {
-        build_kernel(
-            device,
-            "mahbot-rlx-wgpu resize_nearest2x",
-            RESIZE_NEAREST2X_WGSL,
-            "resize_nearest2x",
-        )
-    })
-}
-
-pub fn axial_rope2d_kernel(device: &wgpu::Device) -> &'static Kernel {
-    AXIAL_ROPE2D.get_or_init(|| {
-        build_kernel(
-            device,
-            "mahbot-rlx-wgpu axial_rope2d",
-            AXIAL_ROPE2D_WGSL,
-            "axial_rope2d",
-        )
-    })
 }
 
 pub fn double_single_kernel(device: &wgpu::Device) -> &'static Kernel {
@@ -3202,18 +2497,11 @@ pub fn two_window_kernel(device: &wgpu::Device, entry: &'static str) -> &'static
     let map = KERNELS.get_or_init(Default::default);
     let mut map = map.lock().unwrap();
     map.entry(entry).or_insert_with(|| {
-        let src = if entry == "copy" {
-            COPY_TWO_WINDOW_WGSL
-        } else if entry.starts_with("group_norm") {
-            GROUP_NORM_SPLIT_WGSL
-        } else {
-            CONV3D_CTILE_SPLIT_WGSL
-        };
         let kernel = kernel_with_options(
             device,
             "mahbot-rlx-wgpu two-window",
             entry,
-            src,
+            COPY_TWO_WINDOW_WGSL,
             entry,
             &[
                 buffer_entry(0, STORAGE_RW),
@@ -3226,61 +2514,6 @@ pub fn two_window_kernel(device: &wgpu::Device, entry: &'static str) -> &'static
     })
 }
 
-pub fn half_kernel(
-    device: &wgpu::Device,
-    entry: &'static str,
-    two: bool,
-    half: u32,
-) -> &'static Kernel {
-    type Key = (&'static str, bool, u32);
-    static KERNELS: OnceLock<std::sync::Mutex<std::collections::HashMap<Key, &'static Kernel>>> =
-        OnceLock::new();
-    let map = KERNELS.get_or_init(Default::default);
-    let mut map = map.lock().unwrap();
-    map.entry((entry, two, half)).or_insert_with(|| {
-        let norm = entry.starts_with("group_norm");
-        let src = match (norm, two) {
-            (true, true) => GROUP_NORM_SPLIT_WGSL,
-            (true, false) => GROUP_NORM_WGSL,
-            (false, true) => CONV3D_CTILE_SPLIT_WGSL,
-            (false, false) => CONV3D_CTILE_WGSL,
-        };
-        let entries = [
-            buffer_entry(0, STORAGE_RW),
-            buffer_entry(1, UNIFORM),
-            buffer_entry(2, STORAGE_RW),
-        ];
-        let constants = [
-            ("IN_HALF", f64::from(half & 1)),
-            ("OUT_HALF", f64::from((half >> 1) & 1)),
-        ];
-        let kernel = kernel_with_options(
-            device,
-            "mahbot-rlx-wgpu half",
-            entry,
-            src,
-            entry,
-            if two { &entries[..] } else { &entries[..2] },
-            wgpu::PipelineCompilationOptions {
-                constants: &constants,
-                ..Default::default()
-            },
-        );
-        Box::leak(Box::new(kernel))
-    })
-}
-
-pub fn group_norm_kernel(device: &wgpu::Device) -> &'static Kernel {
-    GROUP_NORM.get_or_init(|| {
-        build_kernel(
-            device,
-            "mahbot-rlx-wgpu group_norm",
-            GROUP_NORM_WGSL,
-            "group_norm",
-        )
-    })
-}
-
 pub fn layer_norm2d_kernel(device: &wgpu::Device) -> &'static Kernel {
     LAYER_NORM2D.get_or_init(|| {
         build_kernel(
@@ -3288,46 +2521,6 @@ pub fn layer_norm2d_kernel(device: &wgpu::Device) -> &'static Kernel {
             "mahbot-rlx-wgpu layer_norm2d",
             LAYER_NORM2D_WGSL,
             "layer_norm2d",
-        )
-    })
-}
-
-pub fn group_norm_split_kernels(device: &wgpu::Device) -> &'static [Kernel; 3] {
-    GROUP_NORM_SPLIT.get_or_init(|| {
-        [
-            build_kernel(
-                device,
-                "mahbot-rlx-wgpu group_norm_partial",
-                GROUP_NORM_WGSL,
-                "group_norm_partial",
-            ),
-            build_kernel(
-                device,
-                "mahbot-rlx-wgpu group_norm_apply",
-                GROUP_NORM_WGSL,
-                "group_norm_apply",
-            ),
-            build_kernel(
-                device,
-                "mahbot-rlx-wgpu group_norm_head",
-                GROUP_NORM_WGSL,
-                "group_norm_head",
-            ),
-        ]
-    })
-}
-
-pub fn cumsum_kernel(device: &wgpu::Device) -> &'static Kernel {
-    CUMSUM.get_or_init(|| build_kernel(device, "mahbot-rlx-wgpu cumsum", CUMSUM_WGSL, "cumsum"))
-}
-
-pub fn cum_scan_kernel(device: &wgpu::Device) -> &'static Kernel {
-    CUM_SCAN.get_or_init(|| {
-        build_kernel(
-            device,
-            "mahbot-rlx-wgpu cum_scan",
-            CUM_SCAN_WGSL,
-            "cum_scan",
         )
     })
 }
@@ -3365,42 +2558,6 @@ pub fn copy_from_slab_vec4_kernel(device: &wgpu::Device) -> &'static Kernel {
             "mahbot-rlx-wgpu copy from slab vec4",
             COPY_FROM_SLAB_VEC4_WGSL,
             "copy_from_slab_vec4",
-        )
-    })
-}
-
-static RNG_NORMAL_PHILOX: OnceLock<Kernel> = OnceLock::new();
-static RNG_UNIFORM_PHILOX: OnceLock<Kernel> = OnceLock::new();
-static RNG_FILL_ZERO: OnceLock<Kernel> = OnceLock::new();
-pub fn rng_normal_philox_kernel(device: &wgpu::Device) -> &'static Kernel {
-    RNG_NORMAL_PHILOX.get_or_init(|| {
-        build_kernel(
-            device,
-            "mahbot-rlx-wgpu rng_normal_philox",
-            RNG_PHILOX_WGSL,
-            "rng_normal_philox",
-        )
-    })
-}
-
-pub fn rng_uniform_philox_kernel(device: &wgpu::Device) -> &'static Kernel {
-    RNG_UNIFORM_PHILOX.get_or_init(|| {
-        build_kernel(
-            device,
-            "mahbot-rlx-wgpu rng_uniform_philox",
-            RNG_PHILOX_WGSL,
-            "rng_uniform_philox",
-        )
-    })
-}
-
-pub fn rng_fill_zero_kernel(device: &wgpu::Device) -> &'static Kernel {
-    RNG_FILL_ZERO.get_or_init(|| {
-        build_kernel(
-            device,
-            "mahbot-rlx-wgpu rng_fill_zero",
-            RNG_PHILOX_WGSL,
-            "rng_fill_zero",
         )
     })
 }
@@ -3443,17 +2600,6 @@ pub fn elementwise_region_kernel(device: &wgpu::Device) -> &'static Kernel {
             "mahbot-rlx-wgpu elementwise_region",
             ELEMENTWISE_REGION_WGSL,
             "elementwise_region",
-        )
-    })
-}
-
-pub fn elementwise_region_spatial_kernel(device: &wgpu::Device) -> &'static Kernel {
-    ELEMENTWISE_REGION_SPATIAL.get_or_init(|| {
-        build_kernel_region(
-            device,
-            "mahbot-rlx-wgpu elementwise_region_spatial",
-            ELEMENTWISE_REGION_WGSL,
-            "elementwise_region_spatial",
         )
     })
 }
@@ -3536,10 +2682,6 @@ pub fn concat_vec4_kernel(device: &wgpu::Device) -> &'static Kernel {
             "concat_vec4",
         )
     })
-}
-
-pub fn frames_kernel(device: &wgpu::Device) -> &'static Kernel {
-    FRAMES.get_or_init(|| build_kernel(device, "mahbot-rlx-wgpu frames", FRAMES_WGSL, "frames"))
 }
 
 pub fn gather_kernel(device: &wgpu::Device) -> &'static Kernel {
@@ -4216,17 +3358,6 @@ pub fn dequantize_i8_kernel(device: &wgpu::Device) -> &'static Kernel {
     })
 }
 
-pub fn batch_norm_inference_kernel(device: &wgpu::Device) -> &'static Kernel {
-    BN_INFER.get_or_init(|| {
-        build_kernel(
-            device,
-            "mahbot-rlx-wgpu batch_norm_inference",
-            BATCH_NORM_INFERENCE_WGSL,
-            "batch_norm_inference",
-        )
-    })
-}
-
 pub fn scaled_quant_scale_kernel(device: &wgpu::Device) -> &'static Kernel {
     SCALED_QUANT_SCALE.get_or_init(|| {
         build_kernel(
@@ -4260,67 +3391,8 @@ pub fn scaled_matmul_decode_kernel(device: &wgpu::Device) -> &'static Kernel {
     })
 }
 
-pub fn gather_nd_kernel(device: &wgpu::Device) -> &'static Kernel {
-    GATHER_ND.get_or_init(|| {
-        build_kernel_3(
-            device,
-            "mahbot-rlx-wgpu gather_nd",
-            INDEXING_ND_WGSL,
-            "gather_nd",
-        )
-    })
-}
-
-pub fn gather_elements_kernel(device: &wgpu::Device) -> &'static Kernel {
-    GATHER_ELEMENTS.get_or_init(|| {
-        build_kernel_3(
-            device,
-            "mahbot-rlx-wgpu gather_elements",
-            INDEXING_ND_WGSL,
-            "gather_elements",
-        )
-    })
-}
-
-pub fn scatter_elements_kernel(device: &wgpu::Device) -> &'static Kernel {
-    SCATTER_ELEMENTS.get_or_init(|| {
-        build_kernel_3(
-            device,
-            "mahbot-rlx-wgpu scatter_elements",
-            INDEXING_ND_WGSL,
-            "scatter_elements",
-        )
-    })
-}
-
-pub fn scatter_nd_reduce_kernel(device: &wgpu::Device) -> &'static Kernel {
-    SCATTER_ND_REDUCE.get_or_init(|| {
-        build_kernel_3(
-            device,
-            "mahbot-rlx-wgpu scatter_nd_reduce",
-            INDEXING_ND_WGSL,
-            "scatter_nd_reduce",
-        )
-    })
-}
-
-pub fn copy_sanitize_kernel(device: &wgpu::Device) -> &'static Kernel {
-    COPY_SANITIZE.get_or_init(|| {
-        build_kernel_3(
-            device,
-            "mahbot-rlx-wgpu copy_sanitize",
-            INDEXING_ND_WGSL,
-            "copy_sanitize",
-        )
-    })
-}
-
 pub fn argmax_kernel(device: &wgpu::Device) -> &'static Kernel {
     ARGMAX.get_or_init(|| build_kernel(device, "mahbot-rlx-wgpu argmax", ARGMAX_WGSL, "argmax"))
-}
-
-pub fn pool2d_kernel(device: &wgpu::Device) -> &'static Kernel {
-    POOL2D.get_or_init(|| build_kernel(device, "mahbot-rlx-wgpu pool2d", POOL2D_WGSL, "pool2d"))
 }
 
 pub fn conv2d_kernel(device: &wgpu::Device) -> &'static Kernel {
@@ -4395,110 +3467,8 @@ pub fn conv1d_tiled_kernel(device: &wgpu::Device) -> &'static Kernel {
     })
 }
 
-pub fn pool1d_kernel(device: &wgpu::Device) -> &'static Kernel {
-    POOL1D.get_or_init(|| build_kernel(device, "mahbot-rlx-wgpu pool1d", POOL1D_WGSL, "pool1d"))
-}
-
-pub fn pool3d_kernel(device: &wgpu::Device) -> &'static Kernel {
-    POOL3D.get_or_init(|| build_kernel(device, "mahbot-rlx-wgpu pool3d", POOL3D_WGSL, "pool3d"))
-}
-
 pub fn conv1d_kernel(device: &wgpu::Device) -> &'static Kernel {
     CONV1D.get_or_init(|| build_kernel(device, "mahbot-rlx-wgpu conv1d", CONV1D_WGSL, "conv1d"))
-}
-
-pub fn conv3d_kernel(device: &wgpu::Device) -> &'static Kernel {
-    CONV3D.get_or_init(|| build_kernel(device, "mahbot-rlx-wgpu conv3d", CONV3D_WGSL, "conv3d"))
-}
-
-pub fn conv3d_ctile_kernel(device: &wgpu::Device) -> &'static Kernel {
-    CONV3D_CTILE.get_or_init(|| {
-        build_kernel(
-            device,
-            "mahbot-rlx-wgpu conv3d_ctile",
-            CONV3D_CTILE_WGSL,
-            "conv3d_ctile",
-        )
-    })
-}
-
-pub fn conv3d_ctile_w2_kernel(device: &wgpu::Device) -> &'static Kernel {
-    CONV3D_CTILE_W2.get_or_init(|| {
-        build_kernel(
-            device,
-            "mahbot-rlx-wgpu conv3d_ctile_w2",
-            CONV3D_CTILE_WGSL,
-            "conv3d_ctile_w2",
-        )
-    })
-}
-
-pub fn conv3d_ctile_w4_kernel(device: &wgpu::Device) -> &'static Kernel {
-    CONV3D_CTILE_W4.get_or_init(|| {
-        build_kernel(
-            device,
-            "mahbot-rlx-wgpu conv3d_ctile_w4",
-            CONV3D_CTILE_WGSL,
-            "conv3d_ctile_w4",
-        )
-    })
-}
-
-pub fn conv3d_ctile_w4c8_kernel(device: &wgpu::Device) -> &'static Kernel {
-    CONV3D_CTILE_W4C8.get_or_init(|| {
-        build_kernel(
-            device,
-            "mahbot-rlx-wgpu conv3d_ctile_w4c8",
-            CONV3D_CTILE_WGSL,
-            "conv3d_ctile_w4c8",
-        )
-    })
-}
-
-/// A 2-D 3×3 conv (kernel `[1, 3, 3]`, stride 1, padding `[0, 1, 1]`), its weights in workgroup
-/// memory; see [`Conv3dParams::is_k3`].
-pub fn conv3d_k3_c8_kernel(device: &wgpu::Device) -> &'static Kernel {
-    CONV3D_K3_C8.get_or_init(|| {
-        build_kernel(
-            device,
-            "mahbot-rlx-wgpu conv3d_k3_c8",
-            CONV3D_CTILE_WGSL,
-            "conv3d_k3_c8",
-        )
-    })
-}
-
-pub fn conv3d_topk_kernel(device: &wgpu::Device) -> &'static Kernel {
-    CONV3D_TOPK.get_or_init(|| {
-        build_kernel(
-            device,
-            "mahbot-rlx-wgpu conv3d_topk",
-            CONV3D_CTILE_WGSL,
-            "conv3d_topk",
-        )
-    })
-}
-
-pub fn conv3d_argmax_kernel(device: &wgpu::Device) -> &'static Kernel {
-    CONV3D_ARGMAX.get_or_init(|| {
-        build_kernel(
-            device,
-            "mahbot-rlx-wgpu conv3d_argmax",
-            CONV3D_CTILE_WGSL,
-            "conv3d_argmax",
-        )
-    })
-}
-
-pub fn conv_transpose3d_kernel(device: &wgpu::Device) -> &'static Kernel {
-    CONV_TRANSPOSE3D.get_or_init(|| {
-        build_kernel(
-            device,
-            "mahbot-rlx-wgpu conv_transpose3d",
-            CONV_TRANSPOSE3D_WGSL,
-            "conv_transpose3d",
-        )
-    })
 }
 
 pub fn conv_transpose2d_kernel(device: &wgpu::Device) -> &'static Kernel {
@@ -4506,7 +3476,7 @@ pub fn conv_transpose2d_kernel(device: &wgpu::Device) -> &'static Kernel {
         build_kernel(
             device,
             "mahbot-rlx-wgpu conv_transpose2d",
-            CONV_TRANSPOSE3D_WGSL,
+            CONV_TRANSPOSE2D_WGSL,
             "conv_transpose2d",
         )
     })
@@ -4523,83 +3493,8 @@ pub fn conv_transpose2d_tiled_kernel(device: &wgpu::Device) -> &'static Kernel {
     })
 }
 
-pub fn scatter_add_kernel(device: &wgpu::Device) -> &'static Kernel {
-    SCATTER_ADD.get_or_init(|| {
-        build_kernel(
-            device,
-            "mahbot-rlx-wgpu scatter_add",
-            SCATTER_ADD_WGSL,
-            "scatter_add",
-        )
-    })
-}
-
-pub fn topk_kernel(device: &wgpu::Device) -> &'static Kernel {
-    TOPK.get_or_init(|| build_kernel(device, "mahbot-rlx-wgpu topk", TOPK_WGSL, "topk"))
-}
-
-pub fn welch_peaks_gpu_kernel(device: &wgpu::Device) -> &'static Kernel {
-    WELCH_PEAKS_GPU.get_or_init(|| {
-        build_kernel(
-            device,
-            "mahbot-rlx-wgpu welch_peaks_gpu",
-            WELCH_PEAKS_GPU_WGSL,
-            "welch_peaks_gpu",
-        )
-    })
-}
-
-pub fn grouped_matmul_kernel(device: &wgpu::Device) -> &'static Kernel {
-    GROUPED_MATMUL.get_or_init(|| {
-        build_kernel(
-            device,
-            "mahbot-rlx-wgpu grouped_matmul",
-            GROUPED_MATMUL_WGSL,
-            "grouped_matmul",
-        )
-    })
-}
-
 pub fn sample_kernel(device: &wgpu::Device) -> &'static Kernel {
     SAMPLE.get_or_init(|| build_kernel(device, "mahbot-rlx-wgpu sample", SAMPLE_WGSL, "sample"))
-}
-
-pub fn selective_scan_kernel(device: &wgpu::Device) -> &'static Kernel {
-    SELECTIVE_SCAN.get_or_init(|| {
-        build_kernel(
-            device,
-            "mahbot-rlx-wgpu selective_scan",
-            SELECTIVE_SCAN_WGSL,
-            "selective_scan",
-        )
-    })
-}
-
-pub fn gated_delta_net_kernel(device: &wgpu::Device) -> &'static Kernel {
-    GATED_DELTA_NET.get_or_init(|| {
-        build_kernel(
-            device,
-            "mahbot-rlx-wgpu gated_delta_net",
-            GATED_DELTA_NET_WGSL,
-            "gated_delta_net",
-        )
-    })
-}
-
-pub fn mamba2_kernel(device: &wgpu::Device) -> &'static Kernel {
-    MAMBA2.get_or_init(|| build_kernel(device, "mahbot-rlx-wgpu mamba2", MAMBA2_WGSL, "mamba2"))
-}
-
-pub fn gru_kernel(device: &wgpu::Device) -> &'static Kernel {
-    GRU.get_or_init(|| build_kernel(device, "mahbot-rlx-wgpu gru", GRU_WGSL, "gru"))
-}
-
-pub fn rnn_kernel(device: &wgpu::Device) -> &'static Kernel {
-    RNN.get_or_init(|| build_kernel(device, "mahbot-rlx-wgpu rnn", RNN_WGSL, "rnn"))
-}
-
-pub fn lstm_kernel(device: &wgpu::Device) -> &'static Kernel {
-    LSTM.get_or_init(|| build_kernel(device, "mahbot-rlx-wgpu lstm", LSTM_WGSL, "lstm"))
 }
 
 pub fn dequant_matmul_kernel(device: &wgpu::Device) -> &'static Kernel {
@@ -4901,17 +3796,6 @@ pub fn fused_residual_rms_norm_kernel(device: &wgpu::Device) -> &'static Kernel 
     })
 }
 
-pub fn ada_layer_norm_kernel(device: &wgpu::Device) -> &'static Kernel {
-    ADA_LAYER_NORM.get_or_init(|| {
-        build_kernel(
-            device,
-            "mahbot-rlx-wgpu ada_layer_norm",
-            ADA_LAYER_NORM_WGSL,
-            "ada_layer_norm",
-        )
-    })
-}
-
 pub fn gated_residual_kernel(device: &wgpu::Device) -> &'static Kernel {
     GATED_RESIDUAL.get_or_init(|| {
         build_kernel(
@@ -5049,12 +3933,13 @@ pub fn matmul_qkv_coop_f16_vk_widen_kernel(device: &wgpu::Device) -> Option<&'st
 mod tests {
     use super::{
         ATTENTION_DECODE_MAX_HEAD_DIM, ATTENTION_WGSL, CONV_TRANSPOSE2D_TILED_WGSL,
-        ELEMENTWISE_REGION_WGSL, FRAMES_WGSL, FRAMES_WORKGROUP, FUSED_RESIDUAL_LN_TEE_VEC4_WGSL,
-        LAYERNORM_VEC4_WGSL, MATMUL_COOP_F32_DIRECT_WGSL, MATMUL_COOP_F32_EDGE_WGSL,
-        MATMUL_COOP_F32_PORTABLE_WGSL, MATMUL_COOP_F32_WGSL, MATMUL_GEMV_WGSL, MATMUL_WGSL,
-        MATMUL_WIDE_NV_WGSL, MATMUL_WIDE_VEC4_WGSL, MATMUL_WIDE_WGSL, NORM_VEC4_LANES,
-        SAMPLE_LANES, SAMPLE_STAGE, SAMPLE_WGSL, SNAKE_BETA_WG, SNAKE_BETA_WGSL, TILED_TILE_CO,
-        TILED_TILE_U, WIDE_TAIL_M, WideGrid, WideVariant, conv_transpose2d_tiled_grid, wide_grid,
+        CONV_TRANSPOSE2D_WGSL, ELEMENTWISE_REGION_WGSL, FUSED_RESIDUAL_LN_TEE_VEC4_WGSL,
+        LAYER_NORM2D_WGSL, LAYERNORM_VEC4_WGSL, MATMUL_COOP_F32_DIRECT_WGSL,
+        MATMUL_COOP_F32_EDGE_WGSL, MATMUL_COOP_F32_PORTABLE_WGSL, MATMUL_COOP_F32_WGSL,
+        MATMUL_GEMV_WGSL, MATMUL_WGSL, MATMUL_WIDE_NV_WGSL, MATMUL_WIDE_VEC4_WGSL,
+        MATMUL_WIDE_WGSL, NORM_VEC4_LANES, SAMPLE_LANES, SAMPLE_STAGE, SAMPLE_WGSL, SNAKE_BETA_WG,
+        SNAKE_BETA_WGSL, TILED_TILE_CO, TILED_TILE_U, WIDE_TAIL_M, WideGrid, WideVariant,
+        conv_transpose2d_tiled_grid, wide_grid,
     };
 
     const ATTENTION_DECODE_LANES: u32 = 64;
@@ -5062,6 +3947,37 @@ mod tests {
     fn parse_kernel(name: &str, src: &str) -> naga::Module {
         let src = super::with_numeric_helpers_as(src, false);
         naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{name}: {e:?}"))
+    }
+
+    #[test]
+    fn layer_norm2d_shader_parses_and_validates() {
+        let module = parse_kernel("layer_norm2d.wgsl", LAYER_NORM2D_WGSL);
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .expect("layer_norm2d.wgsl validates under the WebGPU baseline");
+    }
+
+    #[test]
+    fn conv_transpose2d_shader_parses_and_validates() {
+        let module = parse_kernel("conv_transpose2d.wgsl", CONV_TRANSPOSE2D_WGSL);
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .expect("conv_transpose2d.wgsl validates under the WebGPU baseline");
+        assert_eq!(
+            module
+                .entry_points
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["conv_transpose2d"],
+            "one compute entry, and it the one `run.rs` sets as the pipeline"
+        );
     }
 
     #[test]
@@ -5088,36 +4004,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn frames_shader_matches_its_dispatch_geometry() {
-        let module = parse_kernel("frames.wgsl", FRAMES_WGSL);
-        naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::empty(),
-        )
-        .validate(&module)
-        .expect("wgsl validate without any optional capability");
-        assert_eq!(
-            module
-                .entry_points
-                .iter()
-                .map(|e| e.name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["frames"],
-            "one compute entry, and it the one `run.rs` sets as the pipeline"
-        );
-        assert_eq!(
-            module.entry_points[0].workgroup_size,
-            [FRAMES_WORKGROUP, 1, 1],
-            "the shader's own workgroup size must be the Rust constant `run.rs` dispatches with"
-        );
-        assert!(
-            FRAMES_WGSL.contains(&format!("const WG: u32 = {FRAMES_WORKGROUP}u;")),
-            "the shader must declare its workgroup size from `FRAMES_WORKGROUP`: it also strides \
-             its invocations by it, so two copies of that number could be two different strides"
-        );
     }
 
     #[test]
@@ -5631,7 +4517,6 @@ mod fast_math_tests {
             ("unary", UNARY_WGSL),
             ("binary", BINARY_WGSL),
             ("elementwise_region", ELEMENTWISE_REGION_WGSL),
-            ("batch_norm_inference", BATCH_NORM_INFERENCE_WGSL),
         ] {
             assert_eq!(
                 src.matches(exact).count(),
@@ -5679,6 +4564,6 @@ mod fast_math_tests {
                 assert_eq!(f, src.as_str(), "{name}");
             }
         }
-        assert!(calling >= 32, "only {calling} kernels call the helpers");
+        assert!(calling >= 29, "only {calling} kernels call the helpers");
     }
 }

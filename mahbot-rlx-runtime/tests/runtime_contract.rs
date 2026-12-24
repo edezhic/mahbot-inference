@@ -4,7 +4,7 @@
 
 #![cfg(feature = "cpu")]
 
-use mahbot_rlx_ir::op::{Activation, BinaryOp, ChainStep, Op, RegionPrologue, TransformStep};
+use mahbot_rlx_ir::op::{Activation, BinaryOp, ChainStep, Op};
 use mahbot_rlx_ir::{DType, Graph, GraphExt, OpKind, Shape};
 use mahbot_rlx_runtime::device_ext::available_devices;
 use mahbot_rlx_runtime::{CompileError, Device, IoError, Session};
@@ -238,26 +238,11 @@ fn representative(kind: OpKind) -> Op {
             activation: Some(Activation::Relu),
             has_residual: false,
         },
-        OpKind::FusedTransformerLayer => Op::FusedTransformerLayer {
-            num_heads: 2,
-            head_dim: 8,
-            intermediate_size: 32,
-            eps1: 1e-5,
-            eps2: 1e-5,
-            activation: Activation::Silu,
-            has_bias: false,
-        },
-        OpKind::TransformRegion => Op::TransformRegion {
-            steps: Vec::<TransformStep>::new(),
-            num_inputs: 1,
-        },
         OpKind::BatchElementwiseRegion => Op::BatchElementwiseRegion {
             chain: Vec::<ChainStep>::new(),
             num_batch_inputs: 1,
             scalar_input_mask: 0,
             input_modulus: [0; 16],
-            prologue: RegionPrologue::default(),
-            prologue_input: 0,
         },
         other => {
             panic!("mahbot_rlx_cpu::NO_THUNK_ARM grew {other:?} with no representative Op here")

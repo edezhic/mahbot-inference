@@ -80,8 +80,8 @@ impl WgpuExecutable {
     }
 
     /// Test hook: the windowed bind path an absolute-offset arm uses, against this executable's own
-    /// arena. The `kernel` argument only supplies a bind-group layout to refuse against; the callers
-    /// pass `cumsum_kernel` for that reason and the graph they built computes something else entirely.
+    /// arena. The `kernel` argument only supplies a bind-group layout; the graph it was compiled
+    /// from is not consulted.
     #[doc(hidden)]
     pub fn test_windowed_bind_for_nodes(
         &self,

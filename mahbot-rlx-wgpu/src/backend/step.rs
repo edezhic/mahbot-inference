@@ -3,21 +3,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use crate::kernels::{
-    AdaLayerNormParams, ArgmaxParams, AttentionMaskParams, AttentionParams, AxialRope2dParams,
-    BatchElementwiseRegionParams, BatchNormInferenceParams, BinaryC64Params, BinaryParams,
-    CastParams, ComplexCastParams, ComplexWirtingerParams, ConcatManyParams, Conv1dImplicitParams,
-    Conv1dParams, Conv2dParams, Conv3dParams, CumScanParams, CumsumParams, DequantMatmulMlxParams,
-    DequantMatmulParams, ElementwiseRegionParams, ExpandParams, FftButterflyStageParams, FmaParams,
-    FramesParams, FusedConvBiasActParams, FusedResidualLnParams, FusedResidualLnTeeParams,
-    FusedResidualRmsNormParams, FusedSwiGLUParams, GatedDeltaNetParams, GatedResidualParams,
-    GatherAxisParams, GatherPackedParams, GatherParams, GroupNormParams, GroupedMatmulParams,
-    GruParams, Im2Col2dParams, IndexingNdParams, KvPackParams, KvRead, KvUnpackParams,
-    LayerNorm2dParams, LayerNormParams, LstmParams, Mamba2Params, MatmulQkvParams,
-    MatmulStridedParams, NarrowConcatParams, NarrowSplitParams, NormRopeParams, Pool1dParams,
-    Pool2dParams, Pool3dParams, QuantI8Params, ReduceParams, ResizeNearest2xParams, ReverseParams,
-    RnnParams, RopeParams, RoundToFormatParams, SampleParams, ScaledLowpParams, ScatterAddParams,
-    SelectiveScanParams, SnakeBetaParams, SoftmaxParams, TopKParams, TransposeParams, UnaryParams,
-    WelchPeaksGpuParams, WhereParams,
+    ArgmaxParams, AttentionMaskParams, AttentionParams, BatchElementwiseRegionParams, BinaryParams,
+    CastParams, ConcatManyParams, Conv1dImplicitParams, Conv1dParams, Conv2dParams,
+    ConvTranspose2dParams, DequantMatmulMlxParams, DequantMatmulParams, ElementwiseRegionParams,
+    ExpandParams, FusedConvBiasActParams, FusedResidualLnParams, FusedResidualLnTeeParams,
+    FusedResidualRmsNormParams, FusedSwiGLUParams, GatedResidualParams, GatherAxisParams,
+    GatherPackedParams, GatherParams, Im2Col2dParams, KvPackParams, KvRead, KvUnpackParams,
+    LayerNorm2dParams, LayerNormParams, MatmulQkvParams, MatmulStridedParams, NarrowConcatParams,
+    NarrowSplitParams, NormRopeParams, QuantI8Params, ReduceParams, ReverseParams, RopeParams,
+    RoundToFormatParams, SampleParams, ScaledLowpParams, SnakeBetaParams, SoftmaxParams,
+    TransposeParams, UnaryParams,
 };
 
 use super::RowMove;
@@ -52,19 +47,6 @@ pub(crate) enum ScaledLowpKernel {
     QuantScale,
     Quantize,
     MatmulDecode,
-}
-
-/// Which `indexing_nd.wgsl` entry point a [`Step::IndexingNd`] dispatches. Separate from
-/// `mahbot_rlx_gpu_dispatch::indexing::KernelKind` because that carries the kernel's scalars, which
-/// here already live in [`IndexingNdParams`], and because wgpu needs a fifth variant: the scatter
-/// prologue is its own dispatch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum IndexingNdKernel {
-    GatherNd,
-    GatherElements,
-    ScatterElements,
-    ScatterNd,
-    CopySanitize,
 }
 
 pub(crate) enum Step {
@@ -106,17 +88,8 @@ pub(crate) enum Step {
     SnakeBeta {
         params: SnakeBetaParams,
     },
-    Compare {
-        params: BinaryParams,
-    },
     Unary {
         params: UnaryParams,
-    },
-    Where {
-        params: WhereParams,
-    },
-    Fma {
-        params: FmaParams,
     },
     Reduce {
         params: ReduceParams,
@@ -130,39 +103,8 @@ pub(crate) enum Step {
     LayerNorm {
         params: LayerNormParams,
     },
-    GroupNorm {
-        params: GroupNormParams,
-    },
     LayerNorm2d {
         params: LayerNorm2dParams,
-    },
-    Cumsum {
-        params: CumsumParams,
-    },
-    CumScan {
-        params: CumScanParams,
-    },
-    FftHost {
-        src_byte_off: u32,
-        dst_byte_off: u32,
-        outer: u32,
-        n_complex: u32,
-        inverse: bool,
-        norm_tag: u32,
-        dtype_tag: u32,
-    },
-    /// Fixed-point 1D FFT (`Op::FftQ`) — host fallback.
-    FftQHost {
-        src_byte_off: u32,
-        dst_byte_off: u32,
-        outer: u32,
-        n_complex: u32,
-        inverse: bool,
-        norm_tag: u32,
-        scale_tag: u32,
-    },
-    ScanHost {
-        desc: mahbot_rlx_cpu::thunk::ScanHostDesc,
     },
     HostOp {
         desc: mahbot_rlx_cpu::thunk::HostOpDesc,
@@ -171,17 +113,6 @@ pub(crate) enum Step {
         /// arena's record is keyed by byte offset alone, so only the graph can say which operands are its
         /// to judge (`crate::buffer::first_unstageable_operand`).
         param_operands: Vec<bool>,
-    },
-    /// Native CPU ScatterNd / ScatterElements / GatherNd / GatherElements via span readback (correct
-    /// for `I64` indices; no mini-graph rebuild). The residual fallback for shapes [`Step::IndexingNd`]
-    /// declines — packed I64 indices, non-f32 gathered elements, any non-overwrite reduction, and the
-    /// two CPU-only ScatterElements branches.
-    CpuIndexing {
-        thunk: mahbot_rlx_cpu::thunk::IndexingThunk,
-    },
-    IndexingNd {
-        params: IndexingNdParams,
-        kernel: IndexingNdKernel,
     },
     ScaledLowp {
         params: ScaledLowpParams,
@@ -192,61 +123,6 @@ pub(crate) enum Step {
         params: QuantI8Params,
         kernel: QuantI8Kernel,
         threads: u32,
-    },
-    BatchNormInference {
-        params: BatchNormInferenceParams,
-        threads: u32,
-    },
-    WelchPeaksHost {
-        spec_byte_off: u32,
-        dst_byte_off: u32,
-        welch_batch: u32,
-        n_fft: u32,
-        n_segments: u32,
-        k: u32,
-    },
-    LogMelHost {
-        spec_byte_off: u32,
-        filt_byte_off: u32,
-        dst_byte_off: u32,
-        outer: u32,
-        n_fft: u32,
-        n_bins: u32,
-        n_mels: u32,
-    },
-    Im2ColHost {
-        x_byte_off: u32,
-        col_byte_off: u32,
-        n: u32,
-        c_in: u32,
-        h: u32,
-        w: u32,
-        h_out: u32,
-        w_out: u32,
-        kh: u32,
-        kw: u32,
-        sh: u32,
-        sw: u32,
-        ph: u32,
-        pw: u32,
-        dh: u32,
-        dw_dil: u32,
-    },
-    RngNormalHost {
-        dst_byte_off: u32,
-        len: u32,
-        mean: f32,
-        scale: f32,
-        key: u64,
-        op_seed: Option<f32>,
-    },
-    RngUniformHost {
-        dst_byte_off: u32,
-        len: u32,
-        low: f32,
-        high: f32,
-        key: u64,
-        op_seed: Option<f32>,
     },
     /// f32 value-move / staging copy used to put a tensor where a kernel can bind it (e.g. a small
     /// param into the arena's tail scratch region) and to materialize a node whose slot differs from
@@ -271,21 +147,6 @@ pub(crate) enum Step {
     },
     Cast {
         params: CastParams,
-    },
-    ComplexCast {
-        params: ComplexCastParams,
-    },
-    BinaryC64 {
-        params: BinaryC64Params,
-    },
-    ComplexNormSq {
-        params: ComplexWirtingerParams,
-    },
-    ConjugateC64 {
-        params: ComplexWirtingerParams,
-    },
-    FftButterflyStage {
-        params: FftButterflyStageParams,
     },
     ElementwiseRegion {
         params: ElementwiseRegionParams,
@@ -401,9 +262,6 @@ pub(crate) enum Step {
     Argmax {
         params: ArgmaxParams,
     },
-    Pool2d {
-        params: Pool2dParams,
-    },
     Conv2d {
         params: Conv2dParams,
     },
@@ -414,86 +272,14 @@ pub(crate) enum Step {
     Conv2dTiled {
         params: Conv2dParams,
     },
-    Pool1d {
-        params: Pool1dParams,
-    },
-    Pool3d {
-        params: Pool3dParams,
-    },
     Conv1d {
         params: Conv1dParams,
     },
     Conv1dImplicit {
         params: Conv1dImplicitParams,
     },
-    Conv3d {
-        params: Conv3dParams,
-    },
-    ScatterAdd {
-        params: ScatterAddParams,
-    },
-    TopK {
-        params: TopKParams,
-    },
-    WelchPeaksGpu {
-        params: WelchPeaksGpuParams,
-    },
-    /// The mel front-end's per-frame framing (`narrow` + `reshape` per frame, stacked by one `concat`)
-    /// lowered to a single strided read of the source — `frames.wgsl`.
-    Frames {
-        params: FramesParams,
-    },
-    GroupedMatmul {
-        params: GroupedMatmulParams,
-    },
     Sample {
         params: SampleParams,
-    },
-    SelectiveScan {
-        params: SelectiveScanParams,
-    },
-    Mamba2 {
-        params: Mamba2Params,
-    },
-    Gru {
-        params: GruParams,
-    },
-    Rnn {
-        params: RnnParams,
-    },
-    /// Host-staged GRU fallback (hidden > 256).
-    GruHost {
-        x: u32,
-        w_ih: u32,
-        w_hh: u32,
-        b_ih: u32,
-        b_hh: u32,
-        h0: u32,
-        dst: u32,
-        batch: u32,
-        seq: u32,
-        input_size: u32,
-        hidden: u32,
-        num_layers: u32,
-        bidirectional: bool,
-        carry: bool,
-    },
-    /// Host-staged Elman RNN fallback.
-    RnnHost {
-        x: u32,
-        w_ih: u32,
-        w_hh: u32,
-        bias: u32,
-        h0: u32,
-        dst: u32,
-        batch: u32,
-        seq: u32,
-        input_size: u32,
-        hidden: u32,
-        num_layers: u32,
-        bidirectional: bool,
-        carry: bool,
-        relu: bool,
     },
     DequantMatmul {
         params: DequantMatmulParams,
@@ -571,63 +357,6 @@ pub(crate) enum Step {
         w_byte_off: u64,
         out_byte_off: u64,
     },
-    DequantGroupedMatmulGguf {
-        m: u32,
-        k: u32,
-        n: u32,
-        num_experts: u32,
-        scheme_id: u32,
-        x_byte_off: u64,
-        w_byte_off: u64,
-        idx_byte_off: u64,
-        out_byte_off: u64,
-    },
-    DequantGroupedMatmulMlxHost {
-        m: u32,
-        k: u32,
-        n: u32,
-        num_experts: u32,
-        scheme: mahbot_rlx_ir::quant::QuantScheme,
-        x_byte_off: u64,
-        w_byte_off: u64,
-        scale_byte_off: u64,
-        zp_byte_off: u64,
-        idx_byte_off: u64,
-        out_byte_off: u64,
-        scale_bf16: bool,
-    },
-    GatedDeltaNet {
-        params: GatedDeltaNetParams,
-        /// Host-path byte offsets (only used when `use_gpu` is false). `u64` so logical addresses on >4 GiB
-        /// sharded arenas are not truncated.
-        q_byte_off: u64,
-        k_byte_off: u64,
-        v_byte_off: u64,
-        g_byte_off: u64,
-        beta_byte_off: u64,
-        state_byte_off: u64,
-        dst_byte_off: u64,
-        use_gpu: bool,
-    },
-    Lstm {
-        x_byte_off: u32,
-        w_ih_byte_off: u32,
-        w_hh_byte_off: u32,
-        bias_byte_off: u32,
-        h0_byte_off: u32,
-        c0_byte_off: u32,
-        dst_byte_off: u32,
-        batch: u32,
-        seq: u32,
-        input_size: u32,
-        hidden: u32,
-        num_layers: u32,
-        bidirectional: bool,
-        carry: bool,
-    },
-    LstmGpu {
-        params: LstmParams,
-    },
     /// Host-staged NCHW `Op::ConvTranspose2d` (compact-staged through the conv-backward-input kernel
     /// where the geometry permits, the whole-arena CPU kernel otherwise).
     ConvTranspose2dHost {
@@ -652,52 +381,10 @@ pub(crate) enum Step {
         groups: u32,
     },
     ConvTranspose2d {
-        params: Conv3dParams,
+        params: ConvTranspose2dParams,
     },
     ConvTranspose2dTiled {
-        params: Conv3dParams,
-    },
-    ConvTranspose3d {
-        params: Conv3dParams,
-    },
-    ConvTranspose3dHost {
-        src_byte_off: u32,
-        weight_byte_off: u32,
-        dst_byte_off: u32,
-        n: u32,
-        c_in: u32,
-        d: u32,
-        h: u32,
-        w_in: u32,
-        c_out: u32,
-        d_out: u32,
-        h_out: u32,
-        w_out: u32,
-        kd: u32,
-        kh: u32,
-        kw: u32,
-        sd: u32,
-        sh: u32,
-        sw: u32,
-        pd: u32,
-        ph: u32,
-        pw: u32,
-        dd: u32,
-        dh: u32,
-        dw: u32,
-        groups: u32,
-    },
-    GroupNormHost {
-        src_byte_off: u32,
-        gamma_byte_off: u32,
-        beta_byte_off: u32,
-        dst_byte_off: u32,
-        n: u32,
-        c: u32,
-        h: u32,
-        w: u32,
-        num_groups: u32,
-        eps: f32,
+        params: ConvTranspose2dParams,
     },
     LayerNorm2dHost {
         src_byte_off: u32,
@@ -709,14 +396,6 @@ pub(crate) enum Step {
         h: u32,
         w: u32,
         eps: f32,
-    },
-    ResizeNearest2xHost {
-        src_byte_off: u32,
-        dst_byte_off: u32,
-        n: u32,
-        c: u32,
-        h: u32,
-        w: u32,
     },
     ReverseHost {
         src_byte_off: u32,
@@ -731,26 +410,6 @@ pub(crate) enum Step {
         outer: u32,
         reduced: u32,
         inner: u32,
-        is_max: bool,
-    },
-    AxialRope2dHost {
-        src_byte_off: u32,
-        dst_byte_off: u32,
-        batch: u32,
-        seq: u32,
-        hidden: u32,
-        end_x: u32,
-        end_y: u32,
-        head_dim: u32,
-        num_heads: u32,
-        theta: f32,
-        repeat_factor: u32,
-    },
-    ResizeNearest2x {
-        params: ResizeNearest2xParams,
-    },
-    AxialRope2d {
-        params: AxialRope2dParams,
     },
     RoundToFormat {
         params: RoundToFormatParams,
@@ -792,9 +451,6 @@ pub(crate) enum Step {
     },
     FusedConvBiasAct {
         params: FusedConvBiasActParams,
-    },
-    AdaLayerNorm {
-        params: AdaLayerNormParams,
     },
     GatedResidual {
         params: GatedResidualParams,
@@ -882,94 +538,52 @@ impl Step {
         match self {
             Step::Binary { .. }
             | Step::SnakeBeta { .. }
-            | Step::Compare { .. }
             | Step::Unary { .. }
-            | Step::Where { .. }
-            | Step::Fma { .. }
             | Step::Reduce { .. }
             | Step::Softmax { .. }
             | Step::LayerNorm { .. }
-            | Step::GroupNorm { .. }
             // LayerNorm2d: one workgroup per (batch, spatial) position and full-extent `plane` strides are
             // baked at compile time; the step never scales, so it must not veto the whole-graph active-extent
-            // gate — same call as `Step::GroupNorm`.
             | Step::LayerNorm2d { .. }
             | Step::FusedResidualLn { .. }
             | Step::FusedResidualLnTee { .. }
             | Step::FusedResidualRmsNorm { .. }
             | Step::FusedSwiGLU { .. }
             | Step::FusedConvBiasAct { .. }
-            | Step::AdaLayerNorm { .. }
             | Step::GatedResidual { .. }
-            | Step::Cumsum { .. }
-            | Step::CumScan { .. }
             | Step::Cast { .. }
-            | Step::ComplexCast { .. }
-            | Step::BinaryC64 { .. }
-            | Step::ComplexNormSq { .. }
-            | Step::ConjugateC64 { .. }
-            | Step::FftButterflyStage { .. }
             | Step::ElementwiseRegion { .. }
             | Step::BatchElementwiseRegion { .. }
             | Step::Argmax { .. }
-            | Step::TopK { .. }
-            | Step::WelchPeaksGpu { .. }
             | Step::Sample { .. }
             | Step::Gather { .. }
             | Step::GatherAxis { .. }
             | Step::GatherSplit { .. }
-            | Step::GroupedMatmul { .. }
             | Step::DequantMatmul { .. }
             | Step::DequantMatmulMlx { .. }
             | Step::DequantMatmulMlxHost { .. }
             | Step::DequantMatmulGguf { .. }
             | Step::DequantMatmulInt8Host { .. }
             | Step::Conv2dHost { .. }
-            | Step::DequantGroupedMatmulGguf { .. }
-            | Step::DequantGroupedMatmulMlxHost { .. }
-            | Step::Lstm { .. }
             | Step::ConvTranspose2dHost { .. }
-            | Step::ConvTranspose3dHost { .. }
-            | Step::GroupNormHost { .. }
             | Step::LayerNorm2dHost { .. }
-            | Step::ResizeNearest2xHost { .. }
             | Step::ReverseHost { .. }
             | Step::ArgReduceHost { .. }
-            | Step::AxialRope2dHost { .. }
-            | Step::GruHost { .. }
-            | Step::RnnHost { .. }
             | Step::Conv1d { .. }
             | Step::Conv2d { .. }
             | Step::Conv2dTiled { .. }
-            | Step::Conv3d { .. }
             | Step::ConvTranspose2d { .. }
             | Step::ConvTranspose2dTiled { .. }
-            | Step::ConvTranspose3d { .. }
-            | Step::Pool1d { .. }
-            | Step::Pool2d { .. }
-            | Step::Pool3d { .. }
-            | Step::AxialRope2d { .. }
-            | Step::ResizeNearest2x { .. }
             | Step::RoundToFormat { .. }
             | Step::DoubleSingle { .. }
-            | Step::ScatterAdd { .. }
             | Step::BufferCopy { .. }
             | Step::BufferCopyRows { .. } => true,
-            Step::FftHost { .. }
-            | Step::FftQHost { .. }
-            | Step::ScanHost { .. }
-            | Step::HostOp { .. }
-            | Step::CpuIndexing { .. }
+            Step::HostOp { .. }
             | Step::ConcatHost { .. }
             | Step::ConcatHostPieces { .. }
             | Step::TransposeHost { .. }
             | Step::NarrowHost { .. }
             | Step::ExpandHost { .. } => true,
-            Step::Im2ColHost { .. }
-            | Step::RngNormalHost { .. }
-            | Step::RngUniformHost { .. }
-            | Step::WelchPeaksHost { .. }
-            | Step::LogMelHost { .. } => true,
             Step::Matmul {
                 from_conv1x1: true,
                 ..
@@ -977,7 +591,6 @@ impl Step {
             // Matmul: c_batch_stride is set at compile time at full m, independent of params.m.
             Step::Matmul { .. } => true,
             Step::Im2ColGpu { .. } | Step::Conv1dImplicit { .. } => false,
-            Step::Frames { .. } => true,
             Step::CustomHost { .. } => false,
             Step::WgpuGpuKernel { .. } => false,
             // Same active-extent reasoning as Matmul: per-batch output strides are baked at compile time,
@@ -992,18 +605,6 @@ impl Step {
             // Attention: WGSL kernel uses `seq_q_stride`/`seq_k_stride` (full extent, set at compile time) for
             // per-(batch, head) offset math, and `params.seq_q`/`params.seq_k` for loop bounds only.
             Step::Attention { .. } => true,
-            // SelectiveScan: WGSL kernel uses `params.seq_stride` (full extent, set at compile time) for
-            // per-batch stride math;
-            Step::SelectiveScan { .. } => true,
-            // GatedDeltaNet: same seq_stride discipline as SelectiveScan. Host fallback does not scale (full
-            // arena readback).
-            Step::GatedDeltaNet { .. } => true,
-            // Mamba2: same seq_stride discipline as SelectiveScan.
-            Step::Mamba2 { .. } => true,
-            // GRU/RNN: per-batch workgroups; seq_stride is full-extent, seq is the loop bound only.
-            Step::Gru { .. } => true,
-            Step::Rnn { .. } => true,
-            Step::LstmGpu { .. } => true,
             Step::Narrow { .. } => true,
             // The split copy's only extent is a row width, not a row count: it never scales, so it must not
             // veto the whole-graph gate (same call as `LayerNorm2d`).
@@ -1027,9 +628,8 @@ impl Step {
             Step::GatherPacked { .. } => true,
             // The `meta` strides are baked from the full shape, so shrinking the thread count alone would
             // decompose flat positions against the wrong extents, so these steps skip `scale()`.
-            Step::IndexingNd { .. } => false,
             Step::ScaledLowp { .. } => false,
-            Step::QuantI8 { .. } | Step::BatchNormInference { .. } => false,
+            Step::QuantI8 { .. } => false,
             Step::AttentionMask { .. } => false,
         }
     }
@@ -1044,31 +644,14 @@ pub(crate) fn step_name(step: &Step) -> &'static str {
         Step::Matmul { .. } => "matmul",
         Step::Binary { .. } => "binary",
         Step::SnakeBeta { .. } => "snake_beta",
-        Step::Compare { .. } => "compare",
         Step::Unary { .. } => "unary",
-        Step::Where { .. } => "where",
-        Step::Fma { .. } => "fma",
         Step::Reduce { .. } => "reduce",
         Step::Softmax { .. } => "softmax",
         Step::AttentionMask { .. } => "attention_mask",
         Step::LayerNorm { .. } => "layer_norm",
-        Step::Cumsum { .. } => "cumsum",
-        Step::CumScan { .. } => "cum_scan",
-        Step::FftHost { .. } => "fft_host",
-        Step::FftQHost { .. } => "fft_q_host",
-        Step::WelchPeaksHost { .. } => "welch_peaks_host",
-        Step::LogMelHost { .. } => "log_mel_host",
-        Step::Im2ColHost { .. } => "im2col_host",
-        Step::RngNormalHost { .. } => "rng_normal_host",
-        Step::RngUniformHost { .. } => "rng_uniform_host",
         Step::BufferCopy { .. } => "buffer_copy",
         Step::BufferCopyRows { .. } => "buffer_copy_rows",
         Step::Cast { .. } => "cast",
-        Step::ComplexCast { .. } => "complex_cast",
-        Step::BinaryC64 { .. } => "binary_c64",
-        Step::ComplexNormSq { .. } => "complex_norm_sq",
-        Step::FftButterflyStage { .. } => "fft_butterfly_stage",
-        Step::ConjugateC64 { .. } => "conjugate_c64",
         Step::Transpose { .. } => "transpose",
         Step::TransposeHost { .. } => "transpose_host",
         Step::NarrowHost { .. } => "narrow_host",
@@ -1091,27 +674,12 @@ pub(crate) fn step_name(step: &Step) -> &'static str {
         Step::Reverse { .. } => "reverse",
         Step::ExpandHost { .. } => "expand_host",
         Step::Argmax { .. } => "argmax",
-        Step::Pool2d { .. } => "pool2d",
         Step::Conv2d { .. } => "conv2d",
         Step::Conv2dTiled { .. } => "conv2d_tiled",
         Step::Im2ColGpu { .. } => "im2col_gpu",
-        Step::Pool1d { .. } => "pool1d",
-        Step::Pool3d { .. } => "pool3d",
         Step::Conv1d { .. } => "conv1d",
         Step::Conv1dImplicit { .. } => "conv1d_implicit",
-        Step::Conv3d { .. } => "conv3d",
-        Step::ScatterAdd { .. } => "scatter_add",
-        Step::TopK { .. } => "topk",
-        Step::WelchPeaksGpu { .. } => "welch_peaks_gpu",
-        Step::Frames { .. } => "frames",
-        Step::GroupedMatmul { .. } => "grouped_matmul",
         Step::Sample { .. } => "sample",
-        Step::SelectiveScan { .. } => "selective_scan",
-        Step::Mamba2 { .. } => "mamba2",
-        Step::Gru { .. } => "gru",
-        Step::Rnn { .. } => "rnn",
-        Step::GruHost { .. } => "gru_host",
-        Step::RnnHost { .. } => "rnn_host",
         Step::DequantMatmul { .. } => "dequant_matmul",
         Step::DequantMatmulMlx { .. } => "dequant_matmul_mlx",
         Step::DequantMatmulMlxHost { .. } => "dequant_matmul_mlx_host",
@@ -1119,56 +687,32 @@ pub(crate) fn step_name(step: &Step) -> &'static str {
         Step::DequantMatmulGguf { .. } => "dequant_matmul_gguf",
         Step::DequantMatmulInt8Host { .. } => "dequant_matmul_int8_host",
         Step::Conv2dHost { .. } => "conv2d_host",
-        Step::DequantGroupedMatmulGguf { .. } => "dequant_grouped_matmul_gguf",
-        Step::DequantGroupedMatmulMlxHost { .. } => "dequant_grouped_matmul_mlx_host",
-        Step::GatedDeltaNet { .. } => "gated_delta_net",
-        Step::Lstm { .. } => "lstm",
-        Step::LstmGpu { .. } => "lstm_gpu",
         Step::ConvTranspose2dHost { .. } => "conv_transpose2d_host",
         Step::ConvTranspose2d { .. } => "conv_transpose2d",
         Step::ConvTranspose2dTiled { .. } => "conv_transpose2d_tiled",
-        Step::ConvTranspose3d { .. } => "conv_transpose3d",
-        Step::ConvTranspose3dHost { .. } => "conv_transpose3d_host",
-        Step::GroupNorm { .. } => "group_norm",
         Step::LayerNorm2d { .. } => "layer_norm2d",
-        Step::GroupNormHost { .. } => "group_norm_host",
         Step::LayerNorm2dHost { .. } => "layer_norm2d_host",
-        Step::ResizeNearest2xHost { .. } => "resize_nearest2x_host",
         Step::ReverseHost { .. } => "reverse_host",
         Step::ArgReduceHost { .. } => "argreduce_host",
-        Step::AxialRope2dHost { .. } => "axial_rope2d_host",
-        Step::AxialRope2d { .. } => "axial_rope2d",
-        Step::ResizeNearest2x { .. } => "resize_nearest2x",
         Step::RoundToFormat { .. } => "round_to_format",
         Step::DoubleSingle { .. } => "double_single",
         Step::WgpuGpuKernel { .. } => "wgpu_gpu_kernel",
         Step::CustomHost { .. } => "custom_host",
-        Step::ScanHost { .. } => "scan_host",
         Step::HostOp { .. } => "host_op",
-        Step::CpuIndexing { .. } => "cpu_indexing",
         Step::QuantI8 { kernel, .. } => match kernel {
             QuantI8Kernel::Quantize => "quantize_i8",
             QuantI8Kernel::Dequantize => "dequantize_i8",
         },
-        Step::BatchNormInference { .. } => "batch_norm_inference",
         Step::ScaledLowp { kernel, .. } => match kernel {
             ScaledLowpKernel::QuantScale => "scaled_quant_scale",
             ScaledLowpKernel::Quantize => "scaled_quantize",
             ScaledLowpKernel::MatmulDecode => "scaled_matmul_decode",
-        },
-        Step::IndexingNd { kernel, .. } => match kernel {
-            IndexingNdKernel::GatherNd => "gather_nd",
-            IndexingNdKernel::GatherElements => "gather_elements",
-            IndexingNdKernel::ScatterElements => "scatter_elements",
-            IndexingNdKernel::ScatterNd => "scatter_nd",
-            IndexingNdKernel::CopySanitize => "indexing_copy_sanitize",
         },
         Step::FusedResidualLn { .. } => "fused_residual_ln",
         Step::FusedResidualLnTee { .. } => "fused_residual_ln_tee",
         Step::FusedResidualRmsNorm { .. } => "fused_residual_rms_norm",
         Step::FusedSwiGLU { .. } => "fused_swiglu",
         Step::FusedConvBiasAct { .. } => "fused_conv_bias_act",
-        Step::AdaLayerNorm { .. } => "ada_layer_norm",
         Step::GatedResidual { .. } => "gated_residual",
         Step::MatmulQkv { .. } => "matmul_qkv",
         Step::MatmulStrided { .. } => "matmul_strided",
@@ -1177,65 +721,41 @@ pub(crate) fn step_name(step: &Step) -> &'static str {
     }
 }
 
-pub(crate) fn step_is_tail_host(step: &Step) -> bool {
-    matches!(step, Step::WelchPeaksHost { .. } | Step::LogMelHost { .. })
-}
-
 /// Whether a step owns a slot in an executable's `uniforms` and `bind_groups`: every step that
-/// neither runs on the host nor is a `step_is_tail_host` step, which lowering gives no slot and
-/// the encode pass passes over at the top. The pre-pass uniform write and `set_sample_seeds`
-/// advance `gpu_ui` on exactly these steps; the placement guard admits a tail-host step only as
-/// the schedule's last, so no later step's index moves.
+/// does not run on the host, which lowering gives no slot and the encode pass passes over at the
+/// top. The pre-pass uniform write and `set_sample_seeds` advance `gpu_ui` on exactly these steps.
 pub(crate) fn step_owns_slot(step: &Step) -> bool {
-    !step_runs_on_host(step) && !step_is_tail_host(step)
+    !step_runs_on_host(step)
 }
 
 pub(crate) fn step_runs_on_host(step: &Step) -> bool {
-    match step {
-        Step::GatedDeltaNet { use_gpu, .. } => !*use_gpu,
+    matches!(
+        step,
         Step::GatherSplit { .. }
-        | Step::DequantMatmulGguf { .. }
-        | Step::DequantMatmulInt8Host { .. }
-        | Step::DequantMatmulMlxHost { .. }
-        | Step::Conv2dHost { .. }
-        | Step::DequantGroupedMatmulGguf { .. }
-        | Step::DequantGroupedMatmulMlxHost { .. }
-        | Step::Lstm { .. }
-        | Step::ConvTranspose2dHost { .. }
-        | Step::ConvTranspose3dHost { .. }
-        | Step::GroupNormHost { .. }
-        | Step::LayerNorm2dHost { .. }
-        | Step::ResizeNearest2xHost { .. }
-        | Step::ReverseHost { .. }
-        | Step::ArgReduceHost { .. }
-        | Step::AxialRope2dHost { .. }
-        | Step::GruHost { .. }
-        | Step::RnnHost { .. }
-        | Step::CustomHost { .. }
-        | Step::FftHost { .. }
-        | Step::FftQHost { .. }
-        | Step::ScanHost { .. }
-        | Step::HostOp { .. }
-        | Step::CpuIndexing { .. }
-        | Step::ConcatHost { .. }
-        | Step::ConcatHostPieces { .. }
-        | Step::TransposeHost { .. }
-        | Step::NarrowHost { .. }
-        | Step::ExpandHost { .. }
-        | Step::Im2ColHost { .. }
-        | Step::RngNormalHost { .. }
-        | Step::RngUniformHost { .. }
-        | Step::BufferCopy { .. }
-        | Step::BufferCopyRows { .. } => true,
-        _ => false,
-    }
+            | Step::DequantMatmulGguf { .. }
+            | Step::DequantMatmulInt8Host { .. }
+            | Step::DequantMatmulMlxHost { .. }
+            | Step::Conv2dHost { .. }
+            | Step::ConvTranspose2dHost { .. }
+            | Step::LayerNorm2dHost { .. }
+            | Step::ReverseHost { .. }
+            | Step::ArgReduceHost { .. }
+            | Step::CustomHost { .. }
+            | Step::HostOp { .. }
+            | Step::ConcatHost { .. }
+            | Step::ConcatHostPieces { .. }
+            | Step::TransposeHost { .. }
+            | Step::NarrowHost { .. }
+            | Step::ExpandHost { .. }
+            | Step::BufferCopy { .. }
+            | Step::BufferCopyRows { .. }
+    )
 }
 
 /// The kinds [`step_runs_on_host`] calls host work whose route may still hand the step to the
 /// enclosing device batch: `run.rs`'s `step_breaks_batch` applies this as the one term in front of
-/// both of its join arms, and the plan-time placement guard [`assert_hosted_audio_step_placement`]
-/// reads the same set — so a third join arm has to be named here, or its own arm would never fire
-/// on a step this says nothing about.
+/// both of its join arms — so a third join arm has to be named here, or its own arm would never
+/// fire on a step this says nothing about.
 pub(crate) fn step_may_join_batch(step: &Step) -> bool {
     matches!(
         step,
@@ -1260,9 +780,6 @@ pub(crate) fn step_needs_pass_flush(step: &Step, prev: &Step) -> bool {
         Step::Binary { .. }
         | Step::SnakeBeta { .. }
         | Step::Unary { .. }
-        | Step::Where { .. }
-        | Step::Fma { .. }
-        | Step::Compare { .. }
         | Step::AttentionMask { .. }
             if crate::device::coop_discrete_backend() =>
         {
@@ -1274,222 +791,9 @@ pub(crate) fn step_needs_pass_flush(step: &Step, prev: &Step) -> bool {
                     | Step::BufferCopyRows { .. }
                     | Step::Gather { .. }
                     | Step::GatherPacked { .. }
-                    | Step::Frames { .. }
                     | Step::Reduce { .. }
             )
         }
         _ => false,
-    }
-}
-
-/// REFUSED: a device step after the hosted audio step, which this route's walk cannot execute — the
-/// later step's own uniform write runs past the vector.
-pub(crate) fn assert_hosted_audio_step_placement(schedule: &[Step]) {
-    let Some(first) = schedule.iter().position(step_is_tail_host) else {
-        return;
-    };
-    if let Some(after) = schedule[first..].iter().position(|s| !step_is_tail_host(s)) {
-        let i = first + after;
-        panic!(
-            "mahbot-rlx-wgpu: REFUSED (hosted audio step placement): `{}` at schedule index {i} follows \
-             the hosted audio step `{}` at index {first}, which this route performs only in a \
-             deferred tail at the end of the schedule, so the later step runs against one that has \
-             not run (a host step reads a slot nothing wrote, a device step's uniform lands past \
-             the pre-pass cursor). Put the hosted audio step(s) last, after device work, or move \
-             this graph to a backend that computes them in place.",
-            step_name(&schedule[i]),
-            step_name(&schedule[first]),
-        );
-    }
-    let carried = first > 0
-        && (!step_runs_on_host(&schedule[first - 1]) || step_may_join_batch(&schedule[first - 1]));
-    if !carried {
-        let why = match first {
-            0 => "it is the first step of the schedule".to_string(),
-            _ => format!(
-                "the step before it is `{}` at index {}, which this route runs on the host",
-                step_name(&schedule[first - 1]),
-                first - 1
-            ),
-        };
-        panic!(
-            "mahbot-rlx-wgpu: REFUSED (hosted audio step placement): the hosted audio step `{}` at \
-             schedule index {first} is not reached from a device batch — {why} — and the deferred \
-             tail that performs these steps is only reached by a carried batch. Precede it with \
-             device work this route dispatches (a packed multiply or buffer copy whose route joins \
-             counts), or move this graph to a backend that computes it in place.",
-            step_name(&schedule[first]),
-        );
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn no_packed_multiply_step_is_deferred_to_the_host_tail() {
-        let int4 = mahbot_rlx_ir::quant::QuantScheme::Int4Block { block_size: 32 };
-        let packed: [Step; 7] = [
-            Step::DequantMatmul {
-                params: bytemuck::Zeroable::zeroed(),
-            },
-            Step::DequantMatmulMlx {
-                params: bytemuck::Zeroable::zeroed(),
-            },
-            Step::DequantMatmulGguf {
-                m: 1,
-                k: 1,
-                n: 1,
-                scheme_id: 0,
-                x_byte_off: 0,
-                w_byte_off: 0,
-                out_byte_off: 0,
-            },
-            Step::DequantMatmulInt8Host {
-                m: 1,
-                k: 1,
-                n: 1,
-                block_size: 32,
-                is_asymmetric: false,
-                x_byte_off: 0,
-                w_byte_off: 0,
-                scale_byte_off: 0,
-                zp_byte_off: 0,
-                out_byte_off: 0,
-            },
-            Step::DequantMatmulMlxHost {
-                m: 1,
-                k: 1,
-                n: 1,
-                scheme: int4,
-                x_byte_off: 0,
-                w_byte_off: 0,
-                scale_byte_off: 0,
-                zp_byte_off: 0,
-                out_byte_off: 0,
-            },
-            Step::DequantGroupedMatmulGguf {
-                m: 1,
-                k: 1,
-                n: 1,
-                num_experts: 1,
-                scheme_id: 0,
-                x_byte_off: 0,
-                w_byte_off: 0,
-                idx_byte_off: 0,
-                out_byte_off: 0,
-            },
-            Step::DequantGroupedMatmulMlxHost {
-                m: 1,
-                k: 1,
-                n: 1,
-                num_experts: 1,
-                scheme: int4,
-                x_byte_off: 0,
-                w_byte_off: 0,
-                scale_byte_off: 0,
-                zp_byte_off: 0,
-                idx_byte_off: 0,
-                out_byte_off: 0,
-                scale_bf16: false,
-            },
-        ];
-        for step in &packed {
-            assert!(
-                !step_is_tail_host(step),
-                "{} is a packed multiply this backend would defer past its own step",
-                step_name(step)
-            );
-        }
-    }
-
-    #[test]
-    fn a_hosted_audio_step_is_walked_only_last_and_from_a_device_batch() {
-        let device = || Step::Unary {
-            params: bytemuck::Zeroable::zeroed(),
-        };
-        let host = || Step::NarrowHost {
-            in_byte_off: 0,
-            out_byte_off: 0,
-            outer: 1,
-            inner: 1,
-            axis_in_size: 1,
-            start: 0,
-            axis_out_size: 1,
-            param_operand: false,
-        };
-        let mel = || Step::LogMelHost {
-            spec_byte_off: 0,
-            filt_byte_off: 0,
-            dst_byte_off: 0,
-            outer: 1,
-            n_fft: 1,
-            n_bins: 1,
-            n_mels: 1,
-        };
-        let peaks = || Step::WelchPeaksHost {
-            spec_byte_off: 0,
-            dst_byte_off: 0,
-            welch_batch: 1,
-            n_fft: 1,
-            n_segments: 1,
-            k: 1,
-        };
-        let copy = || Step::BufferCopy {
-            src_byte_off: 0,
-            dst_byte_off: 0,
-            bytes: 4,
-        };
-        let packed = || Step::DequantMatmulGguf {
-            m: 1,
-            k: 1,
-            n: 1,
-            scheme_id: 0,
-            x_byte_off: 0,
-            w_byte_off: 0,
-            out_byte_off: 0,
-        };
-
-        for ok in [
-            vec![device(), mel()],
-            vec![device(), mel(), peaks()],
-            vec![copy(), mel()],
-            vec![packed(), mel()],
-            vec![device(), device()],
-        ] {
-            assert_hosted_audio_step_placement(&ok);
-        }
-
-        for (bad, names) in [
-            (
-                vec![mel()],
-                &["log_mel_host", "first step of the schedule"][..],
-            ),
-            (
-                vec![host(), mel()],
-                &["log_mel_host", "narrow_host", "runs on the host"],
-            ),
-            (vec![mel(), device()], &["unary", "log_mel_host"]),
-        ] {
-            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                assert_hosted_audio_step_placement(&bad)
-            }));
-            let payload = caught.expect_err("this placement must be refused");
-            let msg = payload
-                .downcast_ref::<String>()
-                .cloned()
-                .unwrap_or_default();
-            assert!(
-                msg.starts_with("mahbot-rlx-wgpu: REFUSED (hosted audio step placement)"),
-                "the refusal must carry its stable marker, got: {msg}"
-            );
-            for name in names {
-                assert!(
-                    msg.contains(name),
-                    "the refusal must name `{name}`, got: {msg}"
-                );
-            }
-        }
     }
 }

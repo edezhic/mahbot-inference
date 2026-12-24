@@ -4,8 +4,8 @@
 
 #![cfg(feature = "cpu")]
 
-use mahbot_rlx_ir::op::{Activation, BinaryOp, CmpOp};
-use mahbot_rlx_ir::{DType, Graph, Op, Shape};
+use mahbot_rlx_ir::op::{Activation, BinaryOp};
+use mahbot_rlx_ir::{DType, Graph, Shape};
 use mahbot_rlx_runtime::{Device, Session, is_available, supports_graph};
 
 mod common;
@@ -111,20 +111,6 @@ fn binary_inputs(op: BinaryOp) -> (Vec<f32>, Vec<f32>) {
     }
 }
 
-fn compare_graph(op: CmpOp) -> Graph {
-    let mut g = Graph::new("cmp");
-    let a = g.input("a", Shape::new(&[N], DType::F32));
-    let b = g.input("b", Shape::new(&[N], DType::F32));
-    let mask = g.add_node(Op::Compare(op), vec![a, b], Shape::new(&[N], DType::Bool));
-    let y = g.add_node(
-        Op::Cast { to: DType::F32 },
-        vec![mask],
-        Shape::new(&[N], DType::F32),
-    );
-    g.set_outputs(vec![y]);
-    g
-}
-
 #[test]
 fn every_elementwise_variant_matches_the_cpu_oracle() {
     let backends = available_backends();
@@ -166,24 +152,6 @@ fn every_elementwise_variant_matches_the_cpu_oracle() {
             assert!(
                 err < PARITY_TOL,
                 "binary {op:?} on {dev:?}: worst_rel={err:.3e} (opcode/kernel mismatch?)"
-            );
-        }
-    }
-
-    let a: Vec<f32> = (0..N).map(|i| (i % 5) as f32 - 2.0).collect();
-    let b: Vec<f32> = (0..N).map(|i| (i % 4) as f32 - 2.0).collect();
-    for &op in &CmpOp::ALL {
-        let g = compare_graph(op);
-        let cpu = run(Device::Cpu, &g, &[("a", &a), ("b", &b)]);
-        for &dev in &backends {
-            if !supports_graph(dev, &g) {
-                continue;
-            }
-            let got = run(dev, &g, &[("a", &a), ("b", &b)]);
-            let err = worst_rel(&cpu, &got);
-            assert!(
-                err < PARITY_TOL,
-                "compare {op:?} on {dev:?}: worst_rel={err:.3e} (wrong predicate?)"
             );
         }
     }

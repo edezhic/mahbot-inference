@@ -192,36 +192,38 @@ mod tests {
         Shape::new(dims, DType::F32)
     }
 
-    struct LowerFma;
-    impl MatchRewrite for LowerFma {
+    struct LowerRelu;
+    impl MatchRewrite for LowerRelu {
         fn name(&self) -> &str {
-            "lower_fma"
+            "lower_relu"
         }
         fn trigger_kinds(&self) -> &[OpKind] {
-            &[OpKind::Fma]
+            &[OpKind::Activation]
         }
         fn rewrite(&self, node: &Node, ctx: &mut RewriteCtx) -> Option<NodeId> {
-            let (a, b, c) = (ctx.input(0), ctx.input(1), ctx.input(2));
-            let prod = ctx.emit(Op::Binary(BinaryOp::Mul), vec![a, b], node.shape.clone());
-            Some(ctx.emit(Op::Binary(BinaryOp::Add), vec![prod, c], node.shape.clone()))
+            let x = ctx.input(0);
+            let prod = ctx.emit(Op::Binary(BinaryOp::Mul), vec![x, x], node.shape.clone());
+            Some(ctx.emit(Op::Binary(BinaryOp::Add), vec![prod, x], node.shape.clone()))
         }
     }
 
-    fn fma_graph() -> Graph {
-        let mut g = Graph::new("fma");
+    fn relu_graph() -> Graph {
+        let mut g = Graph::new("relu");
         let s = f32s(&[8]);
         let a = g.input("a", s.clone());
-        let b = g.input("b", s.clone());
-        let c = g.input("c", s.clone());
-        let fma = g.add_node(Op::Fma, vec![a, b, c], s);
-        g.set_outputs(vec![fma]);
+        let relu = g.add_node(Op::Activation(Activation::Relu), vec![a], s);
+        g.set_outputs(vec![relu]);
         g
     }
 
     #[test]
     fn rewrites_and_rewires_outputs() {
-        let out = LowerFma.run(fma_graph());
-        assert!(!out.nodes().iter().any(|n| n.op.kind() == OpKind::Fma));
+        let out = LowerRelu.run(relu_graph());
+        assert!(
+            !out.nodes()
+                .iter()
+                .any(|n| n.op.kind() == OpKind::Activation)
+        );
 
         let add = out.node(out.outputs[0]);
         assert!(matches!(add.op, Op::Binary(BinaryOp::Add)));
@@ -239,31 +241,31 @@ mod tests {
                 "declines"
             }
             fn trigger_kinds(&self) -> &[OpKind] {
-                &[OpKind::Fma]
+                &[OpKind::Activation]
             }
             fn rewrite(&self, _: &Node, _: &mut RewriteCtx) -> Option<NodeId> {
                 None
             }
         }
 
-        let fired = LowerFma.run_with_status(fma_graph());
+        let fired = LowerRelu.run_with_status(relu_graph());
         assert_eq!(fired.ir_changed, IRStatus::Changed);
 
         let mut plain = Graph::new("plain");
         let x = plain.input("x", f32s(&[4]));
         plain.set_outputs(vec![x]);
-        let quiet = LowerFma.run_with_status(plain);
+        let quiet = LowerRelu.run_with_status(plain);
         assert_eq!(quiet.ir_changed, IRStatus::Unchanged);
 
-        let declined = AlwaysDeclines.run_with_status(fma_graph());
+        let declined = AlwaysDeclines.run_with_status(relu_graph());
         assert_eq!(declined.ir_changed, IRStatus::Unchanged);
-        assert_eq!(declined.graph.len(), 4);
+        assert_eq!(declined.graph.len(), 2);
         assert!(
             declined
                 .graph
                 .nodes()
                 .iter()
-                .any(|n| n.op.kind() == OpKind::Fma)
+                .any(|n| n.op.kind() == OpKind::Activation)
         );
     }
 
@@ -338,7 +340,7 @@ mod tests {
             "a one-round budget stops after the first sweep"
         );
 
-        assert_eq!(sweeps_during(|| drop(LowerFma.run(fma_graph()))), 1);
+        assert_eq!(sweeps_during(|| drop(LowerRelu.run(relu_graph()))), 1);
         assert_eq!(sweeps_during(|| drop(StepActivation.run(exp_graph()))), 2);
     }
 
@@ -350,7 +352,7 @@ mod tests {
                 "never"
             }
             fn trigger_kinds(&self) -> &[OpKind] {
-                &[OpKind::Fma]
+                &[OpKind::Activation]
             }
             fn matches(&self, _: &Graph, _: &Node) -> bool {
                 false
@@ -360,7 +362,7 @@ mod tests {
             }
         }
         let mut status = IRStatus::Changed;
-        let n = sweeps_during(|| status = NeverMatches.run_with_status(fma_graph()).ir_changed);
+        let n = sweeps_during(|| status = NeverMatches.run_with_status(relu_graph()).ir_changed);
         assert_eq!((n, status), (0, IRStatus::Unchanged));
     }
 }

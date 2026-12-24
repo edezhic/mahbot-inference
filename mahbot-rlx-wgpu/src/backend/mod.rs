@@ -21,11 +21,9 @@ use crate::kernels::{
 
 /// The largest tail working area any single op in `graph` claims: norm staging (gamma/beta copied
 /// next to the activations), `Op::Sample`'s per-row area (it reads its logits and must not
-/// overwrite them), an admitted attention plan's own `scratch_bytes()`, and the fixed slot
-/// `Compare`/`Where`/`Fma` copy an out-of-window `Op::Param` into.
+/// overwrite them), and an admitted attention plan's own `scratch_bytes()`.
 pub(crate) fn compute_scratch_bytes(graph: &mahbot_rlx_ir::Graph) -> usize {
     let mut max_bytes = 0usize;
-    let narrow = crate::buffer::narrow_nodes(graph);
     for node in graph.nodes() {
         if matches!(
             &node.op,
@@ -61,87 +59,8 @@ pub(crate) fn compute_scratch_bytes(graph: &mahbot_rlx_ir::Graph) -> usize {
         if attn > max_bytes {
             max_bytes = attn;
         }
-        // `Compare`, `Where` and `Fma` copy an operand that lies outside the output's window into a
-        // *fixed* slot at `Arena::scratch_off` (`elementwise_stage_slot` in `compile/lower.rs`), operand
-        // `i` at `scratch_off + Σ align(len_j)` over the ones before it. Book the whole aligned operand
-        // sum: a staged operand's destination depends on every earlier operand's length, and with a zero
-        // tail the slot would sit at arena offset 0 and clobber live data.
-        if matches!(&node.op, Op::Compare(_) | Op::Where | Op::Fma)
-            && node
-                .inputs
-                .iter()
-                .any(|&i| crate::buffer::is_parameter_storage(graph, i))
-        {
-            let mut bytes = 0usize;
-            for &input in &node.inputs {
-                bytes += crate::buffer::actual_slot_bytes(graph.node(input), narrow.width(input))
-                    .div_ceil(256)
-                    * 256;
-            }
-            if bytes > max_bytes {
-                max_bytes = bytes;
-            }
-        }
     }
     max_bytes
-}
-
-fn gdn_ephemeral_state_bytes(graph: &mahbot_rlx_ir::Graph) -> usize {
-    let mut max = 0usize;
-    for node in graph.nodes() {
-        if let Op::GatedDeltaNet {
-            carry_state,
-            state_size,
-            ..
-        } = &node.op
-            && !*carry_state
-        {
-            let q_shape = &graph.node(node.inputs[0]).shape;
-            let elems = q_shape.dim(0).unwrap_static()
-                * q_shape.dim(2).unwrap_static()
-                * state_size
-                * state_size;
-            max = max.max(elems * std::mem::size_of::<f32>());
-        }
-    }
-    max
-}
-
-fn rnn_gru_scratch_bytes(graph: &mahbot_rlx_ir::Graph) -> usize {
-    let mut max = 0usize;
-    for node in graph.nodes() {
-        let (hidden, num_layers, bidirectional) = match &node.op {
-            Op::Gru {
-                hidden_size,
-                num_layers,
-                bidirectional,
-                ..
-            }
-            | Op::Rnn {
-                hidden_size,
-                num_layers,
-                bidirectional,
-                ..
-            }
-            | Op::Lstm {
-                hidden_size,
-                num_layers,
-                bidirectional,
-                ..
-            } => (*hidden_size, *num_layers, *bidirectional),
-            _ => continue,
-        };
-        if num_layers <= 1 {
-            continue;
-        }
-        let x_shape = &graph.node(node.inputs[0]).shape;
-        let batch = x_shape.dim(0).unwrap_static();
-        let seq = x_shape.dim(1).unwrap_static();
-        let dirs = if bidirectional { 2 } else { 1 };
-        let layer_elems = batch * seq * dirs * hidden;
-        max = max.max(2 * layer_elems * std::mem::size_of::<f32>());
-    }
-    max
 }
 
 /// Hard cap on the col panel in full (bytes) — the admission test's, not the reservation's: the
@@ -535,8 +454,6 @@ pub struct WgpuExecutable {
     /// What this graph and this arena say about the GGUF dequant slab — the three states
     /// of [`crate::gguf_gpu::DequantSlab`], whose own documentation is the rule.
     dequant_slab: crate::gguf_gpu::DequantSlab,
-    /// Byte offset of ephemeral GatedDeltaNet state (`carry_state=false`).
-    gdn_scratch_off: usize,
     schedule: Vec<Step>,
     /// Which graph node produced each schedule step, parallel to `schedule`.
     ///
@@ -653,8 +570,6 @@ pub struct WgpuExecutable {
     /// grown on demand rather than allocated per move (28 layers x every token otherwise).
     copy_staging: Option<wgpu::Buffer>,
     pending_read_indices: Option<Vec<usize>>,
-    /// Runtime-mutable RNG policy for [`Step::RngNormalHost`] / [`Step::RngUniformHost`].
-    rng: std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
     /// Schedule indices that only pack Param/Constant subgraphs (F5 weight
     /// Concat, static Expand, …). Executed on the first `run()`, then skipped
     /// so the NFE loop stays device-resident like ORT I/O binding. Safe because
@@ -768,22 +683,6 @@ pub use attention_route::{
 /// points that take it are: the crate's integration tests are external and
 /// cannot name a crate-private type.
 pub use run_report::PassMarks;
-
-/// Process-wide count of packed-BF16 (`matmul_bf16w`) matmul dispatches.
-/// Test/telemetry hook proving the packed path was actually taken.
-pub(crate) static BF16_PACKED_DISPATCHES: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-/// Increment the packed-BF16 dispatch counter (called from the run loop).
-#[inline]
-pub(crate) fn bf16_packed_dispatch_inc() {
-    BF16_PACKED_DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Total packed-BF16 matmul dispatches since process start.
-pub fn bf16_packed_dispatch_count() -> u64 {
-    BF16_PACKED_DISPATCHES.load(std::sync::atomic::Ordering::Relaxed)
-}
 
 pub(crate) static COOP_F32_DISPATCHES: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
@@ -928,12 +827,11 @@ impl WgpuExecutable {
         let resolved = bind_graph(unresolved, &binding);
         let original = self.unresolved.take();
 
-        let fresh = Self::compile_static_inner(resolved, self.rng.clone(), self.gemm_coop);
+        let fresh = Self::compile_static_inner(resolved, self.gemm_coop);
 
         self.graph = fresh.graph;
         self.arena = fresh.arena;
         self.dequant_slab = fresh.dequant_slab;
-        self.gdn_scratch_off = fresh.gdn_scratch_off;
         self.schedule = fresh.schedule;
         self.ceiling_hosted = fresh.ceiling_hosted;
         self.im2col_fallbacks = fresh.im2col_fallbacks;
@@ -987,15 +885,7 @@ impl WgpuExecutable {
         self.unresolved = original;
     }
 
-    pub fn rng(&self) -> mahbot_rlx_ir::RngOptions {
-        *self.rng.read().expect("rng lock")
-    }
-
-    pub(crate) fn deferred(
-        graph: Graph,
-        rng: std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-        gemm_coop: bool,
-    ) -> Self {
+    pub(crate) fn deferred(graph: Graph, gemm_coop: bool) -> Self {
         let dev = wgpu_device().expect("mahbot-rlx-wgpu: no compatible adapter found");
         let placeholder = dev.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("mahbot-rlx-wgpu deferred placeholder"),
@@ -1010,8 +900,6 @@ impl WgpuExecutable {
             extra_shards: Vec::new(),
             shard_size: 0,
             f16_mirror: crate::buffer::F16Mirror::refused(),
-            bf16_weight_buffer: None,
-            bf16_packed_nodes: std::collections::HashSet::new(),
             half: std::collections::HashSet::new(),
             packed: std::collections::HashSet::new(),
             offsets: HashMap::new(),
@@ -1033,7 +921,6 @@ impl WgpuExecutable {
             graph: graph.clone(),
             arena,
             dequant_slab: crate::gguf_gpu::DequantSlab::None,
-            gdn_scratch_off: 0,
             schedule: Vec::new(),
             step_nodes: Vec::new(),
             in_snapshot: false,
@@ -1070,7 +957,6 @@ impl WgpuExecutable {
             state_feeds: Vec::new(),
             copy_staging: None,
             pending_read_indices: None,
-            rng,
             static_once_steps: HashSet::new(),
             gemv_setup: crate::gguf_gpu::GemvSetupCache::default(),
             static_once_done: false,
@@ -1608,7 +1494,7 @@ impl WgpuExecutable {
             .unresolved
             .clone()
             .unwrap_or_else(|| self.graph.clone());
-        let mut exe = Self::compile_rng_with_gemm_coop(graph, self.rng(), self.gemm_coop);
+        let mut exe = Self::compile_with_gemm_coop(graph, self.gemm_coop);
         for (k, v) in &self.pending_params {
             exe.set_param(k, v);
         }
@@ -1626,7 +1512,6 @@ impl WgpuExecutable {
         }
         exe.gpu_handle_feeds.clone_from(&self.gpu_handle_feeds);
         exe.set_active_extent(self.active_extent);
-        exe.set_rng(self.rng());
         exe
     }
 
@@ -1766,10 +1651,6 @@ impl WgpuExecutable {
 }
 
 pub(crate) const MAX_WORKGROUPS_PER_DIM: u32 = 65_535;
-
-fn dispatch_prologue_nchw(w: u32, h: u32, nc: u32) -> (u32, u32, u32) {
-    (w.div_ceil(8).max(1), h.div_ceil(8).max(1), nc.max(1))
-}
 
 pub(crate) fn dispatch_dims(threads_total: u32, workgroup_size: u32) -> (u32, u32, u32) {
     let groups = threads_total.div_ceil(workgroup_size);
@@ -2011,19 +1892,6 @@ fn coop_f16_vk_bind_group(
             .unwrap_or(&exe.bind_groups[gpu_bi])
     } else {
         &exe.bind_groups[gpu_bi]
-    }
-}
-
-fn require_equal_shapes(graph: &Graph, ids: &[NodeId], op_name: &str) {
-    let s0 = graph.node(ids[0]).shape.num_elements().unwrap_or(0);
-    for &id in &ids[1..] {
-        let si = graph.node(id).shape.num_elements().unwrap_or(0);
-        if si != s0 {
-            panic!(
-                "mahbot-rlx-wgpu {op_name}: broadcasting not yet implemented; \
-                    inputs must have the same element count (got {s0} vs {si})"
-            );
-        }
     }
 }
 
@@ -3028,7 +2896,7 @@ fn arena_off_in_window_or_stage(
         // (e.g. a large per-block param tail-appended near a shard boundary) would otherwise get a local
         // offset whose tail reads past this shard's physical buffer (silently clamped/zeroed by wgpu),
         // corrupting exactly the columns/rows that spilled over — this produced a small-but-correlated
-        // wrong result (e.g. AdaLN modulation Gemm) instead of a loud failure.
+        // wrong result (e.g. a per-block modulation Gemm) instead of a loud failure.
         if src_shard == win_shard && src_end_shard == win_shard {
             *base = win_shard * s;
             *size = s.min(max_binding).max(256);
@@ -3326,10 +3194,8 @@ fn derive_matmul_compute_default(
         && !mirror_acts.contains(&b_id)
         && crate::kernels::matmul_coop_f16_vulkan_active_kernel(dev, n).is_some();
 
-    // CoopF32 for a multiply whose weight is operand B: A BF16 Param rhs keeps the PACKED path
-    // (`matmul_bf16w`), which reads 2 B per element instead of 4 and is installed by the caller only
-    // when this function answers `F32`; letting default-on CoopF32 outrank it silently disabled the
-    // packed path for every aligned bf16 shape — correct numbers, but twice the weight bandwidth.
+    // CoopF32 for a multiply whose weight is operand B: a BF16 Param rhs stays on the plain f32
+    // kernel so the weight keeps its exact widened value.
     let coop_f32_ok =
         b_is_param && coop_f32_admitted(dev, k, n, any_bf16 && b_is_param, CoopF32Alignment::Metal);
 
@@ -3465,9 +3331,7 @@ impl MatmulEligibility {
             MatmulCompute::CoopF32 => self.coop_f32,
             MatmulCompute::F32 => self.f32,
             // Never selectable from the table — see the struct doc.
-            MatmulCompute::F16
-            | MatmulCompute::Bf16Packed
-            | MatmulCompute::CoopF16F32AccScratch => false,
+            MatmulCompute::F16 | MatmulCompute::CoopF16F32AccScratch => false,
         }
     }
 }
@@ -3577,7 +3441,6 @@ pub(crate) fn matmul_compute_from_dispatch(
         D::Coop16 => MatmulCompute::Coop16,
         D::CoopF32 => MatmulCompute::CoopF32,
         D::CoopF16Vk => MatmulCompute::CoopF16Vk,
-        D::Bf16Packed => MatmulCompute::Bf16Packed,
     }
 }
 
@@ -5074,7 +4937,6 @@ fn build_matmul_bind_group(
     mm_k: &Kernel,
     _mm_w: &Kernel,
     mm_f16w: &Option<&'static Kernel>,
-    mm_bf16w: &'static Kernel,
     mm_f16c: &Option<&'static Kernel>,
     mm_coop: &Option<&'static Kernel>,
     _mm_coop_f32: &Option<&'static Kernel>,
@@ -5093,36 +4955,6 @@ fn build_matmul_bind_group(
     a_f16: (u64, u64),
     a_off_f16: &mut u32,
 ) -> (wgpu::BindGroup, u32) {
-    if b_is_param
-        && compute_precision == MatmulCompute::Bf16Packed
-        && let Some(bf16_buf) = &arena.bf16_weight_buffer
-    {
-        return (
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("mahbot-rlx-wgpu matmul_bf16w bg"),
-                layout: &mm_bf16w.bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: arena_bind_buf(arena, arena_base).0,
-                            offset: arena_bind_buf(arena, arena_base).1,
-                            size: NonZeroU64::new(arena_size),
-                        }),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: params.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: bf16_buf.as_entire_binding(),
-                    },
-                ],
-            }),
-            b_off,
-        );
-    }
     // The f16 arms below bind the mirror, so they are the reason it exists: each materialises it
     // through `Arena::f16_mirror` *after* its own kernel check, so an arm that cannot be built never
     // allocates one.
@@ -5370,7 +5202,7 @@ mod dispatch_dims_tests {
 
     #[test]
     fn the_grid_splits_into_two_dimensions_at_the_dimension_cap() {
-        let wg = crate::kernels::FRAMES_WORKGROUP;
+        let wg = MOVE_WORKGROUP;
         let one_row = MAX_WORKGROUPS_PER_DIM * wg;
         assert_eq!(
             dispatch_dims(one_row, wg),
@@ -5390,12 +5222,12 @@ mod dispatch_dims_tests {
             "the grid must cover the workload in whole workgroup rows and no more: covered \
              {covered}"
         );
-        let linearization: String = crate::kernels::FRAMES_WGSL
+        let linearization: String = crate::kernels::DOUBLE_SINGLE_WGSL
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
         assert!(
-            linearization.contains("gid.x + gid.y * nwg.x * WG"),
+            linearization.contains("gid3.x + gid3.y * nwg.x * 64u"),
             "the shader's linearization must be the one this grid assumes"
         );
     }
@@ -5840,80 +5672,5 @@ mod conv_route_decision_tests {
             [3, 3],
             [1, 1],
         )
-    }
-}
-
-#[cfg(test)]
-mod staged_operand_tests {
-    use super::*;
-    use mahbot_rlx_ir::{DType, GraphExt, Shape};
-
-    #[test]
-    fn a_staged_elementwise_operand_is_booked() {
-        const N: usize = 1000;
-        let aligned = |elems: usize| (elems * 4).div_ceil(256) * 256;
-        let flat = Shape::new(&[N], DType::F32);
-        let square = Shape::new(&[10, 100], DType::F32);
-        let build = |operand: &str| {
-            let mut g = Graph::new("staged_operand");
-            let a = g.input("a", square.clone());
-            let b = g.input("b", square.clone());
-            let p = g.param(
-                "p",
-                if operand == "view" {
-                    flat.clone()
-                } else {
-                    square.clone()
-                },
-            );
-            let x = match operand {
-                "activation" => b,
-                "parameter" => p,
-                "view" => g.reshape_(p, vec![10, 100]),
-                other => panic!("no operand {other:?}"),
-            };
-            g.add_node(
-                Op::Compare(mahbot_rlx_ir::op::CmpOp::Eq),
-                vec![a, x],
-                Shape::new(&[10, 100], DType::Bool),
-            );
-            g
-        };
-        assert_eq!(
-            compute_scratch_bytes(&build("activation")),
-            0,
-            "two activations are inside the window the arena binds whole"
-        );
-        assert_eq!(
-            compute_scratch_bytes(&build("parameter")),
-            2 * aligned(N),
-            "a parameter operand is staged past its neighbour"
-        );
-        assert_eq!(
-            compute_scratch_bytes(&build("view")),
-            2 * aligned(N),
-            "a view of a parameter is staged exactly as the parameter is"
-        );
-        let mut g = Graph::new("staged_where");
-        let c = g.input("c", Shape::new(&[N], DType::Bool));
-        let a = g.input("a", flat.clone());
-        let p = g.param("p", flat.clone());
-        g.add_node(Op::Where, vec![c, a, p], Shape::new(&[N], DType::F32));
-        assert_eq!(compute_scratch_bytes(&g), 3 * aligned(N));
-
-        let mut g = Graph::new("staged_narrow");
-        let a = g.input("a", flat.clone());
-        let p = g.param("p", Shape::new(&[2 * N], DType::F32));
-        let v = g.narrow_(p, 0, N, N);
-        g.add_node(
-            Op::Compare(mahbot_rlx_ir::op::CmpOp::Eq),
-            vec![a, v],
-            Shape::new(&[N], DType::Bool),
-        );
-        assert_eq!(
-            compute_scratch_bytes(&g),
-            2 * aligned(N),
-            "a narrowed view of a parameter is booked like the parameter itself"
-        );
     }
 }

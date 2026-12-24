@@ -538,9 +538,9 @@ pub const MAX_SHARDS: usize = 64;
 
 pub const SMALL_STAGE_RESERVE: usize = 64 * 1024 * 1024;
 
-/// The widest operand the elementwise staging arms will copy — `Compare`, `Where` and `Fma` refuse
-/// one past it in `compile/lower.rs` — and therefore the tail a split arena books when it parks a
-/// non-packed parameter in the weight buffer. An op that binds the activation arena reaches a
+/// The widest operand a staging copy will move — a parameter past it is kept in the activation
+/// arena rather than parked in the weight buffer — and therefore the tail a split arena books when
+/// it parks a non-packed parameter in the weight buffer. An op that binds the activation arena reaches a
 /// parameter in the weight buffer only through a copy into the arena's tail — or into a stripe's
 /// reserve, once the arena is striped — so a parameter past this width is kept in the activation
 /// arena while the two still fit one bind window, and this floor is booked only by a graph that
@@ -648,7 +648,7 @@ pub(crate) fn weight_param_bytes(dt: mahbot_rlx_ir::DType, ne: usize) -> usize {
 
 /// Bytes one slot occupies at `width` bytes an element, rounded up to a word — one for a packed
 /// plane, two for a half slot, four for every f32-uniform one. [`NarrowSlots::width`] is where the
-/// caller's families turn into that width, and it already folds `crate::unfuse::is_half` in.
+/// caller's families turn into that width.
 fn act_slot_bytes(node: &mahbot_rlx_ir::Node, width: usize) -> usize {
     let ne = node.shape.num_elements().unwrap_or(0).max(1);
     (ne * width).div_ceil(4) * 4
@@ -677,8 +677,7 @@ pub(crate) fn actual_slot_bytes(node: &mahbot_rlx_ir::Node, width: usize) -> usi
 /// a node keeps its own width, not which width that is: an f32 row fed to a plane is in it too, and
 /// stays four bytes, so it lands in neither set.
 pub(crate) struct NarrowSlots {
-    /// Two bytes an element: a resident plane, the row it appends and every view of either, plus
-    /// whatever `unfuse` packed half.
+    /// Two bytes an element: an f16 resident plane, the row it appends and every view of either.
     pub half: HashSet<NodeId>,
     /// One byte an element: the packed plane a `KvPack` row is appended to, every view of it, and
     /// the row itself.
@@ -716,13 +715,6 @@ pub(crate) fn narrow_nodes(graph: &Graph) -> NarrowSlots {
             slots.half.insert(id);
         }
     }
-    slots.half.extend(
-        graph
-            .nodes()
-            .iter()
-            .filter(|node| crate::unfuse::is_half(node))
-            .map(|node| node.id),
-    );
     slots
 }
 
@@ -1037,9 +1029,9 @@ fn snap_plan_to_shards_ex(plan: &mut MemoryPlan, shard_cap: usize, stage_reserve
         }
         cursor = cursor.div_ceil(16) * 16;
         let local = cursor % shard_cap;
-        // A slot that fits a whole buffer but not the reserve-trimmed `usable` zone (e.g. this model's ~2
-        // GiB stacked 256-expert MoE codes, which is read only via host-delegate COPY, never bound as a
-        // >usable storage buffer) gets its OWN dedicated shard: start on a fresh shard boundary so it can
+        // A slot that fits a whole buffer but not the reserve-trimmed `usable` zone (e.g. a large packed
+        // table read only via host-delegate COPY, never bound as a >usable storage buffer) gets its OWN
+        // dedicated shard: start on a fresh shard boundary so it can
         // use the full buffer, and push the next slot to the following shard.
         if size > usable {
             if local != 0 {
@@ -1172,10 +1164,6 @@ pub struct Arena {
     pub extra_shards: Vec<wgpu::Buffer>,
     pub shard_size: usize,
     pub(crate) f16_mirror: F16Mirror,
-    /// Optional PACKED-BF16 weight side-buffer (raw bf16 bits, 2 per u32 word). Holds `Op::MatMul`
-    /// weight params whose IR dtype is BF16 that would otherwise widen to f32 in `buffer`.
-    pub bf16_weight_buffer: Option<wgpu::Buffer>,
-    pub bf16_packed_nodes: HashSet<NodeId>,
     /// The nodes whose slot holds two bytes per element — a resident plane and its views. Every
     /// offset this arena hands a uniform is in these units for such a node.
     pub(crate) half: HashSet<NodeId>,
@@ -1283,34 +1271,21 @@ pub fn plan_f32_uniform(graph: &Graph, align: usize) -> MemoryPlan {
         graph,
         align,
         mahbot_rlx_compile::memory::GuardedPlanner::F32Uniform,
-        false,
     )
 }
 
-pub fn plan_hybrid(graph: &Graph, align: usize) -> MemoryPlan {
-    note_structural_hosting();
-    plan_guarded(
-        graph,
-        align,
-        mahbot_rlx_compile::memory::GuardedPlanner::Hybrid,
-        false,
-    )
-}
-
-/// `deferred` is the [`mahbot_rlx_compile::memory::MemoryPlanOptions::dequant_host_fallback`]
-/// pin. No current wgpu packed-multiply route defers a host read, so callers pass `false`; the
-/// half-packed `compact_plan` branch keeps it deliberately conservative.
+/// No current wgpu packed-multiply route defers a host read, so the
+/// [`mahbot_rlx_compile::memory::MemoryPlanOptions::dequant_host_fallback`] pin is `false`.
 fn plan_guarded(
     graph: &Graph,
     align: usize,
     planner: mahbot_rlx_compile::memory::GuardedPlanner,
-    deferred: bool,
 ) -> MemoryPlan {
     mahbot_rlx_compile::memory::plan_memory_with_dequant_guard(
         graph,
         align,
         planner,
-        deferred,
+        false,
         !in_place_off(),
     )
 }
@@ -1321,26 +1296,14 @@ fn in_place_off() -> bool {
 
 /// The activations-only plan a split arena is laid out under: every `Op::Param` left unassigned for
 /// [`Arena::from_compact_plan_split`] to place, with the elementwise in-place rule (or the plain
-/// layout under `in_place_off`). A half-packed graph is planned at its own widths with the
-/// deferred-host dequant pin kept on as a deliberate conservative choice; the guarded planner's
-/// `Hybrid` allocates the params this split arena must place itself.
+/// layout under `in_place_off`).
 pub fn compact_plan(graph: &Graph) -> MemoryPlan {
     note_structural_hosting();
-    if crate::unfuse::half_packed() {
-        plan_guarded(
-            graph,
-            16,
-            mahbot_rlx_compile::memory::GuardedPlanner::HybridNoParams,
-            true,
-        )
-    } else {
-        plan_guarded(
-            graph,
-            16,
-            mahbot_rlx_compile::memory::GuardedPlanner::F32UniformNoParams,
-            false,
-        )
-    }
+    plan_guarded(
+        graph,
+        16,
+        mahbot_rlx_compile::memory::GuardedPlanner::F32UniformNoParams,
+    )
 }
 
 /// Say why a graph kept its own copy of the weights, once per scope: a daemon that recompiles for
@@ -1657,8 +1620,6 @@ impl Arena {
             extra_shards,
             shard_size,
             f16_mirror,
-            bf16_weight_buffer: None,
-            bf16_packed_nodes: HashSet::new(),
             half: HashSet::new(),
             packed: HashSet::new(),
             offsets,
@@ -1754,10 +1715,7 @@ impl Arena {
                 continue;
             }
             if mahbot_rlx_compile::memory::is_pure_view(graph, node)
-                || matches!(
-                    &node.op,
-                    Op::KvAppend { .. } | Op::DynamicUpdateSlice { .. }
-                )
+                || matches!(&node.op, Op::KvAppend { .. })
             {
                 continue;
             }
@@ -2643,12 +2601,6 @@ impl Arena {
     /// code a byte, so an f32 lane written there would land on four elements.
     pub fn write_f32(&self, queue: &wgpu::Queue, id: NodeId, data: &[f32]) {
         let off = self.offset(id);
-        // PACKED-BF16 params live ONLY in `bf16_weight_buffer`; do not widen them into the f32 arena slot.
-        // Safety net for any f32-path upload (e.g. deferred-graph pending replay) of a packed param.
-        if self.bf16_packed_nodes.contains(&id) && !is_weight_off(off) {
-            self.write_bf16_packed_at(queue, off, data);
-            return;
-        }
         assert!(
             !self.is_packed(id),
             "mahbot-rlx-wgpu: node {id:?} is a packed plane — {} f32 values cannot be written into \
@@ -2664,11 +2616,6 @@ impl Arena {
         if !is_weight_off(off) {
             self.write_f16_shadow_at(queue, off, data);
         }
-    }
-
-    #[inline]
-    pub fn is_bf16_packed(&self, id: NodeId) -> bool {
-        self.bf16_packed_nodes.contains(&id)
     }
 
     /// Record, per byte offset, what a *parameter's* storage holds from there on: the bytes
@@ -2691,72 +2638,6 @@ impl Arena {
     /// ([`first_unstageable_parameter_operand`] holds the graph that says so).
     pub(crate) fn param_storage_at(&self, off: usize) -> Option<ParamStorage> {
         self.param_slots.get(&off).copied()
-    }
-
-    pub fn register_bf16_packed(&mut self, device: &wgpu::Device, id: NodeId) {
-        if self.bf16_weight_buffer.is_none() {
-            let bytes = self.size.max(256);
-            self.bf16_weight_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("mahbot-rlx-wgpu arena bf16 packed weights"),
-                size: bytes as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }));
-        }
-        self.bf16_packed_nodes.insert(id);
-    }
-
-    pub fn bf16_packed_eligible(&self, device: &wgpu::Device, id: NodeId) -> bool {
-        if self.is_sharded() {
-            return false;
-        }
-        let Some(&off) = self.offsets.get(&id) else {
-            return false;
-        };
-        if is_weight_off(off) {
-            return false;
-        }
-        let max_binding = device.limits().max_storage_buffer_binding_size as usize;
-        // Whole packed buffer is bound at offset 0 (global bf16 indexing), so it must fit one binding.
-        self.size.max(256) <= max_binding
-    }
-
-    pub fn write_bf16_packed(&self, queue: &wgpu::Queue, id: NodeId, data: &[u8]) {
-        let off = self.offset(id);
-        if is_weight_off(off) {
-            return;
-        }
-        self.write_bf16_packed_bytes_at(queue, off, data);
-    }
-
-    fn write_bf16_packed_at(&self, queue: &wgpu::Queue, off: usize, data: &[f32]) {
-        let mut bytes: Vec<u8> = Vec::with_capacity(data.len() * 2);
-        for &v in data {
-            bytes.extend_from_slice(&half::bf16::from_f32(v).to_le_bytes());
-        }
-        self.write_bf16_packed_bytes_at(queue, off, &bytes);
-    }
-
-    /// Write a raw bf16 byte stream into the packed side-buffer at the param's arena byte offset `off`.
-    /// A per-compile buffer, never the shared weight buffer, so the weight sharing check does not apply
-    /// here: these bytes are re-uploaded on every compile.
-    fn write_bf16_packed_bytes_at(&self, queue: &wgpu::Queue, off: usize, data: &[u8]) {
-        let Some(buf) = &self.bf16_weight_buffer else {
-            return;
-        };
-        let packed_off = off;
-        let mut owned;
-        let bytes: &[u8] = if data.len().is_multiple_of(4) {
-            data
-        } else {
-            owned = data.to_vec();
-            owned.resize(data.len().div_ceil(4) * 4, 0);
-            &owned
-        };
-        if packed_off.saturating_add(bytes.len()) > buf.size() as usize {
-            return;
-        }
-        write_upload(queue, buf, packed_off as u64, bytes);
     }
 
     /// Downcast host f32 data into the f16 mirror at `off` — only when a reader has already
@@ -3501,13 +3382,7 @@ fn planned(graph: Graph) -> (Graph, MemoryPlan) {
     let g = crate::unfuse::unfuse(graph);
     let g = crate::unfuse::collapse_reshapes(g);
     let g = crate::unfuse::fold_expand_into_binary(g);
-    let g = crate::unfuse::maybe_pack_half(g);
-    let plan = if crate::unfuse::half_packed() {
-        plan_hybrid(&g, 16)
-    } else {
-        plan_f32_uniform(&g, 16)
-    };
-    crate::unfuse::set_half_packed(false);
+    let plan = plan_f32_uniform(&g, 16);
     (g, plan)
 }
 

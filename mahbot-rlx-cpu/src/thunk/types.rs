@@ -3,10 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::thunk::*;
-
-/// Instrumentation: count of `FusedNomicLayer` thunks emitted by the full-layer fusion in this process.
-pub static FUSED_NOMIC_LAYER_COUNT: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
 /// Storage width of one lane of a fused region operand.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LaneKind {
@@ -103,15 +99,7 @@ pub enum Thunk {
         b_kind: HalfKind,
         c_kind: HalfKind,
     },
-    SgemmBf16 {
-        a: usize,
-        b: usize,
-        c: usize,
-        m: u32,
-        k: u32,
-        n: u32,
-    },
-    /// `C[m,n] = A[m,k](f32) @ B[k,n](F16)` — IEEE-half twin of [`Self::SgemmBf16`].
+    /// `C[m,n] = A[m,k](f32) @ B[k,n](F16)` — dequant-on-the-fly GEMM with an IEEE-half right-hand.
     SgemmF16 {
         a: usize,
         b: usize,
@@ -142,15 +130,6 @@ pub enum Thunk {
         lr: f32,
         mom: f32,
         len: u32,
-    },
-    /// Complex (C64) dense GEMM `C = A·B`.
-    CgemmC64 {
-        a: usize,
-        b: usize,
-        c: usize,
-        m: u32,
-        k: u32,
-        n: u32,
     },
     /// Batched f64 matmul. Both inputs and output have a leading batch axis of size `batch`.
     BatchedDgemmF64 {
@@ -199,27 +178,6 @@ pub enum Thunk {
     },
     /// f64 element-wise activation. Single-input, single-output.
     ActivationF64 {
-        src: usize,
-        dst: usize,
-        len: u32,
-        kind: Activation,
-    },
-    /// Element-wise complex squared-magnitude: `|z|² = re² + im²`.
-    ComplexNormSqF32 {
-        src: usize,
-        dst: usize,
-        /// Logical element count (number of complex values).
-        len: u32,
-    },
-    /// Element-wise C64 conjugate: writes `[re_i, -im_i]` per element.
-    ConjugateC64 {
-        src: usize,
-        dst: usize,
-        len: u32,
-    },
-    /// C64 element-wise activation. Only kinds with well-defined complex extensions are supported: Neg,
-    /// Exp, Log, Sqrt.
-    ActivationC64 {
         src: usize,
         dst: usize,
         len: u32,
@@ -349,8 +307,7 @@ pub enum Thunk {
         len: u32,
     },
     /// f32 → Bool (`x != 0.0`). Lets logical And/Or lower their {0,1} f32 arithmetic result straight back
-    /// to a 1-byte Bool without a scalar `Compare` (whose thunk has no broadcast and would read a scalar
-    /// rhs out of bounds).
+    /// to a 1-byte Bool without a separate comparison op.
     CastF32ToBool {
         src: usize,
         dst: usize,
@@ -381,7 +338,7 @@ pub enum Thunk {
         dst: usize,
         len: u32,
     },
-    /// bool → i64: `out[i] = in[i] as i64` (0/1). Widen a bool mask for CumSum/arith.
+    /// bool → i64: `out[i] = in[i] as i64` (0/1). Widen a bool mask for arithmetic.
     CastBoolToI64 {
         src: usize,
         dst: usize,
@@ -417,55 +374,6 @@ pub enum Thunk {
         inner: u32,
         total_axis: u32,
         inputs: Vec<(usize, u32, u32)>,
-    },
-    /// C64 element-wise binary with broadcast.
-    BinaryFullC64 {
-        lhs: usize,
-        rhs: usize,
-        dst: usize,
-        /// Complex element count (NOT f32 count).
-        len: u32,
-        lhs_len: u32,
-        rhs_len: u32,
-        op: BinaryOp,
-        out_dims_bcast: Vec<u32>,
-        bcast_lhs_strides: Vec<u32>,
-        bcast_rhs_strides: Vec<u32>,
-    },
-    /// Bounded scan. Holds a recursively-compiled body schedule + a pre-initialized body arena snapshot
-    /// (constants filled).
-    While {
-        plan: Arc<super::WhilePlan>,
-        inputs: Arc<Vec<usize>>,
-        output: usize,
-    },
-    Scan {
-        body: Arc<ThunkSchedule>,
-        body_init: Arc<Vec<u8>>, // pristine body arena bytes
-        body_input_off: usize,   // byte offset of the body's carry-Input slot
-        body_output_off: usize,  // byte offset of the body's output slot
-        outer_init_off: usize,   // outer-arena offset of the initial carry
-        outer_final_off: usize,  // outer-arena offset of the final carry / trajectory base
-        length: u32,
-        carry_bytes: u32, // carry size in bytes
-        /// When true, write each step's carry to the outer arena at offset `outer_final_off + t * carry_bytes`,
-        /// producing a `[length, *carry]` stacked trajectory.
-        save_trajectory: bool,
-        /// Per-step `xs` inputs. For each: (body_x_input_off, outer_xs_base_off, per_step_bytes).
-        xs_inputs: Arc<Vec<(usize, usize, u32)>>,
-        /// Broadcast inputs — values constant across iterations.
-        bcast_inputs: Arc<Vec<(usize, usize, u32)>>,
-    },
-
-    /// User-defined sub-graph (`Op::CustomFn`) — runs `fwd_body` once.
-    CustomFn {
-        body: Arc<ThunkSchedule>,
-        body_init: Arc<Vec<u8>>,
-        /// Per primal input: (body_input_off, outer_input_off, bytes).
-        inputs: Arc<Vec<(usize, usize, u32)>>,
-        body_output_off: usize,
-        outer_output_off: usize,
-        out_bytes: u32,
     },
     /// C = A @ B; C += bias; C = act(C)
     FusedMmBiasAct {
@@ -600,31 +508,6 @@ pub enum Thunk {
         h: u32,
         eps: f32,
     },
-    /// GroupNorm on NCHW `[N,C,H,W]`.
-    GroupNorm {
-        src: usize,
-        g: usize,
-        b: usize,
-        dst: usize,
-        n: u32,
-        c: u32,
-        h: u32,
-        w: u32,
-        num_groups: u32,
-        eps: f32,
-    },
-    /// BatchNorm inference: frozen mean/var, feature axis last.
-    BatchNormInference {
-        src: usize,
-        g: usize,
-        b: usize,
-        mean: usize,
-        var: usize,
-        dst: usize,
-        count: u32,
-        channels: u32,
-        eps: f32,
-    },
     /// LayerNorm2d on NCHW (SAM / candle semantics).
     LayerNorm2d {
         src: usize,
@@ -659,89 +542,6 @@ pub enum Thunk {
         dw: u32,
         groups: u32,
     },
-    /// 3D convolution on NCDHW. Input [N, C_in, D, H, W], weight [C_out, C_in/groups, kD, kH, kW], output
-    /// [N, C_out, D_out, H_out, W_out].
-    Conv3d {
-        src: usize,
-        weight: usize,
-        dst: usize,
-        /// a per-channel bias added in the store: a `FusedConvBiasAct` the CPU expand folded into the conv
-        /// (`expand::fold_conv3d_bias`)
-        bias: Option<usize>,
-        n: u32,
-        c_in: u32,
-        d: u32,
-        h: u32,
-        w: u32,
-        c_out: u32,
-        d_out: u32,
-        h_out: u32,
-        w_out: u32,
-        kd: u32,
-        kh: u32,
-        kw: u32,
-        sd: u32,
-        sh: u32,
-        sw: u32,
-        pd: u32,
-        ph: u32,
-        pw: u32,
-        dd: u32,
-        dh: u32,
-        dw: u32,
-        groups: u32,
-    },
-    /// ConvTranspose3d on NCDHW. Weight [C_in, C_out/groups, kD, kH, kW].
-    ConvTranspose3d {
-        src: usize,
-        weight: usize,
-        dst: usize,
-        n: u32,
-        c_in: u32,
-        d: u32,
-        h: u32,
-        w_in: u32,
-        c_out: u32,
-        d_out: u32,
-        h_out: u32,
-        w_out: u32,
-        kd: u32,
-        kh: u32,
-        kw: u32,
-        sd: u32,
-        sh: u32,
-        sw: u32,
-        pd: u32,
-        ph: u32,
-        pw: u32,
-        dd: u32,
-        dh: u32,
-        dw: u32,
-        groups: u32,
-    },
-    /// Nearest 2× upsample on NCHW (per-batch slice).
-    ResizeNearest2x {
-        src: usize,
-        dst: usize,
-        n: u32,
-        c: u32,
-        h: u32,
-        w: u32,
-    },
-    /// SAM2 axial 2-D RoPE on `[batch, seq, num_heads * head_dim]`.
-    AxialRope2d {
-        src: usize,
-        dst: usize,
-        batch: u32,
-        seq: u32,
-        hidden: u32,
-        end_x: u32,
-        end_y: u32,
-        head_dim: u32,
-        num_heads: u32,
-        theta: f32,
-        repeat_factor: u32,
-    },
     /// RMSNorm: out = (x / sqrt(mean(x^2) + eps)) * gamma + beta.
     RmsNorm {
         src: usize,
@@ -751,23 +551,6 @@ pub enum Thunk {
         rows: u32,
         h: u32,
         eps: f32,
-    },
-    /// DiT adaLN-Zero modulation: `out = norm(x)·(1+scale)+shift`, one pass — mean/var (or RMS) and the
-    /// per-conditioning affine fused, the pre-norm activation never materialized.
-    AdaLayerNorm {
-        src: usize,
-        scale: usize,
-        shift: usize,
-        dst: usize,
-        rows: u32,
-        h: u32,
-        eps: f32,
-        /// `true` ⇒ LayerNorm (mean+var); `false` ⇒ RMSNorm (rms only).
-        layer_norm: bool,
-        /// Element count of the `scale`/`shift` buffers (they share a shape).
-        mod_len: u32,
-        /// Per-row element offset into `scale`/`shift` (broadcast map).
-        mod_off: Vec<u32>,
     },
     /// DiT gated residual: `out = x + gate·y`.
     GatedResidual {
@@ -789,127 +572,6 @@ pub enum Thunk {
         cols: u32,
         /// Distance between successive elements along the softmax axis.
         inner: u32,
-    },
-    /// Inclusive (or exclusive) cumulative sum along the last axis (callers pre-flatten higher-dim cumsums
-    /// via reshape views).
-    Cumsum {
-        src: usize,
-        dst: usize,
-        rows: u32,
-        cols: u32,
-        exclusive: bool,
-        /// Element dtype — the scan runs in f32 or i64 (integer position ids / ragged offsets, e.g. MOSS-TTS's
-        /// `cumsum(attention_mask)-1` RoPE positions must NOT go through the f32 path, which reads the i64
-        /// buffer as garbage).
-        dtype: mahbot_rlx_ir::DType,
-    },
-    /// Inclusive (or exclusive) cumulative product / maximum along the last axis (f32).
-    CumScan {
-        src: usize,
-        dst: usize,
-        rows: u32,
-        cols: u32,
-        exclusive: bool,
-        is_max: bool,
-    },
-    /// Mamba-style selective scan (plan #15).
-    SelectiveScan {
-        x: usize,
-        delta: usize,
-        a: usize,
-        b: usize,
-        c: usize,
-        dst: usize,
-        batch: u32,
-        seq: u32,
-        hidden: u32,
-        state_size: u32,
-    },
-
-    GatedDeltaNet {
-        q: usize,
-        k: usize,
-        v: usize,
-        g: usize,
-        beta: usize,
-        /// Arena offset of the initial `[b, h, n, n]` state (valid only when `carry_state`; may legitimately be
-        /// 0).
-        state: usize,
-        dst: usize,
-        batch: u32,
-        seq: u32,
-        heads: u32,
-        state_size: u32,
-        /// When true (Kimi-K3 KDA), `g` is `[b, s, h, n]` (per key channel).
-        gate_per_channel: bool,
-        /// When true, resume from / write back the external `state` (decode).
-        carry_state: bool,
-    },
-
-    /// Multi-layer (optionally bidirectional, optional carry) LSTM with packed weights.
-    Lstm {
-        x: usize,
-        w_ih: usize,
-        w_hh: usize,
-        bias: usize,
-        h0: usize,
-        c0: usize,
-        dst: usize,
-        batch: u32,
-        seq: u32,
-        input_size: u32,
-        hidden: u32,
-        num_layers: u32,
-        bidirectional: bool,
-        carry: bool,
-    },
-    /// GRU (gate order r, z, n) with separate `b_ih`/`b_hh`. See `Op::Gru`.
-    Gru {
-        x: usize,
-        w_ih: usize,
-        w_hh: usize,
-        b_ih: usize,
-        b_hh: usize,
-        h0: usize,
-        dst: usize,
-        batch: u32,
-        seq: u32,
-        input_size: u32,
-        hidden: u32,
-        num_layers: u32,
-        bidirectional: bool,
-        carry: bool,
-    },
-    /// Elman RNN (`tanh`/`relu`), single merged bias. See `Op::Rnn`.
-    Rnn {
-        x: usize,
-        w_ih: usize,
-        w_hh: usize,
-        bias: usize,
-        h0: usize,
-        dst: usize,
-        batch: u32,
-        seq: u32,
-        input_size: u32,
-        hidden: u32,
-        num_layers: u32,
-        bidirectional: bool,
-        carry: bool,
-        relu: bool,
-    },
-    /// Mamba-2 / SSD scalar-decay SSM scan. See `Op::Mamba2`.
-    Mamba2 {
-        x: usize,
-        dt: usize,
-        a: usize,
-        b: usize,
-        c: usize,
-        dst: usize,
-        batch: u32,
-        seq: u32,
-        heads: u32,
-        head_dim: u32,
-        state_size: u32,
     },
 
     /// 1×1 conv fast path (plan #26). The general Conv2D thunk runs the textbook 7-deep loop; a 1×1
@@ -1062,24 +724,6 @@ pub enum Thunk {
         temperature: f32, // 1.0 = neutral
         seed: u64,
     },
-    /// ONNX `RandomNormalLike` fill.
-    RngNormal {
-        dst: usize,
-        len: u32,
-        mean: f32,
-        scale: f32,
-        key: u64,
-        op_seed: Option<f32>,
-    },
-    /// ONNX `RandomUniformLike` fill.
-    RngUniform {
-        dst: usize,
-        len: u32,
-        low: f32,
-        high: f32,
-        key: u64,
-        op_seed: Option<f32>,
-    },
     /// Attention SDPA. `mask` is the offset of the optional mask tensor (only meaningful when `mask_kind ==
     /// MaskKind::Custom` or `MaskKind::Bias`); other kinds synthesize the mask in-kernel.
     Attention {
@@ -1146,95 +790,6 @@ pub enum Thunk {
         /// pairs `(i, i+n_rot/2)`.
         interleaved: bool,
     },
-    /// Fused attention block: QKV proj → split → \[RoPE\] → SDPA → output proj.
-    FusedAttnBlock {
-        hidden: usize,
-        qkv_w: usize,
-        out_w: usize,
-        mask: usize,
-        /// How to mask attention scores. `Custom` reads the per-key `mask` buffer (BERT-style padding);
-        /// `Causal` / `SlidingWindow` are synthesized in-kernel with no buffer; `None` applies no mask.
-        mask_kind: mahbot_rlx_ir::op::MaskKind,
-        out: usize,
-        qkv_b: usize,
-        out_b: usize, // 0 = no bias
-        cos: usize,
-        sin: usize,
-        cos_len: u32, // 0 = no RoPE
-        batch: u32,
-        seq: u32,
-        hs: u32,
-        nh: u32,
-        dh: u32,
-        /// QKV-projection input width (`in_dim`) and output-projection output width (`out_dim`).
-        in_dim: u32,
-        out_dim: u32,
-        has_bias: bool,
-        has_rope: bool,
-        /// RoPE pairing: `true` = GPT-J interleaved `(2i,2i+1)`, `false` = NeoX rotate-half `(i,i+d/2)`.
-        interleaved: bool,
-    },
-    /// Fused ENTIRE transformer layer: attention + residual + LN + FFN + residual + LN.
-    FusedBertLayer {
-        // attention
-        hidden: usize,
-        qkv_w: usize,
-        qkv_b: usize,
-        out_w: usize,
-        out_b: usize,
-        mask: usize,
-        // LN1
-        ln1_g: usize,
-        ln1_b: usize,
-        eps1: f32,
-        // FFN (GELU)
-        fc1_w: usize,
-        fc1_b: usize,
-        fc2_w: usize,
-        fc2_b: usize,
-        // LN2
-        ln2_g: usize,
-        ln2_b: usize,
-        eps2: f32,
-        // output
-        out: usize,
-        // dims
-        batch: u32,
-        seq: u32,
-        hs: u32,
-        nh: u32,
-        dh: u32,
-        int_dim: u32,
-    },
-    /// Fused Nomic transformer layer: attention+RoPE + residual + LN + SwiGLU FFN + residual + LN.
-    FusedNomicLayer {
-        hidden: usize,
-        qkv_w: usize,
-        out_w: usize,
-        mask: usize,
-        cos: usize,
-        sin: usize,
-        cos_len: u32,
-        ln1_g: usize,
-        ln1_b: usize,
-        eps1: f32,
-        fc11_w: usize,
-        fc12_w: usize,
-        fc2_w: usize,
-        ln2_g: usize,
-        ln2_b: usize,
-        eps2: f32,
-        out: usize,
-        batch: u32,
-        seq: u32,
-        hs: u32,
-        nh: u32,
-        dh: u32,
-        int_dim: u32,
-        /// RoPE pairing, threaded from the consumed `FusedAttnBlock` (`true` = GPT-J interleaved, `false` =
-        /// NeoX rotate-half).
-        interleaved: bool,
-    },
     /// Fused SwiGLU: out\[r,i\] = x\[r,i\] * silu(x[r, n_half+i]).
     FusedSwiGLU {
         src: usize,
@@ -1267,19 +822,6 @@ pub enum Thunk {
         pack: mahbot_rlx_ir::op::KvPack,
         rows: u32,
     },
-    /// `Op::DynamicUpdateSlice`: `rows` rows of `row_bytes` from `src` into `dst` (the operand's own slot,
-    /// `extent` rows a slice) at the offset the one-element `start` holds when it runs, clamped to `[0,
-    /// extent - rows]`; `outer` slices.
-    DynamicUpdateSlice {
-        src: usize,
-        dst: usize,
-        start: usize,
-        start_dtype: mahbot_rlx_ir::DType,
-        outer: u32,
-        extent: u32,
-        rows: u32,
-        row_bytes: u32,
-    },
     /// Concat along an axis: output[outer, axis, inner] = inputs concatenated.
     Concat {
         dst: usize,
@@ -1311,29 +853,6 @@ pub enum Thunk {
         /// `(src_offset, axis_extent, input_numel, layout)`.
         inputs: Vec<(usize, u32, u32, HalfKind)>,
     },
-    /// Element-wise comparison: out = (lhs CMP rhs) ? 1 : 0 (Bool u8 or F32 0/1).
-    Compare {
-        lhs: usize,
-        rhs: usize,
-        dst: usize,
-        len: u32,
-        op: CmpOp,
-        /// Nonzero when lhs/rhs are i64 (mask/range ops).
-        inputs_i64: u8,
-        /// Input element size (1 = Bool, 4 = F32, 8 = I64).
-        inputs_elem_bytes: u8,
-        /// Output element size (1 = Bool, 4 = F32).
-        dst_elem_bytes: u8,
-        lhs_scalar: bool,
-        rhs_scalar: bool,
-        /// TRUE element counts of each operand.
-        lhs_len: u32,
-        rhs_len: u32,
-        /// Shape-aware broadcast metadata (mirrors `BinaryFull`).
-        out_dims_bcast: Vec<u32>,
-        bcast_lhs_strides: Vec<u32>,
-        bcast_rhs_strides: Vec<u32>,
-    },
     /// Reduction along a contiguous range of axes.
     Reduce {
         src: usize,
@@ -1343,182 +862,13 @@ pub enum Thunk {
         inner: u32,
         op: ReduceOp,
     },
-    /// Histogram: bucket `n` input elements into `bins` equal-width buckets over `[min, max]` and write f32
-    /// counts into `dst[bins]`.
-    Histogram {
-        src: usize,
-        dst: usize,
-        n: u32,
-        bins: u32,
-        min: f32,
-        max: f32,
-    },
-    /// Index of the max (`is_max`) or min along the reduced axis; writes the winning index as an f32 into
-    /// `dst`.
+    /// Index of the max along the reduced axis; writes the winning index as an f32 into `dst`.
     ArgReduce {
         src: usize,
         dst: usize,
         outer: u32,
         reduced: u32,
         inner: u32,
-        is_max: bool,
-    },
-    /// Top-K **indices** along the last axis.
-    TopK {
-        src: usize,
-        dst: usize,
-        outer: u32,
-        axis_dim: u32,
-        k: u32,
-        indices_i64: u8,
-    },
-    /// Indexed batched matmul: out\[i\] = input\[i\] @ weight[expert_idx\[i\]].
-    GroupedMatMul {
-        input: usize,
-        weight: usize,
-        expert_idx: usize,
-        dst: usize,
-        m: u32,
-        k_dim: u32,
-        n: u32,
-        num_experts: u32,
-        /// `weight` holds `[E, N, K]` rather than `[E, K, N]`, so each expert's GEMM runs with B transposed
-        /// instead of materializing the swap.
-        w_transposed: bool,
-    },
-    /// GGUF K-quant packed expert stack + grouped matmul (MoE FFN).
-    DequantGroupedMatMulGguf {
-        input: usize,
-        w_q: usize,
-        expert_idx: usize,
-        dst: usize,
-        m: u32,
-        k_dim: u32,
-        n: u32,
-        num_experts: u32,
-        scheme: mahbot_rlx_ir::quant::QuantScheme,
-    },
-    /// MLX-affine grouped expert matmul: per row, dequant expert `idx[row]`'s affine slab
-    /// (codes+scales+biases) and matmul.
-    DequantGroupedMatMulMlx {
-        input: usize,
-        w_q: usize,
-        scale: usize,
-        zp: usize,
-        expert_idx: usize,
-        dst: usize,
-        m: u32,
-        k_dim: u32,
-        n: u32,
-        num_experts: u32,
-        /// Packed-code bytes per expert (`total_w_q_bytes / num_experts`).
-        slab_bytes: u32,
-        scheme: mahbot_rlx_ir::quant::QuantScheme,
-        /// Scales/biases stored as BF16 (2 bytes) instead of F32 — halves the resident scale memory (the MoE
-        /// scale slabs rival the packed codes at 2-bit).
-        scale_bf16: bool,
-    },
-    /// Materialize packed MoE weights to F32 `[E, K, N]`.
-    DequantMoEWeightsGguf {
-        w_q: usize,
-        dst: usize,
-        k_dim: u32,
-        n: u32,
-        num_experts: u32,
-        scheme: mahbot_rlx_ir::quant::QuantScheme,
-    },
-    /// Scatter-add: dst[indices\[i\] * trailing + j] += updates[i * trailing + j].
-    ScatterAdd {
-        updates: usize,
-        indices: usize,
-        dst: usize,
-        num_updates: u32,
-        out_dim: u32,
-        trailing: u32,
-    },
-    /// ONNX ScatterND: copy `data`, write `updates` at multi-index locations.
-    ScatterNd {
-        data: usize,
-        indices: usize,
-        updates: usize,
-        dst: usize,
-        data_shape: Vec<u32>,
-        indices_shape: Vec<u32>,
-        data_len: u32,
-        updates_len: u32,
-        indices_len: u32,
-        indices_i64: u8,
-        reduction: mahbot_rlx_ir::ScatterNdReduction,
-    },
-    /// ONNX ScatterElements along `axis`.
-    ScatterElements {
-        data: usize,
-        indices: usize,
-        updates: usize,
-        dst: usize,
-        data_shape: Vec<u32>,
-        /// Shape of `indices`. ONNX lets it be *smaller* than `data` along any axis, and then the flat position
-        /// of an index decomposes by the indices' strides, not the data's — without this the kernel has to
-        /// guess and gets every row but the first wrong.
-        indices_shape: Vec<u32>,
-        data_len: u32,
-        updates_len: u32,
-        indices_len: u32,
-        indices_i64: u8,
-        axis: i32,
-        reduction: mahbot_rlx_ir::ScatterNdReduction,
-    },
-    /// ONNX GatherND.
-    GatherNd {
-        data: usize,
-        indices: usize,
-        dst: usize,
-        data_shape: Vec<u32>,
-        indices_shape: Vec<u32>,
-        data_len: u32,
-        indices_len: u32,
-        out_len: u32,
-        indices_i64: u8,
-        batch_dims: i32,
-    },
-    /// ONNX GatherElements / take_along_axis.
-    GatherElements {
-        data: usize,
-        indices: usize,
-        dst: usize,
-        data_shape: Vec<u32>,
-        indices_shape: Vec<u32>,
-        data_len: u32,
-        indices_len: u32,
-        out_len: u32,
-        indices_i64: u8,
-        /// Byte width of a data/output element (GatherElements preserves dtype).
-        data_elem_bytes: u8,
-        axis: i32,
-    },
-    /// Ternary select: out = cond != 0 ? on_true : on_false.
-    Where {
-        cond: usize,
-        on_true: usize,
-        on_false: usize,
-        dst: usize,
-        len: u32,
-        elem_bytes: u8,
-        /// Element size for cond (1 = Bool mask, 4 = F32 0/1).
-        cond_elem_bytes: u8,
-        cond_scalar: bool,
-        true_scalar: bool,
-        false_scalar: bool,
-    },
-    /// Single-rounded fused multiply-add: `dst = a*b + c` (one rounding — enables error-free transforms /
-    /// compensated arithmetic).
-    Fma {
-        a: usize,
-        b: usize,
-        c: usize,
-        dst: usize,
-        len: u32,
-        elem_bytes: u8,
     },
     /// General N-D transpose / broadcast. `out_dims[i]` is the output's dim i length; `in_strides[i]` is
     /// the input stride (in elements) used to index that dim — 0 for broadcast dims (Expand).
@@ -1542,47 +892,6 @@ pub enum Thunk {
         trailing: u32,
         idx_i64: u8,
         table_bytes: u8,
-    },
-    /// 2D pooling (Max or Mean). Input layout [N, C, H, W], output [N, C, H_out, W_out].
-    Pool2D {
-        src: usize,
-        dst: usize,
-        n: u32,
-        c: u32,
-        h: u32,
-        w: u32,
-        h_out: u32,
-        w_out: u32,
-        kh: u32,
-        kw: u32,
-        sh: u32,
-        sw: u32,
-        ph: u32,
-        pw: u32,
-        kind: ReduceOp,
-    },
-    /// 3D pooling (Max or Mean). Input `[N, C, D, H, W]`, output `[N, C, D_out, H_out, W_out]`.
-    Pool3D {
-        src: usize,
-        dst: usize,
-        n: u32,
-        c: u32,
-        d: u32,
-        h: u32,
-        w: u32,
-        d_out: u32,
-        h_out: u32,
-        w_out: u32,
-        kd: u32,
-        kh: u32,
-        kw: u32,
-        sd: u32,
-        sh: u32,
-        sw: u32,
-        pd: u32,
-        ph: u32,
-        pw: u32,
-        kind: ReduceOp,
     },
     /// 2D convolution. Input [N, C_in, H, W], weight [C_out, C_in_per_group, kH, kW], output [N, C_out,
     /// H_out, W_out].
@@ -1656,26 +965,6 @@ pub enum Thunk {
         scaling: mahbot_rlx_ir::FormatScaling,
     },
 
-    /// NCHW im2col, the `Op::Im2Col` form a 2-D conv lowers to.
-    Im2Col {
-        x: usize,
-        col: usize,
-        n: u32,
-        c_in: u32,
-        h: u32,
-        w: u32,
-        h_out: u32,
-        w_out: u32,
-        kh: u32,
-        kw: u32,
-        sh: u32,
-        sw: u32,
-        ph: u32,
-        pw: u32,
-        dh: u32,
-        dw_dil: u32,
-    },
-
     /// User-registered custom op (CPU side).
     CustomOp {
         kernel: Arc<dyn CpuKernel>,
@@ -1683,78 +972,18 @@ pub enum Thunk {
         output: (usize, u32, Shape),      // (offset, len_elements, shape)
         attrs: Vec<u8>,
     },
-
-    /// 1D FFT along the last axis. Input/output are `[..., 2N]` real-block layout (first N real, second N
-    /// imag along the transformed axis).
-    Fft1d {
-        src: usize,
-        dst: usize,
-        outer: u32,
-        n_complex: u32,
-        inverse: bool,
-        norm_tag: u32,
-        dtype: mahbot_rlx_ir::DType,
-        /// `Native` → the radix/Bluestein kernels; otherwise [`execute_fft1d_pocketfft`].
-        algo: mahbot_rlx_ir::FftAlgo,
-    },
-    /// Fixed-point 1D FFT — see `mahbot_rlx_ir::Op::FftQ`.
-    Fft1dQ {
-        src: usize,
-        dst: usize,
-        outer: u32,
-        n_complex: u32,
-        inverse: bool,
-        norm_tag: u32,
-        scale_tag: u32,
-    },
-    FftButterflyStage {
-        state_src: usize,
-        state_dst: usize,
-        gate_src: usize,
-        rev_src: usize,
-        tw_re_src: usize,
-        tw_im_src: usize,
-        batch: u32,
-        n_fft: u32,
-        stage: u32,
-    },
-    LogMel {
-        spec: usize,
-        filters: usize,
-        dst: usize,
-        outer: u32,
-        n_fft: u32,
-        n_bins: u32,
-        n_mels: u32,
-    },
-    WelchPeaks {
-        spec: usize,
-        dst: usize,
-        welch_batch: u32,
-        n_fft: u32,
-        n_segments: u32,
-        k: u32,
-    },
 }
 
 /// Compiled thunk schedule — the runtime hot path.
 #[derive(Clone)]
 pub struct ThunkSchedule {
     pub thunks: Vec<Thunk>,
-    /// TIDE merged placement mask (union across layers).
-    pub moe_resident: Option<std::sync::Arc<[bool]>>,
-    /// Per MoE layer placement (`layer[e]`); preferred when set.
-    pub moe_resident_layers: Option<std::sync::Arc<Vec<std::sync::Arc<[bool]>>>>,
-    /// MoE router TopK capture (per-layer refresh).
-    pub moe_topk_capture: Option<std::sync::Arc<crate::moe_topk_capture::MoeTopkCapture>>,
     /// Cached config values.
     pub mask_threshold: f32,
     pub mask_neg_inf: f32,
     pub score_skip: f32,
     /// Pre-compiled closure dispatch (zero match overhead).
     pub compiled_fns: Vec<Arc<dyn Fn(*mut u8) + Send + Sync>>,
-    /// Runtime-mutable RNG policy for [`Thunk::RngNormal`] / [`Thunk::RngUniform`].
-    pub rng: Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
 }
 
 impl ThunkSchedule {
@@ -1779,7 +1008,6 @@ pub(crate) fn node_offset(arena: &Arena, id: NodeId) -> usize {
 pub(crate) fn thunk_read_offsets(t: &Thunk) -> Vec<usize> {
     match t {
         Thunk::Sgemm { a, b, .. } => vec![*a, *b],
-        Thunk::SgemmBf16 { a, b, .. } => vec![*a, *b],
         Thunk::SgemmF16 { a, b, .. } => vec![*a, *b],
         Thunk::SgemmT { a, b, .. } => vec![*a, *b],
         Thunk::SgdMomentum {
@@ -1792,55 +1020,18 @@ pub(crate) fn thunk_read_offsets(t: &Thunk) -> Vec<usize> {
         Thunk::BiasAdd { src, bias, .. } => vec![*src, *bias],
         Thunk::BinaryFull { lhs, rhs, .. } => vec![*lhs, *rhs],
         Thunk::BinaryFullF64 { lhs, rhs, .. } => vec![*lhs, *rhs],
-        Thunk::BinaryFullC64 { lhs, rhs, .. } => vec![*lhs, *rhs],
-        Thunk::ComplexNormSqF32 { src, .. } => vec![*src],
-        Thunk::ConjugateC64 { src, .. } => vec![*src],
-        Thunk::While { inputs, .. } => inputs.to_vec(),
-        Thunk::Scan {
-            outer_init_off,
-            xs_inputs,
-            ..
-        } => {
-            let mut v = vec![*outer_init_off];
-            for (_, outer_xs_off, _) in xs_inputs.iter() {
-                v.push(*outer_xs_off);
-            }
-            v
-        }
-        Thunk::CustomFn { inputs, .. } => {
-            inputs.iter().map(|(_, outer_off, _)| *outer_off).collect()
-        }
-        Thunk::ActivationInPlace { data, .. } => vec![*data],
-        Thunk::LayerNorm { src, g, b, .. } | Thunk::GroupNorm { src, g, b, .. } => {
-            vec![*src, *g, *b]
-        }
-        Thunk::BatchNormInference {
-            src,
-            g,
-            b,
-            mean,
-            var,
-            ..
-        } => vec![*src, *g, *b, *mean, *var],
-        Thunk::ResizeNearest2x { src, .. } => vec![*src],
-        Thunk::AxialRope2d { src, .. } => vec![*src],
         Thunk::FusedResidualLN {
             x, res, bias, g, b, ..
         } => vec![*x, *res, *bias, *g, *b],
         Thunk::FusedResidualRmsNorm {
             x, res, bias, g, b, ..
         } => vec![*x, *res, *bias, *g, *b],
+        Thunk::LayerNorm { src, g, b, .. } => vec![*src, *g, *b],
         Thunk::RmsNorm { src, g, b, .. } => vec![*src, *g, *b],
-        Thunk::AdaLayerNorm {
-            src, scale, shift, ..
-        } => vec![*src, *scale, *shift],
         Thunk::GatedResidual { x, y, gate, .. } => vec![*x, *y, *gate],
         Thunk::Softmax { data, .. } => vec![*data],
-        Thunk::Cumsum { src, .. } => vec![*src],
-        Thunk::CumScan { src, .. } => vec![*src],
         Thunk::Sample { logits, .. } => vec![*logits],
         Thunk::ArgReduce { src, .. } => vec![*src],
-        Thunk::RngNormal { .. } | Thunk::RngUniform { .. } => vec![],
         Thunk::DequantMatMul {
             x, w_q, scale, zp, ..
         } => vec![*x, *w_q, *scale, *zp],
@@ -1870,41 +1061,10 @@ pub(crate) fn thunk_read_offsets(t: &Thunk) -> Vec<usize> {
         Thunk::ScaledQuantize { x, scale, .. } => vec![*x, *scale],
         Thunk::ScaledQuantScale { x, .. } => vec![*x],
         Thunk::Conv2D1x1 { src, weight, .. } => vec![*src, *weight],
-        Thunk::SelectiveScan {
-            x, delta, a, b, c, ..
-        } => vec![*x, *delta, *a, *b, *c],
-        Thunk::GatedDeltaNet {
-            q,
-            k,
-            v,
-            g,
-            beta,
-            state,
-            carry_state,
-            ..
-        } => {
-            let mut v = vec![*q, *k, *v, *g, *beta];
-            if *carry_state {
-                v.push(*state);
-            }
-            v
-        }
-        Thunk::Attention { q, k, v, mask, .. } => vec![*q, *k, *v, *mask],
         Thunk::KvPack { src, .. } => vec![*src],
         Thunk::KvUnpack { src, .. } => vec![*src],
-        Thunk::Fft1dQ { src, .. } => vec![*src],
+        Thunk::Attention { q, k, v, mask, .. } => vec![*q, *k, *v, *mask],
         Thunk::Rope { src, cos, sin, .. } => vec![*src, *cos, *sin],
-        Thunk::FusedAttnBlock {
-            hidden,
-            qkv_w,
-            out_w,
-            mask,
-            qkv_b,
-            out_b,
-            cos,
-            sin,
-            ..
-        } => vec![*hidden, *qkv_w, *out_w, *mask, *qkv_b, *out_b, *cos, *sin],
         Thunk::FusedSwiGLU { src, .. } => vec![*src],
         Thunk::Concat { inputs, .. } => inputs.iter().map(|(off, _, _)| *off).collect(),
         Thunk::ConcatHalf { inputs, .. } => inputs.iter().map(|(off, ..)| *off).collect(),
@@ -1914,35 +1074,9 @@ pub(crate) fn thunk_read_offsets(t: &Thunk) -> Vec<usize> {
         Thunk::Copy { src, .. } => vec![*src],
         Thunk::RoundHalf { src, .. } => vec![*src],
         Thunk::Gather { table, idx, .. } => vec![*table, *idx],
-        Thunk::Histogram { src, .. } => vec![*src],
         // Anything not enumerated → return the dst as a "read" too, forcing the fusion to bail (read_count >=
         // 2 → skip).
         _ => vec![],
-    }
-}
-
-/// A scan body compiled into a self-contained CPU schedule plus the byte offsets needed to drive it.
-pub struct ScanBodyPlan {
-    pub body: ThunkSchedule,
-    pub body_init: Vec<u8>,
-    pub body_input_off: usize,
-    pub body_output_off: usize,
-    pub carry_bytes: usize,
-    /// Body-arena offsets of the broadcast inputs, in declaration order.
-    pub bcast_body_offs: Vec<usize>,
-    /// Body-arena offsets of the per-step (`xs`) inputs, in declaration order.
-    pub xs_body_offs: Vec<usize>,
-}
-
-impl std::fmt::Debug for ScanBodyPlan {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ScanBodyPlan")
-            .field("carry_bytes", &self.carry_bytes)
-            .field("body_input_off", &self.body_input_off)
-            .field("body_output_off", &self.body_output_off)
-            .field("num_bcast", &self.bcast_body_offs.len())
-            .field("num_xs", &self.xs_body_offs.len())
-            .finish()
     }
 }
 

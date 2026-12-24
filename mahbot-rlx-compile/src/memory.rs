@@ -44,7 +44,6 @@ fn pure_view_offset(graph: &Graph, node: &mahbot_rlx_ir::Node) -> Option<(NodeId
     match &node.op {
         Op::Reshape { .. } => Some((node.inputs[0], 0)),
         Op::KvAppend { .. } => Some((node.inputs[0], 0)),
-        Op::DynamicUpdateSlice { .. } => Some((node.inputs[0], 0)),
         Op::Cast { to } => {
             let parent = graph.node(node.inputs[0]);
             if parent.shape.dtype() == *to {
@@ -73,71 +72,8 @@ fn pure_view_offset(graph: &Graph, node: &mahbot_rlx_ir::Node) -> Option<(NodeId
 }
 
 pub fn is_pure_view(graph: &Graph, node: &mahbot_rlx_ir::Node) -> bool {
-    !matches!(node.op, Op::KvAppend { .. } | Op::DynamicUpdateSlice { .. })
-        && pure_view_offset(graph, node).is_some()
+    !matches!(node.op, Op::KvAppend { .. }) && pure_view_offset(graph, node).is_some()
 }
-
-/// A `Transpose(bank, [0,2,1])` that every reader folds away must not reserve arena: the
-/// transposed bank is a second full copy of the weights that is never written or read.
-/// One predicate shared with the backend, because planner and compiler must agree on exactly
-/// which nodes vanish. The planner elides only when
-/// [`MemoryPlanOptions::elide_bank_transposes`] is set; this entry point passes
-/// `require_small_m = false`, while liveness uses the ungated predicate (an over-approximation).
-pub fn is_elidable_bank_transpose(graph: &Graph, node: &mahbot_rlx_ir::Node) -> bool {
-    is_elidable_bank_transpose_gated(graph, node, false)
-}
-
-pub fn is_elidable_bank_transpose_gated(
-    graph: &Graph,
-    node: &mahbot_rlx_ir::Node,
-    require_small_m: bool,
-) -> bool {
-    if !matches!(&node.op, Op::Transpose { perm } if perm.as_slice() == [0, 2, 1])
-        || node.shape.rank() != 3
-        || node.shape.dtype() != mahbot_rlx_ir::DType::F32
-        || graph.outputs.contains(&node.id)
-    {
-        return false;
-    }
-    let mut readers = 0usize;
-    for n in graph.nodes() {
-        for (slot, &i) in n.inputs.iter().enumerate() {
-            if i != node.id {
-                continue;
-            }
-            readers += 1;
-            let folds = slot == 1
-                && matches!(n.op, Op::GroupedMatMul)
-                && n.shape.dtype() == mahbot_rlx_ir::DType::F32;
-            if !folds {
-                return false;
-            }
-        }
-    }
-    if require_small_m {
-        // Every reader must also be small enough for the decode-path kernel.
-        for n in graph.nodes() {
-            if !n.inputs.contains(&node.id) {
-                continue;
-            }
-            let small = mahbot_rlx_ir::shape::grouped_matmul_dims(
-                &graph.node(n.inputs[0]).shape,
-                &graph.node(n.inputs[1]).shape,
-                Some(&n.shape),
-            )
-            .map(|gd| gd.m <= SMALL_M_GROUPED)
-            .unwrap_or(false);
-            if !small {
-                return false;
-            }
-        }
-    }
-    readers > 0
-}
-
-/// The `m` below which a grouped matmul counts as a decode-shaped one, shared with
-/// the encoder so the planner and it cannot disagree about which nodes vanish.
-pub const SMALL_M_GROUPED: usize = 4;
 
 pub fn is_elidable_matmul_transpose(graph: &Graph, node: &mahbot_rlx_ir::Node) -> bool {
     if !is_matmul_fold_transpose(graph, node) {
@@ -207,16 +143,7 @@ impl ReaderIndex {
 }
 
 pub fn is_elidable_folded_transpose(graph: &Graph, node: &mahbot_rlx_ir::Node) -> bool {
-    is_elidable_folded_transpose_gated(graph, node, false)
-}
-
-pub fn is_elidable_folded_transpose_gated(
-    graph: &Graph,
-    node: &mahbot_rlx_ir::Node,
-    require_small_m: bool,
-) -> bool {
-    is_elidable_bank_transpose_gated(graph, node, require_small_m)
-        || (!require_small_m && is_elidable_matmul_transpose(graph, node))
+    is_elidable_matmul_transpose(graph, node)
 }
 
 #[derive(Debug, Clone)]
@@ -412,146 +339,6 @@ fn resolve_view_root(graph: &Graph, mut id: NodeId) -> (NodeId, usize) {
     }
 }
 
-/// Folds the planner must extend liveness for: an absorbed write or a read-through
-/// that liveness does not cover corrupts the schedule.
-#[derive(Debug, Default, Clone)]
-pub struct Conv3dEpilogueFolds {
-    /// `absorbed[n] = conv`: `n`'s buffer is written by `conv`, earlier in the
-    /// schedule than `n`'s own step, so `n` must be live from `conv` onward.
-    pub absorbed: HashMap<NodeId, NodeId>,
-    /// `read_through[t] = conv`: `conv` gathers from `t` directly, after the node
-    /// that nominally consumed `t` has run, so `t` must live to `conv`.
-    pub read_through: HashMap<NodeId, NodeId>,
-}
-
-pub fn conv3d_epilogue_folds(graph: &Graph) -> Conv3dEpilogueFolds {
-    use mahbot_rlx_ir::op::BinaryOp;
-    let mut out = Conv3dEpilogueFolds::default();
-    let mut uses: HashMap<NodeId, u32> = HashMap::new();
-    for n in graph.nodes() {
-        for &i in &n.inputs {
-            *uses.entry(i).or_insert(0) += 1;
-        }
-    }
-    let is_conv3d = |id: NodeId| {
-        let n = graph.node(id);
-        match &n.op {
-            Op::Conv3d { .. } => true,
-            Op::FusedConvBiasAct {
-                activation: None,
-                has_residual: false,
-                ..
-            } => n.shape.rank() == 5 && n.inputs.len() == 3,
-            _ => false,
-        }
-    };
-    let scalar_const = |id: NodeId| -> bool {
-        matches!(&graph.node(id).op, Op::Constant { data } if data.len() == 4)
-    };
-
-    for node in graph.nodes() {
-        if matches!(node.op, Op::Binary(BinaryOp::Max)) && node.inputs.len() == 2 {
-            for (ci, mi) in [(0usize, 1usize), (1, 0)] {
-                let (c, m) = (node.inputs[ci], node.inputs[mi]);
-                if !is_conv3d(c) {
-                    continue;
-                }
-                let mn = graph.node(m);
-                if !matches!(mn.op, Op::Binary(BinaryOp::Mul)) || mn.inputs.len() != 2 {
-                    continue;
-                }
-                let k = if mn.inputs[0] == c {
-                    mn.inputs[1]
-                } else if mn.inputs[1] == c {
-                    mn.inputs[0]
-                } else {
-                    continue;
-                };
-                if !scalar_const(k) || uses.get(&c) != Some(&2) || uses.get(&m) != Some(&1) {
-                    continue;
-                }
-                if graph.outputs.contains(&c) || graph.outputs.contains(&m) {
-                    continue;
-                }
-                out.absorbed.insert(node.id, c);
-                out.absorbed.insert(m, c);
-                break;
-            }
-        }
-        if is_conv3d(node.id) {
-            let cat_id = node.inputs[0];
-            let cat = graph.node(cat_id);
-            if let Op::Concat { axis: 1 } = &cat.op
-                && cat.inputs.len() == 2
-                && uses.get(&cat_id) == Some(&1)
-                && !graph.outputs.contains(&cat_id)
-            {
-                for &src in &cat.inputs {
-                    out.read_through.insert(src, node.id);
-                }
-                let a = cat.inputs[0];
-                if let Op::Reshape { .. } = &graph.node(a).op {
-                    let e = graph.node(a).inputs[0];
-                    if let Op::Expand { .. } = &graph.node(e).op {
-                        let r = graph.node(e).inputs[0];
-                        if let Op::Reshape { .. } = &graph.node(r).op {
-                            out.read_through.insert(graph.node(r).inputs[0], node.id);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
-fn extend_conv3d_epilogue_fold_liveness(
-    graph: &Graph,
-    ranges: &mut HashMap<NodeId, (usize, usize)>,
-) {
-    let folds = conv3d_epilogue_folds(graph);
-    if mahbot_rlx_ir::env::flag("RLX_FOLD_LIVENESS_DEBUG") {
-        eprintln!(
-            "[fold-liveness] absorbed={} read_through={}",
-            folds.absorbed.len(),
-            folds.read_through.len()
-        );
-    }
-    if folds.absorbed.is_empty() && folds.read_through.is_empty() {
-        return;
-    }
-    let step_of: HashMap<NodeId, usize> = graph
-        .nodes()
-        .iter()
-        .enumerate()
-        .map(|(i, n)| (n.id, i))
-        .collect();
-    // An absorbed node is written by its convolution, not at its own step.
-    for (&absorbed, &conv) in &folds.absorbed {
-        let Some(&cs) = step_of.get(&conv) else {
-            continue;
-        };
-        if let Some(r) = ranges.get_mut(&absorbed) {
-            r.0 = r.0.min(cs);
-        }
-    }
-    // A read-through tensor must survive to the convolution that gathers it.
-    for (&tensor, &conv) in &folds.read_through {
-        let Some(&cs) = step_of.get(&conv) else {
-            continue;
-        };
-        let (root, _) = resolve_view_root(graph, tensor);
-        if let Some(r) = ranges.get_mut(&root) {
-            r.1 = r.1.max(cs);
-        }
-        if root != tensor
-            && let Some(r) = ranges.get_mut(&tensor)
-        {
-            r.1 = r.1.max(cs);
-        }
-    }
-}
-
 fn compute_live_ranges_opts(
     graph: &Graph,
     pin_output_ancestors: bool,
@@ -718,7 +505,7 @@ pub fn is_static_weight_tensor(
                     .iter()
                     .all(|&inp| is_static_weight_tensor(graph, inp, memo))
         }
-        Op::Binary(_) | Op::Where | Op::Fma => node
+        Op::Binary(_) => node
             .inputs
             .iter()
             .all(|&inp| is_static_weight_tensor(graph, inp, memo)),
@@ -810,25 +597,15 @@ const OP_KIND_NAMES: &[&str] = &[
     "Concat",
     "Expand",
     "Pad",
-    "Slice",
     "Gather",
     "Cast",
     "LayerNorm",
     "RmsNorm",
-    "GroupNorm",
     "Conv",
-    "Pool",
     "Rope",
     "Attention",
-    "Where",
-    "Fma",
-    "Compare",
     "ArgReduce",
-    "ScatterAdd",
-    "Tile",
-    "Roll",
     "Clamp",
-    "Trilu",
 ];
 
 fn pin_host_structure() -> bool {
@@ -924,10 +701,8 @@ fn extend_custom_op_input_liveness(
 
     if dequant_host_fallback {
         for node in graph.nodes() {
-            if matches!(
-                &node.op,
-                Op::DequantMatMul { .. } | Op::DequantGroupedMatMul { .. }
-            ) && let Some(&x) = node.inputs.first()
+            if matches!(&node.op, Op::DequantMatMul { .. })
+                && let Some(&x) = node.inputs.first()
             {
                 extend_view_chain_liveness_to_end(graph, ranges, x, last_step);
             }
@@ -973,12 +748,6 @@ pub struct MemoryPlanOptions {
     /// wgpu) set it false — only the outputs are pinned.
     pub pin_output_ancestors: bool,
     pub dequant_host_fallback: bool,
-    /// When true, do not reserve arena for transposes the backend will fold into
-    /// GEMM trans-flags (see [`is_elidable_folded_transpose`]). Off by default: a
-    /// backend that does not fold would execute into an unallocated buffer.
-    pub elide_bank_transposes: bool,
-    pub fold_conv3d_epilogue: bool,
-    pub elide_requires_small_m: bool,
     /// Liveness alone cannot prove an elementwise op safe to run in place: an input
     /// dies at its consumer's step, so the ranges touch even though every elementwise
     /// step reads element `i` and writes element `i`. `elementwise_in_place_chains`
@@ -995,9 +764,6 @@ impl MemoryPlanOptions {
             arena_no_reuse: mahbot_rlx_ir::env::flag("RLX_ARENA_NO_REUSE"),
             pin_output_ancestors: true,
             dequant_host_fallback: true,
-            elide_bank_transposes: false,
-            fold_conv3d_epilogue: false,
-            elide_requires_small_m: false,
             elementwise_in_place: false,
         }
     }
@@ -1028,7 +794,7 @@ pub fn plan_memory_with_options(
     alignment: usize,
     opts: MemoryPlanOptions,
 ) -> MemoryPlan {
-    plan_memory_aligned_inner(graph, alignment, opts, ArenaWidthPolicy::Native)
+    plan_memory_aligned_inner(graph, alignment, opts, ArenaWidthPolicy::Native, false)
 }
 
 /// [`plan_memory_with_options`] with the width policy spelled out, for a backend
@@ -1039,7 +805,7 @@ pub fn plan_memory_with_options_policy(
     opts: MemoryPlanOptions,
     policy: ArenaWidthPolicy,
 ) -> MemoryPlan {
-    plan_memory_aligned_inner(graph, alignment, opts, policy)
+    plan_memory_aligned_inner(graph, alignment, opts, policy, false)
 }
 
 pub fn plan_memory_aligned(graph: &Graph, alignment: usize) -> MemoryPlan {
@@ -1048,6 +814,7 @@ pub fn plan_memory_aligned(graph: &Graph, alignment: usize) -> MemoryPlan {
         alignment,
         MemoryPlanOptions::default(),
         ArenaWidthPolicy::Native,
+        false,
     )
 }
 
@@ -1060,7 +827,7 @@ fn f32_uniform_output_ancestor_pin(graph: &Graph) -> bool {
 
 /// Liveness-aware planning with every slot sized as `num_elements * 4` bytes.
 ///
-/// When the graph has host indexing (`ScatterNd` / `Gather*`), keep the
+/// When the graph has host indexing (`Gather`), keep the
 /// output-ancestor pin: unpinning lets later GPU ops reuse slots that a
 /// mid-schedule CPU indexing thunk still needs to read.
 pub fn plan_memory_f32_uniform(graph: &Graph, alignment: usize) -> MemoryPlan {
@@ -1069,7 +836,7 @@ pub fn plan_memory_f32_uniform(graph: &Graph, alignment: usize) -> MemoryPlan {
         pin_output_ancestors: pin,
         ..MemoryPlanOptions::default()
     };
-    plan_memory_aligned_inner(graph, alignment, opts, ArenaWidthPolicy::F32Uniform)
+    plan_memory_aligned_inner(graph, alignment, opts, ArenaWidthPolicy::F32Uniform, false)
 }
 
 pub fn plan_memory_native(graph: &Graph, alignment: usize) -> MemoryPlan {
@@ -1077,7 +844,7 @@ pub fn plan_memory_native(graph: &Graph, alignment: usize) -> MemoryPlan {
         pin_output_ancestors: graph_has_host_indexing(graph),
         ..MemoryPlanOptions::default()
     };
-    plan_memory_aligned_inner(graph, alignment, opts, ArenaWidthPolicy::Native)
+    plan_memory_aligned_inner(graph, alignment, opts, ArenaWidthPolicy::Native, false)
 }
 
 /// [`plan_memory_native`] for a strictly in-order backend: a CPU executor runs every thunk in
@@ -1096,11 +863,15 @@ pub fn plan_memory_native_in_order_params(
         allocate_params,
         pin_output_ancestors: mahbot_rlx_ir::env::flag("RLX_PIN_OUTPUT_ANCESTORS"),
         dequant_host_fallback: false,
-        elide_bank_transposes: true,
-        fold_conv3d_epilogue: false,
         ..MemoryPlanOptions::default()
     };
-    plan_memory_aligned_inner(graph, alignment, opts, ArenaWidthPolicy::NativeHalfWidened)
+    plan_memory_aligned_inner(
+        graph,
+        alignment,
+        opts,
+        ArenaWidthPolicy::NativeHalfWidened,
+        true,
+    )
 }
 
 /// Which named planner a [`plan_memory_with_dequant_guard`] call stands in for: the
@@ -1109,22 +880,15 @@ pub fn plan_memory_native_in_order_params(
 pub enum GuardedPlanner {
     F32Uniform,
     F32UniformNoParams,
-    Hybrid,
-    HybridNoParams,
 }
 
 impl GuardedPlanner {
     fn options(self, graph: &Graph, dequant_host_read_deferred: bool) -> MemoryPlanOptions {
         MemoryPlanOptions {
-            allocate_params: !matches!(
-                self,
-                GuardedPlanner::F32UniformNoParams | GuardedPlanner::HybridNoParams
-            ),
+            allocate_params: !matches!(self, GuardedPlanner::F32UniformNoParams),
             pin_output_ancestors: match self {
                 GuardedPlanner::F32Uniform => f32_uniform_output_ancestor_pin(graph),
-                GuardedPlanner::F32UniformNoParams
-                | GuardedPlanner::Hybrid
-                | GuardedPlanner::HybridNoParams => graph_has_host_indexing(graph),
+                GuardedPlanner::F32UniformNoParams => graph_has_host_indexing(graph),
             },
             dequant_host_fallback: dequant_host_read_deferred,
             ..MemoryPlanOptions::default()
@@ -1136,7 +900,6 @@ impl GuardedPlanner {
             GuardedPlanner::F32Uniform | GuardedPlanner::F32UniformNoParams => {
                 ArenaWidthPolicy::F32Uniform
             }
-            GuardedPlanner::Hybrid | GuardedPlanner::HybridNoParams => ArenaWidthPolicy::Hybrid,
         }
     }
 }
@@ -1163,16 +926,10 @@ pub fn plan_memory_with_dequant_guard(
 /// output ancestors is the conservative answer. Plain `Op::Gather` belongs here
 /// and was missing: every embedding table and codebook lookup is one.
 fn graph_has_host_indexing(graph: &Graph) -> bool {
-    graph.nodes().iter().any(|n| {
-        matches!(
-            &n.op,
-            Op::Gather { .. }
-                | Op::ScatterNd { .. }
-                | Op::ScatterElements { .. }
-                | Op::GatherNd { .. }
-                | Op::GatherElements { .. }
-        )
-    })
+    graph
+        .nodes()
+        .iter()
+        .any(|n| matches!(&n.op, Op::Gather { .. }))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1183,7 +940,6 @@ pub enum ArenaWidthPolicy {
     #[default]
     F32Uniform,
     Native,
-    Hybrid,
     NativeHalfWidened,
     NativeBf16Widened,
 }
@@ -1319,13 +1075,6 @@ fn node_slot_bytes(
                 f32_wide()
             }
         }
-        ArenaWidthPolicy::Hybrid => {
-            if non_f32_param || low_prec_act {
-                native
-            } else {
-                f32_wide()
-            }
-        }
         ArenaWidthPolicy::NativeHalfWidened => {
             if low_prec_act && !keep_native {
                 f32_wide()
@@ -1405,9 +1154,7 @@ fn elementwise_in_place_chains(
 
 fn writes_one_element_per_read(op: &Op) -> bool {
     match op {
-        Op::ElementwiseRegion { prologue, .. } => {
-            *prologue == mahbot_rlx_ir::op::RegionPrologue::None
-        }
+        Op::ElementwiseRegion { .. } => true,
         Op::BatchElementwiseRegion { .. } => false,
         _ => op.is_elementwise(),
     }
@@ -1472,8 +1219,9 @@ fn plan_memory_aligned_inner(
     alignment: usize,
     opts: MemoryPlanOptions,
     width: ArenaWidthPolicy,
+    elide_folded_transposes: bool,
 ) -> MemoryPlan {
-    let plan = plan_memory_aligned_once(graph, alignment, opts, width);
+    let plan = plan_memory_aligned_once(graph, alignment, opts, width, elide_folded_transposes);
     if !opts.elementwise_in_place || plan.in_place.is_empty() {
         return plan;
     }
@@ -1485,6 +1233,7 @@ fn plan_memory_aligned_inner(
             ..opts
         },
         width,
+        elide_folded_transposes,
     );
     let (chosen, rule) = if plain.arena_size < plan.arena_size {
         (plain, "off")
@@ -1505,14 +1254,12 @@ fn plan_memory_aligned_once(
     alignment: usize,
     opts: MemoryPlanOptions,
     width: ArenaWidthPolicy,
+    elide_folded_transposes: bool,
 ) -> MemoryPlan {
     let mut ranges = compute_live_ranges_opts(graph, opts.pin_output_ancestors);
     extend_packed_qkv_parent_liveness(graph, &mut ranges);
     extend_custom_op_input_liveness(graph, &mut ranges, opts.dequant_host_fallback);
     extend_static_weight_pack_liveness(graph, &mut ranges);
-    if opts.fold_conv3d_epilogue {
-        extend_conv3d_epilogue_fold_liveness(graph, &mut ranges);
-    }
     struct BufInfo {
         id: NodeId,
         size: usize,
@@ -1529,7 +1276,7 @@ fn plan_memory_aligned_once(
     if !in_place.is_empty() {
         merge_in_place_ranges(&mut ranges, &in_place);
     }
-    let readers = opts.elide_bank_transposes.then(|| ReaderIndex::new(graph));
+    let readers = elide_folded_transposes.then(|| ReaderIndex::new(graph));
     let mut buffers: Vec<BufInfo> = Vec::new();
     for node in graph.nodes() {
         if pure_view_offset(graph, node).is_some() {
@@ -1540,9 +1287,7 @@ fn plan_memory_aligned_once(
         }
         // Folded into its consumers' GEMMs, so never written or read.
         if let Some(readers) = &readers
-            && (is_elidable_bank_transpose_gated(graph, node, opts.elide_requires_small_m)
-                || (!opts.elide_requires_small_m
-                    && is_elidable_matmul_transpose_indexed(graph, node, readers)))
+            && is_elidable_matmul_transpose_indexed(graph, node, readers)
         {
             continue;
         }
@@ -2014,7 +1759,7 @@ mod tests {
         let ne = 64 * 64;
         use ArenaWidthPolicy::*;
 
-        for p in [F32Uniform, Native, Hybrid] {
+        for p in [F32Uniform, Native] {
             assert_eq!(
                 node_slot_bytes(g.node(wbf), p, false),
                 ne * 2,
@@ -2023,11 +1768,9 @@ mod tests {
         }
         assert_eq!(node_slot_bytes(g.node(abf), F32Uniform, false), ne * 4);
         assert_eq!(node_slot_bytes(g.node(abf), Native, false), ne * 2);
-        assert_eq!(node_slot_bytes(g.node(abf), Hybrid, false), ne * 2);
         assert_eq!(node_slot_bytes(g.node(abool), F32Uniform, false), ne * 4);
         assert_eq!(node_slot_bytes(g.node(abool), Native, false), ne);
-        assert_eq!(node_slot_bytes(g.node(abool), Hybrid, false), ne * 4);
-        for p in [F32Uniform, Native, Hybrid] {
+        for p in [F32Uniform, Native] {
             assert_eq!(
                 node_slot_bytes(g.node(x), p, false),
                 ne * 4,
@@ -2043,7 +1786,6 @@ mod tests {
         use mahbot_rlx_ir::infer::GraphExt;
         let opts = MemoryPlanOptions {
             pin_output_ancestors: false,
-            elide_bank_transposes: true,
             ..MemoryPlanOptions::inference()
         };
 

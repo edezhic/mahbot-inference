@@ -47,114 +47,10 @@ fn kv_rows(
 }
 
 /// Compile graph into thunk schedule.
-pub fn compile_thunks(graph: &Graph, arena: &Arena) -> ThunkSchedule {
-    compile_thunks_with_rng(graph, arena, mahbot_rlx_ir::RngOptions::default())
-}
-
-/// Compile a scan body `Graph` — `1` carry + `num_bcast` broadcast + `num_xs` per-step `Op::Input`s in
-/// NodeId order, a single output (the next carry) — into a [`ScanBodyPlan`].
-pub fn compile_scan_body(body: &Graph, num_bcast: usize, num_xs: usize) -> ScanBodyPlan {
-    // The body runs on the same thunks as any graph, so it gets the same preparation: integer tensors kept
-    // as integers around the f32 kernels (an I32 gather index read as f32 bits selected row 0), claimed
-    // fused ops expanded.
-    let body = &crate::expand::prepare_graph_for_thunks(body.clone());
-    let body_plan = mahbot_rlx_compile::memory::plan_memory(body);
-    let body_offsets: HashMap<NodeId, usize> = body_plan
-        .assignments
-        .iter()
-        .map(|(id, slot)| (*id, slot.offset))
-        .collect();
-    let body_inputs: Vec<NodeId> = body
-        .nodes()
-        .iter()
-        .filter(|n| matches!(n.op, Op::Input { .. }))
-        .map(|n| n.id)
-        .collect();
-    assert_eq!(
-        body_inputs.len(),
-        1 + num_bcast + num_xs,
-        "compile_scan_body: body has {} inputs, expected {}",
-        body_inputs.len(),
-        1 + num_bcast + num_xs
-    );
-    let body_input_off = body_offsets[&body_inputs[0]];
-    let carry_bytes = body
-        .node(body_inputs[0])
-        .shape
-        .size_bytes()
-        .expect("scan carry must have static shape");
-    let body_output_id = *body
-        .outputs
-        .first()
-        .expect("scan body must declare one output");
-    let body_output_off = body_offsets[&body_output_id];
-    let bcast_body_offs: Vec<usize> = (0..num_bcast)
-        .map(|i| body_offsets[&body_inputs[1 + i]])
-        .collect();
-    let xs_body_offs: Vec<usize> = (0..num_xs)
-        .map(|i| body_offsets[&body_inputs[1 + num_bcast + i]])
-        .collect();
-
-    let mut body_arena = crate::arena::Arena::from_plan(body_plan);
-    for n in body.nodes() {
-        if let Op::Constant { data } = &n.op
-            && body_arena.has_buffer(n.id)
-            && !data.is_empty()
-        {
-            match n.shape.dtype() {
-                mahbot_rlx_ir::DType::F64
-                | mahbot_rlx_ir::DType::F16
-                | mahbot_rlx_ir::DType::BF16
-                | mahbot_rlx_ir::DType::I64
-                | mahbot_rlx_ir::DType::I32
-                | mahbot_rlx_ir::DType::U32
-                | mahbot_rlx_ir::DType::Bool
-                | mahbot_rlx_ir::DType::U8
-                | mahbot_rlx_ir::DType::I8 => {
-                    let off = body_arena.byte_offset(n.id);
-                    let buf = body_arena.raw_buf_mut();
-                    let nbytes = (buf.len() - off).min(data.len());
-                    buf[off..off + nbytes].copy_from_slice(&data[..nbytes]);
-                }
-                _ => {
-                    let buf = body_arena.slice_mut(n.id);
-                    let n_floats = data.len() / 4;
-                    let n_lim = buf.len().min(n_floats);
-                    for i in 0..n_lim {
-                        buf[i] = f32::from_le_bytes([
-                            data[i * 4],
-                            data[i * 4 + 1],
-                            data[i * 4 + 2],
-                            data[i * 4 + 3],
-                        ]);
-                    }
-                }
-            }
-        }
-    }
-    let body_init = body_arena.raw_buf().to_vec();
-    let body_schedule = compile_thunks(body, &body_arena);
-    ScanBodyPlan {
-        body: body_schedule,
-        body_init,
-        body_input_off,
-        body_output_off,
-        carry_bytes,
-        bcast_body_offs,
-        xs_body_offs,
-    }
-}
-
-/// Compile graph into thunk schedule with explicit RNG policy.
 #[allow(unused_variables)]
-pub fn compile_thunks_with_rng(
-    graph: &Graph,
-    arena: &Arena,
-    rng: mahbot_rlx_ir::RngOptions,
-) -> ThunkSchedule {
+pub fn compile_thunks(graph: &Graph, arena: &Arena) -> ThunkSchedule {
     // Register the ONNX reference kernels before any `Op::Custom("onnx.*")` node is compiled.
     crate::onnx_ref::register_onnx_reference_kernels();
-    let rng_shared = Arc::new(std::sync::RwLock::new(rng));
     let mut thunks = Vec::with_capacity(graph.len());
 
     // ── Auto-fuse last-two-axis Transpose → MatMul into a trans-Sgemm ──
@@ -167,18 +63,6 @@ pub fn compile_thunks_with_rng(
     let mut folded_transpose: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
     let mut matmul_fold: std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)> =
         std::collections::HashMap::new();
-
-    for n in graph.nodes() {
-        if !matches!(n.op, Op::GroupedMatMul) || n.shape.dtype() != mahbot_rlx_ir::DType::F32 {
-            continue;
-        }
-        let w_id = n.inputs[1];
-        // `Transpose -> GroupedMatMul` folds into a B-transposed GEMM.
-        if mahbot_rlx_compile::is_elidable_bank_transpose(graph, graph.node(w_id)) {
-            matmul_fold.insert(n.id, (n.inputs[0], false, graph.node(w_id).inputs[0], true));
-            folded_transpose.insert(w_id);
-        }
-    }
 
     let readers = mahbot_rlx_compile::ReaderIndex::new(graph);
     for n in graph.nodes() {
@@ -304,7 +188,6 @@ pub fn compile_thunks_with_rng(
         graph,
         arena,
         matmul_fold: &matmul_fold,
-        rng,
     };
     for node in graph.nodes() {
         // View ops (Reshape / same-dtype Cast / axis-0 Narrow) are aliased to their parent's slot by the
@@ -406,25 +289,6 @@ pub fn compile_thunks_with_rng(
                 let lhs_len = get_len(graph, node.inputs[0]);
                 let rhs_len = get_len(graph, node.inputs[1]);
                 let out_len = node.shape.num_elements().unwrap();
-                if node.shape.dtype() == mahbot_rlx_ir::DType::C64 {
-                    // Native C64 element-wise. Add/Sub/Mul/Div lower to `BinaryFullC64`; the rest don't have a single
-                    // natural complex definition.
-                    match op {
-                        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {}
-                        BinaryOp::Max
-                        | BinaryOp::Min
-                        | BinaryOp::Pow
-                        | BinaryOp::Mod
-                        | BinaryOp::BitAnd
-                        | BinaryOp::BitOr
-                        | BinaryOp::BitXor
-                        | BinaryOp::Shl
-                        | BinaryOp::Shr
-                        | BinaryOp::Atan2 => {
-                            panic!("Op::Binary({op:?}) on DType::C64: undefined for complex")
-                        }
-                    }
-                }
                 // Compute broadcast strides for the slow path.
                 let (out_dims_bcast, bcast_lhs_strides, bcast_rhs_strides) =
                     if lhs_len == out_len && rhs_len == out_len {
@@ -444,20 +308,7 @@ pub fn compile_thunks_with_rng(
                             (od, ls, rs)
                         }
                     };
-                if node.shape.dtype() == mahbot_rlx_ir::DType::C64 {
-                    Thunk::BinaryFullC64 {
-                        lhs: node_offset(arena, node.inputs[0]),
-                        rhs: node_offset(arena, node.inputs[1]),
-                        dst: node_offset(arena, node.id),
-                        len: out_len as u32,
-                        lhs_len: lhs_len as u32,
-                        rhs_len: rhs_len as u32,
-                        op: *op,
-                        out_dims_bcast,
-                        bcast_lhs_strides,
-                        bcast_rhs_strides,
-                    }
-                } else if node.shape.dtype() == mahbot_rlx_ir::DType::F64 {
+                if node.shape.dtype() == mahbot_rlx_ir::DType::F64 {
                     // f64 path — no BiasAdd fast-path (yet); use the general binary-with-broadcast kernel.
                     Thunk::BinaryFullF64 {
                         lhs: node_offset(arena, node.inputs[0]),
@@ -510,23 +361,7 @@ pub fn compile_thunks_with_rng(
                 let len = node.shape.num_elements().unwrap();
                 let in_off = node_offset(arena, node.inputs[0]);
                 let out_off = node_offset(arena, node.id);
-                if node.shape.dtype() == mahbot_rlx_ir::DType::C64 {
-                    // Only Neg/Exp/Log/Sqrt have natural complex extensions used in signal-processing graphs.
-                    match act {
-                        Activation::Neg | Activation::Exp | Activation::Log | Activation::Sqrt => {}
-                        other => panic!(
-                            "Op::Activation({other:?}) on DType::C64: no \
-                             natural complex extension — supported on C64: \
-                             Neg, Exp, Log, Sqrt"
-                        ),
-                    }
-                    Thunk::ActivationC64 {
-                        src: in_off,
-                        dst: out_off,
-                        len: len as u32,
-                        kind: *act,
-                    }
-                } else if node.shape.dtype() == mahbot_rlx_ir::DType::F64 {
+                if node.shape.dtype() == mahbot_rlx_ir::DType::F64 {
                     Thunk::ActivationF64 {
                         src: in_off,
                         dst: out_off,
@@ -668,10 +503,7 @@ pub fn compile_thunks_with_rng(
             Op::Expand { .. } => compile_expand(node, &cx),
             Op::RmsNorm { eps, .. } => compile_rms_norm(node, &cx),
             Op::LayerNorm { eps, .. } => compile_layer_norm(node, &cx),
-            Op::AdaLayerNorm { .. } => compile_ada_layer_norm(node, &cx),
             Op::GatedResidual => compile_gated_residual(node, &cx),
-            Op::GroupNorm { num_groups, eps } => compile_group_norm(node, &cx),
-            Op::BatchNormInference { eps } => compile_batch_norm_inference(node, &cx),
             Op::LayerNorm2d { eps } => compile_layer_norm2d(node, &cx),
             Op::ConvTranspose2d {
                 kernel_size,
@@ -681,15 +513,6 @@ pub fn compile_thunks_with_rng(
                 output_padding: _,
                 groups,
             } => compile_conv_transpose2d(node, &cx),
-            Op::ResizeNearest2x => compile_resize_nearest2x(node, &cx),
-            Op::AxialRope2d {
-                end_x,
-                end_y,
-                head_dim,
-                num_heads,
-                theta,
-                repeat_factor,
-            } => compile_axial_rope2d(node, &cx),
             Op::Softmax { axis } => {
                 let rank = node.shape.rank();
                 let ax = if *axis < 0 {
@@ -721,31 +544,6 @@ pub fn compile_thunks_with_rng(
                 }
             }
 
-            Op::SelectiveScan { state_size } => compile_selective_scan(node, &cx),
-            Op::GatedDeltaNet { .. } => compile_gated_delta_net(node, &cx),
-            Op::Lstm {
-                hidden_size,
-                num_layers,
-                bidirectional,
-                carry,
-            } => compile_lstm(node, &cx),
-            Op::Gru {
-                hidden_size,
-                num_layers,
-                bidirectional,
-                carry,
-            } => compile_gru(node, &cx),
-            Op::Rnn {
-                hidden_size,
-                num_layers,
-                bidirectional,
-                carry,
-                relu,
-            } => compile_rnn(node, &cx),
-            Op::Mamba2 {
-                head_dim,
-                state_size,
-            } => compile_mamba2(node, &cx),
             Op::DequantMatMul { scheme } => compile_dequant_mat_mul(node, &cx),
             Op::ScaledMatMul {
                 lhs_format,
@@ -766,22 +564,6 @@ pub fn compile_thunks_with_rng(
                 temperature,
                 seed,
             } => compile_sample(node, &cx),
-            Op::RngNormal {
-                mean,
-                scale,
-                key,
-                op_seed,
-            } => compile_rng_normal(node, &cx),
-            Op::RngUniform {
-                low,
-                high,
-                key,
-                op_seed,
-            } => compile_rng_uniform(node, &cx),
-            Op::Cumsum { axis, exclusive } => compile_cumsum(node, &cx),
-            Op::CumProd { axis, exclusive } | Op::CumMax { axis, exclusive } => {
-                compile_cum_scan(node, arena)
-            }
             Op::Attention {
                 num_heads,
                 head_dim,
@@ -791,12 +573,6 @@ pub fn compile_thunks_with_rng(
                 attn_logit_softcap,
                 ..
             } => compile_attention(node, &cx),
-            Op::FusedAttentionBlock {
-                num_heads,
-                head_dim,
-                has_bias,
-                has_rope,
-            } => compile_fused_attention_block(node, &cx),
             Op::Rope {
                 head_dim,
                 n_rot,
@@ -813,34 +589,13 @@ pub fn compile_thunks_with_rng(
                 dilation,
                 groups,
             } => compile_conv(node, &cx),
-            Op::Conv3d { .. } => compile_conv3d(node, &cx),
-            Op::ConvTranspose3d { .. } => compile_conv_transpose3d(node, &cx),
-            Op::Pool {
-                kind,
-                kernel_size,
-                stride,
-                padding,
-            } => compile_pool(node, &cx),
             Op::Transpose { perm } => compile_transpose(node, &cx),
-            Op::ScatterAdd { .. } => compile_scatter_add(node, &cx),
-            Op::ScatterNd { .. } => compile_scatter_nd(node, &cx),
-            Op::ScatterElements { .. } => compile_scatter_elements(node, &cx),
-            Op::GatherNd { .. } => compile_gather_nd(node, &cx),
-            Op::GatherElements { .. } => compile_gather_elements(node, &cx),
-            Op::GroupedMatMul => compile_grouped_mat_mul(node, &cx),
-            Op::DequantGroupedMatMul { scheme } => compile_dequant_grouped_mat_mul(node, &cx),
-            Op::DequantGroupedMatMulMlx { scheme } => {
-                compile_dequant_grouped_mat_mul_mlx(node, &cx)
-            }
-            Op::DequantMoEWeights { scheme } => compile_dequant_mo_e_weights(node, &cx),
-            Op::TopK { k } => compile_top_k(node, &cx),
             Op::Reduce {
                 op,
                 axes,
                 keep_dim: _,
             } => compile_reduce(node, &cx),
-            Op::Histogram { .. } => compile_histogram(node, graph, arena),
-            Op::ArgMax { axis, keep_dim: _ } | Op::ArgMin { axis, keep_dim: _ } => {
+            Op::ArgMax { axis, keep_dim: _ } => {
                 let in_shape = &graph.node(node.inputs[0]).shape;
                 let rank = in_shape.rank();
                 let outer: usize = (0..*axis)
@@ -858,50 +613,10 @@ pub fn compile_thunks_with_rng(
                     outer: outer as u32,
                     reduced: reduced as u32,
                     inner: inner as u32,
-                    is_max: matches!(node.op, Op::ArgMax { .. }),
                 }
             }
 
-            Op::Compare(cmp) => compile_compare(node, &cx),
-            Op::Where => compile_where(node, &cx),
-            Op::Fma => compile_fma(node, &cx),
-            Op::ComplexNormSq => compile_complex_norm_sq(node, &cx),
-            Op::Conjugate => compile_conjugate(node, &cx),
-
-            Op::Im2Col {
-                kernel_size,
-                stride,
-                padding,
-                dilation,
-            } => compile_im2_col(node, &cx),
-            Op::While { .. } => compile_while(node, arena),
-            Op::Scan {
-                body,
-                length,
-                save_trajectory,
-                num_bcast,
-                num_xs,
-            } => compile_scan(node, &cx),
             Op::Concat { axis } => compile_concat(node, &cx),
-            Op::DynamicUpdateSlice { axis } => {
-                let operand = &graph.node(node.inputs[0]).shape;
-                let update = &graph.node(node.inputs[1]).shape;
-                let dim = |s: &mahbot_rlx_ir::Shape, i: usize| s.dim(i).unwrap_static();
-                let outer: usize = (0..*axis).map(|i| dim(operand, i)).product();
-                let inner: usize = (*axis + 1..operand.rank())
-                    .map(|i| dim(operand, i))
-                    .product();
-                Thunk::DynamicUpdateSlice {
-                    src: arena.byte_offset(node.inputs[1]),
-                    dst: arena.byte_offset(node.id),
-                    start: arena.byte_offset(node.inputs[2]),
-                    start_dtype: graph.node(node.inputs[2]).shape.dtype(),
-                    outer: outer.max(1) as u32,
-                    extent: dim(operand, *axis) as u32,
-                    rows: dim(update, *axis) as u32,
-                    row_bytes: (inner.max(1) * operand.dtype().size_bytes().max(1)) as u32,
-                }
-            }
             Op::KvAppend { axis, pos } => {
                 // The stride between outer slices is the CACHE's capacity, not the output's axis dim: the output
                 // declares the `[..pos+1]` prefix while aliasing a buffer with `seq_cap` rows.
@@ -960,21 +675,10 @@ pub fn compile_thunks_with_rng(
                 }
             }
             Op::Custom { name, attrs, .. } => compile_custom(node, &cx),
-            Op::Fft { inverse, norm, .. } => compile_fft(node, &cx),
-            Op::FftQ { .. } => compile_fft_q(node, &cx),
-            Op::FftButterflyStage { stage, n_fft } => compile_fft_butterfly_stage(node, &cx),
-            Op::LogMel => compile_log_mel(node, &cx),
-            Op::WelchPeaks { k, n_segments } => compile_welch_peaks(node, &cx),
-            Op::CustomFn {
-                fwd_body,
-                num_inputs,
-                ..
-            } => compile_custom_fn(node, &cx),
             Op::ElementwiseRegion {
                 chain,
                 scalar_input_mask,
                 input_modulus,
-                prologue,
                 ..
             } => compile_elementwise_region(node, &cx),
             _ => Thunk::Nop,
@@ -1029,22 +733,6 @@ pub fn compile_thunks_with_rng(
                     })
                 }
 
-                Thunk::SgemmBf16 { a, b, c, m, k, n } => {
-                    let (m, k, n) = (m as usize, k as usize, n as usize);
-                    Arc::new(move |base: *mut u8| unsafe {
-                        // b is a BF16 buffer (k*n u16); dequant-on-the-fly GEMM.
-                        let b16 = sl_typed::<u16>(b, base, k * n);
-                        crate::blas::sgemm_bf16_rhs(
-                            sl(a, base, m * k),
-                            b16,
-                            sl_mut(c, base, m * n),
-                            m,
-                            k,
-                            n,
-                        );
-                    })
-                }
-
                 Thunk::SgemmF16 { a, b, c, m, k, n } => {
                     let (m, k, n) = (m as usize, k as usize, n as usize);
                     Arc::new(move |base: *mut u8| unsafe {
@@ -1061,15 +749,6 @@ pub fn compile_thunks_with_rng(
                     })
                 }
 
-                Thunk::CgemmC64 { a, b, c, m, k, n } => {
-                    let (m, k, n) = (m as usize, k as usize, n as usize);
-                    Arc::new(move |base: *mut u8| unsafe {
-                        cgemm_c64(a, b, c, m, k, n, base);
-                    })
-                }
-
-                // One implementation, the interpreter's: this closure is a second entry point to it, not a second copy
-                // of the operand rules.
                 Thunk::FusedMmBiasAct { .. } => {
                     let thunk = thunk.clone();
                     Arc::new(move |base: *mut u8| {
@@ -1296,20 +975,6 @@ pub fn compile_thunks_with_rng(
                     })
                 }
 
-                Thunk::Cumsum {
-                    src,
-                    dst,
-                    rows,
-                    cols,
-                    exclusive,
-                    dtype,
-                } => {
-                    let (rows, cols) = (rows as usize, cols as usize);
-                    Arc::new(move |base: *mut u8| unsafe {
-                        cumsum_typed(base, src, dst, rows, cols, exclusive, dtype);
-                    })
-                }
-
                 Thunk::Sample {
                     logits,
                     dst,
@@ -1331,40 +996,6 @@ pub fn compile_thunks_with_rng(
                             let row = &lg[bi * v..(bi + 1) * v];
                             out[bi] = sample_row(row, k, top_p, temperature, &mut rng) as f32;
                         }
-                    })
-                }
-
-                Thunk::RngNormal {
-                    dst,
-                    len,
-                    mean,
-                    scale,
-                    key,
-                    op_seed,
-                } => {
-                    let n = len as usize;
-                    let rng = rng_shared.clone();
-                    Arc::new(move |base: *mut u8| unsafe {
-                        let out = sl_mut(dst, base, n);
-                        let opts = *rng.read().unwrap();
-                        mahbot_rlx_ir::fill_normal_like(out, mean, scale, opts, key, op_seed);
-                    })
-                }
-
-                Thunk::RngUniform {
-                    dst,
-                    len,
-                    low,
-                    high,
-                    key,
-                    op_seed,
-                } => {
-                    let n = len as usize;
-                    let rng = rng_shared.clone();
-                    Arc::new(move |base: *mut u8| unsafe {
-                        let out = sl_mut(dst, base, n);
-                        let opts = *rng.read().unwrap();
-                        mahbot_rlx_ir::fill_uniform_like(out, low, high, opts, key, op_seed);
                     })
                 }
 
@@ -1688,35 +1319,6 @@ pub fn compile_thunks_with_rng(
                     })
                 }
 
-                Thunk::BatchNormInference {
-                    src,
-                    g,
-                    b,
-                    mean,
-                    var,
-                    dst,
-                    count,
-                    channels,
-                    eps,
-                } => {
-                    let count = count as usize;
-                    let c = channels as usize;
-                    let n = count * c;
-                    let (src, g, b, mean, var, dst) = (src, g, b, mean, var, dst);
-                    Arc::new(move |base: *mut u8| unsafe {
-                        crate::kernels::batch_norm_inference(
-                            sl(src, base, n),
-                            sl(g, base, c),
-                            sl(b, base, c),
-                            sl(mean, base, c),
-                            sl(var, base, c),
-                            sl_mut(dst, base, n),
-                            c,
-                            eps,
-                        );
-                    })
-                }
-
                 Thunk::Attention {
                     q,
                     k,
@@ -2024,133 +1626,6 @@ pub fn compile_thunks_with_rng(
                     })
                 }
 
-                Thunk::Fft1d {
-                    src,
-                    dst,
-                    outer,
-                    n_complex,
-                    inverse,
-                    norm_tag,
-                    dtype,
-                    algo,
-                } => {
-                    let f: Arc<dyn Fn(*mut u8) + Send + Sync> = match dtype {
-                        _ if algo != mahbot_rlx_ir::FftAlgo::Native => Arc::new(move |base: *mut u8| unsafe {
-                            execute_fft1d_pocketfft(
-                                src,
-                                dst,
-                                outer as usize,
-                                n_complex as usize,
-                                inverse,
-                                norm_tag,
-                                dtype,
-                                algo,
-                                base,
-                            );
-                        }),
-                        mahbot_rlx_ir::DType::F64 => Arc::new(move |base: *mut u8| unsafe {
-                            execute_fft1d_f64(
-                                src,
-                                dst,
-                                outer as usize,
-                                n_complex as usize,
-                                inverse,
-                                norm_tag,
-                                base,
-                            );
-                        }),
-                        mahbot_rlx_ir::DType::F32 => Arc::new(move |base: *mut u8| unsafe {
-                            execute_fft1d_f32(
-                                src,
-                                dst,
-                                outer as usize,
-                                n_complex as usize,
-                                inverse,
-                                norm_tag,
-                                base,
-                            );
-                        }),
-                        mahbot_rlx_ir::DType::C64 => Arc::new(move |base: *mut u8| unsafe {
-                            execute_fft1d_c64(
-                                src,
-                                dst,
-                                outer as usize,
-                                n_complex as usize,
-                                inverse,
-                                norm_tag,
-                                base,
-                            );
-                        }),
-                        other => panic!("Op::Fft on CPU requires F32/F64/C64, got {other:?}"),
-                    };
-                    f
-                }
-
-                Thunk::FftButterflyStage {
-                    state_src,
-                    state_dst,
-                    gate_src,
-                    rev_src,
-                    tw_re_src,
-                    tw_im_src,
-                    batch,
-                    n_fft,
-                    stage,
-                } => Arc::new(move |base: *mut u8| unsafe {
-                    execute_fft_butterfly_stage_f32(
-                        state_src,
-                        state_dst,
-                        gate_src,
-                        rev_src,
-                        tw_re_src,
-                        tw_im_src,
-                        batch as usize,
-                        n_fft as usize,
-                        stage as usize,
-                        base,
-                    );
-                }),
-
-                Thunk::LogMel {
-                    spec,
-                    filters,
-                    dst,
-                    outer,
-                    n_fft,
-                    n_bins,
-                    n_mels,
-                } => Arc::new(move |base: *mut u8| unsafe {
-                    execute_log_mel_f32(
-                        spec,
-                        filters,
-                        dst,
-                        outer as usize,
-                        n_fft as usize,
-                        n_bins as usize,
-                        n_mels as usize,
-                        base,
-                    );
-                }),
-
-                Thunk::WelchPeaks {
-                    spec,
-                    dst,
-                    welch_batch,
-                    n_fft,
-                    n_segments,
-                    k,
-                } => Arc::new(move |base: *mut u8| unsafe {
-                    execute_welch_peaks_f32(
-                        spec,
-                        dst,
-                        welch_batch as usize,
-                        n_fft as usize,
-                        n_segments as usize,
-                        k as usize,
-                        base,
-                    );
-                }),
-
                 Thunk::SgdMomentum { param, vel, grad, p_out, v_out, lr, mom, len } => {
                     let len = len as usize;
                     Arc::new(move |base: *mut u8| unsafe {
@@ -2167,545 +1642,11 @@ pub fn compile_thunks_with_rng(
                     })
                 }
 
-                t @ Thunk::ScatterNd { .. } => {
-                    let t = t.clone();
-                    Arc::new(move |base: *mut u8| {
-                        exec_scatter_nd(&t, base);
-                    })
-                }
-                t @ Thunk::ScatterElements { .. } => {
-                    let t = t.clone();
-                    Arc::new(move |base: *mut u8| {
-                        exec_scatter_elements(&t, base);
-                    })
-                }
-                t @ Thunk::GatherNd { .. } => {
-                    let t = t.clone();
-                    Arc::new(move |base: *mut u8| {
-                        exec_gather_nd(&t, base);
-                    })
-                }
-                t @ Thunk::GatherElements { .. } => {
-                    let t = t.clone();
-                    Arc::new(move |base: *mut u8| {
-                        exec_gather_elements(&t, base);
-                    })
-                }
 
                 _ => Arc::new(|_: *mut u8| {}),
             }
         })
         .collect();
-
-    // ── Thunk-level attention fusion ──────────────────────
-    let fuse_threshold: usize = mahbot_rlx_ir::env::var("RLX_FUSE_ATTN_THRESHOLD")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(64);
-    let should_fuse = thunks.iter().any(|t| match t {
-        Thunk::Attention { batch, seq, .. } => {
-            (*batch as usize) * (*seq as usize) <= fuse_threshold
-        }
-        _ => false,
-    });
-
-    if should_fuse {
-        // Build non-Nop index for pattern matching across Nop gaps
-        let active: Vec<usize> = thunks
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| !matches!(t, Thunk::Nop))
-            .map(|(i, _)| i)
-            .collect();
-
-        let mut kill = vec![false; thunks.len()]; // mark thunks to remove
-        let mut insertions: Vec<(usize, Thunk)> = Vec::new(); // (position, replacement)
-
-        let mut ai = 0;
-        while ai < active.len() {
-            // Helper: get active thunk at offset from current
-            let a = |off: usize| -> Option<(usize, &Thunk)> {
-                active.get(ai + off).map(|&idx| (idx, &thunks[idx]))
-            };
-
-            // Try BERT pattern: FusedMmBiasAct(QKV) → Narrow×3 → Attention → FusedMmBiasAct(out)
-            let matched = (|| {
-                let (_i0, t0) = a(0)?;
-                let (_, t1) = a(1)?;
-                let (_, t2) = a(2)?;
-                let (_, t3) = a(3)?;
-
-                // a[0] must be FusedMmBiasAct or Sgemm (QKV projection).
-                let (hidden, qkv_w, qkv_b, has_b, qkv_k, qkv_n) = match t0 {
-                    Thunk::FusedMmBiasAct {
-                        a,
-                        w,
-                        bias,
-                        k,
-                        n,
-                        act: None,
-                        w_kind: HalfKind::F32,
-                        ..
-                    } => (*a, *w, *bias, true, *k as usize, *n as usize),
-                    Thunk::Sgemm { a, b, k, n, .. } => (*a, *b, 0, false, *k as usize, *n as usize),
-                    _ => return None,
-                };
-
-                // a[1..3] must be Narrows
-                if !matches!(t1, Thunk::Narrow { .. }) {
-                    return None;
-                }
-                if !matches!(t2, Thunk::Narrow { .. }) {
-                    return None;
-                }
-                if !matches!(t3, Thunk::Narrow { .. }) {
-                    return None;
-                }
-
-                // Look for optional Rope×2 then Attention.
-                let (has_rope, attn_ai, cos_off, sin_off, cl, rope_interleaved) = if let Some((
-                    _,
-                    Thunk::Rope {
-                        cos,
-                        sin,
-                        cos_len,
-                        interleaved,
-                        ..
-                    },
-                )) = a(4)
-                {
-                    let q_il = *interleaved;
-                    match a(5).map(|x| x.1) {
-                        Some(Thunk::Rope {
-                            interleaved: k_il, ..
-                        }) if *k_il == q_il => {
-                            if matches!(a(6).map(|x| x.1), Some(Thunk::Attention { .. })) {
-                                (true, 6, *cos, *sin, *cos_len, q_il)
-                            } else {
-                                return None;
-                            }
-                        }
-                        _ => return None,
-                    }
-                } else if matches!(a(4).map(|x| x.1), Some(Thunk::Attention { .. })) {
-                    (false, 4, 0, 0, 0, false)
-                } else {
-                    return None;
-                };
-
-                let (_attn_real_idx, attn_t) = a(attn_ai)?;
-                let (batch, seq, heads, head_dim, mask, mask_kind, kv_seq, softcap) = match attn_t {
-                    Thunk::Attention {
-                        batch,
-                        seq,
-                        heads,
-                        head_dim,
-                        mask,
-                        mask_kind,
-                        kv_seq,
-                        softcap,
-                        // The fused block rebuilds Q/K/V from the projection in f32, so a plane
-                        // the attention reads as halves or as packed codes is not a chain it can
-                        // stand in for.
-                        kv_half: false,
-                        kv_pack: None,
-                        ..
-                    } => (
-                        *batch, *seq, *heads, *head_dim, *mask, *mask_kind, *kv_seq, *softcap,
-                    ),
-                    _ => return None,
-                };
-                // The fused kernel synthesizes Causal / SlidingWindow in-kernel and reads the buffer for Custom; it
-                // has no additive-`Bias` path, no attention logit soft-cap (Gemma 2), and its in-kernel position math
-                // assumes prefill (`q_seq == kv_seq`, i.e. no KV cache).
-                if matches!(mask_kind, mahbot_rlx_ir::op::MaskKind::Bias)
-                    || kv_seq != seq
-                    || softcap != 0.0
-                {
-                    return None;
-                }
-
-                // Next active must be out projection (FusedMmBiasAct or Sgemm).
-                let (_out_real_idx, out_t) = a(attn_ai + 1)?;
-                let (out_w, out_b, out_dst, out_k, out_n) = match out_t {
-                    Thunk::FusedMmBiasAct {
-                        w,
-                        bias,
-                        c,
-                        k,
-                        n,
-                        act: None,
-                        w_kind: HalfKind::F32,
-                        ..
-                    } => (*w, *bias, *c, *k as usize, *n as usize),
-                    Thunk::Sgemm { b: w, c, k, n, .. } => (*w, 0, *c, *k as usize, *n as usize),
-                    _ => return None,
-                };
-
-                let hs = heads * head_dim;
-                // Structural constraints of the fused kernel: QKV emits q|k|v each `hs` wide (`qkv_n == 3*hs`) and the
-                // out proj consumes the `hs`-wide attention output (`out_k == hs`).
-                let hs_us = hs as usize;
-                if qkv_n != 3 * hs_us || out_k != hs_us || qkv_k != hs_us || out_n != hs_us {
-                    return None;
-                }
-                let total_active = attn_ai + 2; // number of active thunks consumed
-
-                Some((
-                    total_active,
-                    Thunk::FusedAttnBlock {
-                        hidden,
-                        qkv_w,
-                        out_w,
-                        mask,
-                        mask_kind,
-                        out: out_dst,
-                        qkv_b: if has_b { qkv_b } else { 0 },
-                        out_b: if has_b { out_b } else { 0 },
-                        cos: cos_off,
-                        sin: sin_off,
-                        cos_len: cl,
-                        batch,
-                        seq,
-                        hs,
-                        nh: heads,
-                        dh: head_dim,
-                        in_dim: qkv_k as u32,
-                        out_dim: out_n as u32,
-                        has_bias: has_b,
-                        has_rope,
-                        interleaved: rope_interleaved,
-                    },
-                ))
-            })();
-
-            if let Some((count, fused_thunk)) = matched {
-                // Mark consumed thunks for removal
-                for off in 0..count {
-                    if let Some(&idx) = active.get(ai + off) {
-                        kill[idx] = true;
-                    }
-                }
-                // Insert replacement at position of the QKV thunk
-                insertions.push((active[ai], fused_thunk));
-                ai += count;
-            } else {
-                ai += 1;
-            }
-        }
-
-        // Rebuild thunk list: keep non-killed, insert fused at right positions
-        if !insertions.is_empty() {
-            let mut new_thunks = Vec::with_capacity(thunks.len());
-            let mut insert_idx = 0;
-            for (i, t) in thunks.into_iter().enumerate() {
-                if insert_idx < insertions.len() && insertions[insert_idx].0 == i {
-                    new_thunks.push(insertions[insert_idx].1.clone());
-                    insert_idx += 1;
-                }
-                if !kill[i] {
-                    new_thunks.push(t);
-                }
-            }
-            if cfg.verbose >= 1 {
-                eprintln!(
-                    "[rlx] fused_attention: {} attention blocks fused",
-                    insertions.len()
-                );
-            }
-            thunks = new_thunks;
-        }
-    }
-
-    // ── Full layer fusion ──────────────────────────────────
-    if should_fuse {
-        let active: Vec<usize> = thunks
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| !matches!(t, Thunk::Nop))
-            .map(|(i, _)| i)
-            .collect();
-
-        let mut kill = vec![false; thunks.len()];
-        let mut insertions: Vec<(usize, Thunk)> = Vec::new();
-
-        let a = |ai: usize| -> Option<&Thunk> { active.get(ai).map(|&i| &thunks[i]) };
-
-        let mut ai = 0;
-        while ai < active.len() {
-            // BERT pattern: FusedAttnBlock → FusedResidualLN → FusedMmBiasAct(gelu) → FusedMmBiasAct(none) → FusedResidualLN
-            let bert_match = (|| -> Option<usize> {
-                let fab = a(ai)?;
-                let rln1 = a(ai + 1)?;
-                let ffn1 = a(ai + 2)?;
-                let ffn2 = a(ai + 3)?;
-                let rln2 = a(ai + 4)?;
-
-                let (hidden, qkv_w, qkv_b, out_w, out_b, mask, batch, seq, hs, nh, dh) = match fab {
-                    Thunk::FusedAttnBlock {
-                        hidden,
-                        qkv_w,
-                        qkv_b,
-                        out_w,
-                        out_b,
-                        mask,
-                        // FusedBertLayer applies only the per-key padding mask; it has no synthesized causal/sliding path, so
-                        // it must not swallow a non-`Custom` attention block.
-                        mask_kind: mahbot_rlx_ir::op::MaskKind::Custom,
-                        batch,
-                        seq,
-                        hs,
-                        nh,
-                        dh,
-                        // FusedBertLayer's kernel assumes hidden == hs == in == out; only fold a same-width attention block.
-                        in_dim,
-                        out_dim,
-                        has_bias: true,
-                        has_rope: false,
-                        ..
-                    } if *in_dim == *hs && *out_dim == *hs => (
-                        *hidden, *qkv_w, *qkv_b, *out_w, *out_b, *mask, *batch, *seq, *hs, *nh, *dh,
-                    ),
-                    _ => return None,
-                };
-                let (ln1_g, ln1_b, eps1) = match rln1 {
-                    Thunk::FusedResidualLN { g, b, eps, .. } => (*g, *b, *eps),
-                    _ => return None,
-                };
-                let (fc1_w, fc1_b, int_dim) = match ffn1 {
-                    Thunk::FusedMmBiasAct {
-                        w,
-                        bias,
-                        n,
-                        act: Some(Activation::Gelu),
-                        w_kind: HalfKind::F32,
-                        ..
-                    } => (*w, *bias, *n),
-                    _ => return None,
-                };
-                let (fc2_w, fc2_b) = match ffn2 {
-                    Thunk::FusedMmBiasAct {
-                        w,
-                        bias,
-                        act: None,
-                        w_kind: HalfKind::F32,
-                        ..
-                    } => (*w, *bias),
-                    _ => return None,
-                };
-                let (ln2_g, ln2_b, eps2, out) = match rln2 {
-                    Thunk::FusedResidualLN { g, b, eps, out, .. } => (*g, *b, *eps, *out),
-                    _ => return None,
-                };
-
-                for off in 0..5 {
-                    kill[active[ai + off]] = true;
-                }
-                insertions.push((
-                    active[ai],
-                    Thunk::FusedBertLayer {
-                        hidden,
-                        qkv_w,
-                        qkv_b,
-                        out_w,
-                        out_b,
-                        mask,
-                        ln1_g,
-                        ln1_b,
-                        eps1,
-                        fc1_w,
-                        fc1_b,
-                        fc2_w,
-                        fc2_b,
-                        ln2_g,
-                        ln2_b,
-                        eps2,
-                        out,
-                        batch,
-                        seq,
-                        hs,
-                        nh,
-                        dh,
-                        int_dim,
-                    },
-                ));
-                Some(5)
-            })();
-            if let Some(n) = bert_match {
-                ai += n;
-                continue;
-            }
-
-            // Nomic full-layer fusion — DISABLED.
-            let nomic_match = (|| -> Option<usize> {
-                if mahbot_rlx_ir::env::flag("RLX_DISABLE_NOMIC_FUSION") {
-                    return None;
-                }
-                let (
-                    hidden,
-                    qkv_w,
-                    out_w,
-                    mask,
-                    cos,
-                    sin,
-                    cos_len,
-                    batch,
-                    seq,
-                    hs,
-                    nh,
-                    dh,
-                    interleaved,
-                ) = match a(ai)? {
-                    Thunk::FusedAttnBlock {
-                        hidden,
-                        qkv_w,
-                        out_w,
-                        mask,
-                        cos,
-                        sin,
-                        cos_len,
-                        batch,
-                        seq,
-                        hs,
-                        nh,
-                        dh,
-                        // FusedNomicLayer's kernel assumes hidden == hs == in == out.
-                        in_dim,
-                        out_dim,
-                        has_bias: false,
-                        has_rope: true,
-                        mask_kind: mahbot_rlx_ir::op::MaskKind::Custom,
-                        interleaved,
-                        ..
-                    } if *in_dim == *hs && *out_dim == *hs => (
-                        *hidden,
-                        *qkv_w,
-                        *out_w,
-                        *mask,
-                        *cos,
-                        *sin,
-                        *cos_len,
-                        *batch,
-                        *seq,
-                        *hs,
-                        *nh,
-                        *dh,
-                        *interleaved,
-                    ),
-                    _ => return None,
-                };
-                // FusedResidualLN for LN1
-                let (ln1_g, ln1_b, eps1) = match a(ai + 1)? {
-                    Thunk::FusedResidualLN { g, b, eps, .. } => (*g, *b, *eps),
-                    _ => return None,
-                };
-                // Consumed active thunks to remove (the kept weight `Concat`s are NOT added here — the fused kernel
-                // still reads their output).
-                let mut kills: Vec<usize> = vec![ai, ai + 1];
-                // Optional runtime weight Concat (fc11‖fc12), then Sgemm.
-                let mut o = 2;
-                if matches!(a(ai + o)?, Thunk::Concat { .. }) {
-                    o += 1;
-                }
-                let fused_fc_w = match a(ai + o)? {
-                    Thunk::Sgemm { b: w, .. } => *w,
-                    _ => return None,
-                };
-                kills.push(ai + o);
-                o += 1;
-                // FusedSwiGLU — int_dim is its half width; the exec only handles up‖gate (gate is the SECOND half), so
-                // require !gate_first.
-                let int_dim = match a(ai + o)? {
-                    Thunk::FusedSwiGLU {
-                        n_half,
-                        gate_first: false,
-                        ..
-                    } => *n_half,
-                    _ => return None,
-                };
-                kills.push(ai + o);
-                o += 1;
-                // Sgemm (fc2)
-                let fc2_w = match a(ai + o)? {
-                    Thunk::Sgemm { b: w, .. } => *w,
-                    _ => return None,
-                };
-                kills.push(ai + o);
-                o += 1;
-                // FusedResidualLN for LN2
-                let (ln2_g, ln2_b, eps2, out) = match a(ai + o)? {
-                    Thunk::FusedResidualLN { g, b, eps, out, .. } => (*g, *b, *eps, *out),
-                    _ => return None,
-                };
-                kills.push(ai + o);
-                let consumed = o + 1;
-
-                for ki in kills {
-                    kill[active[ki]] = true;
-                }
-                FUSED_NOMIC_LAYER_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                // Insert at the LAST consumed position (LN2), NOT the first (FusedAttnBlock): the fused kernel reads
-                // the runtime weight `Concat` (fc11‖fc12, and qkv for split-qkv models) that sits between them, so it
-                // must execute AFTER those concats run.
-                insertions.push((
-                    active[ai + o],
-                    Thunk::FusedNomicLayer {
-                        hidden,
-                        qkv_w,
-                        out_w,
-                        mask,
-                        cos,
-                        sin,
-                        cos_len,
-                        ln1_g,
-                        ln1_b,
-                        eps1,
-                        fc11_w: fused_fc_w,
-                        fc12_w: 0,
-                        fc2_w,
-                        ln2_g,
-                        ln2_b,
-                        eps2,
-                        out,
-                        batch,
-                        seq,
-                        hs,
-                        nh,
-                        dh,
-                        int_dim,
-                        interleaved,
-                    },
-                ));
-                Some(consumed)
-            })();
-            if let Some(n) = nomic_match {
-                ai += n;
-                continue;
-            }
-
-            ai += 1;
-        }
-
-        if !insertions.is_empty() {
-            let mut new_thunks = Vec::with_capacity(thunks.len());
-            let mut ins_idx = 0;
-            for (i, t) in thunks.into_iter().enumerate() {
-                if ins_idx < insertions.len() && insertions[ins_idx].0 == i {
-                    new_thunks.push(insertions[ins_idx].1.clone());
-                    ins_idx += 1;
-                }
-                if !kill[i] {
-                    new_thunks.push(t);
-                }
-            }
-            if cfg.verbose >= 1 {
-                eprintln!(
-                    "[rlx] fused_layer: {} full transformer layers fused",
-                    insertions.len()
-                );
-            }
-            thunks = new_thunks;
-        }
-    }
 
     // ── Narrow → Rope thunk fusion (plan #45) ──────────────
     {
@@ -2900,13 +1841,9 @@ pub fn compile_thunks_with_rng(
 
     ThunkSchedule {
         thunks,
-        moe_resident: None,
-        moe_resident_layers: None,
-        moe_topk_capture: None,
         mask_threshold: cfg.mask_binary_threshold,
         mask_neg_inf: cfg.attn_mask_neg_inf,
         score_skip: cfg.score_skip_threshold,
         compiled_fns,
-        rng: rng_shared,
     }
 }

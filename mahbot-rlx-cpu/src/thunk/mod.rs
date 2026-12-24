@@ -10,43 +10,26 @@
 
 use crate::arena::Arena;
 use crate::op_registry::CpuKernel;
-use mahbot_rlx_ir::op::{Activation, BinaryOp, CmpOp, ReduceOp};
-use mahbot_rlx_ir::{Graph, NodeId, Op, RngOptions, Shape};
+use mahbot_rlx_ir::op::{Activation, BinaryOp, ReduceOp};
+use mahbot_rlx_ir::{Graph, NodeId, Op, Shape};
 use std::collections::HashMap;
 use std::sync::Arc;
-
-/// Graph, arena, matmul-fold map and RNG state a `compile_*` function reads.
+/// Graph, arena, and matmul-fold map a `compile_*` function reads.
 #[derive(Clone, Copy)]
 pub(crate) struct CompileCtx<'a> {
     pub(crate) graph: &'a Graph,
     pub(crate) arena: &'a Arena,
     pub(crate) matmul_fold: &'a HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    pub(crate) rng: RngOptions,
 }
-
 mod types;
 pub use types::*;
-
 mod compile_dispatch;
 pub use compile_dispatch::*;
-
 mod exec_dispatch;
 pub use exec_dispatch::*;
-
 mod ops;
 pub use ops::*;
-
-mod scan;
-pub use scan::*;
-
 mod host_op;
 pub use host_op::*;
-
-mod while_loop;
-pub use while_loop::*;
-
-mod indexing_host;
-pub use indexing_host::*;
-
 #[cfg(test)]
 mod tests;

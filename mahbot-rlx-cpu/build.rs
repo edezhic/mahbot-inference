@@ -39,7 +39,7 @@ fn main() {
     }
 
     // BLAS link (non-Apple). mahbot-rlx-cpu needs a CBLAS interface
-    // (`cblas_sgemm` / `cblas_sgemv` / `cblas_sger`); OpenBLAS is the
+    // (`cblas_sgemm` / `cblas_sgemv`); OpenBLAS is the
     // auto-detected default. Resolution order:
     //   1. `RLX_BLAS_LINK` — escape hatch for ANY other CBLAS provider (BLIS,
     //      ATLAS, a vendored/tuned build) or to link a BLAS for a CROSS build.

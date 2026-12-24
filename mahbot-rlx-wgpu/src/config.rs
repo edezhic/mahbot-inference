@@ -8,7 +8,6 @@ use std::sync::{OnceLock, RwLock};
 
 #[derive(Debug, Clone)]
 pub struct WgpuRuntimeConfig {
-    pub gdn_host: bool,
     pub im2col_min_spatial: usize,
     pub im2col_min_k: usize,
     pub im2col_min_cout: usize,
@@ -46,7 +45,6 @@ impl WgpuRuntimeConfig {
         // for a unit-height lift) of at least 100, and now admits every extent a conv can have, 1 being
         // the shortest.
         Self {
-            gdn_host: reg::flag("RLX_WGPU_GDN_HOST"),
             im2col_min_spatial: reg::parse_or("RLX_WGPU_IM2COL_MIN_SPATIAL", 1usize),
             im2col_min_k: reg::parse_or("RLX_WGPU_IM2COL_MIN_K", 256usize),
             im2col_min_cout: reg::parse_or("RLX_WGPU_IM2COL_MIN_COUT", 64usize),

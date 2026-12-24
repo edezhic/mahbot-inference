@@ -4,7 +4,7 @@
 
 //! What a compiled schedule asks the **host** to do, and how those asks group into batches.
 
-use super::step::{Step, step_is_tail_host, step_name, step_runs_on_host};
+use super::step::{Step, step_name, step_runs_on_host};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,7 +107,6 @@ pub struct HostGroup {
 pub struct HostPlan {
     pub total_steps: usize,
     pub host_steps: usize,
-    pub tail_host_steps: usize,
     pub groups: Vec<HostGroup>,
     pub kinds: BTreeMap<&'static str, usize>,
 }
@@ -127,13 +126,13 @@ impl HostPlan {
     }
 
     pub fn serial_sync_points(&self) -> usize {
-        // Every non-tail host step lands in exactly one batch of one group, so the unbatched
-        // count is the stored host-step count.
+        // Every host step lands in exactly one batch of one group, so the unbatched count is the
+        // stored host-step count.
         self.host_steps
     }
 
     pub fn is_empty(&self) -> bool {
-        self.host_steps == 0 && self.tail_host_steps == 0
+        self.host_steps == 0
     }
 
     pub fn summary(&self) -> String {
@@ -152,15 +151,9 @@ impl HostPlan {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        if self.host_steps == 0 {
-            return format!(
-                "{} of {} steps run on the host after the graph ({kinds})",
-                self.tail_host_steps, self.total_steps
-            );
-        }
         let mut s = format!(
             "{} of {} steps run on the host in {} sync point{} ({kinds})",
-            self.host_steps + self.tail_host_steps,
+            self.host_steps,
             self.total_steps,
             self.sync_points(),
             if self.sync_points() == 1 { "" } else { "s" },
@@ -171,9 +164,6 @@ impl HostPlan {
                 self.parallel_steps(),
                 self.serial_sync_points()
             ));
-        }
-        if self.tail_host_steps > 0 {
-            s.push_str(&format!("; {} run after the graph", self.tail_host_steps));
         }
         s
     }
@@ -188,22 +178,13 @@ pub fn plan(schedule: &[Step]) -> HostPlan {
     let mut i = 0;
     while i < schedule.len() {
         let step = &schedule[i];
-        if step_is_tail_host(step) {
-            out.tail_host_steps += 1;
-            *out.kinds.entry(step_name(step)).or_default() += 1;
-            i += 1;
-            continue;
-        }
         if !step_runs_on_host(step) {
             i += 1;
             continue;
         }
 
         let start = i;
-        while i < schedule.len()
-            && step_runs_on_host(&schedule[i])
-            && !step_is_tail_host(&schedule[i])
-        {
+        while i < schedule.len() && step_runs_on_host(&schedule[i]) {
             *out.kinds.entry(step_name(&schedule[i])).or_default() += 1;
             out.host_steps += 1;
             i += 1;

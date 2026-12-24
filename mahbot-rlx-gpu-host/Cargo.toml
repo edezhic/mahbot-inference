@@ -19,8 +19,6 @@ name = "mahbot_rlx_gpu_host"
 # stage-to-host / run / stage-back plumbing that every GPU backend shared.
 mahbot-rlx-cpu = { workspace = true }
 mahbot-rlx-ir = { workspace = true }
-# Dependency-free shape arithmetic for the on-device indexing plans.
-mahbot-rlx-gpu-dispatch = { workspace = true }
 mahbot-rlx-mlx-io = { workspace = true }  # shared host dequant
 bytemuck = { version = "1", features = ["derive"] }
 half = "2"

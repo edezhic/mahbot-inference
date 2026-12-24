@@ -50,15 +50,6 @@ pub fn format_legalize_error(backend_name: &str, errors: &[(NodeId, OpKind)]) ->
              CPU kernel additionally runs on wgpu via host staging.",
         );
     }
-    if errors
-        .iter()
-        .any(|(_, k)| matches!(k, OpKind::RngNormal | OpKind::RngUniform))
-    {
-        s.push_str(
-            "\n  `Op::RngNormal` / `Op::RngUniform` require host-side RNG fill. \
-             Pin random-op graphs to `Device::Cpu` or `Device::Gpu`.",
-        );
-    }
     s
 }
 

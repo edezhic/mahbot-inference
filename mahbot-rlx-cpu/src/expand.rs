@@ -5,28 +5,26 @@
 //! Claim-then-expand for fused / region ops the CPU thunk path cannot run natively.
 
 use mahbot_rlx_fusion::Pass as _;
-use mahbot_rlx_ir::{Graph, NodeId, Op, OpKind};
+use mahbot_rlx_ir::{Graph, NodeId, OpKind};
 use std::collections::HashMap;
 
 /// OpKinds mahbot-rlx-cpu **claims but has no thunk arm for**.
 pub const NO_THUNK_ARM: &[OpKind] = &[
     // Rewritten to primitives by `expand_cpu_nop_fused`, below.
     OpKind::FusedConvBiasAct,
-    OpKind::FusedTransformerLayer,
     // Rewritten by `DecomposeFusionRegions` in `prepare_graph_for_thunks`.
-    OpKind::TransformRegion,
     OpKind::BatchElementwiseRegion,
 ];
 
 /// The subset of [`NO_THUNK_ARM`] that [`expand_cpu_nop_fused`] itself inlines.
-const INLINED_HERE: &[OpKind] = &[OpKind::FusedConvBiasAct, OpKind::FusedTransformerLayer];
+const INLINED_HERE: &[OpKind] = &[OpKind::FusedConvBiasAct];
 
 /// Expand claimed fused/region forms that would otherwise become `Thunk::Nop`.
 pub fn prepare_graph_for_thunks(graph: Graph) -> Graph {
     let graph = expand_cpu_nop_fused(graph);
     // I32 / U32 stay integers; f32-computing ops get casts around them.
     let graph = crate::int_storage::legalize_int_storage(graph);
-    // TransformRegion / BatchElementwiseRegion → ResizeNearest2x + ElementwiseRegion (+ Concat).
+    // BatchElementwiseRegion → ElementwiseRegion slices.
     mahbot_rlx_fusion::DecomposeFusionRegions.run(graph)
 }
 
@@ -44,65 +42,22 @@ pub fn expand_cpu_nop_fused(g: Graph) -> Graph {
     let nodes: Vec<mahbot_rlx_ir::Node> = g.nodes().to_vec();
     for node in &nodes {
         let new_inputs: Vec<NodeId> = node.inputs.iter().map(|i| id_map[i]).collect();
-        let new_id =
-            if let Some(id) = fold_conv3d_bias(&mut out, &node.op, &new_inputs, &node.shape) {
-                id
-            } else if INLINED_HERE.contains(&node.op.kind()) {
-                mahbot_rlx_fusion::inline_unfused_op(&mut out, &node.op, &new_inputs, &node.shape)
-            } else {
-                out.add_node(node.op.clone(), new_inputs, node.shape.clone())
-            };
+        let new_id = if INLINED_HERE.contains(&node.op.kind()) {
+            mahbot_rlx_fusion::inline_unfused_op(&mut out, &node.op, &new_inputs, &node.shape)
+        } else {
+            out.add_node(node.op.clone(), new_inputs, node.shape.clone())
+        };
         id_map.insert(node.id, new_id);
     }
     out.set_outputs(g.outputs.iter().map(|i| id_map[i]).collect());
     out
 }
 
-/// A 3-D `FusedConvBiasAct` (no residual) as a **3-input** `Op::Conv3d` whose thunk adds the bias in
-/// its store, then its activation, if any.
-fn fold_conv3d_bias(
-    out: &mut Graph,
-    op: &Op,
-    inputs: &[NodeId],
-    shape: &mahbot_rlx_ir::Shape,
-) -> Option<NodeId> {
-    let Op::FusedConvBiasAct {
-        kernel_size,
-        stride,
-        padding,
-        dilation,
-        groups,
-        activation,
-        has_residual: false,
-    } = op
-    else {
-        return None;
-    };
-    if kernel_size.len() != 3 || inputs.len() != 3 {
-        return None;
-    }
-    let a3 = |v: &Vec<usize>| [v[0], v[1], v[2]];
-    let conv = out.add_node(
-        Op::Conv3d {
-            stride: a3(stride),
-            padding: a3(padding),
-            dilation: a3(dilation),
-            groups: *groups,
-        },
-        inputs.to_vec(),
-        shape.clone(),
-    );
-    Some(match activation {
-        Some(a) => out.add_node(Op::Activation(*a), vec![conv], shape.clone()),
-        None => conv,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mahbot_rlx_ir::op::{Activation, ChainOperand, ChainStep, RegionPrologue, TransformStep};
-    use mahbot_rlx_ir::{DType, Shape};
+    use mahbot_rlx_ir::op::{Activation, ChainOperand, ChainStep};
+    use mahbot_rlx_ir::{DType, Op, Shape};
 
     fn const_f32(g: &mut Graph, xs: &[f32], dims: &[usize]) -> NodeId {
         let mut bytes = Vec::with_capacity(xs.len() * 4);
@@ -119,15 +74,6 @@ mod tests {
     #[test]
     fn the_regions_are_decomposed_before_thunks() {
         let mut g = Graph::new("fk");
-        let x = const_f32(&mut g, &[1.0; 4], &[1, 1, 2, 2]);
-        let tr = g.add_node(
-            Op::TransformRegion {
-                steps: vec![TransformStep::ResizeNearest2x(ChainOperand::Input(0))],
-                num_inputs: 1,
-            },
-            vec![x],
-            Shape::new(&[1, 1, 4, 4], DType::F32),
-        );
         let a = const_f32(&mut g, &[1.0; 4], &[1, 1, 2, 2]);
         let b = const_f32(&mut g, &[2.0; 4], &[1, 1, 2, 2]);
         let batch = g.add_node(
@@ -139,26 +85,17 @@ mod tests {
                 num_batch_inputs: 2,
                 scalar_input_mask: 0,
                 input_modulus: [0; 16],
-                prologue: RegionPrologue::None,
-                prologue_input: 0,
             },
             vec![a, b],
             Shape::new(&[2, 1, 2, 2], DType::F32),
         );
-        g.set_outputs(vec![tr, batch]);
+        g.set_outputs(vec![batch]);
         let out = prepare_graph_for_thunks(g);
         assert!(
-            !out.nodes().iter().any(|n| matches!(
-                n.op,
-                Op::TransformRegion { .. } | Op::BatchElementwiseRegion { .. }
-            )),
-            "FK regions must decompose before thunks"
-        );
-        assert!(
-            out.nodes()
+            !out.nodes()
                 .iter()
-                .any(|n| matches!(n.op, Op::ResizeNearest2x)),
-            "TransformRegion should become ResizeNearest2x"
+                .any(|n| matches!(n.op, Op::BatchElementwiseRegion { .. })),
+            "FK regions must decompose before thunks"
         );
         assert!(
             out.nodes()
@@ -191,43 +128,6 @@ mod tests {
                 .iter()
                 .any(|n| matches!(n.op, Op::FusedConvBiasAct { .. })),
             "FusedConvBiasAct must expand before thunks"
-        );
-
-        let mut g = Graph::new("fcba3");
-        let x = const_f32(&mut g, &[1.0; 8], &[1, 1, 2, 2, 2]);
-        let w = const_f32(&mut g, &[2.0], &[1, 1, 1, 1, 1]);
-        let b = const_f32(&mut g, &[0.5], &[1]);
-        let y = g.add_node(
-            Op::FusedConvBiasAct {
-                kernel_size: vec![1, 1, 1],
-                stride: vec![1, 1, 1],
-                padding: vec![0, 0, 0],
-                dilation: vec![1, 1, 1],
-                groups: 1,
-                activation: Some(Activation::Relu),
-                has_residual: false,
-            },
-            vec![x, w, b],
-            Shape::new(&[1, 1, 2, 2, 2], DType::F32),
-        );
-        g.set_outputs(vec![y]);
-        let out = prepare_graph_for_thunks(g);
-        let conv = out
-            .nodes()
-            .iter()
-            .find(|n| matches!(n.op, Op::Conv3d { .. }))
-            .expect("a Conv3d");
-        assert_eq!(conv.inputs.len(), 3, "the bias rides on the conv");
-        assert!(
-            !out.nodes()
-                .iter()
-                .any(|n| matches!(n.op, Op::Expand { .. })),
-            "no bias-sized Expand"
-        );
-        assert!(
-            out.nodes()
-                .iter()
-                .any(|n| matches!(n.op, Op::Activation(Activation::Relu)))
         );
     }
 }

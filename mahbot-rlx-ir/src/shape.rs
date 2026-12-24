@@ -193,12 +193,9 @@ impl Shape {
 
 pub fn ada_modulation_lead_pack(x_dims: &[usize], mod_dims_in: &[usize]) -> [u32; 17] {
     let rank = x_dims.len();
-    assert!(rank >= 1, "AdaLayerNorm/GatedResidual: rank ≥ 1");
+    assert!(rank >= 1, "GatedResidual: rank ≥ 1");
     let lead = rank - 1;
-    assert!(
-        lead <= 8,
-        "AdaLayerNorm/GatedResidual: at most 8 leading dims"
-    );
+    assert!(lead <= 8, "GatedResidual: at most 8 leading dims");
     let pad = rank
         .checked_sub(mod_dims_in.len())
         .expect("modulation rank exceeds x");
@@ -269,75 +266,6 @@ fn broadcast_dim(a: Dim, b: Dim) -> Result<Dim, String> {
         (Dim::Dynamic(s), Dim::Dynamic(t)) if s == t => Ok(Dim::Dynamic(s)),
         (Dim::Dynamic(_), _) | (_, Dim::Dynamic(_)) => Ok(a), // keep first dynamic
     }
-}
-
-/// Operand dims of a [`crate::op::Op::GroupedMatMul`], as every backend needs
-/// them: `input [.., M, K] · weight[idx[r]] [K, N] → out [M, N]`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GroupedMatMulDims {
-    pub m: usize,
-    pub k: usize,
-    pub n: usize,
-    pub num_experts: usize,
-}
-
-pub fn grouped_matmul_dims(
-    input: &Shape,
-    weight: &Shape,
-    out: Option<&Shape>,
-) -> Result<GroupedMatMulDims, String> {
-    if input.rank() < 2 {
-        return Err(format!(
-            "GroupedMatMul input must be rank >= 2 ([.., M, K]), got {input}"
-        ));
-    }
-    if weight.rank() != 3 {
-        return Err(format!(
-            "GroupedMatMul expert bank must be rank 3 ([E, K, N]), got {weight}"
-        ));
-    }
-    let statics = |d: Dim, what: &str| match d {
-        Dim::Static(v) => Ok(v),
-        Dim::Dynamic(s) => Err(format!(
-            "GroupedMatMul {what} must be static, got dynamic symbol {s}"
-        )),
-    };
-    let m = statics(input.dim(input.rank() - 2), "M")?;
-    let k = statics(input.dim(input.rank() - 1), "K")?;
-    let num_experts = statics(weight.dim(0), "E")?;
-    let k_w = statics(weight.dim(1), "the bank's K axis")?;
-    let n = statics(weight.dim(2), "N")?;
-
-    if k != k_w {
-        return Err(format!(
-            "GroupedMatMul K mismatch: input is {input} (K={k}) but the expert bank \
-             is {weight} (K={k_w}, N={n}). The bank must be [E, K, N]; a checkpoint \
-             tensor stored [E, N, K] ([out, in], the usual `x @ W.T` layout) has to \
-             be transposed before it reaches this op"
-        ));
-    }
-    if let Some(out) = out {
-        let out_n = statics(out.dim(out.rank().saturating_sub(1)), "the output's N")?;
-        let out_elems = out.num_elements().unwrap_or(0);
-        if out_n != n || out_elems != m * n {
-            return Err(format!(
-                "GroupedMatMul output shape mismatch: declared {out} but the operands \
-                 give [{m}, {n}] (input {input}, bank {weight})"
-            ));
-        }
-    }
-    Ok(GroupedMatMulDims {
-        m,
-        k,
-        n,
-        num_experts,
-    })
-}
-
-/// `[.., M, K]` × `[E, K, N]` → `[M, N]`. See [`grouped_matmul_dims`].
-pub fn grouped_matmul_shape(input: &Shape, weight: &Shape) -> Result<Shape, String> {
-    let d = grouped_matmul_dims(input, weight, None)?;
-    Ok(Shape::new(&[d.m, d.n], input.dtype()))
 }
 
 /// MatMul output shape: `[..,M,K] × [..,K,N] → [..,M,N]`.
@@ -457,11 +385,6 @@ pub fn cast_shape(input: &Shape, to: DType) -> Shape {
     input.clone().with_dtype(to)
 }
 
-/// Compare: broadcast + Bool dtype.
-pub fn compare_shape(lhs: &Shape, rhs: &Shape) -> Result<Shape, String> {
-    Ok(broadcast(lhs, rhs)?.with_dtype(DType::Bool))
-}
-
 /// Reduce along axes.
 pub fn reduce_shape(input: &Shape, axes: &[usize], keep_dim: bool) -> Result<Shape, String> {
     let mut dims = SmallVec::new();
@@ -518,37 +441,6 @@ pub fn narrow_shape_at(
                 "narrow: window start {start} + len {len} exceeds axis {axis} extent {extent}"
             ));
         }
-    }
-    Ok(input.clone().with_dim(axis, Dim::Static(len)))
-}
-
-/// Tile: axis `i` grows by factor `reps[i]` (aligned to the input rank).
-pub fn tile_shape(input: &Shape, reps: &[usize]) -> Result<Shape, String> {
-    if reps.len() != input.rank() {
-        return Err(format!(
-            "tile: reps length {} != rank {}",
-            reps.len(),
-            input.rank()
-        ));
-    }
-    let mut out = input.clone();
-    for (axis, &r) in reps.iter().enumerate() {
-        if r == 1 {
-            continue;
-        }
-        match input.dims[axis] {
-            Dim::Static(n) => out = out.with_dim(axis, Dim::Static(n * r)),
-            Dim::Dynamic(_) => return Err(format!("tile: cannot tile dynamic axis {axis}")),
-        }
-    }
-    Ok(out)
-}
-
-/// Strided slice: output axis `axis` has length `len` (the number of strided
-/// reads); all other axes unchanged.
-pub fn slice_shape(input: &Shape, axis: usize, len: usize) -> Result<Shape, String> {
-    if axis >= input.rank() {
-        return Err(format!("slice: axis {axis} >= rank {}", input.rank()));
     }
     Ok(input.clone().with_dim(axis, Dim::Static(len)))
 }
@@ -890,67 +782,6 @@ pub fn rope_table_stride(cos: &Shape, n_rot: usize) -> usize {
     }
 }
 
-pub fn pool2d_output_shape(
-    input: &Shape,
-    kernel_size: [usize; 2],
-    stride: [usize; 2],
-    padding: [usize; 2],
-) -> Result<Shape, String> {
-    if input.rank() != 4 {
-        return Err("pool2d requires an NCHW input".into());
-    }
-    if stride[0] == 0 || stride[1] == 0 {
-        return Err("pool2d stride must be non-zero".into());
-    }
-    let n = input.dim(0);
-    let c = input.dim(1);
-    let h = input.dim(2).unwrap_static();
-    let w = input.dim(3).unwrap_static();
-    let h_out = conv2d_spatial_output(h, kernel_size[0], stride[0], padding[0], 1);
-    let w_out = conv2d_spatial_output(w, kernel_size[1], stride[1], padding[1], 1);
-    if h_out == 0 || w_out == 0 {
-        return Err(format!(
-            "pool2d window {kernel_size:?} with stride {stride:?} and padding {padding:?} \
-             leaves no output for a {h}x{w} input"
-        ));
-    }
-    Ok(Shape::from_dims(
-        &[n, c, Dim::Static(h_out), Dim::Static(w_out)],
-        input.dtype(),
-    ))
-}
-
-/// Output shape for NCHW `Op::Im2Col`: `[M, C·kH·kW]` with
-/// `M = N · H_out · W_out`. Dynamic batch maps to `dynamic::sym::ROWS`.
-pub fn im2col_output_shape(
-    input: &Shape,
-    kernel_size: [usize; 2],
-    stride: [usize; 2],
-    padding: [usize; 2],
-    dilation: [usize; 2],
-) -> Result<Shape, String> {
-    if input.rank() != 4 {
-        return Err("im2col requires NCHW input".into());
-    }
-    let c_in = input.dim(1).unwrap_static();
-    let h = input.dim(2).unwrap_static();
-    let w = input.dim(3).unwrap_static();
-    let kh = kernel_size[0];
-    let kw = kernel_size[1];
-    let h_out = conv2d_spatial_output(h, kh, stride[0], padding[0], dilation[0]);
-    let w_out = conv2d_spatial_output(w, kw, stride[1], padding[1], dilation[1]);
-    let k = c_in * kh * kw;
-    let spatial = h_out * w_out;
-    let m = match input.dim(0) {
-        Dim::Static(n) => Dim::Static(n * spatial),
-        Dim::Dynamic(crate::dynamic::sym::BATCH) | Dim::Dynamic(crate::dynamic::sym::ROWS) => {
-            Dim::Dynamic(crate::dynamic::sym::ROWS)
-        }
-        Dim::Dynamic(_) => Dim::Dynamic(crate::dynamic::sym::ROWS),
-    };
-    Ok(Shape::from_dims(&[m, Dim::Static(k)], input.dtype()))
-}
-
 /// Output shape for `conv_transpose2d` (weight `[C_in, C_out/g, kH, kW]`).
 pub fn conv_transpose2d_output_shape(
     input: &Shape,
@@ -1002,144 +833,6 @@ pub fn conv_transpose2d_output_shape(
         ],
         input.dtype(),
     ))
-}
-
-/// Output shape for NCDHW `Op::Conv3d` given weight `[C_out, C_in/g, kD, kH, kW]`.
-/// Reuses the 1-D `conv2d_spatial_output` formula per spatial axis.
-pub fn conv3d_output_shape(
-    input: &Shape,
-    weight: &Shape,
-    kernel_size: [usize; 3],
-    stride: [usize; 3],
-    padding: [usize; 3],
-    dilation: [usize; 3],
-    groups: usize,
-) -> Result<Shape, String> {
-    if input.rank() != 5 || weight.rank() != 5 {
-        return Err("conv3d requires NCDHW input and 5-D weight".into());
-    }
-    let n = input.dim(0);
-    let c_in = input.dim(1).unwrap_static();
-    let d = input.dim(2).unwrap_static();
-    let h = input.dim(3).unwrap_static();
-    let w = input.dim(4).unwrap_static();
-    let c_out = weight.dim(0).unwrap_static();
-    let w_cin = weight.dim(1).unwrap_static();
-    if w_cin * groups != c_in {
-        return Err(format!(
-            "conv3d weight C_in/g={w_cin} * groups={groups} != input C={c_in}"
-        ));
-    }
-    let d_out = conv2d_spatial_output(d, kernel_size[0], stride[0], padding[0], dilation[0]);
-    let h_out = conv2d_spatial_output(h, kernel_size[1], stride[1], padding[1], dilation[1]);
-    let w_out = conv2d_spatial_output(w, kernel_size[2], stride[2], padding[2], dilation[2]);
-    Ok(Shape::from_dims(
-        &[
-            n,
-            Dim::Static(c_out),
-            Dim::Static(d_out),
-            Dim::Static(h_out),
-            Dim::Static(w_out),
-        ],
-        input.dtype(),
-    ))
-}
-
-/// Output shape for NCDHW `Op::ConvTranspose3d` (weight `[C_in, C_out/g, kD, kH, kW]`).
-pub fn conv_transpose3d_output_shape(
-    input: &Shape,
-    weight: &Shape,
-    kernel_size: [usize; 3],
-    stride: [usize; 3],
-    padding: [usize; 3],
-    dilation: [usize; 3],
-    output_padding: [usize; 3],
-    groups: usize,
-) -> Result<Shape, String> {
-    if input.rank() != 5 || weight.rank() != 5 {
-        return Err("conv_transpose3d requires NCDHW input and 5-D weight".into());
-    }
-    let n = input.dim(0);
-    let c_in = input.dim(1).unwrap_static();
-    let d = input.dim(2).unwrap_static();
-    let h = input.dim(3).unwrap_static();
-    let w = input.dim(4).unwrap_static();
-    let w_cin = weight.dim(0).unwrap_static();
-    let c_out_per_g = weight.dim(1).unwrap_static();
-    if w_cin != c_in {
-        return Err(format!(
-            "conv_transpose3d weight C_in={w_cin} != input C={c_in}"
-        ));
-    }
-    let d_out = conv_transpose2d_spatial_output(
-        d,
-        kernel_size[0],
-        stride[0],
-        padding[0],
-        dilation[0],
-        output_padding[0],
-    );
-    let h_out = conv_transpose2d_spatial_output(
-        h,
-        kernel_size[1],
-        stride[1],
-        padding[1],
-        dilation[1],
-        output_padding[1],
-    );
-    let w_out = conv_transpose2d_spatial_output(
-        w,
-        kernel_size[2],
-        stride[2],
-        padding[2],
-        dilation[2],
-        output_padding[2],
-    );
-    Ok(Shape::from_dims(
-        &[
-            n,
-            Dim::Static(c_out_per_g * groups),
-            Dim::Static(d_out),
-            Dim::Static(h_out),
-            Dim::Static(w_out),
-        ],
-        input.dtype(),
-    ))
-}
-
-/// `DynamicUpdateSlice`: `operand`'s shape, where `update` matches it on
-/// every axis but `axis`, is no longer there, and has its dtype.
-pub fn dynamic_update_slice_shape(
-    operand: &Shape,
-    update: &Shape,
-    axis: usize,
-) -> Result<Shape, String> {
-    if axis >= operand.rank() || update.rank() != operand.rank() {
-        return Err(format!(
-            "dynamic_update_slice: update {update} into {operand} along axis {axis}"
-        ));
-    }
-    if update.dtype() != operand.dtype() {
-        return Err(format!(
-            "dynamic_update_slice: update dtype {:?} is not operand dtype {:?}",
-            update.dtype(),
-            operand.dtype()
-        ));
-    }
-    for i in 0..operand.rank() {
-        let (o, u) = (operand.dim(i), update.dim(i));
-        let fits = match (o, u) {
-            (Dim::Static(o), Dim::Static(u)) if i == axis => u <= o,
-            _ if i == axis => true,
-            _ => o == u,
-        };
-        if !fits {
-            return Err(format!(
-                "dynamic_update_slice: update {update} does not fit {operand} on axis {i}"
-            ));
-        }
-    }
-    Ok(operand.clone())
 }
 
 pub fn kv_append_shape(
@@ -1257,34 +950,6 @@ mod tests {
         assert!(err.contains("K mismatch"), "{err}");
         assert!(err.contains("last axis"), "{err}");
         assert!(dequant_matmul_shape(&x, &Shape::new(&[1024], DType::U8)).is_err());
-    }
-
-    #[test]
-    fn grouped_matmul_derives_m_and_n_and_rejects_a_wrong_bank() {
-        let input = f32s(&[5, 6]);
-        let bank = f32s(&[8, 6, 12]);
-        assert_eq!(
-            grouped_matmul_dims(&input, &bank, Some(&f32s(&[5, 12]))).expect("valid"),
-            GroupedMatMulDims {
-                m: 5,
-                k: 6,
-                n: 12,
-                num_experts: 8
-            }
-        );
-        assert_eq!(grouped_matmul_shape(&input, &bank).unwrap(), f32s(&[5, 12]));
-        let err = grouped_matmul_dims(&input, &f32s(&[8, 12, 6]), None).unwrap_err();
-        assert!(err.contains("K mismatch"), "unhelpful: {err}");
-        assert!(err.contains("[E, N, K]"), "should name the cause: {err}");
-        let err = grouped_matmul_dims(
-            &f32s(&[4, 12, 12]),
-            &f32s(&[8, 12, 12]),
-            Some(&f32s(&[12, 6])),
-        )
-        .unwrap_err();
-        assert!(err.contains("output shape mismatch"), "unhelpful: {err}");
-        let err = grouped_matmul_dims(&input, &f32s(&[6, 12]), None).unwrap_err();
-        assert!(err.contains("rank 3"), "unhelpful: {err}");
     }
 
     #[test]

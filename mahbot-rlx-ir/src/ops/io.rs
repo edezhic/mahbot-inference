@@ -96,36 +96,4 @@ impl Graph {
             None,
         )
     }
-
-    pub fn fft(&mut self, x: NodeId, inverse: bool) -> NodeId {
-        self.fft_norm(x, inverse, crate::fft::FftNorm::Backward)
-    }
-
-    /// 1D FFT with explicit normalization mode.
-    pub fn fft_norm(&mut self, x: NodeId, inverse: bool, norm: crate::fft::FftNorm) -> NodeId {
-        self.fft_algo(x, inverse, norm, crate::fft::FftAlgo::Native)
-    }
-
-    /// 1D FFT with explicit normalization and algorithm (rounding) — see
-    /// [`crate::fft::FftAlgo`]; `FftAlgo::SCIPY` reproduces `scipy.fft` bits.
-    pub fn fft_algo(
-        &mut self,
-        x: NodeId,
-        inverse: bool,
-        norm: crate::fft::FftNorm,
-        algo: crate::fft::FftAlgo,
-    ) -> NodeId {
-        let s = self.shape(x).clone();
-        crate::fft::fft_meta(&s);
-        self.push(
-            Op::Fft {
-                inverse,
-                norm,
-                algo,
-            },
-            vec![x],
-            s,
-            None,
-        )
-    }
 }

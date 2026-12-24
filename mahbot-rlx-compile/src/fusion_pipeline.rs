@@ -11,24 +11,17 @@
 use mahbot_rlx_ir::OpKind;
 
 use crate::DeadCodeElimination;
-use crate::io_output_gate::SelectPeaksOnlyOutputs;
-use mahbot_rlx_fusion::control_flow::{LowerControlFlow, LowerIf};
 use mahbot_rlx_fusion::fk_fusion::{
-    DecomposeFusionRegions, FuseBatchPreprocess, FuseRegionPrologue, MarkBatchSliceRegions,
-    MarkTransformRegions,
+    DecomposeFusionRegions, FuseBatchPreprocess, MarkBatchSliceRegions,
 };
 use mahbot_rlx_fusion::fusion::{
-    FuseAdaLayerNorm, FuseAttentionBlock, FuseConvAffineAct, FuseConvBiasAct, FuseGatedResidual,
-    FuseMatMulBiasAct, FuseMatMulResidual, FuseResidualLN, FuseResidualRmsNorm, FuseRmsNormReshape,
-    FuseSharedInputMatMul, FuseSwiGLU, FuseSwiGLUDualMatmul, FuseTransformerLayer,
-    MarkElementwiseRegions, UnfuseElementwiseRegions,
+    FuseConvAffineAct, FuseConvBiasAct, FuseGatedResidual, FuseMatMulBiasAct, FuseResidualLN,
+    FuseResidualRmsNorm, FuseRmsNormReshape, FuseSharedInputMatMul, FuseSwiGLU,
+    FuseSwiGLUDualMatmul, MarkElementwiseRegions, UnfuseElementwiseRegions,
 };
 use mahbot_rlx_fusion::limits::{FusionLimits, with_fusion_limits};
-use mahbot_rlx_fusion::lower_dot_general::LowerDotGeneral;
 use mahbot_rlx_fusion::pass::{Pass, run_passes};
 use mahbot_rlx_ir::Graph;
-
-use crate::fusion_target::with_fusion_target;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FusionTarget {
@@ -46,7 +39,6 @@ pub struct FusionOptions {
     pub keep_elementwise_regions: bool,
     pub decompose_fusion_regions: bool,
     pub fk_fusion: bool,
-    pub fuse_region_prologue: bool,
     pub fuse_batch_preprocess: bool,
     pub native_fk_regions: bool,
     /// Activation codes (`activation_sub` numbering) the region kernel accepts;
@@ -54,8 +46,6 @@ pub struct FusionOptions {
     pub region_kernel_activation_subs: Option<&'static [u32]>,
     pub fusion_limits: FusionLimits,
     pub disable_conv_bias_act_fusion: bool,
-    /// Disable IO-gated peaks-only output selection (`RLX_NO_IO_PEAKS_OUTPUT`).
-    pub no_io_peaks_output: bool,
     pub no_weight_concat: bool,
 }
 
@@ -68,13 +58,11 @@ impl Default for FusionOptions {
             keep_elementwise_regions: false,
             decompose_fusion_regions: false,
             fk_fusion: true,
-            fuse_region_prologue: true,
             fuse_batch_preprocess: true,
             native_fk_regions: false,
             region_kernel_activation_subs: None,
             fusion_limits: FusionLimits::default(),
             disable_conv_bias_act_fusion: false,
-            no_io_peaks_output: false,
             no_weight_concat: false,
         }
     }
@@ -91,9 +79,6 @@ impl FusionOptions {
         if mahbot_rlx_ir::env::flag("RLX_NO_FK_FUSION") {
             self.fk_fusion = false;
         }
-        if !mahbot_rlx_ir::env::is_unset("RLX_FUSE_REGION_PROLOGUE") {
-            self.fuse_region_prologue = mahbot_rlx_ir::env::flag("RLX_FUSE_REGION_PROLOGUE");
-        }
         if !mahbot_rlx_ir::env::is_unset("RLX_FUSE_BATCH_PREPROCESS") {
             self.fuse_batch_preprocess = mahbot_rlx_ir::env::flag("RLX_FUSE_BATCH_PREPROCESS");
         }
@@ -105,9 +90,6 @@ impl FusionOptions {
         }
         if mahbot_rlx_ir::env::flag("RLX_DISABLE_CONV_BIAS_ACT_FUSION") {
             self.disable_conv_bias_act_fusion = true;
-        }
-        if mahbot_rlx_ir::env::flag("RLX_NO_IO_PEAKS_OUTPUT") {
-            self.no_io_peaks_output = true;
         }
         self
     }
@@ -187,23 +169,18 @@ pub fn fusion_passes_for_supported(
     target: FusionTarget,
 ) -> Vec<&'static dyn Pass> {
     let opts = opts.apply_native_fk_defaults(target);
-    let control: &'static dyn Pass = if supports_op(supported, OpKind::While) {
-        &LowerIf
-    } else {
-        &LowerControlFlow
-    };
     if opts.skip_fusion {
-        return vec![control, &LowerDotGeneral];
+        return Vec::new();
     }
     if opts.elementwise_only {
-        let mut passes: Vec<&'static dyn Pass> = vec![control, &LowerDotGeneral];
+        let mut passes: Vec<&'static dyn Pass> = Vec::new();
         if supports_op(supported, OpKind::ElementwiseRegion) && !opts.unfuse_elementwise_regions {
             passes.push(&MarkElementwiseRegions);
         }
         return finish_pipeline(passes);
     }
 
-    let mut passes: Vec<&'static dyn Pass> = vec![control, &LowerDotGeneral];
+    let mut passes: Vec<&'static dyn Pass> = Vec::new();
 
     if supports_op(supported, OpKind::FusedMatMulBiasAct)
         && !mahbot_rlx_ir::env::flag("RLX_DISABLE_MATMUL_BIAS_FUSION")
@@ -214,9 +191,6 @@ pub fn fusion_passes_for_supported(
         passes.push(&FuseConvBiasAct);
         passes.push(&FuseConvAffineAct);
     }
-    if supports_op(supported, OpKind::FusedAttentionBlock) {
-        passes.push(&FuseAttentionBlock);
-    }
     if !mahbot_rlx_ir::env::flag("RLX_DISABLE_RESIDUAL_LN_FUSION")
         && supports_op(supported, OpKind::FusedResidualLN)
     {
@@ -224,10 +198,6 @@ pub fn fusion_passes_for_supported(
     }
     if supports_op(supported, OpKind::FusedResidualRmsNorm) {
         passes.push(&FuseResidualRmsNorm);
-    }
-    // DiT adaLN-Zero — after residual-LN so the two do not compete for Add→LN.
-    if supports_op(supported, OpKind::AdaLayerNorm) {
-        passes.push(&FuseAdaLayerNorm);
     }
     // `RLX_DISABLE_GATED_RESIDUAL_FUSION=1` keeps the gated residual decomposed.
     if supports_op(supported, OpKind::GatedResidual)
@@ -237,21 +207,10 @@ pub fn fusion_passes_for_supported(
     }
     passes.push(&FuseRmsNormReshape);
 
-    if mahbot_rlx_ir::env::flag("RLX_ENABLE_FUSE_TRANSFORMER_LAYER")
-        && supports_op(supported, OpKind::FusedTransformerLayer)
-        && supports_op(supported, OpKind::FusedAttentionBlock)
-    {
-        passes.push(&FuseTransformerLayer);
-    }
-
     let no_weight_concat =
         opts.no_weight_concat || mahbot_rlx_ir::env::flag("RLX_NO_WEIGHT_CONCAT_FUSION");
     if supports_op(supported, OpKind::FusedSwiGLU) && !no_weight_concat {
         passes.push(&FuseSwiGLUDualMatmul);
-    }
-    // No backend claims `FusedMatMulResidual` today, so this never runs.
-    if supports_op(supported, OpKind::FusedMatMulResidual) {
-        passes.push(&FuseMatMulResidual);
     }
     if supports_op(supported, OpKind::MatMul)
         && !mahbot_rlx_ir::env::flag("RLX_NO_SHARED_INPUT_MATMUL")
@@ -270,17 +229,12 @@ pub fn fusion_passes_for_supported(
     }
     if opts.fk_fusion {
         passes.push(&MarkBatchSliceRegions);
-        passes.push(&MarkTransformRegions);
-        if opts.fuse_region_prologue {
-            passes.push(&FuseRegionPrologue);
-        }
         if opts.fuse_batch_preprocess {
             passes.push(&FuseBatchPreprocess);
         }
     }
-    let backend_native_fk = supports_op(supported, OpKind::TransformRegion)
-        && supports_op(supported, OpKind::BatchElementwiseRegion);
-    let keep_native_fk = opts.native_fk_regions && backend_native_fk;
+    let keep_native_fk =
+        opts.native_fk_regions && supports_op(supported, OpKind::BatchElementwiseRegion);
     if opts.decompose_fusion_regions || !keep_native_fk {
         passes.push(&DecomposeFusionRegions);
     }
@@ -293,66 +247,21 @@ pub fn fusion_passes_for_supported(
         passes.push(unfuse);
     }
 
-    if supports_op(supported, OpKind::Fft) && supports_op(supported, OpKind::WelchPeaks) {
-        passes.push(&SelectPeaksOnlyOutputs);
-    }
-
     finish_pipeline(passes)
-}
-
-pub fn should_fuse_with_target(
-    target: FusionTarget,
-    before: &crate::fusion_benefit::GraphIoProfile,
-    after: &crate::fusion_benefit::GraphIoProfile,
-) -> bool {
-    io_fusion_gate_for_target(target).should_fuse(before, after)
-}
-
-pub fn io_fusion_gate_for_target(target: FusionTarget) -> crate::fusion_benefit::IoFusionGate {
-    use crate::fusion_benefit::IoFusionGate;
-    match target {
-        FusionTarget::Wgpu => IoFusionGate {
-            dispatch_ns: 3_000.0,
-            roundtrip_ns: 30_000.0,
-            memory_bw: 100.0,
-            host_readback_bw: 40.0,
-            unified_memory: false,
-            host_thunk_penalty_ns: 25_000_000.0,
-            min_gain_ns: 10_000.0,
-        },
-        FusionTarget::Cpu => IoFusionGate {
-            dispatch_ns: 50.0,
-            roundtrip_ns: 0.0,
-            memory_bw: 50.0,
-            host_readback_bw: 50.0,
-            unified_memory: true,
-            host_thunk_penalty_ns: 0.0,
-            min_gain_ns: 0.0,
-        },
-    }
 }
 
 pub(crate) const DEFAULT_SUPPORTED: &[OpKind] = {
     use OpKind::*;
-    // `FusedMatMulResidual` is deliberately absent: no backend claims it.
     &[
         MatMul,
-        DotGeneral,
         ElementwiseRegion,
-        TransformRegion,
         BatchElementwiseRegion,
         FusedSwiGLU,
         FusedMatMulBiasAct,
         FusedConvBiasAct,
         FusedResidualLN,
         FusedResidualRmsNorm,
-        FusedAttentionBlock,
-        FusedTransformerLayer,
-        AdaLayerNorm,
         GatedResidual,
-        Fft,
-        WelchPeaks,
-        While,
     ]
 };
 
@@ -373,12 +282,9 @@ pub fn run_fusion_pipeline(
     let limits = opts.fusion_limits;
     let region_kernel_activation_subs = opts.region_kernel_activation_subs;
     let passes = fusion_passes_for_supported(supported, opts, target);
-    with_fusion_target(target, || {
-        with_fusion_limits(limits, || {
-            mahbot_rlx_fusion::with_region_kernel_activation_subs(
-                region_kernel_activation_subs,
-                || run_passes(graph, &passes, false),
-            )
+    with_fusion_limits(limits, || {
+        mahbot_rlx_fusion::with_region_kernel_activation_subs(region_kernel_activation_subs, || {
+            run_passes(graph, &passes, false)
         })
     })
 }
@@ -389,71 +295,5 @@ impl FusionOptions {
             FusionTarget::Cpu => Self::for_cpu(),
             FusionTarget::Wgpu => Self::for_wgpu(),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Mutex;
-
-    static ENV_FK_TEST_LOCK: Mutex<()> = Mutex::new(());
-
-    fn env_fk_lock() -> std::sync::MutexGuard<'static, ()> {
-        ENV_FK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    #[test]
-    fn run_fusion_pipeline_honours_the_region_kernel_activation_set() {
-        use mahbot_rlx_ir::Op;
-        use mahbot_rlx_ir::op::{Activation, RegionPrologue};
-
-        const RELU_SUB: u32 = 3;
-        static RELU_ONLY: [u32; 1] = [RELU_SUB];
-        assert_eq!(
-            mahbot_rlx_ir::region_encode::activation_sub(Activation::Relu),
-            RELU_SUB
-        );
-
-        let _lock = env_fk_lock();
-        let has_prologue_region = |g: &Graph| {
-            g.nodes().iter().any(|n| {
-                matches!(
-                    n.op,
-                    Op::ElementwiseRegion {
-                        prologue: RegionPrologue::ResizeNearest2x,
-                        ..
-                    }
-                )
-            })
-        };
-        let run = |subs| {
-            run_fusion_pipeline(
-                mahbot_rlx_fusion::fk_graphs::resize_activation_graph(
-                    "resize_round",
-                    Activation::Round,
-                    1,
-                    3,
-                    8,
-                    8,
-                ),
-                FusionTarget::Wgpu,
-                DEFAULT_SUPPORTED,
-                FusionOptions {
-                    region_kernel_activation_subs: subs,
-                    ..FusionOptions::for_target(FusionTarget::Wgpu)
-                },
-            )
-        };
-
-        assert!(
-            !has_prologue_region(&run(Some(&RELU_ONLY))),
-            "the set a caller passes must reach the passes through this entry point"
-        );
-        assert!(
-            has_prologue_region(&run(None)),
-            "with no set the same chain is still fused, so the assertion above is \
-             about the judgement and not the shape"
-        );
     }
 }

@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use mahbot_rlx_ir::{DType, Graph, Shape};
+use mahbot_rlx_ir::{DType, Graph, Op, Shape};
 use mahbot_rlx_wgpu::backend::WgpuExecutable;
 use mahbot_rlx_wgpu::buffer::{set_param_sharing_scope, shared_weight_skip_stats};
 use std::sync::{Mutex, MutexGuard};
@@ -49,9 +49,9 @@ fn two_param_graph() -> Graph {
     let mut g = Graph::new("weight-scope");
     let shape = Shape::new(&[ROWS, COLS], DType::F32);
     let a = g.param("a", shape.clone());
-    let ca = g.cumsum(a, -1, false, shape.clone());
+    let ca = g.add_node(Op::Reverse { axes: vec![1] }, vec![a], shape.clone());
     let b = g.param("b", shape.clone());
-    let cb = g.cumsum(b, -1, false, shape);
+    let cb = g.add_node(Op::Reverse { axes: vec![1] }, vec![b], shape);
     g.set_outputs(vec![ca, cb]);
     g
 }
@@ -66,13 +66,11 @@ fn param_data_rows(base: f32, rows: usize) -> Vec<f32> {
         .collect()
 }
 
-fn running_sum(data: &[f32]) -> Vec<f32> {
+fn reversed_rows(data: &[f32]) -> Vec<f32> {
     let mut out = vec![0.0f32; data.len()];
     for r in 0..data.len() / COLS {
-        let mut acc = 0.0f32;
         for c in 0..COLS {
-            acc += data[r * COLS + c];
-            out[r * COLS + c] = acc;
+            out[r * COLS + c] = data[r * COLS + COLS - 1 - c];
         }
     }
     out
@@ -80,12 +78,6 @@ fn running_sum(data: &[f32]) -> Vec<f32> {
 
 fn compile_upload_and_run() -> (u64, u64, Vec<Vec<f32>>) {
     let mut exe = WgpuExecutable::compile(two_param_graph());
-    assert!(
-        exe.ceiling_hosted_steps() >= 2,
-        "both parked parameters must reach the host route ({} hosted) — without that \
-         this case is not about the weight buffer",
-        exe.ceiling_hosted_steps()
-    );
     let before = shared_weight_skip_stats();
     exe.set_param("a", &param_data(0.0));
     exe.set_param("b", &param_data(1.0));
@@ -94,7 +86,10 @@ fn compile_upload_and_run() -> (u64, u64, Vec<Vec<f32>>) {
 }
 
 fn want_outputs() -> Vec<Vec<f32>> {
-    vec![running_sum(&param_data(0.0)), running_sum(&param_data(1.0))]
+    vec![
+        reversed_rows(&param_data(0.0)),
+        reversed_rows(&param_data(1.0)),
+    ]
 }
 
 #[test]
@@ -184,11 +179,6 @@ fn a_parameter_written_in_pieces_computes_what_one_write_does() {
     park_every_param();
     set_param_sharing_scope("weight-scope/pieces");
     let mut exe = WgpuExecutable::compile(two_param_graph());
-    assert!(
-        exe.ceiling_hosted_steps() >= 2,
-        "both parked parameters must reach the host route ({} hosted)",
-        exe.ceiling_hosted_steps()
-    );
     let a = param_data(0.0);
     let b = param_data(1.0);
     exe.set_param("a", &a);

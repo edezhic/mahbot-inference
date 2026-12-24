@@ -9,10 +9,6 @@ use crate::shape::Shape;
 
 pub const REGION_META_INPUT_WORDS: usize = 16;
 pub const REGION_META_CHAIN_WORDS: usize = 128;
-pub const REGION_META_TAIL_WORDS: usize = 6;
-pub const REGION_META_WORDS: usize =
-    REGION_META_INPUT_WORDS + REGION_META_CHAIN_WORDS + REGION_META_TAIL_WORDS;
-
 /// Max batch slices for the single-launch batch region kernel.
 pub const FK_BATCH_SINGLE_KERNEL_MAX: usize = 64;
 
@@ -22,41 +18,8 @@ pub fn fk_batch_single_kernel_enabled() -> bool {
 }
 
 /// Whether `BatchElementwiseRegion` should use one batch-region launch.
-pub fn fk_batch_use_single_launch(num_batch: usize, prologue: RegionPrologue) -> bool {
-    fk_batch_single_kernel_enabled()
-        && prologue == RegionPrologue::None
-        && num_batch <= FK_BATCH_SINGLE_KERNEL_MAX
-}
-
-pub const REGION_PROLOGUE_NONE: u32 = 0;
-pub const REGION_PROLOGUE_RESIZE_NEAREST_2X_NCHW: u32 = 1;
-
-/// NCHW output dimensions for prologue kernels (`n,c,h,w`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RegionNchwDims {
-    pub n: u32,
-    pub c: u32,
-    pub h: u32,
-    pub w: u32,
-}
-
-impl RegionNchwDims {
-    pub fn from_shape(shape: &Shape) -> Option<Self> {
-        if shape.rank() != 4 {
-            return None;
-        }
-        Some(Self {
-            n: shape.dim(0).unwrap_static() as u32,
-            c: shape.dim(1).unwrap_static() as u32,
-            h: shape.dim(2).unwrap_static() as u32,
-            w: shape.dim(3).unwrap_static() as u32,
-        })
-    }
-
-    /// Linear element count for an NCHW tensor.
-    pub fn num_elements(self) -> u32 {
-        self.n * self.c * self.h * self.w
-    }
+pub fn fk_batch_use_single_launch(num_batch: usize) -> bool {
+    fk_batch_single_kernel_enabled() && num_batch <= FK_BATCH_SINGLE_KERNEL_MAX
 }
 
 /// Encode operand for region chain steps (shared across CPU and wgpu).
@@ -120,17 +83,6 @@ pub fn binary_sub(b: BinaryOp) -> u32 {
     }
 }
 
-pub fn compare_sub(c: CmpOp) -> u32 {
-    match c {
-        CmpOp::Eq => 0,
-        CmpOp::Ne => 1,
-        CmpOp::Lt => 2,
-        CmpOp::Le => 3,
-        CmpOp::Gt => 4,
-        CmpOp::Ge => 5,
-    }
-}
-
 /// Pack chain steps into 128 u32 words.
 pub fn encode_chain_steps(chain: &[ChainStep]) -> [u32; REGION_META_CHAIN_WORDS] {
     let mut chain_enc = [0u32; REGION_META_CHAIN_WORDS];
@@ -147,18 +99,6 @@ pub fn encode_chain_steps(chain: &[ChainStep]) -> [u32; REGION_META_CHAIN_WORDS]
                 encode_chain_operand(l),
                 encode_chain_operand(r),
             ),
-            ChainStep::Compare(op, l, r) => (
-                3u32,
-                compare_sub(*op),
-                encode_chain_operand(l),
-                encode_chain_operand(r),
-            ),
-            ChainStep::Where(c, t, f) => (
-                4u32,
-                encode_chain_operand(c),
-                encode_chain_operand(t),
-                encode_chain_operand(f),
-            ),
         };
         chain_enc[base] = kind;
         chain_enc[base + 1] = sub;
@@ -166,29 +106,6 @@ pub fn encode_chain_steps(chain: &[ChainStep]) -> [u32; REGION_META_CHAIN_WORDS]
         chain_enc[base + 3] = rhs;
     }
     chain_enc
-}
-
-/// Prologue tag + NCHW shape + external input index for the region output tensor.
-pub fn encode_prologue_tail(
-    prologue: RegionPrologue,
-    out_shape: &Shape,
-    prologue_input: u32,
-) -> [u32; REGION_META_TAIL_WORDS] {
-    let mut tail = [0u32; REGION_META_TAIL_WORDS];
-    match prologue {
-        RegionPrologue::None => {}
-        RegionPrologue::ResizeNearest2x => {
-            if let Some(d) = RegionNchwDims::from_shape(out_shape) {
-                tail[0] = REGION_PROLOGUE_RESIZE_NEAREST_2X_NCHW;
-                tail[1] = d.n;
-                tail[2] = d.c;
-                tail[3] = d.h;
-                tail[4] = d.w;
-            }
-        }
-    }
-    tail[5] = prologue_input.min(15);
-    tail
 }
 
 /// Per-slice output shape for [`Op::BatchElementwiseRegion`] (batch axis 0 ? 1).
@@ -274,14 +191,9 @@ fn region_input_slots(chain: &[ChainStep]) -> u32 {
     for step in chain {
         match step {
             ChainStep::Activation(_, x) | ChainStep::Cast(_, x) => mark(&mut slots, *x),
-            ChainStep::Binary(_, l, r) | ChainStep::Compare(_, l, r) => {
+            ChainStep::Binary(_, l, r) => {
                 mark(&mut slots, *l);
                 mark(&mut slots, *r);
-            }
-            ChainStep::Where(c, t, f) => {
-                mark(&mut slots, *c);
-                mark(&mut slots, *t);
-                mark(&mut slots, *f);
             }
         }
     }
@@ -315,42 +227,33 @@ fn divisor_is_equivalent(expected: u32, stored: u32, output: &Shape) -> bool {
 }
 
 pub fn region_modulus_refusals(graph: &crate::Graph, node: &crate::Node) -> Vec<String> {
-    let (chain, declared, scalar_input_mask, input_modulus, prologue, prologue_input, batch) =
-        match &node.op {
-            Op::ElementwiseRegion {
-                chain,
-                num_inputs,
-                scalar_input_mask,
-                input_modulus,
-                prologue,
-                prologue_input,
-            } => (
-                chain,
-                *num_inputs as usize,
-                *scalar_input_mask,
-                input_modulus,
-                *prologue,
-                *prologue_input as usize,
-                false,
-            ),
-            Op::BatchElementwiseRegion {
-                chain,
-                num_batch_inputs,
-                scalar_input_mask,
-                input_modulus,
-                prologue,
-                prologue_input,
-            } => (
-                chain,
-                *num_batch_inputs as usize,
-                *scalar_input_mask,
-                input_modulus,
-                *prologue,
-                *prologue_input as usize,
-                true,
-            ),
-            _ => return Vec::new(),
-        };
+    let (chain, declared, scalar_input_mask, input_modulus, batch) = match &node.op {
+        Op::ElementwiseRegion {
+            chain,
+            num_inputs,
+            scalar_input_mask,
+            input_modulus,
+        } => (
+            chain,
+            *num_inputs as usize,
+            *scalar_input_mask,
+            input_modulus,
+            false,
+        ),
+        Op::BatchElementwiseRegion {
+            chain,
+            num_batch_inputs,
+            scalar_input_mask,
+            input_modulus,
+        } => (
+            chain,
+            *num_batch_inputs as usize,
+            *scalar_input_mask,
+            input_modulus,
+            true,
+        ),
+        _ => return Vec::new(),
+    };
     // Report rather than index past the divisor array. A batch region's count names
     // slices of one operand, not operand slots, so it is not bounded by that array.
     if !batch && declared > REGION_META_INPUT_WORDS {
@@ -365,7 +268,6 @@ pub fn region_modulus_refusals(graph: &crate::Graph, node: &crate::Node) -> Vec<
         let slot = if batch { 0 } else { i };
         if read & (1 << slot) == 0
             || scalar_input_mask & (1 << slot) != 0
-            || (prologue != RegionPrologue::None && slot == prologue_input)
             || (id.0 as usize) >= graph.len()
         {
             continue;
@@ -385,24 +287,6 @@ pub fn region_modulus_refusals(graph: &crate::Graph, node: &crate::Node) -> Vec<
         }
     }
     refusals
-}
-
-/// Full device metadata buffer for [`Op::ElementwiseRegion`].
-pub fn encode_elementwise_region_meta(
-    input_offs: &[u32; REGION_META_INPUT_WORDS],
-    chain: &[ChainStep],
-    prologue: RegionPrologue,
-    out_shape: &Shape,
-    prologue_input: u32,
-) -> [u32; REGION_META_WORDS] {
-    let mut meta = [0u32; REGION_META_WORDS];
-    meta[..REGION_META_INPUT_WORDS].copy_from_slice(input_offs);
-    meta[REGION_META_INPUT_WORDS..REGION_META_INPUT_WORDS + REGION_META_CHAIN_WORDS]
-        .copy_from_slice(&encode_chain_steps(chain));
-    let tail = encode_prologue_tail(prologue, out_shape, prologue_input);
-    let tail_start = REGION_META_INPUT_WORDS + REGION_META_CHAIN_WORDS;
-    meta[tail_start..tail_start + REGION_META_TAIL_WORDS].copy_from_slice(&tail);
-    meta
 }
 
 pub const WGSL_REGION_KERNEL_ACTIVATION_SUBS: &[u32] = &[
@@ -445,8 +329,6 @@ mod tests {
                 num_inputs: 17,
                 scalar_input_mask: 0,
                 input_modulus: [0; 16],
-                prologue: RegionPrologue::None,
-                prologue_input: 0,
             },
             inputs,
             shape.clone(),
@@ -475,8 +357,6 @@ mod tests {
                     num_inputs: 2,
                     scalar_input_mask: 0,
                     input_modulus: modulus,
-                    prologue: RegionPrologue::None,
-                    prologue_input: 0,
                 },
                 vec![x, bias],
                 Shape::new(&[1, 64, 1, 32], DType::F32),

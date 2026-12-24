@@ -123,7 +123,6 @@ pub(crate) fn compile_sample(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) ->
                 outer: batch as u32,
                 reduced: vocab as u32,
                 inner: 1,
-                is_max: true,
             };
         }
         Thunk::Sample {
@@ -139,166 +138,7 @@ pub(crate) fn compile_sample(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) ->
     }
 }
 
-pub(crate) fn compile_rng_normal(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
-    let CompileCtx { arena, .. } = *cx;
-    let Op::RngNormal {
-        mean,
-        scale,
-        key,
-        op_seed,
-    } = &node.op
-    else {
-        unreachable!()
-    };
-    Thunk::RngNormal {
-        dst: node_offset(arena, node.id),
-        len: node.shape.num_elements().unwrap_or(0) as u32,
-        mean: *mean,
-        scale: *scale,
-        key: *key,
-        op_seed: *op_seed,
-    }
-}
-
-pub(crate) fn compile_rng_uniform(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
-    let CompileCtx { arena, .. } = *cx;
-    let Op::RngUniform {
-        low,
-        high,
-        key,
-        op_seed,
-    } = &node.op
-    else {
-        unreachable!()
-    };
-    Thunk::RngUniform {
-        dst: node_offset(arena, node.id),
-        len: node.shape.num_elements().unwrap_or(0) as u32,
-        low: *low,
-        high: *high,
-        key: *key,
-        op_seed: *op_seed,
-    }
-}
-
-pub(crate) fn compile_cumsum(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
-    let CompileCtx { arena, .. } = *cx;
-    let Op::Cumsum { axis, exclusive } = &node.op else {
-        unreachable!()
-    };
-    {
-        // For now CPU only supports last-axis cumsum (the common case for sampling / ragged offsets).
-        let rank = node.shape.rank();
-        let ax = if *axis < 0 {
-            (rank as i32 + axis) as usize
-        } else {
-            *axis as usize
-        };
-        assert_eq!(
-            ax,
-            rank - 1,
-            "Cumsum only supports the last axis on CPU today"
-        );
-        let cols = node.shape.dim(ax).unwrap_static();
-        let total = node.shape.num_elements().unwrap();
-        Thunk::Cumsum {
-            src: node_offset(arena, node.inputs[0]),
-            dst: node_offset(arena, node.id),
-            rows: (total / cols) as u32,
-            cols: cols as u32,
-            exclusive: *exclusive,
-            dtype: node.shape.dtype(),
-        }
-    }
-}
-
-/// Compile `Op::{CumProd, CumMax}` to a last-axis [`Thunk::CumScan`] (mirrors [`compile_cumsum`];
-/// higher-axis scans lower via transpose upstream).
-pub(crate) fn compile_cum_scan(node: &mahbot_rlx_ir::Node, arena: &crate::arena::Arena) -> Thunk {
-    let (axis, exclusive, is_max) = match &node.op {
-        Op::CumProd { axis, exclusive } => (*axis, *exclusive, false),
-        Op::CumMax { axis, exclusive } => (*axis, *exclusive, true),
-        _ => unreachable!(),
-    };
-    let rank = node.shape.rank();
-    let ax = if axis < 0 {
-        (rank as i32 + axis) as usize
-    } else {
-        axis as usize
-    };
-    assert_eq!(
-        ax,
-        rank - 1,
-        "CumProd/CumMax only support the last axis on CPU"
-    );
-    let cols = node.shape.dim(ax).unwrap_static();
-    let total = node.shape.num_elements().unwrap();
-    Thunk::CumScan {
-        src: node_offset(arena, node.inputs[0]),
-        dst: node_offset(arena, node.id),
-        rows: (total / cols) as u32,
-        cols: cols as u32,
-        exclusive,
-        is_max,
-    }
-}
-
 #[inline(always)]
-pub(crate) fn exec_cum_scan(t: &Thunk, base: *mut u8) {
-    let Thunk::CumScan {
-        src,
-        dst,
-        rows,
-        cols,
-        exclusive,
-        is_max,
-    } = t
-    else {
-        unreachable!()
-    };
-    let (rows, cols) = (*rows as usize, *cols as usize);
-    unsafe {
-        let s = sl(*src, base, rows * cols);
-        let d = sl_mut(*dst, base, rows * cols);
-        for r in 0..rows {
-            // Identity: 1 for product, -inf for max.
-            let mut acc = if *is_max { f32::NEG_INFINITY } else { 1.0 };
-            for c in 0..cols {
-                let v = s[r * cols + c];
-                if *exclusive {
-                    d[r * cols + c] = acc;
-                    acc = if *is_max { acc.max(v) } else { acc * v };
-                } else {
-                    acc = if *is_max { acc.max(v) } else { acc * v };
-                    d[r * cols + c] = acc;
-                }
-            }
-        }
-    }
-}
-
-pub(crate) fn compile_top_k(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
-    let CompileCtx { graph, arena, .. } = *cx;
-    let Op::TopK { k } = &node.op else {
-        unreachable!()
-    };
-    {
-        let in_shape = &graph.node(node.inputs[0]).shape;
-        let rank = in_shape.rank();
-        let axis_dim = in_shape.dim(rank - 1).unwrap_static();
-        let outer = in_shape.num_elements().unwrap() / axis_dim;
-        let indices_i64 = u8::from(graph.node(node.id).shape.dtype() == mahbot_rlx_ir::DType::I64);
-        Thunk::TopK {
-            src: node_offset(arena, node.inputs[0]),
-            dst: node_offset(arena, node.id),
-            outer: outer as u32,
-            axis_dim: axis_dim as u32,
-            k: *k as u32,
-            indices_i64,
-        }
-    }
-}
-
 pub(crate) fn compile_reduce(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::Reduce {
@@ -364,71 +204,6 @@ pub(crate) fn compile_reduce(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) ->
                     op: *op,
                 }
             }
-        }
-    }
-}
-
-/// Compile `Op::Histogram` to a `Thunk::Histogram`.
-pub(crate) fn compile_histogram(
-    node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-) -> Thunk {
-    let Op::Histogram { bins, min, max } = &node.op else {
-        unreachable!()
-    };
-    let in_shape = &graph.node(node.inputs[0]).shape;
-    let n = in_shape.num_elements().unwrap_or(0);
-    Thunk::Histogram {
-        src: node_offset(arena, node.inputs[0]),
-        dst: node_offset(arena, node.id),
-        n: n as u32,
-        bins: *bins as u32,
-        min: *min,
-        max: *max,
-    }
-}
-
-/// Bucket `n` input elements into `bins` equal-width buckets over `[min, max]`.
-#[inline(always)]
-pub(crate) fn exec_histogram(t: &Thunk, base: *mut u8) {
-    let Thunk::Histogram {
-        src,
-        dst,
-        n,
-        bins,
-        min,
-        max,
-    } = t
-    else {
-        unreachable!()
-    };
-    let n = *n as usize;
-    let bins = *bins as usize;
-    let min = *min;
-    let max = *max;
-    unsafe {
-        let inp = sl(*src, base, n);
-        let out = sl_mut(*dst, base, bins);
-        for b in out.iter_mut() {
-            *b = 0.0;
-        }
-        // Degenerate range (bins == 0 or max <= min): leave counts at zero.
-        let range_valid = max > min;
-        if bins == 0 || !range_valid {
-            return;
-        }
-        let inv_width = bins as f32 / (max - min);
-        for &v in inp {
-            if v.is_nan() || v < min || v > max {
-                continue;
-            }
-            // `(f32 as usize)` truncates toward zero == floor for v >= min.
-            let mut idx = ((v - min) * inv_width) as usize;
-            if idx >= bins {
-                idx = bins - 1; // v == max (or FP rounding at the top edge)
-            }
-            out[idx] += 1.0;
         }
     }
 }
@@ -525,67 +300,6 @@ pub(crate) fn softmax_strided(data: &mut [f32], outer: usize, cols: usize, inner
             }
             i0 += len;
         }
-    }
-}
-
-#[inline(always)]
-pub(crate) fn exec_cumsum(t: &Thunk, base: *mut u8) {
-    let Thunk::Cumsum {
-        src,
-        dst,
-        rows,
-        cols,
-        exclusive,
-        dtype,
-    } = t
-    else {
-        unreachable!()
-    };
-    unsafe {
-        cumsum_typed(
-            base,
-            *src,
-            *dst,
-            *rows as usize,
-            *cols as usize,
-            *exclusive,
-            *dtype,
-        );
-    }
-}
-
-/// Row-wise cumulative sum along the last axis, honoring the element dtype.
-pub(crate) unsafe fn cumsum_typed(
-    base: *mut u8,
-    src: usize,
-    dst: usize,
-    rows: usize,
-    cols: usize,
-    exclusive: bool,
-    dtype: mahbot_rlx_ir::DType,
-) {
-    macro_rules! scan {
-        ($sl:expr, $slm:expr, $zero:expr) => {{
-            let s = $sl(src, base, rows * cols);
-            let d = $slm(dst, base, rows * cols);
-            for r in 0..rows {
-                let mut acc = $zero;
-                for c in 0..cols {
-                    if exclusive {
-                        d[r * cols + c] = acc;
-                        acc += s[r * cols + c];
-                    } else {
-                        acc += s[r * cols + c];
-                        d[r * cols + c] = acc;
-                    }
-                }
-            }
-        }};
-    }
-    match dtype {
-        mahbot_rlx_ir::DType::I64 => scan!(sl_i64, sl_mut_i64, 0i64),
-        mahbot_rlx_ir::DType::I32 => scan!(sl_i32, sl_mut_i32, 0i32),
-        _ => scan!(sl, sl_mut, 0.0f32),
     }
 }
 
@@ -741,7 +455,6 @@ pub(crate) fn exec_arg_reduce(t: &Thunk, base: *mut u8) {
         outer,
         reduced,
         inner,
-        is_max,
     } = t
     else {
         unreachable!()
@@ -761,8 +474,7 @@ pub(crate) fn exec_arg_reduce(t: &Thunk, base: *mut u8) {
                     let mut best_idx = 0usize;
                     for r in 1..reduced {
                         let v = inp[o * reduced * inner + r * inner + i];
-                        let better = if *is_max { v > best } else { v < best };
-                        if better {
+                        if v > best {
                             best = v;
                             best_idx = r;
                         }
@@ -774,14 +486,13 @@ pub(crate) fn exec_arg_reduce(t: &Thunk, base: *mut u8) {
     }
 }
 
-/// Reference for `Op::ArgMax`/`Op::ArgMin` (f32-encoded indices, first-hit tie-break).
+/// Reference for `Op::ArgMax` (f32-encoded indices, first-hit tie-break).
 pub unsafe fn execute_argreduce_f32(
     src: usize,
     dst: usize,
     outer: usize,
     reduced: usize,
     inner: usize,
-    is_max: bool,
     base: *mut u8,
 ) {
     let bptr = base as usize;
@@ -794,8 +505,7 @@ pub unsafe fn execute_argreduce_f32(
                 let mut best_idx = 0usize;
                 for r in 1..reduced {
                     let v = inp[o * reduced * inner + r * inner + i];
-                    let better = if is_max { v > best } else { v < best };
-                    if better {
+                    if v > best {
                         best = v;
                         best_idx = r;
                     }

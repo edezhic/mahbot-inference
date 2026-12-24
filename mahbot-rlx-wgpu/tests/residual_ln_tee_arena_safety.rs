@@ -32,7 +32,13 @@ fn build(rows: usize, cols: usize) -> Graph {
         vec![n, s],
         Shape::new(&[rows, cols], DType::F32),
     );
-    let small_b = g.tile_(small2, vec![rows, 1]);
+    let small_b = g.add_node(
+        Op::Expand {
+            target_shape: vec![rows as i64, cols as i64],
+        },
+        vec![small2],
+        Shape::new(&[rows, cols], DType::F32),
+    );
     let out = g.add(out, small_b);
     g.set_outputs(vec![out]);
     g

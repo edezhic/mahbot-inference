@@ -9,7 +9,6 @@
 pub struct ExecutableCapabilities {
     /// [`crate::ExecutableGraph::clone_box`] is implemented (not the default panic).
     pub clone: bool,
-    pub moe: bool,
     /// Persistent named handles (`bind_handle` / `read_handle`).
     pub persistent_handles: bool,
     /// GPU-resident input handles (`bind_gpu_handle`, feeds, …).
@@ -28,7 +27,6 @@ impl ExecutableCapabilities {
     /// All bits clear — every optional hook is a no-op / unsupported.
     pub const NONE: Self = Self {
         clone: false,
-        moe: false,
         persistent_handles: false,
         gpu_handles: false,
         kv_resident: false,
@@ -42,9 +40,6 @@ impl ExecutableCapabilities {
         let mut out = Vec::new();
         if self.clone {
             out.push("clone");
-        }
-        if self.moe {
-            out.push("moe");
         }
         if self.persistent_handles {
             out.push("persistent_handles");
