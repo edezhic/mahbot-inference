@@ -3920,12 +3920,6 @@ pub const MEL_SAMPLE_RATE: f64 = 16000.0;
 pub const MEL_WINDOW: usize = 400;
 pub const MEL_HOP: usize = 160;
 
-pub fn hann_window(n: usize) -> Vec<f32> {
-    (0..n)
-        .map(|i| (0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / n as f64).cos()) as f32)
-        .collect()
-}
-
 pub fn dft_matrices(n: usize) -> (Vec<f32>, Vec<f32>) {
     let n_freq = n / 2 + 1;
     let mut cos = vec![0f32; n * n_freq];
@@ -3978,7 +3972,7 @@ impl LayerStage for MelStage {
 
         let w = ctx.synth_param(
             "mel.window",
-            hann_window(n),
+            crate::host::hann_window(n),
             Shape::new(&[1, n], DType::F32),
         );
         let w = emit::expand(ctx, w, &[batch * raw, n]);

@@ -190,14 +190,7 @@ impl FrontEnd {
         let mut re = vec![0f32; self.fft.half];
         let mut im = vec![0f32; self.fft.half];
         let at = |index: usize| -> f32 {
-            let i = index as isize - pad as isize;
-            if i < 0 {
-                samples[(-i) as usize]
-            } else if (i as usize) < samples.len() {
-                samples[i as usize]
-            } else {
-                samples[2 * samples.len() - 2 - i as usize]
-            }
+            samples[crate::host::reflect_index(index as isize - pad as isize, samples.len())]
         };
         for t in from..to {
             for (j, slot) in frame.iter_mut().enumerate() {

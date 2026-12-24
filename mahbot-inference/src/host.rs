@@ -730,6 +730,27 @@ impl Fft {
     }
 }
 
+/// A Hann window of `n` points: `0.5 - 0.5 * cos(2π i / n)`.
+pub fn hann_window(n: usize) -> Vec<f32> {
+    (0..n)
+        .map(|i| (0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / n as f64).cos()) as f32)
+        .collect()
+}
+
+/// Reflects a padded position into `0..len`. `position` must lie in the reflected range
+/// `-(len - 1) ..= 2 * (len - 1)`, which callers guarantee with `len > pad`.
+pub(crate) fn reflect_index(position: isize, len: usize) -> usize {
+    debug_assert!(len > 0);
+    debug_assert!(position >= -(len as isize - 1) && position <= 2 * len as isize - 2);
+    if position < 0 {
+        (-position) as usize
+    } else if position as usize >= len {
+        2 * len - 2 - position as usize
+    } else {
+        position as usize
+    }
+}
+
 pub fn mel_24k(samples: &[f32]) -> Result<(Vec<f32>, usize)> {
     const N: usize = 1024;
     const HOP: usize = 256;
@@ -743,21 +764,11 @@ pub fn mel_24k(samples: &[f32]) -> Result<(Vec<f32>, usize)> {
         );
     }
     let mut padded = vec![0f32; samples.len() + 2 * PAD];
-    for i in 0..padded.len() {
-        let src = i as isize - PAD as isize;
-        let j = if src < 0 {
-            (-src) as usize
-        } else if src as usize >= samples.len() {
-            2 * samples.len() - 2 - src as usize
-        } else {
-            src as usize
-        };
-        padded[i] = samples[j.min(samples.len() - 1)];
+    for (i, slot) in padded.iter_mut().enumerate() {
+        *slot = samples[reflect_index(i as isize - PAD as isize, samples.len())];
     }
     let frames = (padded.len().saturating_sub(N)) / HOP + 1;
-    let window: Vec<f32> = (0..N)
-        .map(|i| (0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / N as f64).cos()) as f32)
-        .collect();
+    let window = hann_window(N);
     let n_freq = N / 2 + 1;
     let fb = mel_filters(BINS, n_freq, 24_000.0, 12_000.0);
     let mut out = vec![0f32; BINS * frames];
