@@ -37,7 +37,7 @@ impl ExecutableCapabilities {
         active_extent: false,
     };
 
-    /// Human-readable list of enabled capability names (for `device_report`).
+    /// Human-readable list of enabled capability names.
     pub fn enabled_names(self) -> Vec<&'static str> {
         let mut out = Vec::new();
         if self.clone {

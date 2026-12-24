@@ -21,10 +21,8 @@ pub mod step_profile;
 pub mod supported_ops;
 pub mod tuning;
 pub use supported_ops::SUPPORTED_OPS;
-pub mod bandwidth;
 pub mod buffer;
 pub mod builtin_gpu_kernels;
-pub mod calibrate;
 pub mod compile_report;
 pub mod config;
 pub use config::{

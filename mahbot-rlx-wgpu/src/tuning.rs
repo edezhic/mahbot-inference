@@ -52,8 +52,8 @@ pub fn tuning_overrides_applied() -> usize {
 }
 
 /// Read the persisted overrides into the process table. Failures are silent by design: an
-/// unreadable or newer-format cache must degrade to the compile-time defaults — here,
-/// `cost::pick_sgemm`'s existing cascade — rather than take the process down.
+/// unreadable or newer-format cache must degrade to the compile-time defaults rather than take
+/// the process down.
 pub fn ensure_tuning_cache_loaded() {
     static LOADED: OnceLock<()> = OnceLock::new();
 

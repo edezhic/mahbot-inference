@@ -68,7 +68,6 @@ pub const COPY_WGSL: &str = include_str!("copy.wgsl");
 pub const COPY_VEC4_WGSL: &str = include_str!("copy_vec4.wgsl");
 pub const COPY_FROM_SLAB_WGSL: &str = include_str!("copy_from_slab.wgsl");
 pub const COPY_FROM_SLAB_VEC4_WGSL: &str = include_str!("copy_from_slab_vec4.wgsl");
-pub const STREAM_READ_WGSL: &str = include_str!("stream_read.wgsl");
 pub const CAST_WGSL: &str = include_str!("cast.wgsl");
 pub const COMPLEX_CAST_WGSL: &str = include_str!("complex_cast.wgsl");
 pub const BINARY_C64_WGSL: &str = include_str!("binary_c64.wgsl");
@@ -2129,28 +2128,6 @@ fn build_kernel_ro_u_ro_rw(
     )
 }
 
-/// Read-only stream (`stream_read.wgsl`): binding 0 is the read-only source, binding 1 params,
-/// binding 2 the one-f32-per-workgroup sink that keeps the loads live. Binding 0 has to be `read`:
-/// the figure the probe takes is a read stream, and the shader must not be able to write it.
-fn build_kernel_ro_u_rw(
-    device: &wgpu::Device,
-    label: &'static str,
-    wgsl: &str,
-    entry_point: &'static str,
-) -> Kernel {
-    kernel_with(
-        device,
-        label,
-        wgsl,
-        entry_point,
-        &[
-            buffer_entry(0, STORAGE_RO),
-            buffer_entry(1, UNIFORM),
-            buffer_entry(2, STORAGE_RW),
-        ],
-    )
-}
-
 fn build_kernel_rw_u_rw(
     device: &wgpu::Device,
     label: &'static str,
@@ -2194,8 +2171,7 @@ fn build_kernel_coop_f16_vk(
 /// reported *synchronously* to the device's error handler, and this crate installs none on native,
 /// so wgpu's default handler panics. An error scope is what turns that report into a value —
 /// `push_error_scope` opens one, the refusal is delivered to the innermost scope whose filter
-/// matches on this thread, and `pop` hands it back as a future (`pollster` settles it, as
-/// `crate::bandwidth`'s probe does for its own).
+/// matches on this thread, and `pop` hands it back as a future (`pollster` settles it).
 fn refused_as_none(
     device: &wgpu::Device,
     label: &'static str,
@@ -2302,7 +2278,6 @@ static COPY: OnceLock<Kernel> = OnceLock::new();
 static COPY_VEC4: OnceLock<Kernel> = OnceLock::new();
 static COPY_FROM_SLAB: OnceLock<Kernel> = OnceLock::new();
 static COPY_FROM_SLAB_VEC4: OnceLock<Kernel> = OnceLock::new();
-static STREAM_READ: OnceLock<Kernel> = OnceLock::new();
 static CAST: OnceLock<Kernel> = OnceLock::new();
 static ELEMENTWISE_REGION: OnceLock<Kernel> = OnceLock::new();
 static ELEMENTWISE_REGION_SPATIAL: OnceLock<Kernel> = OnceLock::new();
@@ -3384,17 +3359,6 @@ pub fn copy_vec4_kernel(device: &wgpu::Device) -> &'static Kernel {
             "mahbot-rlx-wgpu copy vec4",
             COPY_VEC4_WGSL,
             "copy_vec4",
-        )
-    })
-}
-
-pub fn stream_read_kernel(device: &wgpu::Device) -> &'static Kernel {
-    STREAM_READ.get_or_init(|| {
-        build_kernel_ro_u_rw(
-            device,
-            "mahbot-rlx-wgpu stream read",
-            STREAM_READ_WGSL,
-            "stream_read",
         )
     })
 }

@@ -54,8 +54,6 @@ wgpu = { version = "30", default-features = false, features = [
 pollster = "0.3"
 bytemuck = { version = "1", features = ["derive"] }
 half = "2"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 
 [dev-dependencies]
 # WGSL parsing for the in-lib shader gates that validate a source before a device

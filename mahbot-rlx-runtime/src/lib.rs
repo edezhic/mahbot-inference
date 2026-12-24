@@ -45,14 +45,10 @@ pub mod backend;
 pub mod binding_limit;
 pub mod capabilities;
 pub mod compiled;
-pub mod cost;
 mod cpu_low_precision;
 mod deferred;
 pub mod device;
-pub mod device_bench;
 pub mod device_ext;
-pub mod device_policy;
-pub mod graph_devices;
 pub mod io_check;
 pub mod onnx_active;
 pub mod options;
@@ -72,24 +68,12 @@ pub use binding_limit::{
 };
 pub use capabilities::ExecutableCapabilities;
 pub use compiled::CompiledGraph;
-pub use cost::fastest_device_for;
 pub use device::{Device, DeviceFromStrError};
-pub use device_bench::{DeviceBenchResult, benchmark_devices, warm_all};
 pub use device_ext::{
-    available_devices, devices_for, dispatch_report_for_device,
-    dispatch_report_for_device_with_options, fastest_device, feature_compiled,
-    first_unsupported_op, first_unsupported_op_with_options, is_available,
-    legalize_graph_for_device, legalize_graph_for_device_with_options,
-    legalize_graph_for_device_with_report, supports, supports_graph, supports_graph_with_options,
-    supports_run_slots,
+    available_devices, fastest_device, feature_compiled, first_unsupported_op,
+    first_unsupported_op_with_options, is_available, supports, supports_graph,
+    supports_graph_with_options,
 };
-pub use device_policy::{
-    DeviceCandidate, DeviceFallbackError, DeviceListError, DevicePickStrategy, DevicePolicy,
-    advisory_capabilities, device_chain_from_env, device_chain_from_env_key, device_from_env,
-    device_from_env_key, device_report, devices_for_with_policy, parse_device_list, resolve_device,
-    resolve_device_chain, run_with_fallback,
-};
-pub use graph_devices::GraphDevices;
 pub use io_check::{IoError, TensorInfo};
 pub use mahbot_rlx_compile::CapacityRefusal;
 /// Native low-precision GEMM config for [`CompileOptions::scaled_quant`].

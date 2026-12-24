@@ -4,16 +4,6 @@
 
 //! Cost model — estimates execution time for kernel dispatch decisions.
 
-/// Estimated cost in nanoseconds for a kernel execution strategy.
-#[derive(Debug, Clone, Copy)]
-pub struct Cost(pub f64);
-
-impl Cost {
-    pub fn ns(self) -> f64 {
-        self.0
-    }
-}
-
 /// Hardware model — platform-calibrated constants, nothing probed at runtime.
 pub struct HwModel {
     /// NEON throughput: FLOP/s for element-wise (FMA chains)
@@ -22,15 +12,6 @@ pub struct HwModel {
     pub blas_flops: f64,
     /// BLAS call overhead in nanoseconds (function call + AMX sync)
     pub blas_overhead_ns: f64,
-    /// par_for dispatch overhead in nanoseconds — the runtime's cost model reads it as a task roundtrip's
-    /// fixed cost
-    pub par_for_overhead_ns: f64,
-    /// L1 data cache size in bytes
-    pub l1_bytes: usize,
-    /// L2 cache size in bytes
-    pub l2_bytes: usize,
-    /// Memory bandwidth (L2 → registers) in bytes/ns
-    pub mem_bw: f64,
 }
 
 impl HwModel {
@@ -39,23 +20,15 @@ impl HwModel {
         #[cfg(all(rlx_cpu_neon, target_vendor = "apple"))]
         if !crate::config::portable() {
             return HwModel {
-                neon_flops: 72e9,            // ~72 GFLOP/s NEON FMA throughput (M4 Pro P-core)
-                blas_flops: 1000e9, // ~1 TFLOP/s AMX peak (effective varies with tile fill)
+                neon_flops: 72e9,        // ~72 GFLOP/s NEON FMA throughput (M4 Pro P-core)
+                blas_flops: 1000e9,      // ~1 TFLOP/s AMX peak (effective varies with tile fill)
                 blas_overhead_ns: 500.0, // ~0.5µs per cblas_sgemm call
-                par_for_overhead_ns: 5000.0, // ~5µs spin-wait dispatch
-                l1_bytes: 65536,    // 64KB L1d
-                l2_bytes: 4 * 1024 * 1024, // 4MB L2 per core
-                mem_bw: 50.0,       // ~50 GB/s = 50 B/ns
             };
         }
         HwModel {
             neon_flops: 32e9,
             blas_flops: 200e9,
             blas_overhead_ns: 300.0,
-            par_for_overhead_ns: 3000.0,
-            l1_bytes: 32768,
-            l2_bytes: 1024 * 1024,
-            mem_bw: 30.0,
         }
     }
 

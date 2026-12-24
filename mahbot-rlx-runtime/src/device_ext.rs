@@ -12,11 +12,6 @@ use crate::CompileOptions;
 /// Preferred probe order for ML workloads (highest throughput first).
 pub(crate) const DEVICE_PRIORITY: &[Device] = &[Device::Gpu, Device::Cpu];
 
-/// Whether [`crate::CompiledGraph::run_slots`] + [`crate::CompiledGraph::arena_ptr`]
-pub fn supports_run_slots(device: Device) -> bool {
-    matches!(device, Device::Cpu)
-}
-
 /// Whether this build was *compiled* with the backend feature for `device`.
 pub fn feature_compiled(device: Device) -> bool {
     match device {
@@ -44,11 +39,6 @@ pub fn available_devices() -> Vec<Device> {
         .copied()
         .filter(|d| is_available(*d))
         .collect()
-}
-
-/// [`crate::GraphDevices`] or [`crate::DevicePolicy`] to restrict the set.
-pub fn devices_for(graph: &Graph) -> Vec<Device> {
-    crate::device_policy::devices_for_with_policy(graph, &crate::DevicePolicy::default())
 }
 
 /// Highest-priority backend that is compiled in and live on this host.
@@ -107,73 +97,6 @@ pub fn supports_graph_with_options(
         return report.compile_ready;
     }
     graph.nodes().iter().all(|n| supports(device, &n.op))
-}
-
-/// Legalize `graph` for `device` using that backend's claimed `OpKind` set.
-pub fn legalize_graph_for_device(graph: Graph, device: Device) -> Result<Graph, String> {
-    let (graph, _report) = legalize_graph_for_device_with_report(graph, device)?;
-    Ok(graph)
-}
-
-/// Like [`legalize_graph_for_device`] but returns a [`KernelDispatchReport`](mahbot_rlx_compile::KernelDispatchReport) for tooling.
-pub fn legalize_graph_for_device_with_report(
-    graph: Graph,
-    device: Device,
-) -> Result<(Graph, mahbot_rlx_compile::KernelDispatchReport), String> {
-    legalize_graph_for_device_with_options(graph, device, &CompileOptions::default())
-}
-
-/// Like [`legalize_graph_for_device_with_report`] using [`CompileOptions::kernel_dispatch`]
-pub fn legalize_graph_for_device_with_options(
-    graph: Graph,
-    device: Device,
-    options: &CompileOptions,
-) -> Result<(Graph, mahbot_rlx_compile::KernelDispatchReport), String> {
-    let backend = crate::registry::backend_for(device).ok_or_else(|| {
-        format!(
-            "no backend registered for {device:?} — enable the matching \
-             `mahbot-rlx-runtime` Cargo feature (`cpu` or `gpu`)"
-        )
-    })?;
-    let ops = backend.supported_ops();
-    let (graph, report) = mahbot_rlx_compile::prepare_graph_for_backend_with_report(
-        graph,
-        device.name(),
-        ops,
-        options.kernel_dispatch,
-    );
-    if !report.compile_ready {
-        return Err(format!(
-            "{}\n{}",
-            mahbot_rlx_compile::format_legalize_error(device.name(), &report.still_unsupported),
-            mahbot_rlx_compile::format_dispatch_report(&report)
-        ));
-    }
-    Ok((graph, report))
-}
-
-/// Dispatch report for `graph` on `device` without mutating the graph (static common-ir probe).
-pub fn dispatch_report_for_device(
-    graph: &Graph,
-    device: Device,
-) -> Result<mahbot_rlx_compile::KernelDispatchReport, String> {
-    dispatch_report_for_device_with_options(graph, device, &CompileOptions::default())
-}
-
-/// Like [`dispatch_report_for_device`] with explicit [`CompileOptions::kernel_dispatch`].
-pub fn dispatch_report_for_device_with_options(
-    graph: &Graph,
-    device: Device,
-    options: &CompileOptions,
-) -> Result<mahbot_rlx_compile::KernelDispatchReport, String> {
-    let backend = crate::registry::backend_for(device)
-        .ok_or_else(|| format!("no backend registered for {device:?}"))?;
-    Ok(mahbot_rlx_compile::analyze_dispatch(
-        graph,
-        device.name(),
-        backend.supported_ops(),
-        options.kernel_dispatch,
-    ))
 }
 
 /// First op in `graph` that `device` cannot lower after rewrite, or `None`.
@@ -273,17 +196,6 @@ mod tests {
     fn fastest_among_respects_priority_order() {
         let pick = fastest_among(&[Device::Cpu, Device::Gpu]);
         assert_eq!(pick, Device::Gpu);
-    }
-
-    #[test]
-    fn devices_for_is_subset_of_available() {
-        let mut g = Graph::new("id");
-        let x = g.input("x", scalar_shape());
-        g.set_outputs(vec![x]);
-        for d in devices_for(&g) {
-            assert!(is_available(d));
-            assert!(supports_graph(d, &g));
-        }
     }
 }
 
