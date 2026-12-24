@@ -4,8 +4,6 @@
 
 //! SAM2-style axial 2-D RoPE on `[batch, seq, num_heads * head_dim]`.
 
-use crate::{Graph, NodeId, Op};
-
 /// Apply axial 2-D RoPE on flattened `[nh, n_tokens, head_dim]` layout.
 pub fn apply_axial_rope2d(
     x: &[f32],
@@ -87,33 +85,4 @@ pub fn apply_axial_rope2d(
         }
     }
     out
-}
-
-impl Graph {
-    /// `x`: `[1, seq, num_heads * head_dim]` → same shape.
-    pub fn axial_rope2d(
-        &mut self,
-        x: NodeId,
-        end_x: usize,
-        end_y: usize,
-        head_dim: usize,
-        num_heads: usize,
-        theta: f32,
-        repeat_factor: usize,
-    ) -> NodeId {
-        let s = crate::shape::unary_shape(self.shape(x));
-        self.push(
-            Op::AxialRope2d {
-                end_x,
-                end_y,
-                head_dim,
-                num_heads,
-                theta,
-                repeat_factor,
-            },
-            vec![x],
-            s,
-            None,
-        )
-    }
 }

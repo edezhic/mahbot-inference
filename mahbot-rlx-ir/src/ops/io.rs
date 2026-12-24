@@ -35,25 +35,6 @@ impl Graph {
             node.origin.clone(),
         )
     }
-
-    /// Materialize a row-major f32 `Op::Constant` tensor of the given shape.
-    pub(crate) fn const_f32_tensor(&mut self, data: Vec<f32>, dims: &[usize]) -> NodeId {
-        debug_assert_eq!(
-            data.len(),
-            dims.iter().product::<usize>(),
-            "const_f32_tensor: data length does not match dims"
-        );
-        let mut bytes = Vec::with_capacity(data.len() * 4);
-        for v in &data {
-            bytes.extend_from_slice(&v.to_le_bytes());
-        }
-        self.add_node(
-            Op::Constant { data: bytes },
-            vec![],
-            Shape::new(dims, crate::DType::F32),
-        )
-    }
-
     pub fn custom_op(
         &mut self,
         name: impl Into<String>,
@@ -143,52 +124,6 @@ impl Graph {
                 algo,
             },
             vec![x],
-            s,
-            None,
-        )
-    }
-
-    pub fn fft_q(
-        &mut self,
-        x: NodeId,
-        inverse: bool,
-        norm: crate::fft::FftNorm,
-        scale: crate::fft::FftQScale,
-    ) -> NodeId {
-        let s = self.shape(x).clone();
-        let meta = crate::fft::fft_meta(&s);
-        assert!(
-            meta.n_complex.is_power_of_two(),
-            "Op::FftQ length {} is not a power of two; only radix-2 is supported",
-            meta.n_complex
-        );
-        self.push(
-            Op::FftQ {
-                inverse,
-                norm,
-                scale,
-            },
-            vec![x],
-            s,
-            None,
-        )
-    }
-
-    /// Ternary pruned radix-2 butterfly stage — see [`Op::FftButterflyStage`].
-    pub fn fft_butterfly_stage(
-        &mut self,
-        state: NodeId,
-        gate: NodeId,
-        rev: NodeId,
-        tw_re: NodeId,
-        tw_im: NodeId,
-        stage: u32,
-        n_fft: u32,
-    ) -> NodeId {
-        let s = self.shape(state).clone();
-        self.push(
-            Op::FftButterflyStage { stage, n_fft },
-            vec![state, gate, rev, tw_re, tw_im],
             s,
             None,
         )

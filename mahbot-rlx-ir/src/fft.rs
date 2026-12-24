@@ -190,14 +190,6 @@ pub enum FftTwiddles {
     Linux,
 }
 
-/// Next power of two ≥ `n` (`n == 0` → `1`).
-pub fn next_pow2(n: usize) -> usize {
-    if n <= 1 {
-        return 1;
-    }
-    1_usize << ((n - 1).ilog2() + 1)
-}
-
 /// Per-row geometry for a 1D FFT along the **last** axis (after any
 /// transpose lowering has moved the target axis to last).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

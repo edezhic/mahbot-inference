@@ -113,17 +113,4 @@ impl Graph {
         let out_shape = Shape::from_dims(z_shape.dims(), DType::F32);
         self.push(Op::ComplexNormSq, vec![z], out_shape, None)
     }
-
-    /// Element-wise complex conjugate: `z̄ = re - i·im`. Input must be
-    /// `DType::C64`; output is the same shape and dtype.
-    pub fn conjugate(&mut self, z: NodeId) -> NodeId {
-        let z_shape = self.shape(z).clone();
-        debug_assert_eq!(
-            z_shape.dtype(),
-            DType::C64,
-            "conjugate: input must be C64, got {:?}",
-            z_shape.dtype()
-        );
-        self.push(Op::Conjugate, vec![z], z_shape, None)
-    }
 }

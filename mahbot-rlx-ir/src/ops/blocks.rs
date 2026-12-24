@@ -22,20 +22,10 @@ impl Graph {
             Some(b) => self.add(mm, b),
             None => mm,
         };
-        activation.map_or(x, |act| self.activation_by_kind(x, act))
-    }
-
-    /// Emit `Op::FusedMatMulBiasAct` directly — deterministic fusion
-    /// without relying on the `FuseMatMulBiasAct` pass.
-    pub fn linear_fused(
-        &mut self,
-        input: NodeId,
-        weight: NodeId,
-        bias: NodeId,
-        activation: Option<Activation>,
-        out_shape: Shape,
-    ) -> NodeId {
-        self.fused_matmul_bias_act(input, weight, bias, activation, out_shape)
+        activation.map_or(x, |act| {
+            let s = self.shape(x).clone();
+            self.activation(act, x, s)
+        })
     }
 
     pub fn shared_matmul_pair(
@@ -103,31 +93,6 @@ impl Graph {
         );
 
         self.mm(hidden, down_w)
-    }
-
-    fn activation_by_kind(&mut self, x: NodeId, act: Activation) -> NodeId {
-        match act {
-            Activation::Gelu => self.gelu(x),
-            Activation::GeluApprox => self.gelu_approx(x),
-            Activation::Silu => self.silu(x),
-            Activation::Relu => self.relu(x),
-            Activation::Exp => self.exp(x),
-            Activation::Sqrt => self.sqrt(x),
-            Activation::Neg => self.neg(x),
-            Activation::Tanh => self.tanh(x),
-            Activation::Sigmoid => {
-                let s = self.shape(x).clone();
-                self.activation(Activation::Sigmoid, x, s)
-            }
-            Activation::Log => {
-                let s = self.shape(x).clone();
-                self.activation(Activation::Log, x, s)
-            }
-            _ => {
-                let s = self.shape(x).clone();
-                self.activation(act, x, s)
-            }
-        }
     }
 }
 

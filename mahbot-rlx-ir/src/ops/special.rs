@@ -261,62 +261,6 @@ impl Graph {
         )
     }
 
-    pub fn rnn(
-        &mut self,
-        x: NodeId,
-        w_ih: NodeId,
-        w_hh: NodeId,
-        bias: NodeId,
-        h0: Option<NodeId>,
-        hidden_size: usize,
-        num_layers: usize,
-        bidirectional: bool,
-        relu: bool,
-        shape: Shape,
-    ) -> NodeId {
-        let mut inputs = vec![x, w_ih, w_hh, bias];
-        let carry = h0.is_some();
-        if let Some(h) = h0 {
-            inputs.push(h);
-        }
-        self.push(
-            Op::Rnn {
-                hidden_size,
-                num_layers,
-                bidirectional,
-                carry,
-                relu,
-            },
-            inputs,
-            shape,
-            None,
-        )
-    }
-
-    /// Mamba-2 / SSD scalar-decay SSM scan. See [`Op::Mamba2`]. Inputs
-    /// `[x, dt, a, b, c]`; output `shape` = `x` shape `[B,S,H,P]`.
-    pub fn mamba2(
-        &mut self,
-        x: NodeId,
-        dt: NodeId,
-        a: NodeId,
-        b: NodeId,
-        c: NodeId,
-        head_dim: usize,
-        state_size: usize,
-        shape: Shape,
-    ) -> NodeId {
-        self.push(
-            Op::Mamba2 {
-                head_dim,
-                state_size,
-            },
-            vec![x, dt, a, b, c],
-            shape,
-            None,
-        )
-    }
-
     pub fn scan(&mut self, init: NodeId, body: Graph, length: u32) -> NodeId {
         let init_shape = self.shape(init).clone();
         self.push(
@@ -490,27 +434,5 @@ impl Graph {
             sub_shapes,
             offsets,
         }
-    }
-
-    pub fn scan_trajectory(&mut self, init: NodeId, body: Graph, length: u32) -> NodeId {
-        let init_shape = self.shape(init).clone();
-        let mut traj_dims: Vec<crate::Dim> = Vec::with_capacity(init_shape.rank() + 1);
-        traj_dims.push(crate::Dim::Static(length as usize));
-        for i in 0..init_shape.rank() {
-            traj_dims.push(init_shape.dim(i));
-        }
-        let traj_shape = crate::Shape::from_dims(&traj_dims, init_shape.dtype());
-        self.push(
-            Op::Scan {
-                body: Box::new(body),
-                length,
-                save_trajectory: true,
-                num_xs: 0,
-                num_bcast: 0,
-            },
-            vec![init],
-            traj_shape,
-            None,
-        )
     }
 }

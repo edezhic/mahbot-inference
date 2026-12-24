@@ -66,35 +66,14 @@ impl Graph {
         self.push(Op::Softmax { axis }, vec![input], shape, None)
     }
 
-    /// Histogram of `input` into `bins` equal-width buckets over `[min, max]`.
-    pub fn histogram(&mut self, input: NodeId, bins: usize, min: f32, max: f32) -> NodeId {
-        let out = Shape::new(&[bins], crate::DType::F32);
-        self.push(Op::Histogram { bins, min, max }, vec![input], out, None)
-    }
-
     /// Cumulative sum along an axis (output shape == input shape).
     pub fn cumsum(&mut self, input: NodeId, axis: i32, exclusive: bool, shape: Shape) -> NodeId {
         self.push(Op::Cumsum { axis, exclusive }, vec![input], shape, None)
     }
 
-    /// Cumulative product along an axis (output shape == input shape).
-    pub fn cumprod(&mut self, input: NodeId, axis: i32, exclusive: bool, shape: Shape) -> NodeId {
-        self.push(Op::CumProd { axis, exclusive }, vec![input], shape, None)
-    }
-
-    /// Cumulative maximum along an axis (output shape == input shape).
-    pub fn cummax(&mut self, input: NodeId, axis: i32, exclusive: bool, shape: Shape) -> NodeId {
-        self.push(Op::CumMax { axis, exclusive }, vec![input], shape, None)
-    }
-
     /// Index of the max along `axis` (f32-encoded indices).
     pub fn argmax(&mut self, input: NodeId, axis: usize, keep_dim: bool, shape: Shape) -> NodeId {
         self.push(Op::ArgMax { axis, keep_dim }, vec![input], shape, None)
-    }
-
-    /// Index of the min along `axis` (f32-encoded indices).
-    pub fn argmin(&mut self, input: NodeId, axis: usize, keep_dim: bool, shape: Shape) -> NodeId {
-        self.push(Op::ArgMin { axis, keep_dim }, vec![input], shape, None)
     }
 
     /// Fused sample: logits → token id (one f32-encoded id per row). A greedy draw

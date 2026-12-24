@@ -89,7 +89,7 @@ pub fn lower_module(hir: HirModule) -> Result<MirModule, LowerError> {
                 let w = inputs[1];
                 if policy.is_direct() && *has_bias {
                     let bias = inputs[2];
-                    g.linear_fused(x, w, bias, *activation, node.shape)
+                    g.fused_matmul_bias_act(x, w, bias, *activation, node.shape)
                 } else {
                     let bias = if *has_bias { Some(inputs[2]) } else { None };
                     g.linear_bias_act(x, w, bias, *activation)
@@ -104,7 +104,7 @@ pub fn lower_module(hir: HirModule) -> Result<MirModule, LowerError> {
                         got: node.inputs.len(),
                     });
                 }
-                g.linear_fused(inputs[0], inputs[1], inputs[2], *activation, node.shape)
+                g.fused_matmul_bias_act(inputs[0], inputs[1], inputs[2], *activation, node.shape)
             }
 
             HirOp::SharedLinearPair { slot } => {

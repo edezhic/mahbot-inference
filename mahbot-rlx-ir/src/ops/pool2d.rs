@@ -31,26 +31,4 @@ impl Graph {
             None,
         )
     }
-
-    /// Max pooling over NCHW — [`Graph::pool2d`] with [`ReduceOp::Max`].
-    pub fn max_pool2d(
-        &mut self,
-        input: NodeId,
-        kernel_size: [usize; 2],
-        stride: [usize; 2],
-        padding: [usize; 2],
-    ) -> NodeId {
-        self.pool2d(input, ReduceOp::Max, kernel_size, stride, padding)
-    }
-
-    /// Average pooling over NCHW — [`Graph::pool2d`] with [`ReduceOp::Mean`].
-    pub fn avg_pool2d(
-        &mut self,
-        input: NodeId,
-        kernel_size: [usize; 2],
-        stride: [usize; 2],
-        padding: [usize; 2],
-    ) -> NodeId {
-        self.pool2d(input, ReduceOp::Mean, kernel_size, stride, padding)
-    }
 }

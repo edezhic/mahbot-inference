@@ -78,7 +78,7 @@ fn linear(m: usize, k: usize, n: usize, act: Option<Activation>) {
         let xi = g.input("x", Shape::new(&[m, k], F));
         let wi = g.param("w", Shape::new(&[k, n], F));
         let bi = g.param("bias", Shape::new(&[n], F));
-        let y = g.linear_fused(xi, wi, bi, act, Shape::new(&[m, n], F));
+        let y = g.fused_matmul_bias_act(xi, wi, bi, act, Shape::new(&[m, n], F));
         g.set_outputs(vec![y]);
         g
     };

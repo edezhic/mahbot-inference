@@ -200,27 +200,4 @@ impl Graph {
             None,
         )
     }
-
-    pub fn attention_kind_vdim(
-        &mut self,
-        q: NodeId,
-        k: NodeId,
-        v: NodeId,
-        num_heads: usize,
-        head_dim: usize,
-        v_head_dim: usize,
-        mask_kind: MaskKind,
-        shape: Shape,
-    ) -> NodeId {
-        debug_assert!(
-            !matches!(mask_kind, MaskKind::Custom | MaskKind::Bias),
-            "attention_kind_vdim() requires a non-tensor MaskKind"
-        );
-        self.push(
-            attention_kind_op(num_heads, head_dim, Some(v_head_dim), mask_kind, None, None),
-            vec![q, k, v],
-            shape,
-            None,
-        )
-    }
 }
