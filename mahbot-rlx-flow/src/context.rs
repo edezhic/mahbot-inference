@@ -16,8 +16,7 @@ use crate::value::FlowValue;
 use crate::weight::WeightSource;
 
 /// Cross-stage shared handles (loaded params, side outputs, packed linears).
-#[derive(Debug)]
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct FlowState {
     /// Reuse param nodes when several stages in one layer load the same key.
     pub loaded_params: HashMap<String, HirNodeId>,
@@ -28,7 +27,6 @@ pub struct FlowState {
     /// Trap: a second `take_packed` on a consuming loader sees `None` and would wrongly fall back to F32, so a shared projection reuses this entry.
     pub packed_linears: HashMap<String, (HirNodeId, usize, QuantScheme)>,
 }
-
 
 /// Internal builder context.
 pub struct FlowCtx<'a> {

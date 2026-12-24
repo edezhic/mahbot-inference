@@ -2815,90 +2815,23 @@ impl Arena {
             return Vec::new();
         }
         // Weight buffer is contiguous per-shard — never use act-stripe splits.
-        if is_weight_off(byte_off) {
-            let raw = raw_weight_off(byte_off);
-            let ws = self.weight_shard_size;
-            if ws == 0 || (raw / ws) == ((raw + len - 1) / ws) {
-                let (src, local) = self.resolve_w(byte_off);
-                let staging = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("mahbot-rlx-wgpu readback bytes"),
-                    size: len as u64,
-                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                    mapped_at_creation: false,
-                });
-                let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("mahbot-rlx-wgpu readback bytes enc"),
-                });
-                enc.copy_buffer_to_buffer(src, local as u64, &staging, 0, len as u64);
-                crate::backend::note_device_submit();
-                queue.submit(std::iter::once(enc.finish()));
-
-                let slice = staging.slice(..);
-                let (sender, receiver) = std::sync::mpsc::channel();
-                slice.map_async(wgpu::MapMode::Read, move |r| {
-                    let _ = sender.send(r);
-                });
-                crate::backend::note_device_wait();
-                let _ = device.poll(wgpu::PollType::wait_indefinitely());
-                receiver.recv().unwrap().unwrap();
-
-                let view = slice.get_mapped_range().expect("buffer slice mapped");
-                let out = view.to_vec();
-                drop(view);
-                staging.unmap();
-                return out;
-            }
-            let mut out = vec![0u8; len];
-            let mut done = 0usize;
-            while done < len {
-                let g = raw + done;
-                let room = ws - (g % ws);
-                let n = (len - done).min(room);
-                let piece = self.read_bytes_range(device, queue, byte_off + done, n);
-                out[done..done + n].copy_from_slice(&piece);
-                done += n;
-            }
-            return out;
-        }
-        if !self.is_sharded()
-            || (byte_off / self.shard_size) == ((byte_off + len - 1) / self.shard_size)
-        {
+        let weight = is_weight_off(byte_off);
+        let (raw, stripe) = if weight {
+            (raw_weight_off(byte_off), self.weight_shard_size)
+        } else {
+            (byte_off, self.shard_size)
+        };
+        if stripe == 0 || (raw / stripe) == ((raw + len - 1) / stripe) {
             let (src, local) = self.resolve_w(byte_off);
-            let staging = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("mahbot-rlx-wgpu readback bytes"),
-                size: len as u64,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            });
-            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("mahbot-rlx-wgpu readback bytes enc"),
-            });
-            enc.copy_buffer_to_buffer(src, local as u64, &staging, 0, len as u64);
-            crate::backend::note_device_submit();
-            queue.submit(std::iter::once(enc.finish()));
-
-            let slice = staging.slice(..);
-            let (sender, receiver) = std::sync::mpsc::channel();
-            slice.map_async(wgpu::MapMode::Read, move |r| {
-                let _ = sender.send(r);
-            });
-            crate::backend::note_device_wait();
-            let _ = device.poll(wgpu::PollType::wait_indefinitely());
-            receiver.recv().unwrap().unwrap();
-
-            let view = slice.get_mapped_range().expect("buffer slice mapped");
-            let out = view.to_vec();
-            drop(view);
-            staging.unmap();
-            return out;
+            return read_bytes_copy(device, queue, src, local as u64, len);
         }
         let mut out = vec![0u8; len];
         let mut done = 0usize;
         while done < len {
-            let g = byte_off + done;
-            let room = self.shard_size - (g % self.shard_size);
+            let g = raw + done;
+            let room = stripe - (g % stripe);
             let n = (len - done).min(room);
-            let piece = self.read_bytes_range(device, queue, g, n);
+            let piece = self.read_bytes_range(device, queue, byte_off + done, n);
             out[done..done + n].copy_from_slice(&piece);
             done += n;
         }
@@ -3082,36 +3015,30 @@ impl ReadbackStaging {
         &self.buffer
     }
 
+    fn allocate(device: &wgpu::Device, min_bytes: usize) -> Self {
+        let cap = min_bytes.max(256).next_power_of_two();
+        Self {
+            buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("mahbot-rlx-wgpu readback staging"),
+                size: cap as u64,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            }),
+            capacity: cap,
+        }
+    }
+
     fn ensure(&mut self, device: &wgpu::Device, min_bytes: usize) {
-        let need = min_bytes.max(256);
-        if self.capacity >= need {
+        if self.capacity >= min_bytes.max(256) {
             return;
         }
-        let cap = need.next_power_of_two().max(256);
-        self.buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("mahbot-rlx-wgpu readback staging"),
-            size: cap as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        self.capacity = cap;
+        *self = Self::allocate(device, min_bytes);
     }
 
     pub fn prepare(device: &wgpu::Device, staging: &mut Option<Self>, min_bytes: usize) {
         match staging {
             Some(s) => s.ensure(device, min_bytes),
-            None => {
-                let cap = min_bytes.max(256).next_power_of_two();
-                *staging = Some(Self {
-                    buffer: device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("mahbot-rlx-wgpu readback staging"),
-                        size: cap as u64,
-                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                        mapped_at_creation: false,
-                    }),
-                    capacity: cap,
-                });
-            }
+            None => *staging = Some(Self::allocate(device, min_bytes)),
         }
     }
 }
@@ -3218,6 +3145,28 @@ pub fn schedule_readback_map(
         let _ = sender.send(r);
     });
     receiver
+}
+
+fn read_bytes_copy(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    src: &wgpu::Buffer,
+    local: u64,
+    len: usize,
+) -> Vec<u8> {
+    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("mahbot-rlx-wgpu readback bytes"),
+        size: len as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("mahbot-rlx-wgpu readback bytes enc"),
+    });
+    enc.copy_buffer_to_buffer(src, local, &staging, 0, len as u64);
+    crate::backend::note_device_submit();
+    queue.submit(std::iter::once(enc.finish()));
+    map_staging(device, &staging, len, |bytes| bytes.to_vec())
 }
 
 fn map_staging<T>(
