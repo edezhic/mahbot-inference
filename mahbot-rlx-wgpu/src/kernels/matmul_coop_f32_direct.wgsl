@@ -17,9 +17,9 @@ enable wgpu_cooperative_matrix;
 //   (bias and Snake are separate nodes), so the fragments are stored straight to
 //   C with `coopStoreT`. The host admits this entry only on the two convolution
 //   GEMM routes, only when that is true, and only when `m` and `n` are multiples
-//   of 32 (`coop_f32_direct_admitted`), so no padded row or column can be
-//   written; every other call keeps the general kernel, whose scratch store and
-//   scalar epilogue are what pay for ragged extents.
+//   of 32 and `k` is a multiple of 8 (`coop_f32_direct_admitted`), so no padded
+//   row or column can be written; every other call keeps the general kernel,
+//   whose scratch store and scalar epilogue are what pay for ragged extents.
 //
 // Row-major load/store convention: see the long note in `matmul_coop_f32.wgsl`.
 // `coopLoad`/`coopLoadT` mean different things on Metal and SPIR-V; this entry is

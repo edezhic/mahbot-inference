@@ -8,47 +8,28 @@
 enable f16;
 enable wgpu_cooperative_matrix;
 
-// Hardware GEMM matmul via wgpu cooperative_matrix (8×8 tiles —
-// despite the file name, see HARDWARE FINDING below).
-//
-// The dispatcher only routes Coop16 when the IR has an explicit f16
-// dtype tag (PrecisionPolicy::AutoMixed), so the default path is
-// unchanged.
-//
-// On Apple M-series this lowers to MSL `simdgroup_matrix_multiply_accumulate`
-// (the simdgroup_matrix hardware path that MLX/Metal native kernels use).
-// On Vulkan it lowers to `OpCooperativeMatrixMulAddKHR` against
-// `VK_KHR_cooperative_matrix`. This is THE primitive that closes the
-// portable-WGSL gap to vendor BLAS on Apple Silicon (and NVIDIA/AMD).
+// Hardware GEMM matmul via wgpu cooperative_matrix, f16 operands with an f16 accumulator
+// (`simdgroup_half8x8` on Apple Metal, `OpCooperativeMatrixMulAddKHR` against
+// `VK_KHR_cooperative_matrix` on Vulkan). The dispatcher routes Coop16 only when the IR has an
+// explicit f16 dtype tag (PrecisionPolicy::AutoMixed), so the default path is unchanged.
 //
 // Algorithm (per workgroup):
-//   - One workgroup computes one 16×16 output tile of C.
-//   - Per K-tile of size 16:
-//       coopLoad A as a coop_mat8x8<f16, A>
-//       coopLoad B as a coop_mat8x8<f16, B>
+//   - One workgroup computes one 32×32 output tile of C as a 4×4 grid of 8×8
+//     `coop_mat8x8<f16, C>` sub-tiles (16 accumulators).
+//   - Per K-tile of size 8:
+//       stage 32×8 f16 of A from the f32 arena into workgroup memory
+//       coopLoadT A sub-tiles from staging, coopLoadT B sub-tiles from the f16 weight buffer
 //       acc = coopMultiplyAdd(A, B, acc)   // hardware GEMM
-//   - coopStore acc to global memory.
+//   - coopStoreT the accumulators into workgroup scratch, then copy out to the f32 arena.
 //
-// Inputs:
-//   - A is read from `arena` (f32, downcast at coopLoad to the f16 matrix).
-//     Wait — coopLoad takes a pointer to scalar matching the matrix scalar
-//     type. So A must be loaded from f16 storage. We read from `arena_f16`
-//     for both A and B. Activations get downcast to f16 host-side via the
-//     existing f16 shadow buffer (same path as matmul_f16w / f16_compute).
-//   - B is f16 weights from `weights` buffer.
-//   - C (acc) is f32 (the role==C accumulator type in the multiply-add).
-//
-// Bind group: 0=arena (f32 rw), 1=params (uniform), 2=weights (f16 ro),
-//             3=arena_f16 (f16 ro for A reads).
-//
-// Output goes back to `arena` as f32 — at the epilogue we coopStore the
-// f32 acc into a temporary workgroup buffer and one thread copies into
-// the f32 arena. Bias + activation also run f32 on the way out.
+// Bind group: 0=arena (f32 rw), 1=params (uniform), 2=weights (f16 ro).
+// Output goes back to `arena` as f32; bias + activation run f32 on the way out.
 //
 // REQUIREMENTS:
-//   - Device feature: EXPERIMENTAL_COOPERATIVE_MATRIX + SHADER_F16
-//   - M and N must be multiples of 16 (one wg per 16×16 tile)
-//   - K must be multiple of 16 (whole K-tiles)
+//   - Device feature: EXPERIMENTAL_COOPERATIVE_MATRIX + SHADER_F16, and an adapter reporting the
+//     8×8×8 f16 shape (`coop_f16_8x8_supported`)
+//   - Host admission: `m % 32 == 0 && k % 8 == 0 && n % 32 == 0` (`coop16_aligned` in
+//     backend/mod.rs)
 //   - Apple Metal: Apple7+ (M-series) and MSL 2.3+
 //   - Vulkan: VK_KHR_cooperative_matrix supported
 
@@ -56,7 +37,7 @@ struct Params {
     m: u32,
     k: u32,
     n: u32,
-    a_off: u32,           // f16 element offset (A is read from f16 shadow)
+    a_off: u32,           // f32 element offset (downcast to f16 when staged)
     b_off: u32,           // f16 element offset (weights buffer)
     c_off: u32,           // f32 element offset (output written to f32 arena)
     batch: u32,
@@ -136,23 +117,13 @@ fn apply_act(v_in: f32) -> f32 {
     return v;
 }
 
-// One subgroup (= one workgroup of 32 threads on Apple) computes one
-// 16×16 output tile cooperatively via the hardware coop-matrix unit.
-// `workgroup_size(32)` matches the typical Apple/NVIDIA subgroup size;
-// portable hardware should accept it as long as the implementation's
-// subgroup size divides evenly.
-// Cooperative-matrix ops require UNIFORM control flow across the
-// workgroup — every invocation must hit every coopLoad / coopMultiplyAdd
-// / coopStore call. So we can't early-return on out-of-bounds; the
-// dispatcher must size the workgroup grid exactly. Caller contract:
-// M and N are multiples of 16, K is a multiple of 16, batch matches
-// the dispatched z-extent. BERT shapes always satisfy these.
-// workgroup_size(32) matches Apple's simdgroup width — the
-// `simdgroup_matrix` instruction is a SINGLE 32-thread cooperative
-// op. Using 64 threads doubles compute redundantly: two simdgroups
-// both execute the same matrix multiply, halving effective
-// throughput. Each of the 32 threads writes 2 of the 64 output-tile
-// elements in the epilogue.
+// One workgroup of 32 threads computes one 32×32 output tile cooperatively via the hardware
+// coop-matrix unit. `workgroup_size(32)` matches Apple's simdgroup width — a `simdgroup_matrix`
+// instruction is a single 32-thread cooperative op — and the typical Apple/NVIDIA subgroup size.
+// Cooperative-matrix ops require uniform control flow across the workgroup: every invocation must
+// hit every coopLoad / coopMultiplyAdd / coopStore call, so there is no out-of-bounds early return
+// and the dispatcher sizes the grid exactly. Caller contract: M and N are multiples of 32, K is a
+// multiple of 8, and batch matches the dispatched z-extent (`coop16_aligned` in backend/mod.rs).
 @compute @workgroup_size(32)
 fn matmul_coop16(
     @builtin(workgroup_id) wid: vec3<u32>,
@@ -235,7 +206,7 @@ fn matmul_coop16(
         let b_1: coop_mat8x8<f16, B> = coopLoadT<coop_mat8x8<f16, B>>(&weights[b_row + 8u],  params.n);
         let b_2: coop_mat8x8<f16, B> = coopLoadT<coop_mat8x8<f16, B>>(&weights[b_row + 16u], params.n);
         let b_3: coop_mat8x8<f16, B> = coopLoadT<coop_mat8x8<f16, B>>(&weights[b_row + 24u], params.n);
-        // 32 hardware GEMM ops, each accumulating into its own register matrix.
+        // 16 hardware GEMM ops, each accumulating into its own register matrix.
 
         acc_00 = coopMultiplyAdd(a_0, b_0, acc_00);
         acc_01 = coopMultiplyAdd(a_0, b_1, acc_01);

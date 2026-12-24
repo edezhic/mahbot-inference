@@ -5,6 +5,7 @@
 //! wgpu device discovery + capabilities.
 
 use std::sync::OnceLock;
+use wgpu::CooperativeScalarType::{self, F16, F32};
 
 /// Detected wgpu adapter + device. We hold them together because every command submission needs
 /// both the device (for encoding) and the queue (for committing).
@@ -476,18 +477,22 @@ pub fn shader_f16_supported() -> bool {
         .unwrap_or(false)
 }
 
-pub fn coop_f32_8x8_supported() -> bool {
-    let dev = match wgpu_device() {
-        Some(d) => d,
-        None => return false,
-    };
-    dev.adapter.cooperative_matrix_properties().iter().any(|p| {
-        p.m_size == 8
-            && p.n_size == 8
-            && p.k_size == 8
-            && p.ab_type == wgpu::CooperativeScalarType::F32
-            && p.cr_type == wgpu::CooperativeScalarType::F32
+/// True when the adapter advertises a cooperative-matrix shape `(m, n, k)` with `ab` operands and
+/// an accumulator type in `cr`.
+fn coop_supported(
+    shape: (u32, u32, u32),
+    ab: CooperativeScalarType,
+    cr: &[CooperativeScalarType],
+) -> bool {
+    wgpu_device().is_some_and(|dev| {
+        dev.adapter.cooperative_matrix_properties().iter().any(|p| {
+            (p.m_size, p.n_size, p.k_size) == shape && p.ab_type == ab && cr.contains(&p.cr_type)
+        })
     })
+}
+
+pub fn coop_f32_8x8_supported() -> bool {
+    coop_supported((8, 8, 8), F32, &[F32])
 }
 
 /// True when the adapter reports 8×8×8 f16 cooperative-matrix support with an f16 accumulator — the
@@ -495,46 +500,15 @@ pub fn coop_f32_8x8_supported() -> bool {
 /// only 16×16×16, 16×8×16 and 16×8×8, and there `matmul_coop16` failed its self-check under every
 /// load/store convention, because the shape itself is unsupported.
 pub fn coop_f16_8x8_supported() -> bool {
-    let dev = match wgpu_device() {
-        Some(d) => d,
-        None => return false,
-    };
-    dev.adapter.cooperative_matrix_properties().iter().any(|p| {
-        p.m_size == 8
-            && p.n_size == 8
-            && p.k_size == 8
-            && p.ab_type == wgpu::CooperativeScalarType::F16
-            && p.cr_type == wgpu::CooperativeScalarType::F16
-    })
+    coop_supported((8, 8, 8), F16, &[F16])
 }
 
 pub fn coop_f16_16x16_supported() -> bool {
-    let dev = match wgpu_device() {
-        Some(d) => d,
-        None => return false,
-    };
-    dev.adapter.cooperative_matrix_properties().iter().any(|p| {
-        p.m_size == 16
-            && p.n_size == 16
-            && p.k_size == 16
-            && p.ab_type == wgpu::CooperativeScalarType::F16
-            && (p.cr_type == wgpu::CooperativeScalarType::F16
-                || p.cr_type == wgpu::CooperativeScalarType::F32)
-    })
+    coop_supported((16, 16, 16), F16, &[F16, F32])
 }
 
 pub fn coop_f16_16x16_f32_acc_supported() -> bool {
-    let dev = match wgpu_device() {
-        Some(d) => d,
-        None => return false,
-    };
-    dev.adapter.cooperative_matrix_properties().iter().any(|p| {
-        p.m_size == 16
-            && p.n_size == 16
-            && p.k_size == 16
-            && p.ab_type == wgpu::CooperativeScalarType::F16
-            && p.cr_type == wgpu::CooperativeScalarType::F32
-    })
+    coop_supported((16, 16, 16), F16, &[F32])
 }
 
 #[cfg(test)]
