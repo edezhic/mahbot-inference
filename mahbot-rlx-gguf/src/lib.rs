@@ -595,7 +595,7 @@ impl GgufFile {
 
         // Through `mahbot_rlx_ir::env` so `RLX_GGUF_TRACE` answers via the same
         // override shim as every other `RLX_*` read.
-        let trace = mahbot_rlx_ir::env::var("RLX_GGUF_TRACE").is_some();
+        let trace = mahbot_rlx_ir::env::flag("RLX_GGUF_TRACE");
         // `kv_count` is untrusted: cap the pre-allocation hint so a 20-byte hostile
         // file cannot trigger a multi-GB up-front alloc. The read loop is
         // self-bounding — it EOFs on a truncated file long before the cap.

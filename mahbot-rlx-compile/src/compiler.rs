@@ -303,7 +303,7 @@ impl CompilePipeline {
             let dump = crate::inspect::inspect_pipeline(self, hir.clone())?;
             crate::inspect::maybe_dump_pipeline(&dump, &name);
         }
-        let dbg = mahbot_rlx_ir::env::var("RLX_PHASE_TIMING").is_some();
+        let dbg = mahbot_rlx_ir::env::flag("RLX_PHASE_TIMING");
         let t = if dbg {
             Some(std::time::Instant::now())
         } else {

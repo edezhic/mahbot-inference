@@ -158,7 +158,7 @@ pub fn run_custom_host_bytes<A: DeviceArena>(
     mahbot_rlx_cpu::op_registry::run_custom_op_host(name, &in_pairs, (&mut out, out_shape), attrs)
         .unwrap_or_else(|e| panic!("mahbot-rlx-gpu-host custom-op '{name}': {e}"));
 
-    if mahbot_rlx_ir::env::var("RLX_DBG_CUSTOM").is_some() {
+    if mahbot_rlx_ir::env::flag("RLX_DBG_CUSTOM") {
         eprintln!(
             "[gpu-host-custom] {name} out_off={out_byte_off} out_dtype={:?} out_n={out_n} in={:?}",
             out_shape.dtype(),

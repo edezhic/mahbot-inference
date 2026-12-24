@@ -43,7 +43,7 @@ const EXTRA_WORK: &[(&str, &str, fn(&str) -> bool)] = &[
         "dispatch_only",
         mahbot_rlx_ir::env::flag,
     ),
-    ("RLX_DBG_STEP", "per_step_print", is_set),
+    ("RLX_DBG_STEP", "per_step_print", mahbot_rlx_ir::env::flag),
     (
         "RLX_WGPU_DBG_HOST_OP",
         "per_host_op_print",
@@ -54,11 +54,9 @@ const EXTRA_WORK: &[(&str, &str, fn(&str) -> bool)] = &[
         "int8_host_trace",
         mahbot_rlx_ir::env::flag,
     ),
-    (
-        "RLX_TRACE_PERFETTO",
-        "perfetto_per_step_span",
-        mahbot_rlx_ir::env::flag,
-    ),
+    ("RLX_TRACE_PERFETTO", "perfetto_per_step_span", |key| {
+        mahbot_rlx_ir::env::var(key).is_some()
+    }),
     (
         "RLX_DEBUG_NANS",
         "per_node_nan_scan",
@@ -80,10 +78,6 @@ const EXTRA_WORK: &[(&str, &str, fn(&str) -> bool)] = &[
         mahbot_rlx_ir::env::flag,
     ),
 ];
-
-fn is_set(key: &str) -> bool {
-    mahbot_rlx_ir::env::var(key).is_some()
-}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Phase {

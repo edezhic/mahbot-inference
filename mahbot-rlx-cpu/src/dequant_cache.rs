@@ -135,7 +135,7 @@ fn dequant_gguf(w_bytes: &[u8], k: usize, n: usize, scheme: QuantScheme) -> Vec<
         && n_elems.is_multiple_of(QK_K)
         && matches!(scheme, QuantScheme::GgufQ4K | QuantScheme::GgufQ6K)
         && crate::pool::num_threads() > 1
-        && mahbot_rlx_ir::env::var("RLX_DEQUANT_PARALLEL").as_deref() != Some("0");
+        && mahbot_rlx_ir::env::flag_or("RLX_DEQUANT_PARALLEL", true);
     if parallel {
         let block_bytes = scheme.gguf_block_bytes() as usize;
         let n_blocks = n_elems / QK_K;
@@ -250,10 +250,7 @@ pub fn cache_thrashing() -> bool {
 }
 
 pub(crate) fn cache_enabled() -> bool {
-    !matches!(
-        mahbot_rlx_ir::env::var("RLX_DEQUANT_CACHE").as_deref(),
-        Some("0") | Some("false") | Some("off")
-    )
+    mahbot_rlx_ir::env::flag_or("RLX_DEQUANT_CACHE", true)
 }
 
 /// Optional total-bytes budget for the dequant cache (`RLX_DEQUANT_CACHE_MAX_BYTES`).

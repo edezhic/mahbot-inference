@@ -1745,7 +1745,7 @@ pub fn compile_thunks_with_rng(
                     kv_half,
                     kv_pack,
                 } => {
-                    if mahbot_rlx_ir::env::var("RLX_ATTN_DEBUG").is_some() {
+                    if mahbot_rlx_ir::env::flag("RLX_ATTN_DEBUG") {
                         eprintln!("[attn-compile] batch={batch} seq={seq} kv_seq={kv_seq} heads={heads} bhsd={bhsd}");
                     }
                     // Q seq length (`q_s`) and K/V seq length (`k_s`) differ during cached decode (`q_s=1`,
@@ -1781,7 +1781,7 @@ pub fn compile_thunks_with_rng(
                             !kv_half && kv_pack.is_none(),
                             "the pre-compiled attention closure reads f32 K/V only"
                         );
-                        if mahbot_rlx_ir::env::var("RLX_ATTN_DEBUG").is_some() {
+                        if mahbot_rlx_ir::env::flag("RLX_ATTN_DEBUG") {
                             eprintln!("[attn] b={b} q_s={q_s} k_s={k_s} nh={nh} dh={dh} bhsd={bhsd} mask_kind={:?}", mask_kind);
                         }
                         // Slice lengths use the source's row stride so the compiler-emitted bounds checks cover the whole

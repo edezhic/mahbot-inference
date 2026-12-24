@@ -206,7 +206,7 @@ pub fn fusion_passes_for_supported(
     let mut passes: Vec<&'static dyn Pass> = vec![control, &LowerDotGeneral];
 
     if supports_op(supported, OpKind::FusedMatMulBiasAct)
-        && mahbot_rlx_ir::env::var("RLX_DISABLE_MATMUL_BIAS_FUSION").as_deref() != Some("1")
+        && !mahbot_rlx_ir::env::flag("RLX_DISABLE_MATMUL_BIAS_FUSION")
     {
         passes.push(&FuseMatMulBiasAct);
     }
@@ -217,7 +217,7 @@ pub fn fusion_passes_for_supported(
     if supports_op(supported, OpKind::FusedAttentionBlock) {
         passes.push(&FuseAttentionBlock);
     }
-    if mahbot_rlx_ir::env::var("RLX_DISABLE_RESIDUAL_LN_FUSION").as_deref() != Some("1")
+    if !mahbot_rlx_ir::env::flag("RLX_DISABLE_RESIDUAL_LN_FUSION")
         && supports_op(supported, OpKind::FusedResidualLN)
     {
         passes.push(&FuseResidualLN);
@@ -231,7 +231,7 @@ pub fn fusion_passes_for_supported(
     }
     // `RLX_DISABLE_GATED_RESIDUAL_FUSION=1` keeps the gated residual decomposed.
     if supports_op(supported, OpKind::GatedResidual)
-        && mahbot_rlx_ir::env::var("RLX_DISABLE_GATED_RESIDUAL_FUSION").as_deref() != Some("1")
+        && !mahbot_rlx_ir::env::flag("RLX_DISABLE_GATED_RESIDUAL_FUSION")
     {
         passes.push(&FuseGatedResidual);
     }

@@ -992,8 +992,7 @@ impl MemoryPlanOptions {
             allocate_params: true,
             allocate_inputs: true,
             allocate_constants: true,
-            arena_no_reuse: mahbot_rlx_ir::env::var("RLX_ARENA_NO_REUSE")
-                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+            arena_no_reuse: mahbot_rlx_ir::env::flag("RLX_ARENA_NO_REUSE"),
             pin_output_ancestors: true,
             dequant_host_fallback: true,
             elide_bank_transposes: false,
@@ -1056,8 +1055,7 @@ pub fn plan_memory_aligned(graph: &Graph, alignment: usize) -> MemoryPlan {
 /// the `RLX_PIN_OUTPUT_ANCESTORS` override, which both this planner and
 /// `plan_memory_native_in_order_params` honour.
 fn f32_uniform_output_ancestor_pin(graph: &Graph) -> bool {
-    graph_has_host_indexing(graph)
-        || mahbot_rlx_ir::env::var("RLX_PIN_OUTPUT_ANCESTORS").as_deref() == Some("1")
+    graph_has_host_indexing(graph) || mahbot_rlx_ir::env::flag("RLX_PIN_OUTPUT_ANCESTORS")
 }
 
 /// Liveness-aware planning with every slot sized as `num_elements * 4` bytes.
@@ -1096,8 +1094,7 @@ pub fn plan_memory_native_in_order_params(
 ) -> MemoryPlan {
     let opts = MemoryPlanOptions {
         allocate_params,
-        pin_output_ancestors: mahbot_rlx_ir::env::var("RLX_PIN_OUTPUT_ANCESTORS").as_deref()
-            == Some("1"),
+        pin_output_ancestors: mahbot_rlx_ir::env::flag("RLX_PIN_OUTPUT_ANCESTORS"),
         dequant_host_fallback: false,
         elide_bank_transposes: true,
         fold_conv3d_epilogue: false,

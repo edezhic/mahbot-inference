@@ -476,13 +476,7 @@ fn create_private_weight_shards(
 }
 
 fn share_weights_enabled() -> bool {
-    match mahbot_rlx_ir::env::var("RLX_WGPU_SHARE_WEIGHTS") {
-        Some(v) => {
-            let t = v.trim();
-            !(t == "0" || t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("off"))
-        }
-        None => true,
-    }
+    mahbot_rlx_ir::env::flag_or("RLX_WGPU_SHARE_WEIGHTS", true)
 }
 
 /// Byte end (exclusive) of an f16 shadow write for a slot starting at `f32_byte_offset` with

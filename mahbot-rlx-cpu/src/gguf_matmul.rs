@@ -401,13 +401,10 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     s
 }
 
-/// `true` when `RLX_GGUF_MATMUL_LEGACY=1` — skip the cached-f32-BLAS arm.
+/// `true` when `RLX_GGUF_MATMUL_LEGACY` is set — skip the cached-f32-BLAS arm.
 #[inline]
 pub fn gguf_matmul_use_legacy() -> bool {
-    matches!(
-        mahbot_rlx_ir::env::var("RLX_GGUF_MATMUL_LEGACY").as_deref(),
-        Some("1") | Some("true") | Some("TRUE")
-    )
+    mahbot_rlx_ir::env::flag("RLX_GGUF_MATMUL_LEGACY")
 }
 
 /// Minimum `k*n` for cached dequant + BLAS (tiny tiles stay on fused path).
@@ -1529,12 +1526,12 @@ q4k_row_q8!(
 );
 
 /// `RLX_Q4K_NO_DOTPROD` — each single-row arm's baseline integer form. Read once, so a mid-process
-/// `env::set` cannot re-route half a run; `Some("0")` counts, as it always has.
+/// `env::set` cannot re-route half a run.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub(crate) fn no_dotprod_asked() -> bool {
     use std::sync::OnceLock;
     static NO: OnceLock<bool> = OnceLock::new();
-    *NO.get_or_init(|| mahbot_rlx_ir::env::var_os("RLX_Q4K_NO_DOTPROD").is_some())
+    *NO.get_or_init(|| mahbot_rlx_ir::env::flag("RLX_Q4K_NO_DOTPROD"))
 }
 
 /// Cached `dotprod` (ARMv8.2-A) availability — Cortex-A76 (Raspberry Pi 5) / Apple Silicon / Graviton2+

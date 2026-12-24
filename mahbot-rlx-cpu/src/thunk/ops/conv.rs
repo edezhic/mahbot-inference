@@ -1140,19 +1140,14 @@ pub unsafe fn execute_resize_nearest_2x_f32(
     }
 }
 
-/// im2col for one image (single batch + group slice).
 /// Is the optimized CPU path enabled (im2col+BLAS forward conv, rayon fans for pool / elementwise /
-/// bwd)? **On by default.** Set `RLX_FAST_CONV=0` (or `off`/`false`/`no`) for the reference scalar
-/// kernels — used by the unfused bench bar.
+/// bwd)? **On by default.** Set `RLX_FAST_CONV=0` (or `off`/`false`/`no`/empty) for the reference
+/// scalar kernels — used by the unfused bench bar.
 pub(crate) fn fast_conv_enabled() -> bool {
     use std::sync::OnceLock;
     static FAST_CONV: OnceLock<bool> = OnceLock::new();
     *FAST_CONV.get_or_init(|| {
-        let on = match mahbot_rlx_ir::env::var("RLX_FAST_CONV").as_deref() {
-            Some("0") | Some("off") | Some("false") | Some("no") => false,
-            // unset, empty, 1/on/true/yes, or any other value → fast path
-            _ => true,
-        };
+        let on = mahbot_rlx_ir::env::flag_or("RLX_FAST_CONV", true);
         if on {
             // Rayon fans + multi-threaded OpenBLAS would nest N×N workers.
             crate::blas::limit_inner_threads();
@@ -1223,12 +1218,7 @@ pub(crate) fn conv2d_forward_naive(
 pub(crate) fn winograd_enabled() -> bool {
     use std::sync::OnceLock;
     static W: OnceLock<bool> = OnceLock::new();
-    *W.get_or_init(|| {
-        matches!(
-            mahbot_rlx_ir::env::var("RLX_WINOGRAD").as_deref(),
-            Some("1") | Some("on") | Some("true") | Some("yes")
-        )
-    })
+    *W.get_or_init(|| mahbot_rlx_ir::env::flag("RLX_WINOGRAD"))
 }
 
 /// Direct (no-im2col) forward conv enabled? `RLX_DIRECT_CONV`.
@@ -1243,12 +1233,7 @@ pub(crate) fn im2col_gemm_is_degenerate(c_out: usize, groups: usize, kh: usize, 
 pub(crate) fn direct_conv_enabled() -> bool {
     use std::sync::OnceLock;
     static D: OnceLock<bool> = OnceLock::new();
-    *D.get_or_init(|| {
-        matches!(
-            mahbot_rlx_ir::env::var("RLX_DIRECT_CONV").as_deref(),
-            Some("1") | Some("on") | Some("true") | Some("yes")
-        )
-    })
+    *D.get_or_init(|| mahbot_rlx_ir::env::flag("RLX_DIRECT_CONV"))
 }
 
 /// Filter transform U = G·g·Gᵀ for one 3×3 filter → 4×4 (row-major).

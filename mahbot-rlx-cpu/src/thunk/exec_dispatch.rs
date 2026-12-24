@@ -732,18 +732,18 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
     let mut fl_ffn = vec![0f32; fl_m * fl_int.max(2 * fl_int)]; // Nomic needs 2×int for fused fc11+fc12
     let mut fl_sc = vec![0f32; fl_ss.max(1)];
 
-    let trace_thunks = mahbot_rlx_ir::env::var_os("RLX_TRACE_THUNK").is_some();
+    let trace_thunks = mahbot_rlx_ir::env::flag("RLX_TRACE_THUNK");
     if trace_thunks {
         eprintln!(
             "[thunk] prealloc max_h={max_h} sdpa={} fl_m={fl_m} fl_h={fl_h} fl_int={fl_int}",
             sdpa_need
         );
     }
-    let profile = mahbot_rlx_ir::env::var_os("RLX_PROFILE_THUNKS").is_some();
+    let profile = mahbot_rlx_ir::env::flag("RLX_PROFILE_THUNKS");
     // Time the previous thunk at the top of each iteration (avoids touching the giant match's many arms).
     let mut prof_prev: Option<(&'static str, std::time::Instant)> = None;
     // Byte-range write tracer (`RLX_ARENA_WRITE_TRACE=1`).
-    let write_trace = mahbot_rlx_ir::env::var_os("RLX_ARENA_WRITE_TRACE").is_some();
+    let write_trace = mahbot_rlx_ir::env::flag("RLX_ARENA_WRITE_TRACE");
     let mut wt_before: Vec<u8> = if write_trace {
         arena_buf.to_vec()
     } else {

@@ -722,7 +722,7 @@ impl WgpuExecutable {
                     gpu_ui += 1;
                     continue;
                 }
-                if mahbot_rlx_ir::env::var("RLX_DBG_STEP").is_some() {
+                if mahbot_rlx_ir::env::flag("RLX_DBG_STEP") {
                     let usz = self.uniforms.get(gpu_ui).map(|u| u.size()).unwrap_or(0);
                     eprintln!("[wgpu-uni gpu_ui={gpu_ui} ubuf={usz}B] {}", step_name(step));
                 }
@@ -1344,7 +1344,7 @@ impl WgpuExecutable {
                         let step = &self.schedule[step_i];
                         let _perf =
                             mahbot_rlx_ir::perfetto::TraceSpan::new(step_name(step), "wgpu");
-                        if mahbot_rlx_ir::env::var("RLX_DBG_STEP").is_some() {
+                        if mahbot_rlx_ir::env::flag("RLX_DBG_STEP") {
                             eprintln!("[wgpu-step] {}", step_name(step));
                         }
                         match step {

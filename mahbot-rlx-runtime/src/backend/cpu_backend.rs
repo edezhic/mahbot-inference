@@ -88,7 +88,7 @@ impl Backend for CpuBackend {
     }
 
     fn compile_lir(&self, lir: LirModule, options: &CompileOptions) -> Box<dyn ExecutableGraph> {
-        let prof = mahbot_rlx_ir::env::var_os("RLX_PROFILE_COMPILE").is_some();
+        let prof = mahbot_rlx_ir::env::flag("RLX_PROFILE_COMPILE");
         let tt = if prof {
             Some(std::time::Instant::now())
         } else {

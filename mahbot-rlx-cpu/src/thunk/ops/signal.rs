@@ -425,16 +425,12 @@ pub unsafe fn execute_fft_butterfly_stage_f32(
 
 /// f32 mirror of `execute_fft1d_f64`. Same public-host-fallback role.
 pub(crate) fn cpu_fft_parallel_enabled() -> bool {
-    !mahbot_rlx_ir::env::var("RLX_FFT_CPU_PARALLEL").is_some_and(|v| {
-        v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
-    })
+    mahbot_rlx_ir::env::flag_or("RLX_FFT_CPU_PARALLEL", true)
 }
 
-/// Radix-4 CPU FFT for pure powers of four unless `RLX_FFT_RADIX4` is `0`/`off`/`false`.
+/// Radix-4 CPU FFT for pure powers of four unless `RLX_FFT_RADIX4` disables it.
 pub(crate) fn cpu_fft_radix4_enabled() -> bool {
-    !mahbot_rlx_ir::env::var("RLX_FFT_RADIX4").is_some_and(|v| {
-        v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
-    })
+    mahbot_rlx_ir::env::flag_or("RLX_FFT_RADIX4", true)
 }
 
 /// Arena base pointer wrapper that is `Send`/`Sync` so the FFT batch loop can hand it to rayon workers.

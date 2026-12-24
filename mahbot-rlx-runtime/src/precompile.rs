@@ -33,12 +33,10 @@ fn post_specialize_cleanup(graph: Graph, options: &CompileOptions) -> Graph {
         graph
     };
     let mut graph = mahbot_rlx_compile::AlgebraicSimplify.run(graph);
-    if options.constant_folding
-        && mahbot_rlx_ir::env::var("RLX_DISABLE_SCCP").as_deref() != Some("1")
-    {
+    if options.constant_folding && !mahbot_rlx_ir::env::flag("RLX_DISABLE_SCCP") {
         graph = mahbot_rlx_compile::sccp::SCCPPass.run(graph);
     }
-    if mahbot_rlx_ir::env::var("RLX_DISABLE_CSE").as_deref() != Some("1") {
+    if !mahbot_rlx_ir::env::flag("RLX_DISABLE_CSE") {
         graph = mahbot_rlx_compile::CommonSubexpressionElimination.run(graph);
     }
     if options.dce {

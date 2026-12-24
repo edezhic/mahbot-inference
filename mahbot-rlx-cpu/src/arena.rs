@@ -95,7 +95,7 @@ impl Clone for Store {
 impl Arena {
     /// Allocate arena from a memory plan.
     pub fn from_plan(plan: MemoryPlan) -> Self {
-        if mahbot_rlx_ir::env::var_os("RLX_ARENA_CHECK").is_some() {
+        if mahbot_rlx_ir::env::flag("RLX_ARENA_CHECK") {
             let mut worst = 0usize;
             for (id, s) in &plan.assignments {
                 let end = s.offset + s.size;
