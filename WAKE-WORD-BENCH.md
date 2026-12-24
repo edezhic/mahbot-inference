@@ -9,8 +9,8 @@
 | positives (pooled) | 55/550 (10.0 %) |
 | false accepts | 1 events · 1.2382/h over VAD-active speech (0.808 h) · 0.9378/h over wall-clock audio (1.066 h) · one event = 1.2382/h |
 | derived point | floor 0.7500 · fire factor 0.3520 · static bar 1.0560 · reset 0.3344 |
-| wall clock | 542.9 s |
-| peak resident | 585.9MiB |
+| wall clock | 496.3 s |
+| peak resident | 341.6MiB |
 | peak resident (GPU) | not measured |
 
 | voice | phonetic near-misses (56) | unrelated sentences (40) | wake phrase inside a sentence (8) | overall (104) |
@@ -43,12 +43,12 @@
 | voice10 | 4 | 50 | 8.0 % |
 | pooled over 11 voices · 50 clips each | 55 | 550 | 10.0 % |
 
-_Measured 2026-12-09 12:30 UTC._
+_Measured 2026-12-24 20:34 UTC._
 - machine: arm64 · Apple M3 Pro
 - device: Apple M3 Pro (Metal)
 - profile: release
-- load: 3.89 · 4.16 · 3.75 (1m · 5m · 15m)
-- code: 99e56067 tree-sha256 2e45e438f06d0e9c (SHA-256 of the tree's content, not a difference from the commit: every file git tracks or lists as untracked and not ignored is read (ignored build output is not; a path the worktree no longer holds is not part of the tree); in Rust sources comments are stripped (literals respected), `#[cfg(test)]` and `#[cfg(all(test, ...))]` items are cut, and whitespace outside literals is collapsed; `*.md`, `tests`, `tests.rs` and writer temporaries are left out; an unreadable file leaves the digest unavailable)
+- load: 5.86 · 6.12 · 5.50 (1m · 5m · 15m)
+- code: 361b3a0 tree-sha256 a59928b730b2d5b9 (SHA-256 of the tree's content, not a difference from the commit: every file git tracks or lists as untracked and not ignored is read (ignored build output is not; a path the worktree no longer holds is not part of the tree); in Rust sources comments are stripped (literals respected), `#[cfg(test)]` and `#[cfg(all(test, ...))]` items are cut, and whitespace outside literals is collapsed; `*.md`, `tests`, `tests.rs` and writer temporaries are left out; an unreadable file leaves the digest unavailable)
 - command: cargo bench -p mahbot-inference --features bench --bench wake_word -- --report <file>
 - run: complete
 - memory: resident
