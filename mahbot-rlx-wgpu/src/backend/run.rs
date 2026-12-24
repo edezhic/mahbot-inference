@@ -1448,8 +1448,7 @@ impl WgpuExecutable {
                                 step_i += 1;
                                 continue;
                             }
-                            gpu_bi += 1;
-                            step_i += 1;
+                            advance_skipped(step, &mut gpu_bi, &mut step_i);
                             continue;
                         }
                         if self.step_breaks_batch(step_i, &scale, one_op_per_pass, &host_cache, dev)
@@ -1468,10 +1467,6 @@ impl WgpuExecutable {
                         {
                             break;
                         }
-                        // NOTE: the match arms below skip a dispatch whose scaled extent is zero (`if m_s == 0 { …
-                        // continue; }` and ~78 siblings). Such a skip must still consume this step's bind group and
-                        // advance the cursor — the same idiom as the `static_once` skip above — because the only `step_i
-                        // += 1` for a dispatched step is at the very bottom of this loop.
                         let step = &self.schedule[step_i];
                         let _perf =
                             mahbot_rlx_ir::perfetto::TraceSpan::new(step_name(step), "wgpu");
@@ -1539,8 +1534,7 @@ impl WgpuExecutable {
                                 // conv onto another kernel (or tuning bucket) than its whole extent takes.
                                 let n_geom = geometry_extent(*n, *n_geometry);
                                 if m_s == 0 {
-                                    gpu_bi += 1;
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 // Resolved here so the arm is taken exactly when the dispatch has something to run: this is the
@@ -1723,10 +1717,7 @@ impl WgpuExecutable {
                             Step::Binary { params } => {
                                 let n_s = scale(params.n);
                                 if n_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 pass.set_pipeline(&bk.pipeline);
@@ -1737,10 +1728,7 @@ impl WgpuExecutable {
                             Step::SnakeBeta { params } => {
                                 let outer_s = scale(params.outer);
                                 if outer_s == 0 || params.inner == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 pass.set_pipeline(&sbk.pipeline);
@@ -1754,10 +1742,7 @@ impl WgpuExecutable {
                             Step::Compare { params } => {
                                 let n_s = scale(params.n);
                                 if n_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 pass.set_pipeline(&ck.pipeline);
@@ -1768,10 +1753,7 @@ impl WgpuExecutable {
                             Step::Unary { params, f16_mirror } => {
                                 let n_s = scale(params.n);
                                 if n_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 if *f16_mirror {
@@ -1790,10 +1772,7 @@ impl WgpuExecutable {
                             Step::Where { params } => {
                                 let n_s = scale(params.n);
                                 if n_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 pass.set_pipeline(&wk.pipeline);
@@ -1804,10 +1783,7 @@ impl WgpuExecutable {
                             Step::Fma { params } => {
                                 let n_s = scale(params.n);
                                 if n_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 pass.set_pipeline(&fk.pipeline);
@@ -1818,10 +1794,7 @@ impl WgpuExecutable {
                             Step::Reduce { params } => {
                                 let outer_s = scale(params.outer);
                                 if outer_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let rk = reduce_kernel(&dev.device);
@@ -1839,10 +1812,7 @@ impl WgpuExecutable {
                             Step::Softmax { params } => {
                                 let outer_s = scale(params.outer);
                                 if outer_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let sk = softmax_kernel(&dev.device);
@@ -1866,10 +1836,7 @@ impl WgpuExecutable {
                             Step::LayerNorm { params } => {
                                 let outer_s = scale(params.outer);
                                 if outer_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let vec4 = params.vec4 != 0;
@@ -1890,10 +1857,7 @@ impl WgpuExecutable {
                             }
                             Step::GroupNorm { params } => {
                                 if params.groups_total == 0 || params.group_elems == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
@@ -1954,8 +1918,7 @@ impl WgpuExecutable {
                             }
                             Step::LayerNorm2d { params } => {
                                 if params.positions == 0 || params.c == 0 {
-                                    gpu_bi += 1;
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let lk = layer_norm2d_kernel(&dev.device);
@@ -1967,10 +1930,7 @@ impl WgpuExecutable {
                             Step::FusedSwiGLU { params } => {
                                 let outer_s = scale(params.outer);
                                 if outer_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let k = fused_swiglu_kernel(&dev.device);
@@ -1983,10 +1943,7 @@ impl WgpuExecutable {
                             Step::Cumsum { params } => {
                                 let outer_s = scale(params.outer);
                                 if outer_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let ck2 = cumsum_kernel(&dev.device);
@@ -1998,10 +1955,7 @@ impl WgpuExecutable {
                             Step::CumScan { params } => {
                                 let outer_s = scale(params.outer);
                                 if outer_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let ck2 = cum_scan_kernel(&dev.device);
@@ -2013,10 +1967,7 @@ impl WgpuExecutable {
                             Step::Cast { params } => {
                                 let n_s = scale(params.n);
                                 if n_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let cast_k = cast_kernel(&dev.device);
@@ -2028,10 +1979,7 @@ impl WgpuExecutable {
                             Step::ComplexCast { params } => {
                                 let n_s = scale(params.n);
                                 if n_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let k = complex_cast_kernel(&dev.device);
@@ -2043,10 +1991,7 @@ impl WgpuExecutable {
                             Step::BinaryC64 { params } => {
                                 let n_s = scale(params.n);
                                 if n_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let k = binary_c64_kernel(&dev.device);
@@ -2058,10 +2003,7 @@ impl WgpuExecutable {
                             Step::ComplexNormSq { params } => {
                                 let n_s = scale(params.n);
                                 if n_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let k = complex_norm_sq_kernel(&dev.device);
@@ -2073,10 +2015,7 @@ impl WgpuExecutable {
                             Step::ConjugateC64 { params } => {
                                 let n_s = scale(params.n);
                                 if n_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let k = conjugate_c64_kernel(&dev.device);
@@ -2089,10 +2028,7 @@ impl WgpuExecutable {
                                 let batch_s = scale(params.batch);
                                 let n = batch_s.saturating_mul(params.half);
                                 if n == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let k = fft_butterfly_stage_kernel(&dev.device);
@@ -2174,10 +2110,7 @@ impl WgpuExecutable {
                             Step::ElementwiseRegion { params } => {
                                 let len_s = scale(params.len);
                                 if len_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
@@ -2203,10 +2136,7 @@ impl WgpuExecutable {
                                 let slice_len_s = scale(params.slice_len);
                                 let num_batch_s = scale(params.num_batch);
                                 if slice_len_s == 0 || num_batch_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let ek = batch_elementwise_region_kernel(&dev.device);
@@ -2225,10 +2155,7 @@ impl WgpuExecutable {
                                         params.out_total
                                     };
                                 if total_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 if params.mode != 0 {
@@ -2250,10 +2177,7 @@ impl WgpuExecutable {
                             Step::Narrow { params } => {
                                 let total_s = scale(params.total);
                                 if total_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 if params.vec4 != 0 {
@@ -2279,10 +2203,7 @@ impl WgpuExecutable {
                             Step::Concat { params } => {
                                 let total_s = scale(params.total);
                                 if total_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 if params.vec4 != 0 {
@@ -2304,10 +2225,7 @@ impl WgpuExecutable {
                             Step::ConcatMany { params } => {
                                 let groups = params.workgroups();
                                 if groups == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let cmk = concat_many_kernel(&dev.device);
@@ -2319,10 +2237,7 @@ impl WgpuExecutable {
                             Step::Gather { params } => {
                                 let n_out_s = scale(params.n_out);
                                 if n_out_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let gk = gather_kernel(&dev.device);
@@ -2335,10 +2250,7 @@ impl WgpuExecutable {
                                 let total_s =
                                     scale(params.outer) * params.num_idx * params.trailing;
                                 if total_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let gk = gather_axis_kernel(&dev.device);
@@ -2350,10 +2262,7 @@ impl WgpuExecutable {
                             Step::GatherPacked { params } => {
                                 let total = scale(params.n_idx) * params.blocks_per_row;
                                 if total == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let gk = gather_packed_kernel(&dev.device);
@@ -2369,10 +2278,7 @@ impl WgpuExecutable {
                                 // inside the WGSL.
                                 let seq_q_s = scale(params.seq_q);
                                 if seq_q_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let decode = attention_decode_eligible(
@@ -2449,10 +2355,7 @@ impl WgpuExecutable {
                                 let s_active = scale(params.seq);
                                 let total_s = params.batch * s_active * params.last_dim;
                                 if total_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let rk = rope_kernel(&dev.device);
@@ -2473,10 +2376,7 @@ impl WgpuExecutable {
                                 let rows = seq_s * (params.heads_a + params.heads_b)
                                     + params.copy_len.div_ceil(64);
                                 if rows == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let nrk = norm_rope_kernel(&dev.device);
@@ -2489,8 +2389,7 @@ impl WgpuExecutable {
                                 kernel, threads, ..
                             } => {
                                 if *threads == 0 {
-                                    gpu_bi += 1;
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let k = match kernel {
@@ -2504,8 +2403,7 @@ impl WgpuExecutable {
                             }
                             Step::BatchNormInference { threads, .. } => {
                                 if *threads == 0 {
-                                    gpu_bi += 1;
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let k = batch_norm_inference_kernel(&dev.device);
@@ -2522,8 +2420,7 @@ impl WgpuExecutable {
                                 let k = match kernel {
                                     ScaledLowpKernel::MatmulDecode => {
                                         if params.m == 0 || params.n == 0 {
-                                            gpu_bi += 1;
-                                            step_i += 1;
+                                            advance_skipped(step, &mut gpu_bi, &mut step_i);
                                             continue;
                                         }
                                         let k = scaled_matmul_decode_kernel(&dev.device);
@@ -2544,8 +2441,7 @@ impl WgpuExecutable {
                                     }
                                 };
                                 if *threads == 0 {
-                                    gpu_bi += 1;
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 pass.set_pipeline(&k.pipeline);
@@ -2555,10 +2451,7 @@ impl WgpuExecutable {
                             }
                             Step::IndexingNd { params, kernel, .. } => {
                                 if params.n == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let k = match kernel {
@@ -2591,10 +2484,7 @@ impl WgpuExecutable {
                                         params.out_total
                                     };
                                 if total_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let ek = expand_kernel(&dev.device);
@@ -2612,8 +2502,7 @@ impl WgpuExecutable {
                                     params.total
                                 };
                                 if total_s == 0 {
-                                    gpu_bi += 1;
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let rk = reverse_kernel(&dev.device);
@@ -2625,8 +2514,7 @@ impl WgpuExecutable {
                             Step::ResizeNearest2x { params } => {
                                 let total = scale(params.planes) * 4 * params.h * params.w;
                                 if total == 0 {
-                                    gpu_bi += 1;
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let pk = resize_nearest2x_kernel(&dev.device);
@@ -2638,10 +2526,7 @@ impl WgpuExecutable {
                             Step::RoundToFormat { params } => {
                                 let n_s = scale(params.n);
                                 if n_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let pk = round_to_format_kernel(&dev.device);
@@ -2652,8 +2537,7 @@ impl WgpuExecutable {
                             }
                             Step::DoubleSingle { params } => {
                                 if params.len == 0 {
-                                    gpu_bi += 1;
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let pk = crate::kernels::double_single_kernel(&dev.device);
@@ -2665,10 +2549,7 @@ impl WgpuExecutable {
                             Step::Argmax { params } => {
                                 let outer_s = scale(params.outer);
                                 if outer_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let amk = argmax_kernel(&dev.device);
@@ -2680,10 +2561,7 @@ impl WgpuExecutable {
                             Step::Pool2d { params } => {
                                 let n_s = scale(params.n);
                                 if n_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let pk = pool2d_kernel(&dev.device);
@@ -2696,10 +2574,7 @@ impl WgpuExecutable {
                             Step::AxialRope2d { params } => {
                                 let batch_s = scale(params.batch);
                                 if batch_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let total = batch_s * params.seq * params.hidden;
@@ -2712,10 +2587,7 @@ impl WgpuExecutable {
                             Step::Conv2d { params } => {
                                 let n_s = scale(params.n);
                                 if n_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let ck2 = conv2d_kernel(&dev.device);
@@ -2732,10 +2604,7 @@ impl WgpuExecutable {
                             Step::Conv2dTiled { params } => {
                                 let n_s = scale(params.n);
                                 if n_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let ck = conv1d_tiled_kernel(&dev.device);
@@ -2748,10 +2617,7 @@ impl WgpuExecutable {
                             Step::FusedConvBiasAct { params } => {
                                 let n_s = scale(params.n);
                                 if n_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let ck = fused_conv_bias_act_kernel(&dev.device);
@@ -2774,10 +2640,7 @@ impl WgpuExecutable {
                             Step::Pool1d { params } => {
                                 let n_s = scale(params.n);
                                 if n_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let pk = pool1d_kernel(&dev.device);
@@ -2790,10 +2653,7 @@ impl WgpuExecutable {
                             Step::Pool3d { params } => {
                                 let n_s = scale(params.n);
                                 if n_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let pk = pool3d_kernel(&dev.device);
@@ -2807,10 +2667,7 @@ impl WgpuExecutable {
                             Step::Conv1d { params } => {
                                 let n_s = scale(params.n);
                                 if n_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let ck = conv1d_kernel(&dev.device);
@@ -2834,10 +2691,7 @@ impl WgpuExecutable {
                             Step::Conv3d { params } => {
                                 let n_s = scale(params.n);
                                 if n_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let tiled = params.groups <= 1
@@ -2963,8 +2817,7 @@ impl WgpuExecutable {
                             Step::ConvTranspose2d { params } => {
                                 let n_s = scale(params.n);
                                 if n_s == 0 {
-                                    gpu_bi += 1;
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let ck = conv_transpose2d_kernel(&dev.device);
@@ -2978,8 +2831,7 @@ impl WgpuExecutable {
                             Step::ConvTranspose2dTiled { params } => {
                                 let n_s = scale(params.n);
                                 if n_s == 0 {
-                                    gpu_bi += 1;
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let ck = crate::kernels::conv_transpose2d_tiled_kernel(&dev.device);
@@ -2995,10 +2847,7 @@ impl WgpuExecutable {
                             Step::ConvTranspose3d { params } => {
                                 let n_s = scale(params.n);
                                 if n_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let ck = conv_transpose3d_kernel(&dev.device);
@@ -3026,10 +2875,7 @@ impl WgpuExecutable {
                             Step::TopK { params } => {
                                 let outer_s = scale(params.outer);
                                 if outer_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let tk = topk_kernel(&dev.device);
@@ -3041,10 +2887,7 @@ impl WgpuExecutable {
                             Step::WelchPeaksGpu { params } => {
                                 let batch_s = scale(params.welch_batch);
                                 if batch_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let wk = welch_peaks_gpu_kernel(&dev.device);
@@ -3056,8 +2899,7 @@ impl WgpuExecutable {
                             Step::Frames { params } => {
                                 let total = scale(params.total);
                                 if total == 0 {
-                                    gpu_bi += 1;
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let fk = frames_kernel(&dev.device);
@@ -3082,10 +2924,7 @@ impl WgpuExecutable {
                             Step::GroupedMatmul { params } => {
                                 let m_s = scale(params.m);
                                 if m_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let gk = grouped_matmul_kernel(&dev.device);
@@ -3096,10 +2935,7 @@ impl WgpuExecutable {
                             Step::Sample { params } => {
                                 let outer_s = scale(params.outer);
                                 if outer_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let sk = sample_kernel(&dev.device);
@@ -3156,10 +2992,7 @@ impl WgpuExecutable {
                             Step::DequantMatmul { params } => {
                                 let m_s = scale(params.m);
                                 if m_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let dk = dequant_matmul_kernel(&dev.device);
@@ -3170,10 +3003,7 @@ impl WgpuExecutable {
                             Step::DequantMatmulMlx { params } => {
                                 let m_s = scale(params.m);
                                 if m_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let dk = dequant_matmul_mlx_kernel(&dev.device);
@@ -3185,10 +3015,7 @@ impl WgpuExecutable {
                             Step::FusedResidualLn { params } => {
                                 let outer_s = scale(params.outer);
                                 if outer_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let frk = fused_residual_ln_kernel(&dev.device);
@@ -3200,10 +3027,7 @@ impl WgpuExecutable {
                             Step::FusedResidualLnTee { params } => {
                                 let outer_s = scale(params.outer);
                                 if outer_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let vec4 = params.vec4 != 0;
@@ -3225,10 +3049,7 @@ impl WgpuExecutable {
                             Step::FusedResidualRmsNorm { params } => {
                                 let outer_s = scale(params.outer);
                                 if outer_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let frk = fused_residual_rms_norm_kernel(&dev.device);
@@ -3240,10 +3061,7 @@ impl WgpuExecutable {
                             Step::AdaLayerNorm { params } => {
                                 let outer_s = scale(params.outer);
                                 if outer_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let ak = ada_layer_norm_kernel(&dev.device);
@@ -3255,10 +3073,7 @@ impl WgpuExecutable {
                             Step::GatedResidual { params } => {
                                 let outer_s = scale(params.outer);
                                 if outer_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let total = outer_s.saturating_mul(params.inner);
@@ -3271,10 +3086,7 @@ impl WgpuExecutable {
                             Step::MatmulQkv { params, kind } => {
                                 let m_s = scale(params.m);
                                 if m_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
+                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
                                 let qkv_coop_wide = matches!(kind, MatmulQkvKind::CoopF16Vk)
@@ -4922,6 +4734,18 @@ impl WgpuExecutable {
         };
         self.pack_readback_outputs(&plan, partial)
     }
+}
+
+/// Advance past a step that dispatches nothing: a zero-extent match arm or the `static_once`
+/// skip. The only other `step_i += 1` for a dispatched step is at the very bottom of the encode
+/// loop, so a skip must also consume the step's bind-group slot when it owns one. Every caller
+/// matches a GPU-only variant, where `step_owns_slot` is statically true; the check is defensive
+/// so the helper stays correct for any step kind.
+fn advance_skipped(step: &Step, gpu_bi: &mut usize, step_i: &mut usize) {
+    if step_owns_slot(step) {
+        *gpu_bi += 1;
+    }
+    *step_i += 1;
 }
 
 fn deliver_deferred(
