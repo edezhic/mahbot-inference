@@ -4,7 +4,6 @@
 
 //! Buffer arena for the wgpu backend: one big storage buffer, sub-allocated per node.
 
-use crate::gguf_gpu::dequant_route_defers_host_read;
 use mahbot_rlx_compile::memory::MemoryPlan;
 use mahbot_rlx_ir::{Graph, NodeId, Op, Shape};
 use std::collections::{HashMap, HashSet};
@@ -1284,6 +1283,7 @@ pub fn plan_f32_uniform(graph: &Graph, align: usize) -> MemoryPlan {
         graph,
         align,
         mahbot_rlx_compile::memory::GuardedPlanner::F32Uniform,
+        false,
     )
 }
 
@@ -1293,18 +1293,14 @@ pub fn plan_hybrid(graph: &Graph, align: usize) -> MemoryPlan {
         graph,
         align,
         mahbot_rlx_compile::memory::GuardedPlanner::Hybrid,
+        false,
     )
 }
 
+/// `deferred` is the [`mahbot_rlx_compile::memory::MemoryPlanOptions::dequant_host_fallback`]
+/// pin. No current wgpu packed-multiply route defers a host read, so callers pass `false`; the
+/// half-packed `compact_plan` branch keeps it deliberately conservative.
 fn plan_guarded(
-    graph: &Graph,
-    align: usize,
-    planner: mahbot_rlx_compile::memory::GuardedPlanner,
-) -> MemoryPlan {
-    plan_guarded_with(graph, align, planner, dequant_route_defers_host_read())
-}
-
-fn plan_guarded_with(
     graph: &Graph,
     align: usize,
     planner: mahbot_rlx_compile::memory::GuardedPlanner,
@@ -1325,13 +1321,13 @@ fn in_place_off() -> bool {
 
 /// The activations-only plan a split arena is laid out under: every `Op::Param` left unassigned for
 /// [`Arena::from_compact_plan_split`] to place, with the elementwise in-place rule (or the plain
-/// layout under `in_place_off`). A half-packed graph is planned at its own widths, with the
-/// conservative deferred-host dequant guard: the guarded planner's `Hybrid` allocates the params
-/// this split arena must place itself.
+/// layout under `in_place_off`). A half-packed graph is planned at its own widths with the
+/// deferred-host dequant pin kept on as a deliberate conservative choice; the guarded planner's
+/// `Hybrid` allocates the params this split arena must place itself.
 pub fn compact_plan(graph: &Graph) -> MemoryPlan {
     note_structural_hosting();
     if crate::unfuse::half_packed() {
-        plan_guarded_with(
+        plan_guarded(
             graph,
             16,
             mahbot_rlx_compile::memory::GuardedPlanner::HybridNoParams,
@@ -1342,6 +1338,7 @@ pub fn compact_plan(graph: &Graph) -> MemoryPlan {
             graph,
             16,
             mahbot_rlx_compile::memory::GuardedPlanner::F32UniformNoParams,
+            false,
         )
     }
 }

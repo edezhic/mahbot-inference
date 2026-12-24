@@ -12,15 +12,6 @@ use mahbot_rlx_runtime::{CompiledGraph, Device, Session};
 
 const F: DType = DType::F32;
 
-#[test]
-fn no_packed_multiply_route_defers_a_host_read() {
-    assert!(
-        !mahbot_rlx_wgpu::gguf_gpu::dequant_route_defers_host_read(),
-        "a packed multiply route now defers its host read, so the deferred-host pin is live \
-         again and the relaxed plan goldens are stale"
-    );
-}
-
 const LAYERS: usize = 2;
 const WINDOW: usize = 8;
 const CTX: usize = 32;

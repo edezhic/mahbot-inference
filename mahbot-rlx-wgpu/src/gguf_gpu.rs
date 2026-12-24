@@ -362,26 +362,6 @@ impl DequantMatmulRoute {
             DequantMatmulRoute::Host => &ROUTE_HOST,
         }
     }
-
-    fn defers_host_read(self) -> bool {
-        match self {
-            DequantMatmulRoute::Grouped
-            | DequantMatmulRoute::Coop
-            | DequantMatmulRoute::PerRow
-            | DequantMatmulRoute::Q1_0Gemm
-            | DequantMatmulRoute::Scratch => false,
-            // The `gguf_host` fallback of `Step::DequantMatmulGguf`, a `step_runs_on_host` step: it drains,
-            // reads, computes and writes back inside its own step.
-            DequantMatmulRoute::Host => false,
-        }
-    }
-}
-
-/// Whether **any** packed multiply this backend can run reads an operand after its own step, i.e.
-/// the hazard pinned by [`mahbot_rlx_compile::memory::MemoryPlanOptions::dequant_host_fallback`].
-/// Metal needs the pin, since `flush_deferred_host` defers its dequant flush.
-pub fn dequant_route_defers_host_read() -> bool {
-    DequantMatmulRoute::ALL.iter().any(|r| r.defers_host_read())
 }
 
 pub fn route_counts() -> DequantMatmulRoutes {
