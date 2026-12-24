@@ -738,54 +738,26 @@ impl WgpuExecutable {
                     // Mode 0's uniform is written where the step is built — its f16 window is only
                     // known there. The in-arena modes carry everything in their own params.
                     Step::CastF32ToF16 { params } if params.mode != 0 => {
-                        dev.queue.write_buffer(
-                            &self.uniforms[gpu_ui],
-                            0,
-                            bytemuck::bytes_of(params),
-                        );
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], params);
                     }
                     Step::CastF32ToF16 { .. } => {}
                     Step::KvPack { params, .. } => {
-                        dev.queue.write_buffer(
-                            &self.uniforms[gpu_ui],
-                            0,
-                            bytemuck::bytes_of(params),
-                        );
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], params);
                     }
                     Step::KvUnpack { params, .. } => {
-                        dev.queue.write_buffer(
-                            &self.uniforms[gpu_ui],
-                            0,
-                            bytemuck::bytes_of(params),
-                        );
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], params);
                     }
                     Step::IndexingNd { params, .. } => {
-                        dev.queue.write_buffer(
-                            &self.uniforms[gpu_ui],
-                            0,
-                            bytemuck::bytes_of(params),
-                        );
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], params);
                     }
                     Step::ScaledLowp { params, .. } => {
-                        dev.queue.write_buffer(
-                            &self.uniforms[gpu_ui],
-                            0,
-                            bytemuck::bytes_of(params),
-                        );
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], params);
                     }
                     Step::QuantI8 { params, .. } => {
-                        dev.queue.write_buffer(
-                            &self.uniforms[gpu_ui],
-                            0,
-                            bytemuck::bytes_of(params),
-                        );
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], params);
                     }
                     Step::BatchNormInference { params, .. } => {
-                        dev.queue.write_buffer(
-                            &self.uniforms[gpu_ui],
-                            0,
-                            bytemuck::bytes_of(params),
-                        );
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], params);
                     }
                     Step::Matmul {
                         m,
@@ -827,141 +799,110 @@ impl WgpuExecutable {
                             c_ld: geometry_extent(*n, *n_geometry),
                             _pad2: 0,
                         };
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::Binary { params } | Step::Compare { params } => {
                         let mut p = *params;
                         p.n = scale(p.n);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::SnakeBeta { params } => {
                         let mut p = *params;
                         p.outer = scale(p.outer);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::Unary { params, .. } => {
                         let mut p = *params;
                         p.n = scale(p.n);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::Where { params } => {
                         let mut p = *params;
                         p.n = scale(p.n);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::Fma { params } => {
                         let mut p = *params;
                         p.n = scale(p.n);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::Reduce { params } => {
                         let mut p = *params;
                         p.outer = scale(p.outer);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::Softmax { params } => {
                         let mut p = *params;
                         p.outer = scale(p.outer);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::AttentionMask { params } => {
-                        dev.queue.write_buffer(
-                            &self.uniforms[gpu_ui],
-                            0,
-                            bytemuck::bytes_of(params),
-                        );
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], params);
                     }
                     Step::LayerNorm { params } => {
                         let mut p = *params;
                         p.outer = scale(p.outer);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::GroupNorm { params } => {
-                        dev.queue.write_buffer(
-                            &self.uniforms[gpu_ui],
-                            0,
-                            bytemuck::bytes_of(params),
-                        );
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], params);
                     }
                     Step::LayerNorm2d { params } => {
                         // Same as GroupNorm: NCHW geometry is fixed and the step is never scaled, so the params go out
                         // verbatim.
-                        dev.queue.write_buffer(
-                            &self.uniforms[gpu_ui],
-                            0,
-                            bytemuck::bytes_of(params),
-                        );
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], params);
                     }
                     Step::FusedSwiGLU { params } => {
                         let mut p = *params;
                         p.outer = scale(p.outer);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::Cumsum { params } => {
                         let mut p = *params;
                         p.outer = scale(p.outer);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::CumScan { params } => {
                         let mut p = *params;
                         p.outer = scale(p.outer);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::Cast { params } => {
                         let mut p = *params;
                         p.n = scale(p.n);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::ComplexCast { params } => {
                         let mut p = *params;
                         p.n = scale(p.n);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::BinaryC64 { params } => {
                         let mut p = *params;
                         p.n = scale(p.n);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::ComplexNormSq { params } | Step::ConjugateC64 { params } => {
                         let mut p = *params;
                         p.n = scale(p.n);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::FftButterflyStage { params } => {
                         let mut p = *params;
                         p.batch = scale(p.batch);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::BufferCopy { .. } | Step::BufferCopyRows { .. } => {}
                     Step::ElementwiseRegion { params } => {
                         let mut p = *params;
                         p.len = scale(p.len);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::BatchElementwiseRegion { params } => {
                         let mut p = *params;
                         p.slice_len = scale(p.slice_len);
                         p.num_batch = scale(p.num_batch);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::Transpose { params, .. } => {
                         let mut p = *params;
@@ -970,45 +911,35 @@ impl WgpuExecutable {
                             let inner = p.out_total / p.out_dim_0;
                             p.out_total = scaled_d0 * inner;
                         }
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::Narrow { params } => {
                         let mut p = *params;
                         p.total = scale(p.total);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::Concat { params } => {
                         let mut p = *params;
                         p.total = scale(p.total);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::ConcatMany { params } => {
-                        dev.queue.write_buffer(
-                            &self.uniforms[gpu_ui],
-                            0,
-                            bytemuck::bytes_of(params),
-                        );
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], params);
                     }
                     Step::Gather { params } => {
                         let mut p = *params;
                         p.n_out = scale(p.n_out);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::GatherAxis { params } => {
                         let mut p = *params;
                         p.total = scale(p.outer) * p.num_idx * p.trailing;
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::GatherPacked { params } => {
                         let mut p = *params;
                         p.n_idx = scale(p.n_idx);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::Attention { params, .. } => {
                         // PLAN L1: scale seq_q + seq_k. Stride fields (seq_q_stride / seq_k_stride) stay at the
@@ -1023,8 +954,7 @@ impl WgpuExecutable {
                             p.head_dim,
                             p.v_head_dim,
                         );
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::Rope { params } => {
                         // PLAN L1: scale `seq` and `n_total` proportionally. `seq_stride` and `batch` stay at compile-time
@@ -1033,23 +963,17 @@ impl WgpuExecutable {
                         let s_active = scale(p.seq);
                         p.seq = s_active;
                         p.n_total = p.batch * s_active * p.last_dim;
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::NarrowSplit { params } => {
                         // The row width is the step's whole extent and the active extent never shrinks it: written as
                         // planned.
-                        dev.queue.write_buffer(
-                            &self.uniforms[gpu_ui],
-                            0,
-                            bytemuck::bytes_of(params),
-                        );
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], params);
                     }
                     Step::NormRope { params } => {
                         let mut p = *params;
                         p.seq = scale(p.seq);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::Expand { params, .. } => {
                         let mut p = *params;
@@ -1058,8 +982,7 @@ impl WgpuExecutable {
                             let inner = p.out_total / p.out_dim_0;
                             p.out_total = scaled_d0 * inner;
                         }
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::Reverse { params, .. } => {
                         let mut p = *params;
@@ -1068,163 +991,134 @@ impl WgpuExecutable {
                             let inner = p.total / p.dim_0;
                             p.total = scaled_d0 * inner;
                         }
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::Argmax { params } => {
                         let mut p = *params;
                         p.outer = scale(p.outer);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::Pool2d { params } => {
                         let mut p = *params;
                         p.n = scale(p.n);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::ResizeNearest2x { params } => {
                         let mut p = *params;
                         p.planes = scale(p.planes);
                         p.n_total = p.planes * 4 * p.h * p.w;
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::AxialRope2d { params } => {
                         let mut p = *params;
                         p.batch = scale(p.batch);
                         p.n_total = p.batch * p.seq * p.hidden;
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::RoundToFormat { params } => {
                         let mut p = *params;
                         p.n = scale(p.n);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::DoubleSingle { params } => {
-                        dev.queue.write_buffer(
-                            &self.uniforms[gpu_ui],
-                            0,
-                            bytemuck::bytes_of(params),
-                        );
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], params);
                     }
                     Step::Conv2d { params } | Step::Conv2dTiled { params } => {
                         let mut p = *params;
                         p.n = scale(p.n);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::FusedConvBiasAct { params } => {
                         let mut p = *params;
                         p.n = scale(p.n);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::Pool1d { params } => {
                         let mut p = *params;
                         p.n = scale(p.n);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::Pool3d { params } => {
                         let mut p = *params;
                         p.n = scale(p.n);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::Conv1d { params } => {
                         let mut p = *params;
                         p.n = scale(p.n);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::Conv3d { params } => {
                         let mut p = *params;
                         p.n = scale(p.n);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::ConvTranspose2d { params } | Step::ConvTranspose2dTiled { params } => {
                         let mut p = *params;
                         p.n = scale(p.n);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::ConvTranspose3d { params } => {
                         let mut p = *params;
                         p.n = scale(p.n);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::ScatterAdd { params } => {
                         let mut p = *params;
                         if p.op == 1 {
                             p.num_updates = scale(p.num_updates);
                         }
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::TopK { params } => {
                         let mut p = *params;
                         p.outer = scale(p.outer);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::WelchPeaksGpu { params } => {
                         let mut p = *params;
                         p.welch_batch = scale(p.welch_batch);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::Frames { params } => {
                         let mut p = *params;
                         p.total = scale(p.total);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::GroupedMatmul { params } => {
                         let mut p = *params;
                         p.m = scale(p.m);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::Sample { params } => {
                         let mut p = *params;
                         p.outer = scale(p.outer);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::SelectiveScan { params } => {
                         let mut p = *params;
                         p.seq = scale(p.seq);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::Mamba2 { params } => {
                         let mut p = *params;
                         p.seq = scale(p.seq);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::Gru { params } => {
                         let mut p = *params;
                         p.seq = scale(p.seq);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::Rnn { params } => {
                         let mut p = *params;
                         p.seq = scale(p.seq);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::LstmGpu { params } => {
                         let mut p = *params;
                         p.seq = scale(p.seq);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::GatedDeltaNet {
                         params,
@@ -1233,20 +1127,17 @@ impl WgpuExecutable {
                     } => {
                         let mut p = *params;
                         p.seq = scale(p.seq);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::DequantMatmul { params } => {
                         let mut p = *params;
                         p.m = scale(p.m);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::DequantMatmulMlx { params } => {
                         let mut p = *params;
                         p.m = scale(p.m);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::Im2ColGpu { .. }
                     | Step::Conv1dImplicit { .. }
@@ -1288,45 +1179,35 @@ impl WgpuExecutable {
                     Step::FusedResidualLn { params } => {
                         let mut p = *params;
                         p.outer = scale(p.outer);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::FusedResidualLnTee { params } => {
                         let mut p = *params;
                         p.outer = scale(p.outer);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::FusedResidualRmsNorm { params } => {
                         let mut p = *params;
                         p.outer = scale(p.outer);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::AdaLayerNorm { params } => {
                         let mut p = *params;
                         p.outer = scale(p.outer);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::GatedResidual { params } => {
                         let mut p = *params;
                         p.outer = scale(p.outer);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::MatmulQkv { params, kind: _ } => {
                         let mut p = *params;
                         p.m = scale(p.m);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::MatmulStrided { params } => {
-                        dev.queue.write_buffer(
-                            &self.uniforms[gpu_ui],
-                            0,
-                            bytemuck::bytes_of(params),
-                        );
+                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], params);
                     }
                     Step::WgpuGpuKernel { .. } => {}
                 }
@@ -4781,6 +4662,10 @@ pub(crate) fn copy_route_for(
     }))
 }
 
+/// Uploads a step's uniform params to its uniform buffer at offset 0.
+fn write_uniform<T: bytemuck::Pod>(queue: &wgpu::Queue, buffer: &wgpu::Buffer, params: &T) {
+    queue.write_buffer(buffer, 0, bytemuck::bytes_of(params));
+}
 fn clear_mirror(
     host_cache: &mut mahbot_rlx_gpu_host::HostTensorCache,
     arena: &Arena,
@@ -4836,7 +4721,7 @@ fn wgpu_rng_dispatch(
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    queue.write_buffer(&u, 0, bytemuck::bytes_of(&p));
+    write_uniform(queue, &u, &p);
     let bg = bind_arena_window(device, kern, arena, base, size, &u);
     let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("mahbot-rlx-wgpu rng"),
@@ -4931,7 +4816,7 @@ fn encode_two_window_copy(
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    dev.queue.write_buffer(&u, 0, bytemuck::bytes_of(&p));
+    write_uniform(&dev.queue, &u, &p);
     let bg = super::bind_two_windows(&dev.device, ck, arena, w0, w1, &u);
     let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
         label: Some("mahbot-rlx-wgpu two-window copy pass"),
