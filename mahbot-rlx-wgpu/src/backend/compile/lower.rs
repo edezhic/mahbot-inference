@@ -836,6 +836,89 @@ fn assert_host_route_stageable(graph: &Graph, arena: &Arena, node: &mahbot_rlx_i
     }
 }
 
+/// Refuse an `Op::Custom` operand or output whose arena slot the generic host bridge would misread.
+/// The bridge stages each operand at [`mahbot_rlx_gpu_host::host_slot_bytes`] bytes per element: an
+/// activation's slot width is the arena's record ([`Arena::elem_bytes`]), while a parameter's is the
+/// typed upload's storage record ([`Arena::param_storage_at`]) — a parameter keeps its own width
+/// outside the narrow sets, so `elem_bytes` cannot answer for it. A U8/I8 activation is four bytes a
+/// lane, not the packed byte the bridge reads, and a half plane is two; both are refused here rather
+/// than read at the wrong stride.
+fn assert_custom_host_slots(graph: &Graph, arena: &Arena, node: &mahbot_rlx_ir::Node, name: &str) {
+    let operands = node
+        .inputs
+        .iter()
+        .map(|&id| (id, "input"))
+        .chain(std::iter::once((node.id, "output")));
+    for (id, role) in operands {
+        let Some(detail) = custom_host_slot_refusal(graph, arena, id) else {
+            continue;
+        };
+        let shape = &graph.node(id).shape;
+        panic!(
+            "mahbot-rlx-wgpu: REFUSED (custom-op '{name}' host slot): {role} {id:?} is {:?} with \
+             {} elements — {detail}. The generic host bridge stages U8/I8 as one packed byte per \
+             element and every other real dtype as one f32 lane per element; avoid this operand \
+             shape, or move the op to a backend that honours its declared width.",
+            shape.dtype(),
+            shape.num_elements().unwrap_or(0),
+        );
+    }
+}
+
+fn custom_host_slot_refusal(graph: &Graph, arena: &Arena, id: NodeId) -> Option<String> {
+    use mahbot_rlx_ir::DType;
+    let shape = &graph.node(id).shape;
+    let dt = shape.dtype();
+    let ne = shape.num_elements().unwrap_or(0);
+    if ne == 0 {
+        return None;
+    }
+    if dt.is_complex() {
+        return Some("complex tensors have no f32-lane slot the bridge can stage".into());
+    }
+    let width = mahbot_rlx_gpu_host::host_slot_bytes(dt);
+    if crate::buffer::is_parameter_storage(graph, id) {
+        let stored_as_staged = matches!(
+            dt,
+            DType::F32
+                | DType::F16
+                | DType::F64
+                | DType::I64
+                | DType::I32
+                | DType::U32
+                | DType::Bool
+                | DType::U8
+                | DType::I8
+        );
+        if !stored_as_staged {
+            return Some(format!(
+                "the typed upload stores {dt:?} raw (or not at all), not at the {width}-byte \
+                 element the bridge stages"
+            ));
+        }
+        let Some(storage) = arena.param_storage_at(arena.offset(id)) else {
+            return Some(
+                "the arena holds no record of its parameter storage, so the staged read cannot \
+                 be bounded"
+                    .into(),
+            );
+        };
+        let need = ne * width;
+        return (storage.bytes < need).then(|| {
+            format!(
+                "its parameter storage holds {} bytes, short of the {need} the staged read touches",
+                storage.bytes
+            )
+        });
+    }
+    let got = arena.elem_bytes(id);
+    (got != width).then(|| {
+        format!(
+            "its arena slot is {got} bytes per element, not the {width} the staged read assumes"
+        )
+    })
+}
+
 /// The guards a host step addressed by 32-bit arena byte offsets needs, whichever op keeps one:
 /// refuse loudly rather than write through an offset the arena cannot address.
 fn assert_byte_offset_host_route(
@@ -10939,6 +11022,7 @@ fn compile_static_with(
                     bind_groups.push(bg);
                 }
                 other if crate::custom_host::has_host_kernel(other) => {
+                    assert_custom_host_slots(&graph, &arena, node, other);
                     let in_specs: Vec<(usize, mahbot_rlx_ir::Shape)> = node
                         .inputs
                         .iter()

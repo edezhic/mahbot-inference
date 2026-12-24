@@ -4,7 +4,8 @@
 
 //! Generic host-delegate for `Op::Custom` on f32-uniform GPU arenas: stage slots →
 //! re-encode to the operand's declared dtype → run the registered `mahbot-rlx-cpu`
-//! kernel → cast the result back to f32 slots.
+//! kernel → cast the result back to f32 slots. Each operand is one f32 lane per element,
+//! except U8/I8, which the lowering guarantees are byte-packed (one byte per element).
 
 use crate::DeviceArena;
 use mahbot_rlx_ir::{DType, Shape};
@@ -18,9 +19,39 @@ pub fn has_host_kernel(name: &str) -> bool {
     mahbot_rlx_cpu::op_registry::lookup_cpu_kernel(name).is_some()
 }
 
+/// Bytes per element the bridge expects in the f32-uniform arena: one packed byte for U8/I8,
+/// one f32 lane for every other real dtype. Complex dtypes have no such slot and are refused.
+pub fn host_slot_bytes(dtype: DType) -> usize {
+    match dtype {
+        DType::U8 | DType::I8 => 1,
+        DType::F32
+        | DType::F16
+        | DType::BF16
+        | DType::F64
+        | DType::I64
+        | DType::I32
+        | DType::I16
+        | DType::U32
+        | DType::Bool => 4,
+        DType::C64 | DType::C128 => unsupported(dtype),
+    }
+}
+
+fn unsupported(dtype: DType) -> ! {
+    panic!("mahbot-rlx-gpu-host custom-op: unsupported dtype {dtype:?} for the f32-slot bridge")
+}
+
 pub fn f32_slots_to_dtype(f: &[f32], dtype: DType) -> Vec<u8> {
     match dtype {
         DType::F32 => f.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        DType::F16 => f
+            .iter()
+            .flat_map(|&x| half::f16::from_f32(x).to_le_bytes())
+            .collect(),
+        DType::BF16 => f
+            .iter()
+            .flat_map(|&x| half::bf16::from_f32(x).to_le_bytes())
+            .collect(),
         DType::F64 => f.iter().flat_map(|&x| (x as f64).to_le_bytes()).collect(),
         DType::I64 => f.iter().flat_map(|&x| (x as i64).to_le_bytes()).collect(),
         DType::I32 => f.iter().flat_map(|&x| (x as i32).to_le_bytes()).collect(),
@@ -29,7 +60,7 @@ pub fn f32_slots_to_dtype(f: &[f32], dtype: DType) -> Vec<u8> {
         DType::U32 => f.iter().flat_map(|&x| (x as u32).to_le_bytes()).collect(),
         DType::U8 => f.iter().map(|&x| x as u8).collect(),
         DType::Bool => f.iter().map(|&x| u8::from(x != 0.0)).collect(),
-        _ => f.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        DType::C64 | DType::C128 => unsupported(dtype),
     }
 }
 
@@ -40,6 +71,18 @@ pub fn dtype_bytes_to_f32(b: &[u8], dtype: DType) -> Vec<f32> {
             .0
             .iter()
             .map(|c| f32::from_le_bytes(*c))
+            .collect(),
+        DType::F16 => b
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| half::f16::from_le_bytes(*c).to_f32())
+            .collect(),
+        DType::BF16 => b
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| half::bf16::from_le_bytes(*c).to_f32())
             .collect(),
         DType::F64 => b
             .as_chunks::<8>()
@@ -73,16 +116,13 @@ pub fn dtype_bytes_to_f32(b: &[u8], dtype: DType) -> Vec<f32> {
             .map(|c| u32::from_le_bytes(*c) as f32)
             .collect(),
         DType::U8 | DType::Bool => b.iter().map(|&x| x as f32).collect(),
-        _ => b
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| f32::from_le_bytes(*c))
-            .collect(),
+        DType::C64 | DType::C128 => unsupported(dtype),
     }
 }
 
-/// Offsets are **byte** offsets into an f32-uniform arena.
+/// Offsets are **byte** offsets into an f32-uniform arena whose slot layout the lowering
+/// guarantees matches [`host_slot_bytes`]: one f32 lane per element, or one packed byte per
+/// element for U8/I8.
 pub fn run_custom_host_bytes<A: DeviceArena>(
     a: &mut A,
     name: &str,
@@ -97,7 +137,7 @@ pub fn run_custom_host_bytes<A: DeviceArena>(
     let mut in_bufs: Vec<Vec<u8>> = Vec::with_capacity(in_specs.len());
     for &(byte_off, ref sh) in in_specs {
         let n = sh.num_elements().unwrap_or(0);
-        if is_byte_packed(sh.dtype()) {
+        if host_slot_bytes(sh.dtype()) == 1 {
             // U8/I8 are byte-packed, 4 elements per f32 slot: read the raw dtype
             // bytes, never one f32 slot per element.
             in_bufs.push(crate::dtoh_packed_bytes(a, byte_off, n));
@@ -134,7 +174,7 @@ pub fn run_custom_host_bytes<A: DeviceArena>(
     if out_n == 0 {
         return;
     }
-    if is_byte_packed(out_shape.dtype()) {
+    if host_slot_bytes(out_shape.dtype()) == 1 {
         // Byte-packed output: raw dtype bytes, padded to the allocated f32-slot
         // boundary.
         let mut packed = out;
@@ -148,9 +188,32 @@ pub fn run_custom_host_bytes<A: DeviceArena>(
     }
 }
 
-/// U8/I8 live byte-packed (1 byte per element) in the f32-uniform arena, unlike Bool
-/// (1.0/0.0 f32 lanes) and every wider dtype (one f32 lane per element).
-#[inline]
-fn is_byte_packed(dtype: DType) -> bool {
-    matches!(dtype, DType::U8 | DType::I8)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn half_dtypes_round_trip_through_slots() {
+        let vals = [0.0f32, 1.0, -2.5, 0.5, 3.0];
+        for dtype in [DType::F16, DType::BF16] {
+            let bytes = f32_slots_to_dtype(&vals, dtype);
+            assert_eq!(
+                bytes.len(),
+                vals.len() * 2,
+                "{dtype:?} encodes two bytes an element"
+            );
+            assert_eq!(
+                dtype_bytes_to_f32(&bytes, dtype),
+                vals.to_vec(),
+                "{dtype:?}"
+            );
+        }
+        assert_eq!(dtype_bytes_to_f32(&[0x00, 0x3C], DType::F16), vec![1.0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "unsupported dtype")]
+    fn complex_dtype_is_refused() {
+        let _ = f32_slots_to_dtype(&[1.0], DType::C64);
+    }
 }
