@@ -42,10 +42,6 @@ half = "2"
 rayon = "1"
 
 [dev-dependencies]
-# Cross-backend parity tests build real model blocks via the flow DSL, then run
-# them on each backend. Dev-only; the mahbot-rlx-flow↔mahbot-rlx-runtime edge is
-# a dev-dependency cycle (allowed by cargo, never a normal-build cycle).
-mahbot-rlx-flow = { workspace = true }
 mahbot-rlx-gguf = { workspace = true }
 # Warm-tier kernel codegen manifest: the elementwise parity test checks its
 # scalar-expression math against the CPU activation kernel.
@@ -97,10 +93,6 @@ name = "device_present"
 
 [[test]]
 name = "elementwise_parity"
-required-features = ["hand-run"]
-
-[[test]]
-name = "fusions_fire_on_model_blocks"
 required-features = ["hand-run"]
 
 [[test]]

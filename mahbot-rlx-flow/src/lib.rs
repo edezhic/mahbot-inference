@@ -2,41 +2,29 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Block assembly-line API for RLX model builders.
+//! Layer-stage model graph assembly for RLX.
 
-pub mod blocks;
 mod context;
-mod dsl;
 mod flow;
-mod layer;
-mod stage;
 mod stage_contract;
 pub mod storage;
 mod value;
 mod weight;
 
-pub mod prelude;
-
-pub use blocks::RopeTablesStage;
-pub use blocks::{BertEncoderLayerSpec, BertEncoderLayerStage, BertQkvStyle};
 // `FlowCtx` is the emission surface a downstream `LayerStage` receives, so it must be nameable outside the crate for the extension seam to be usable.
-pub use context::{FlowCtx, FlowState, f64_format};
+pub use context::{FlowCtx, FlowState};
 pub use flow::{BuiltModel, ModelFlow};
-pub use layer::LayerStack;
-pub use stage::FlowStage;
-pub use stage_contract::{DynStage, LayerStage, StageArtifacts};
+pub use stage_contract::{DynStage, LayerStage};
 pub use storage::{WEIGHT_STORAGE_ENV, WeightStorage};
 pub use value::FlowValue;
-pub use weight::{MapWeights, WeightSource, transpose_2d};
+pub use weight::WeightSource;
 
-/// One packed linear weight: quantized bytes + bias.
+/// One packed linear weight: quantized bytes + its out dimension.
 #[derive(Debug, Clone)]
 pub struct GgufPackedLinear {
     pub w_q: PackedBlob,
     pub scheme: mahbot_rlx_ir::quant::QuantScheme,
-    pub in_dim: usize,
     pub out_dim: usize,
-    pub bias: Vec<f32>,
 }
 
 /// A packed (quantised) weight blob: the bytes, or — for a source that binds them at session time instead — the length they will have.

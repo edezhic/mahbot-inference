@@ -179,22 +179,11 @@ fn note_origin_label(key: &str, label: &Arc<str>) {
 }
 
 /// The one file every weight this build declared came from, or `None` when there is not one.
-/// `past_generated` skips the parameters with no recorded origin — the ones the build generated
-/// rather than read — which only a build that asked for
-/// [`mahbot_rlx_flow::ModelFlow::share_past_generated`] may do.
-pub fn scope_of<'a>(
-    names: impl Iterator<Item = &'a str>,
-    past_generated: bool,
-) -> Option<Arc<str>> {
+pub fn scope_of<'a>(names: impl Iterator<Item = &'a str>) -> Option<Arc<str>> {
     let origins = peek_origins()?;
     let mut scope: Option<&Arc<str>> = None;
     for name in names {
-        let Some(this) = origins.get(bare_name(name)) else {
-            if past_generated {
-                continue;
-            }
-            return None;
-        };
+        let this = origins.get(bare_name(name))?;
         match scope {
             Some(known) if known.as_ref() != this.as_ref() => return None,
             Some(_) => {}
@@ -290,9 +279,8 @@ impl LoaderWeights {
             out_dim += o;
         }
         Ok(match (scheme, in_dim) {
-            (Some(scheme), Some(in_dim)) => Some(FusePlan {
+            (Some(scheme), Some(_)) => Some(FusePlan {
                 scheme,
-                in_dim,
                 out_dim,
                 total,
                 parts: keys.iter().map(|key| (*key).to_string()).collect(),
@@ -304,7 +292,6 @@ impl LoaderWeights {
 
 struct FusePlan {
     scheme: mahbot_rlx_ir::quant::QuantScheme,
-    in_dim: usize,
     out_dim: usize,
     total: usize,
     parts: Vec<String>,
@@ -409,13 +396,6 @@ impl WeightSource for LoaderWeights {
         Ok(serve_f32(&self.model, &cached_key, vals, dims))
     }
 
-    fn has(&self, key: &str) -> bool {
-        match split_step(key) {
-            Some((name, _)) => self.model.has(name),
-            None => self.model.has(key),
-        }
-    }
-
     fn take_packed(&mut self, key: &str) -> Result<Option<GgufPackedLinear>> {
         note_origin(key, &self.model);
         if let Some(plan) = self.fused.get(key) {
@@ -430,9 +410,7 @@ impl WeightSource for LoaderWeights {
             return Ok(Some(GgufPackedLinear {
                 w_q: PackedBlob::declared(plan.total),
                 scheme: plan.scheme,
-                in_dim: plan.in_dim,
                 out_dim: plan.out_dim,
-                bias: Vec::new(),
             }));
         }
         if let Some((name, step)) = split_step(key) {
@@ -443,14 +421,12 @@ impl WeightSource for LoaderWeights {
             Store::Packed => {
                 let scheme = loader::quant_of(p.file)
                     .ok_or_else(|| anyhow!("`{key}` is planned packed but has no scheme"))?;
-                let (in_dim, out_dim) = p.in_out();
+                let (_, out_dim) = p.in_out();
                 let w_q = serve_packed(key, &self.model, self.model.raw_len(key)?);
                 Ok(Some(GgufPackedLinear {
                     w_q,
                     scheme,
-                    in_dim,
                     out_dim,
-                    bias: Vec::new(),
                 }))
             }
             Store::HostDequant | Store::F32File | Store::F16Widened | Store::F16Linear => Ok(None),
@@ -523,9 +499,7 @@ impl LoaderWeights {
         Ok(Some(GgufPackedLinear {
             w_q: bytes.into(),
             scheme,
-            in_dim: k,
             out_dim: n,
-            bias: Vec::new(),
         }))
     }
 }
@@ -569,11 +543,6 @@ impl PairWeights {
 impl WeightSource for PairWeights {
     fn take(&mut self, key: &str, transpose: bool) -> Result<(Vec<f32>, Vec<usize>)> {
         self.on_owner(key, |w| w.take(key, transpose))
-    }
-
-    fn has(&self, key: &str) -> bool {
-        let name = split_step(key).map(|(n, _)| n).unwrap_or(key);
-        self.body.has(name) || self.sound.has(name)
     }
 
     fn take_packed(&mut self, key: &str) -> Result<Option<GgufPackedLinear>> {
@@ -1121,12 +1090,9 @@ mod tests {
             ),
             "a packed stacked key resolves to the model weight it came from"
         );
+        let names = ["blk.0.attn_q.weight", "blk.0.attn_k.weight#3", packed];
         assert_eq!(
-            super::scope_of(
-                ["blk.0.attn_q.weight", "blk.0.attn_k.weight#3", packed].into_iter(),
-                false
-            )
-            .as_deref(),
+            super::scope_of(names.into_iter()).as_deref(),
             Some("/models/one.gguf"),
             "one model's names, with the `#step` a stacked tensor carries and its packed suffix"
         );
@@ -1137,23 +1103,18 @@ mod tests {
             "the compile still reads the record the scope came from"
         );
         assert_eq!(
-            super::scope_of(std::iter::empty(), false),
+            super::scope_of(std::iter::empty()),
             None,
             "the compile emptied the record, so nothing is left to answer with"
         );
         super::note_origin_label("a", &one);
         super::note_origin_label("b", &two);
-        assert_eq!(super::scope_of(["a", "b"].into_iter(), false), None);
+        assert_eq!(super::scope_of(["a", "b"].into_iter()), None);
         super::note_origin_label("a", &one);
         assert_eq!(
-            super::scope_of(["a", "noted-by-nobody"].into_iter(), false),
+            super::scope_of(["a", "noted-by-nobody"].into_iter()),
             None,
             "a parameter with no origin withholds the scope"
-        );
-        assert_eq!(
-            super::scope_of(["a", "noted-by-nobody"].into_iter(), true).as_deref(),
-            Some("/models/one.gguf"),
-            "a build that asked for it declares the scope past the parameters it generated"
         );
         super::clear_origins();
         assert!(

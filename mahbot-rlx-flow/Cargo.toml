@@ -3,7 +3,7 @@ name = "mahbot-rlx-flow"
 version                = "0.4.0"
 edition.workspace      = true
 rust-version.workspace = true
-description = "Block assembly-line API for RLX model builders"
+description = "Layer-stage model graph assembly for RLX"
 authors.workspace      = true
 license.workspace      = true
 keywords.workspace     = true
@@ -17,7 +17,6 @@ name = "mahbot_rlx_flow"
 [dependencies]
 mahbot-rlx-ir = { workspace = true }
 anyhow = "1"
-half = "2"
 
 [lints]
 workspace = true

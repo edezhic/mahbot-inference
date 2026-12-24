@@ -8,7 +8,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow, bail};
-use mahbot_rlx_flow::{BuiltModel, FlowCtx, FlowValue, LayerStage, ModelFlow, StageArtifacts};
+use mahbot_rlx_flow::{BuiltModel, FlowCtx, FlowValue, LayerStage, ModelFlow};
 use mahbot_rlx_ir::hir::HirGraphExt;
 use mahbot_rlx_ir::op::{Activation, KvPack, MaskKind, PadMode};
 use mahbot_rlx_ir::{DType, HirNodeId, Op, Shape, sample_is_greedy};
@@ -19,12 +19,9 @@ use crate::loader::{ClipConfig, Head, Lfm3Config, Lfm3Layer, Model, Pair};
 use crate::readahead;
 use crate::report::Stopwatch;
 
-/// A stage whose only artifact is its hidden output, in the shape it publishes.
-fn hidden_out(id: HirNodeId, shape: Shape) -> Result<(FlowValue, StageArtifacts)> {
-    Ok((
-        FlowValue::new(id, shape.clone()),
-        StageArtifacts::hidden_only(shape),
-    ))
+/// A stage's hidden output, in the shape it publishes.
+fn hidden_out(id: HirNodeId, shape: Shape) -> Result<FlowValue> {
+    Ok(FlowValue::new(id, shape))
 }
 
 /// One encoder transformer block: LayerNorm, MHA without RoPE, output bias, LayerNorm + GELU FFN.
@@ -148,15 +145,7 @@ pub struct EncoderConvs {
 }
 
 impl LayerStage for EncoderConvs {
-    fn name(&self) -> &str {
-        "asr_audio_convs"
-    }
-
-    fn emit_layer(
-        &self,
-        ctx: &mut FlowCtx<'_>,
-        input: FlowValue,
-    ) -> Result<(FlowValue, StageArtifacts)> {
+    fn emit_layer(&self, ctx: &mut FlowCtx<'_>, input: FlowValue) -> Result<FlowValue> {
         let model = &self.model;
         let c = model.clip();
         let batch = self.batch.max(1);
@@ -207,15 +196,7 @@ pub struct EncoderTail {
 }
 
 impl LayerStage for EncoderTail {
-    fn name(&self) -> &str {
-        "asr_audio_encoder"
-    }
-
-    fn emit_layer(
-        &self,
-        ctx: &mut FlowCtx<'_>,
-        input: FlowValue,
-    ) -> Result<(FlowValue, StageArtifacts)> {
+    fn emit_layer(&self, ctx: &mut FlowCtx<'_>, input: FlowValue) -> Result<FlowValue> {
         let model = &self.model;
         let c = model.clip();
         let batch = self.batch.max(1);
@@ -326,15 +307,7 @@ pub struct ProjectorStage {
 }
 
 impl LayerStage for ProjectorStage {
-    fn name(&self) -> &str {
-        "asr_projector"
-    }
-
-    fn emit_layer(
-        &self,
-        ctx: &mut FlowCtx<'_>,
-        input: FlowValue,
-    ) -> Result<(FlowValue, StageArtifacts)> {
+    fn emit_layer(&self, ctx: &mut FlowCtx<'_>, input: FlowValue) -> Result<FlowValue> {
         let model = &self.model;
         let dim = model.clip().dim;
         let out_dim = model.clip().projection_dim;
@@ -408,15 +381,7 @@ impl AttentionFuse {
 }
 
 impl LayerStage for BodyStateStage {
-    fn name(&self) -> &str {
-        "body_state"
-    }
-
-    fn emit_layer(
-        &self,
-        ctx: &mut FlowCtx<'_>,
-        input: FlowValue,
-    ) -> Result<(FlowValue, StageArtifacts)> {
+    fn emit_layer(&self, ctx: &mut FlowCtx<'_>, input: FlowValue) -> Result<FlowValue> {
         let model = &self.model;
         let cfg = model.config().clone();
         let (m, pre) = (self.m, self.prefix);
@@ -1676,15 +1641,7 @@ fn short_conv(
 }
 
 impl LayerStage for Lfm3Stage {
-    fn name(&self) -> &str {
-        "lfm3"
-    }
-
-    fn emit_layer(
-        &self,
-        ctx: &mut FlowCtx<'_>,
-        input: FlowValue,
-    ) -> Result<(FlowValue, StageArtifacts)> {
+    fn emit_layer(&self, ctx: &mut FlowCtx<'_>, input: FlowValue) -> Result<FlowValue> {
         let model = &self.model;
         let cfg = model.lfm3();
         let (d, nh, hd) = (cfg.d, cfg.heads, cfg.head_dim);
@@ -2031,15 +1988,7 @@ pub struct Lfm3HeadStage {
 }
 
 impl LayerStage for Lfm3HeadStage {
-    fn name(&self) -> &str {
-        "lfm3_head"
-    }
-
-    fn emit_layer(
-        &self,
-        ctx: &mut FlowCtx<'_>,
-        input: FlowValue,
-    ) -> Result<(FlowValue, StageArtifacts)> {
+    fn emit_layer(&self, ctx: &mut FlowCtx<'_>, input: FlowValue) -> Result<FlowValue> {
         let cfg = self.model.lfm3();
         let logits = lfm3_logits(ctx, &self.model, input.hir_id())?;
         let logits_shape = Shape::new(&[1, cfg.head.vocab()], DType::F32);
@@ -2082,15 +2031,7 @@ fn speaker_conv(
 }
 
 impl LayerStage for SpeakerStage {
-    fn name(&self) -> &str {
-        "speaker_encoder"
-    }
-
-    fn emit_layer(
-        &self,
-        ctx: &mut FlowCtx<'_>,
-        input: FlowValue,
-    ) -> Result<(FlowValue, StageArtifacts)> {
+    fn emit_layer(&self, ctx: &mut FlowCtx<'_>, input: FlowValue) -> Result<FlowValue> {
         let model = &self.model;
         let t = self.frames;
         let relu = |ctx: &mut FlowCtx<'_>, x, c| emit::act(ctx, Activation::Relu, x, &[1, c, 1, t]);
@@ -2279,15 +2220,7 @@ impl DacStage {
 }
 
 impl LayerStage for DacStage {
-    fn name(&self) -> &str {
-        "tts_codec_dac"
-    }
-
-    fn emit_layer(
-        &self,
-        ctx: &mut FlowCtx<'_>,
-        input: FlowValue,
-    ) -> Result<(FlowValue, StageArtifacts)> {
+    fn emit_layer(&self, ctx: &mut FlowCtx<'_>, input: FlowValue) -> Result<FlowValue> {
         let model = &self.model;
         let (mut ch, mut l) = dac_stage_io(self.stages.start, self.frames);
         let mut cur = input.hir_id();
@@ -2641,15 +2574,7 @@ pub struct CodePredictorFrameStage {
 }
 
 impl LayerStage for CodePredictorFrameStage {
-    fn name(&self) -> &str {
-        "tts_code_predictor_frame"
-    }
-
-    fn emit_layer(
-        &self,
-        ctx: &mut FlowCtx<'_>,
-        input: FlowValue,
-    ) -> Result<(FlowValue, StageArtifacts)> {
+    fn emit_layer(&self, ctx: &mut FlowCtx<'_>, input: FlowValue) -> Result<FlowValue> {
         let model = &self.model;
         let c = model.clip();
         let (d_talker, d_pred) = model.code_proj_widths()?;
@@ -2804,15 +2729,7 @@ pub struct WaveTfmStage {
 }
 
 impl LayerStage for WaveTfmStage {
-    fn name(&self) -> &str {
-        "tts_wave_transformer"
-    }
-
-    fn emit_layer(
-        &self,
-        ctx: &mut FlowCtx<'_>,
-        input: FlowValue,
-    ) -> Result<(FlowValue, StageArtifacts)> {
+    fn emit_layer(&self, ctx: &mut FlowCtx<'_>, input: FlowValue) -> Result<FlowValue> {
         let model = &self.model;
         let l = self.frames;
         let pre = self.prefix;
@@ -3066,15 +2983,7 @@ pub struct QuantDecodeStage {
 }
 
 impl LayerStage for QuantDecodeStage {
-    fn name(&self) -> &str {
-        "tts_quant_decode"
-    }
-
-    fn emit_layer(
-        &self,
-        ctx: &mut FlowCtx<'_>,
-        input: FlowValue,
-    ) -> Result<(FlowValue, StageArtifacts)> {
+    fn emit_layer(&self, ctx: &mut FlowCtx<'_>, input: FlowValue) -> Result<FlowValue> {
         let model = &self.model;
         let frames = self.frames;
         let p = model.plan("a.gen.wav.quant.first.codebook.weight")?;
@@ -3271,7 +3180,6 @@ impl Runner {
                 .keys()
                 .map(String::as_str)
                 .chain(built.typed_params.iter().map(|(name, _, _)| name.as_str())),
-            built.share_past_generated,
         );
         mahbot_rlx_runtime::set_param_sharing_scope(scope.as_deref().unwrap_or(""));
         let hir = built
@@ -4082,15 +3990,7 @@ pub struct LcToNchwStage {
 }
 
 impl LayerStage for LcToNchwStage {
-    fn name(&self) -> &str {
-        "lc_to_nchw"
-    }
-
-    fn emit_layer(
-        &self,
-        ctx: &mut FlowCtx<'_>,
-        input: FlowValue,
-    ) -> Result<(FlowValue, StageArtifacts)> {
+    fn emit_layer(&self, ctx: &mut FlowCtx<'_>, input: FlowValue) -> Result<FlowValue> {
         let (c, l) = (self.c, self.l);
         let t = emit::h(ctx).transpose_(input.hir_id(), vec![1, 0]);
         let x = emit::reshape(ctx, t, &[1, c as i64, 1, l as i64]);
@@ -4298,15 +4198,7 @@ pub struct MelStage {
 }
 
 impl LayerStage for MelStage {
-    fn name(&self) -> &str {
-        "mel_frontend"
-    }
-
-    fn emit_layer(
-        &self,
-        ctx: &mut FlowCtx<'_>,
-        input: FlowValue,
-    ) -> Result<(FlowValue, StageArtifacts)> {
+    fn emit_layer(&self, ctx: &mut FlowCtx<'_>, input: FlowValue) -> Result<FlowValue> {
         let (t, bins, n, hop) = (self.frames, self.bins, self.window, self.hop);
         let batch = self.batch.max(1);
         let samples = hop * t;
@@ -4411,10 +4303,6 @@ pub struct NoWeights;
 impl mahbot_rlx_flow::WeightSource for NoWeights {
     fn take(&mut self, key: &str, _transpose: bool) -> Result<(Vec<f32>, Vec<usize>)> {
         bail!("the mel front end has no weights, but `{key}` was asked for")
-    }
-
-    fn has(&self, _key: &str) -> bool {
-        false
     }
 }
 

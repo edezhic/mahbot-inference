@@ -84,21 +84,6 @@ impl std::str::FromStr for WeightStorage {
     }
 }
 
-/// `data` in `dtype` as little-endian bytes (f16 / bf16 round to nearest even; any other dtype keeps f32).
-pub fn encode_f32(data: &[f32], dtype: DType) -> Vec<u8> {
-    match dtype {
-        DType::F16 => data
-            .iter()
-            .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
-            .collect(),
-        DType::BF16 => data
-            .iter()
-            .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
-            .collect(),
-        _ => data.iter().flat_map(|v| v.to_le_bytes()).collect(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

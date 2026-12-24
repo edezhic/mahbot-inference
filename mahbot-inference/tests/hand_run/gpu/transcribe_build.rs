@@ -71,7 +71,7 @@ fn an_unresolvable_weight_fails_and_a_failed_build_leaves_nothing_behind() {
         .expect("the body builds again");
     let compiled = graphs::Compiled::new(again).expect("a build after a failed build compiles");
     assert!(
-        emit::scope_of(placeholders.iter().map(String::as_str), false).is_none(),
+        emit::scope_of(placeholders.iter().map(String::as_str)).is_none(),
         "a successful compile left the build's origin record behind"
     );
     drop(compiled);

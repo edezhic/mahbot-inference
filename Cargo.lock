@@ -575,7 +575,6 @@ name = "mahbot-rlx-flow"
 version = "0.4.0"
 dependencies = [
  "anyhow",
- "half",
  "mahbot-rlx-ir",
 ]
 
@@ -661,7 +660,6 @@ dependencies = [
  "half",
  "mahbot-rlx-compile",
  "mahbot-rlx-cpu",
- "mahbot-rlx-flow",
  "mahbot-rlx-fusion",
  "mahbot-rlx-gguf",
  "mahbot-rlx-ir",

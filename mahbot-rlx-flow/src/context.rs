@@ -8,7 +8,6 @@ use std::collections::HashMap;
 
 use anyhow::Result;
 use mahbot_rlx_ir::hir::{HirModule, HirMut, HirNodeId};
-use mahbot_rlx_ir::op::Activation;
 use mahbot_rlx_ir::quant::QuantScheme;
 use mahbot_rlx_ir::{DType, Dim, GraphModule, HirGraphExt, Shape};
 
@@ -16,24 +15,9 @@ use crate::GgufPackedLinear;
 use crate::value::FlowValue;
 use crate::weight::WeightSource;
 
-/// Whether this process computes in f64 (`RLX_NUMBER_FORMAT=f64` / `f64x2`).
-pub fn f64_format() -> bool {
-    use mahbot_rlx_ir::NumberFormat;
-    mahbot_rlx_ir::env::var("RLX_NUMBER_FORMAT")
-        .and_then(|s| s.parse::<NumberFormat>().ok())
-        .is_some_and(|f| matches!(f, NumberFormat::F64 | NumberFormat::F64x2))
-}
-
-/// Cross-stage shared handles (RoPE tables, zero-beta, residual skip, …).
+/// Cross-stage shared handles (loaded params, side outputs, packed linears).
 #[derive(Debug)]
 pub struct FlowState {
-    pub rope_cos: Option<HirNodeId>,
-    pub rope_sin: Option<HirNodeId>,
-    pub zero_beta: Option<HirNodeId>,
-    pub residual_skip: Option<HirNodeId>,
-    pub residual_shape: Option<Shape>,
-    /// Graph inputs beyond the primary tensor flow (e.g. `attention_mask`).
-    pub inputs: HashMap<String, (HirNodeId, Shape)>,
     /// Reuse param nodes when several stages in one layer load the same key.
     pub loaded_params: HashMap<String, HirNodeId>,
     /// Auxiliary graph outputs, appended after the primary output by [`crate::ModelFlow::build`].
@@ -49,12 +33,6 @@ pub struct FlowState {
 impl Default for FlowState {
     fn default() -> Self {
         Self {
-            rope_cos: None,
-            rope_sin: None,
-            zero_beta: None,
-            residual_skip: None,
-            residual_shape: None,
-            inputs: HashMap::new(),
             loaded_params: HashMap::new(),
             side_outputs: Vec::new(),
             typed_params: Vec::new(),
@@ -87,10 +65,6 @@ impl FlowCtx<'_> {
             .node(id)
             .shape
             .clone())
-    }
-
-    pub fn load_param(&mut self, key: &str, transpose: bool) -> Result<HirNodeId> {
-        self.load_param_typed(key, transpose, DType::F32)
     }
 
     /// Load a matmul weight matrix under the flow's [`WeightStorage`](crate::WeightStorage); use for the `B` of a matmul only.
@@ -137,25 +111,6 @@ impl FlowCtx<'_> {
         id
     }
 
-    /// [`Self::synth_param`] from f64 values.
-    pub fn synth_param_f64(&mut self, name: &str, data: &[f64], shape: Shape) -> HirNodeId {
-        let hi = data.iter().map(|&x| x as f32).collect();
-        let id = self.synth_param(name, hi, shape.clone());
-        if !f64_format() {
-            return id;
-        }
-        let lo = data
-            .iter()
-            .map(|&x| (x - (x as f32) as f64) as f32)
-            .collect();
-        let lo_id = self.synth_param(&format!("{name}.lo"), lo, shape);
-        HirMut::new(self.hir()).add(id, lo_id)
-    }
-
-    pub fn synth_zeros(&mut self, name: &str, len: usize) -> HirNodeId {
-        self.synth_param(name, vec![0f32; len], Shape::new(&[len], DType::F32))
-    }
-
     pub fn input(&mut self, name: &str, shape: Shape) -> HirNodeId {
         self.hir().input(name, shape)
     }
@@ -165,60 +120,8 @@ impl FlowCtx<'_> {
     }
 }
 
-/// A linear projection weight resolved up front, for emission inside a hand-rolled [`HirMut`] block that cannot borrow the ctx again.
-pub enum LinearWeight {
-    /// Dense F32/F16 weight param → plain `mm`.
-    Dense(HirNodeId),
-    /// Packed U8 quant blob → fused `DequantMatMul`.
-    Packed {
-        wq: HirNodeId,
-        out_dim: usize,
-        scheme: QuantScheme,
-    },
-}
-
-impl LinearWeight {
-    /// Emit `input @ W` into `gb`; the GGUF blob is `[out_dim, in_dim]` and the op transposes internally.
-    pub fn emit(&self, gb: &mut HirMut<'_>, input: HirNodeId) -> HirNodeId {
-        match *self {
-            LinearWeight::Dense(w) => gb.mm(input, w),
-            LinearWeight::Packed {
-                wq,
-                out_dim,
-                scheme,
-            } => {
-                let out = gb.shape(input).clone();
-                let last = out.rank() - 1;
-                let out = out.with_dim(last, Dim::Static(out_dim));
-                gb.0.dequant_matmul(input, wq, None, None, scheme, out)
-            }
-        }
-    }
-}
-
-/// Result of [`FlowCtx::resolve_linear_fused`]: one combined GEMV to split by `dims`, or projections that could not be fused.
-pub enum FusedProj {
-    Fused {
-        weight: LinearWeight,
-        dims: Vec<usize>,
-    },
-    Separate(Vec<LinearWeight>),
-}
-
 /// Primitive builders for [`crate::LayerStage`] authors.
 impl FlowCtx<'_> {
-    /// Load a weight as a [`FlowValue`] (param node + its shape).
-    pub fn param(&mut self, key: &str, transpose: bool) -> Result<FlowValue> {
-        let id = self.load_param(key, transpose)?;
-        let shape = self.node_shape(id)?;
-        Ok(self.wrap(id, shape))
-    }
-
-    /// Matrix multiply `lhs @ rhs`.
-    pub fn matmul(&mut self, lhs: &FlowValue, rhs: &FlowValue) -> FlowValue {
-        self.binary_shaped(|gb| gb.mm(lhs.id, rhs.id))
-    }
-
     /// Linear projection `input @ W[weight_key]`.
     pub fn linear(
         &mut self,
@@ -248,7 +151,6 @@ impl FlowCtx<'_> {
             w_q,
             scheme,
             out_dim,
-            ..
         } = packed;
         let wq_key = format!("{weight_key}\0q");
         // Declared even when the source carries no bytes: it is what the parameter is placed and compared at.
@@ -283,224 +185,6 @@ impl FlowCtx<'_> {
             .hir()
             .dequant_matmul(input.id, wq_id, None, None, scheme, out_for_op);
         Ok(self.wrap(id, out_shape))
-    }
-
-    /// Resolve a projection weight for a hand-rolled [`HirMut`] block (see `LinearWeight`); mirrors [`Self::linear`]'s packed dispatch.
-    pub fn resolve_linear(
-        &mut self,
-        key: &str,
-        transpose: bool,
-        dtype: DType,
-    ) -> Result<LinearWeight> {
-        if let Some(packed) = self.weights.take_packed(key)? {
-            let GgufPackedLinear {
-                w_q,
-                scheme,
-                out_dim,
-                ..
-            } = packed;
-            let wq_key = format!("{key}\0q");
-            let shape = Shape::new(&[w_q.len], DType::U8);
-            let wq = self.synth_typed_param(&wq_key, w_q.into_bytes(), shape);
-            return Ok(LinearWeight::Packed {
-                wq,
-                out_dim,
-                scheme,
-            });
-        }
-        // An F32 request is "no explicit choice": `WeightStorage` decides.
-        Ok(LinearWeight::Dense(if dtype == DType::F32 {
-            self.load_matrix(key, transpose)?
-        } else {
-            self.load_param_typed(key, transpose, dtype)?
-        }))
-    }
-
-    /// Fused multi-projection resolve: concatenate several packed weights that share an input dim and quant scheme (q/k/v from one hidden) into ONE `DequantMatMul`, returning each part's `out_dim` to split the result.
-    pub fn resolve_linear_fused(
-        &mut self,
-        keys: &[&str],
-        transpose: bool,
-        dtype: DType,
-    ) -> Result<FusedProj> {
-        // Trap: `take_packed` CONSUMES on a GGUF source, so the caller must not also `resolve_linear` these keys.
-        match self.weights.take_packed(keys[0])? {
-            Some(first) => {
-                let mut parts = vec![first];
-                for &key in &keys[1..] {
-                    parts.push(self.weights.take_packed(key)?.ok_or_else(|| {
-                        anyhow::anyhow!("resolve_linear_fused: mixed packed/dense for {keys:?}")
-                    })?);
-                }
-                let scheme = parts[0].scheme;
-                if parts.iter().all(|p| p.scheme == scheme) {
-                    // Uniform scheme → byte-concat the [out_i, in] blobs → one GEMV.
-                    let mut dims = Vec::with_capacity(keys.len());
-                    let mut bytes = Vec::new();
-                    for p in &parts {
-                        // A declared blob has no bytes to join; refuse by name.
-                        let Some(part) = p.w_q.carried_bytes() else {
-                            anyhow::bail!(
-                                "resolve_linear_fused: `{:?}` is declared packed without \
-                                 carrying its bytes, and the flow concatenates the parts' \
-                                 own bytes",
-                                keys
-                            );
-                        };
-                        dims.push(p.out_dim);
-                        bytes.extend_from_slice(part);
-                    }
-                    let out_dim: usize = dims.iter().sum();
-                    let wq_key = format!("{}\0fused", keys[0]);
-                    let shape = Shape::new(&[bytes.len()], DType::U8);
-                    let wq = self.synth_typed_param(&wq_key, bytes, shape);
-                    Ok(FusedProj::Fused {
-                        weight: LinearWeight::Packed {
-                            wq,
-                            out_dim,
-                            scheme,
-                        },
-                        dims,
-                    })
-                } else {
-                    // Mixed K-quant schemes (Q4_K_M) cannot be concatenated.
-                    let mut ws = Vec::with_capacity(keys.len());
-                    for (i, p) in parts.into_iter().enumerate() {
-                        let wq_key = format!("{}\0q", keys[i]);
-                        let shape = Shape::new(&[p.w_q.len], DType::U8);
-                        let wq = self.synth_typed_param(&wq_key, p.w_q.into_bytes(), shape);
-                        ws.push(LinearWeight::Packed {
-                            wq,
-                            out_dim: p.out_dim,
-                            scheme: p.scheme,
-                        });
-                    }
-                    Ok(FusedProj::Separate(ws))
-                }
-            }
-            // Under a half `WeightStorage`, an F32 request resolves per key.
-            None if dtype == DType::F32
-                && self.state.weight_storage() != crate::WeightStorage::F32 =>
-            {
-                let mut ws = Vec::with_capacity(keys.len());
-                for &key in keys {
-                    ws.push(LinearWeight::Dense(self.load_matrix(key, transpose)?));
-                }
-                Ok(FusedProj::Separate(ws))
-            }
-            None if dtype == DType::BF16 => {
-                // BF16 stays separate: a `Concat` of packed BF16 params is misread on a backend that widens BF16 activations (wgpu).
-                let mut ws = Vec::with_capacity(keys.len());
-                for &key in keys {
-                    ws.push(LinearWeight::Dense(
-                        self.load_param_typed(key, transpose, dtype)?,
-                    ));
-                }
-                Ok(FusedProj::Separate(ws))
-            }
-            None => {
-                // Dense: concat the [in, out_i] weight nodes along the out axis.
-                let mut nodes = Vec::with_capacity(keys.len());
-                let mut dims = Vec::with_capacity(keys.len());
-                for &key in keys {
-                    let n = self.load_param_typed(key, transpose, dtype)?;
-                    match self.node_shape(n)?.dims().last() {
-                        Some(Dim::Static(d)) => dims.push(*d),
-                        _ => {
-                            // Unknown out dim → emit unfused rather than guess.
-                            let mut ws: Vec<LinearWeight> =
-                                nodes.into_iter().map(LinearWeight::Dense).collect();
-                            ws.push(LinearWeight::Dense(n));
-                            for &k2 in &keys[ws.len()..] {
-                                ws.push(LinearWeight::Dense(
-                                    self.load_param_typed(k2, transpose, dtype)?,
-                                ));
-                            }
-                            return Ok(FusedProj::Separate(ws));
-                        }
-                    }
-                    nodes.push(n);
-                }
-                let last_ax = self.node_shape(nodes[0])?.rank() - 1;
-                let concat = HirMut::new(self.hir()).concat_(nodes, last_ax);
-                Ok(FusedProj::Fused {
-                    weight: LinearWeight::Dense(concat),
-                    dims,
-                })
-            }
-        }
-    }
-
-    /// Elementwise add, broadcasting.
-    pub fn add(&mut self, a: &FlowValue, b: &FlowValue) -> FlowValue {
-        self.binary_shaped(|gb| gb.add(a.id, b.id))
-    }
-
-    /// Elementwise subtract, broadcasting.
-    pub fn sub(&mut self, a: &FlowValue, b: &FlowValue) -> FlowValue {
-        self.binary_shaped(|gb| gb.sub(a.id, b.id))
-    }
-
-    /// Elementwise multiply, broadcasting.
-    pub fn mul(&mut self, a: &FlowValue, b: &FlowValue) -> FlowValue {
-        self.binary_shaped(|gb| gb.mul(a.id, b.id))
-    }
-
-    /// Residual add: [`add`](Self::add) reading as `input + skip`.
-    pub fn residual(&mut self, input: &FlowValue, skip: &FlowValue) -> FlowValue {
-        self.add(input, skip)
-    }
-
-    /// Apply an [`Activation`] (shape-preserving).
-    pub fn activation(&mut self, act: Activation, input: &FlowValue) -> FlowValue {
-        let shape = input.shape.clone();
-        let out = shape.clone();
-        let id = {
-            let mut gb = HirMut::new(self.hir());
-            gb.activation(act, input.id, out)
-        };
-        self.wrap(id, shape)
-    }
-
-    /// ReLU.
-    pub fn relu(&mut self, input: &FlowValue) -> FlowValue {
-        self.activation(Activation::Relu, input)
-    }
-
-    /// GELU.
-    pub fn gelu(&mut self, input: &FlowValue) -> FlowValue {
-        self.activation(Activation::Gelu, input)
-    }
-
-    /// SiLU.
-    pub fn silu(&mut self, input: &FlowValue) -> FlowValue {
-        self.activation(Activation::Silu, input)
-    }
-
-    /// RMSNorm over the last axis, reusing (or provisioning) the zero-beta slot.
-    pub fn rms_norm(&mut self, input: &FlowValue, gamma_key: &str, eps: f32) -> Result<FlowValue> {
-        let gamma = self.load_param(gamma_key, false)?;
-        let zero_beta = match self.state.zero_beta {
-            Some(z) => z,
-            None => {
-                let gs = self.node_shape(gamma)?;
-                let len = gs.dim(gs.rank().saturating_sub(1)).unwrap_static();
-                let z = self.synth_zeros("__flow_zero_beta", len);
-                self.state.zero_beta = Some(z);
-                z
-            }
-        };
-        let shape = input.shape.clone();
-        let id = {
-            let mut gb = HirMut::new(self.hir());
-            gb.rms_norm(input.id, gamma, zero_beta, eps)
-        };
-        Ok(self.wrap(id, shape))
-    }
-
-    /// Cast to a different dtype.
-    pub fn cast(&mut self, input: &FlowValue, to: DType) -> FlowValue {
-        self.binary_shaped(|gb| gb.cast(input.id, to))
     }
 
     /// Publish an auxiliary graph output (KV cache tap, aux head).

@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow, bail};
-use mahbot_rlx_flow::{FlowCtx, FlowValue, LayerStage, ModelFlow, StageArtifacts};
+use mahbot_rlx_flow::{FlowCtx, FlowValue, LayerStage, ModelFlow};
 use mahbot_rlx_ir::hir::HirGraphExt;
 use mahbot_rlx_ir::op::{Activation, MaskKind};
 use mahbot_rlx_ir::{DType, HirNodeId, Shape};
@@ -471,15 +471,7 @@ struct TaggerStage {
 }
 
 impl LayerStage for TaggerStage {
-    fn name(&self) -> &str {
-        "ced_tagger"
-    }
-
-    fn emit_layer(
-        &self,
-        ctx: &mut FlowCtx<'_>,
-        input: FlowValue,
-    ) -> Result<(FlowValue, StageArtifacts)> {
+    fn emit_layer(&self, ctx: &mut FlowCtx<'_>, input: FlowValue) -> Result<FlowValue> {
         let model = &self.model;
         let c = &self.config;
         let d = c.embed_dim;
@@ -593,10 +585,7 @@ impl LayerStage for TaggerStage {
             Some(Activation::Sigmoid),
         )?;
         let out = Shape::new(&[1, c.output_dim], DType::F32);
-        Ok((
-            FlowValue::new(y, out.clone()),
-            StageArtifacts::hidden_only(out),
-        ))
+        Ok(FlowValue::new(y, out))
     }
 }
 

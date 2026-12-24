@@ -10,18 +10,16 @@ use anyhow::Result;
 use mahbot_rlx_ir::{Graph, GraphModule, GraphStage, Shape, hir_to_graph};
 
 use crate::context::{FlowCtx, FlowState};
-use crate::stage::FlowStage;
+use crate::stage_contract::{DynStage, LayerStage};
 use crate::value::FlowValue;
 use crate::weight::WeightSource;
 
-/// Block assembly-line builder for model authors.
-#[derive(Debug)]
+/// Layer-stage builder for model authors.
 pub struct ModelFlow {
     name: String,
     /// Graph inputs declared before block stages (do not participate in tensor flow).
     inputs: Vec<(String, Shape)>,
-    pub(crate) stages: Vec<FlowStage>,
-    share_past_generated: bool,
+    pub(crate) stages: Vec<DynStage>,
 }
 
 impl ModelFlow {
@@ -30,19 +28,7 @@ impl ModelFlow {
             name: name.into(),
             inputs: Vec::new(),
             stages: Vec::new(),
-            share_past_generated: false,
         }
-    }
-
-    /// Let this build's file-backed parameters declare a weight-sharing scope even though the build
-    /// also generates parameters of its own: a generated parameter is not a weight, so it must not
-    /// withhold the scope that gives a call's graphs one copy of the weights the file backs. Sound
-    /// only where a generated parameter's bytes follow from its name and byte length — the pair a
-    /// pool slot is keyed by, so a write the scope has already made can only be the same bytes.
-    #[must_use]
-    pub fn share_past_generated(mut self) -> Self {
-        self.share_past_generated = true;
-        self
     }
 
     /// Declare a graph input; only the first starts the tensor flow.
@@ -51,9 +37,9 @@ impl ModelFlow {
         self
     }
 
-    /// Append a downstream-defined [`LayerStage`](crate::LayerStage) block — the extension front door, needing no [`FlowStage`] variant and no core edit.
-    pub fn layer_stage(mut self, stage: impl crate::LayerStage + 'static) -> Self {
-        self.stages.push(FlowStage::dynamic(stage));
+    /// Append a downstream-defined [`LayerStage`] block.
+    pub fn layer_stage(mut self, stage: impl LayerStage + 'static) -> Self {
+        self.stages.push(DynStage::new(stage));
         self
     }
 
@@ -71,13 +57,14 @@ impl ModelFlow {
         let mut value: Option<FlowValue> = None;
         for (i, (name, shape)) in self.inputs.iter().enumerate() {
             let id = ctx.input(name, shape.clone());
-            ctx.state.inputs.insert(name.clone(), (id, shape.clone()));
             if i == 0 {
                 value = Some(ctx.wrap(id, shape.clone()));
             }
         }
         for stage in &self.stages {
-            value = stage.emit(&mut ctx, value)?;
+            let input =
+                value.ok_or_else(|| anyhow::anyhow!("dynamic layer stage requires input"))?;
+            value = Some(stage.0.emit_layer(&mut ctx, input)?);
         }
 
         let primary = value.ok_or_else(|| anyhow::anyhow!("ModelFlow produced no output"))?;
@@ -95,7 +82,6 @@ impl ModelFlow {
             module,
             params,
             typed_params,
-            share_past_generated: self.share_past_generated,
         })
     }
 }
@@ -104,9 +90,6 @@ impl ModelFlow {
 #[derive(Debug, Clone)]
 pub struct BuiltModel {
     pub module: GraphModule,
-    /// Whether this build asked to share past the parameters it generated: see
-    /// [`ModelFlow::share_past_generated`].
-    pub share_past_generated: bool,
     pub params: HashMap<String, Vec<f32>>,
     /// Packed U8 params attached after compile via `set_param_typed`.
     pub typed_params: Vec<(String, Vec<u8>, mahbot_rlx_ir::DType)>,
@@ -161,10 +144,19 @@ mod tests {
             Ok(Some(crate::GgufPackedLinear {
                 w_q,
                 scheme: QuantScheme::GgufQ4K,
-                in_dim: self.in_dim,
                 out_dim: self.out_dim,
-                bias: Vec::new(),
             }))
+        }
+    }
+
+    struct LinearStage {
+        key: &'static str,
+        transpose: bool,
+    }
+
+    impl LayerStage for LinearStage {
+        fn emit_layer(&self, ctx: &mut FlowCtx<'_>, input: FlowValue) -> Result<FlowValue> {
+            ctx.linear(&input, self.key, self.transpose)
         }
     }
 
@@ -176,7 +168,10 @@ mod tests {
         };
         ModelFlow::new(name)
             .input("x", Shape::new(&[1, 1, 256], DType::F32))
-            .linear("proj.weight", false)
+            .layer_stage(LinearStage {
+                key: "proj.weight",
+                transpose: false,
+            })
             .build(&mut w)
             .unwrap()
     }
