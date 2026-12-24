@@ -233,10 +233,11 @@ static CACHE: OnceLock<RwLock<DequantCache>> = OnceLock::new();
 /// Global monotonic clock for LRU recency.
 static TICK: AtomicU64 = AtomicU64::new(0);
 
-/// Bytes evicted over the process lifetime — the thrash signal below.
+/// Bytes evicted since the last `clear_dequant_cache` — the thrash signal below.
 static EVICTED_BYTES: AtomicU64 = AtomicU64::new(0);
 
-/// Set once the cache has been purged after thrash detection (see `gguf_weight_f32`).
+/// Set once the cache has been purged after thrash detection (see `gguf_weight_f32`); re-armed by
+/// `clear_dequant_cache`.
 static THRASH_PURGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether the cache is THRASHING: the f32 working set does not fit the budget, so entries are evicted
@@ -372,13 +373,18 @@ pub fn gguf_weight_f32(
     arc
 }
 
-/// Drop cached dequantized weights (e.g. between model loads in tests).
+/// Drop cached dequantized weights and reset the thrash latch, returning the cache to its initial
+/// state (e.g. between model loads in tests). A concurrent thread may still see the old latch for
+/// one lookup — benign, since the cache is empty either way.
 pub fn clear_dequant_cache() {
     if let Some(c) = CACHE.get() {
         let mut w = c.write().expect("dequant cache poisoned");
         w.map.clear();
         w.total_bytes = 0;
     }
+    // Outside the initialised check: a clear before any insert must reset the latch too.
+    EVICTED_BYTES.store(0, Ordering::Relaxed);
+    THRASH_PURGED.store(false, Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -445,6 +451,23 @@ mod tests {
             scheme: 1,
             sample: off,
         }
+    }
+
+    #[test]
+    fn clear_dequant_cache_resets_the_thrash_state() {
+        // Budget well above the few KiB sibling tests evict, so parallel evictions cannot trip it.
+        let _budget = mahbot_rlx_ir::env::scoped("RLX_DEQUANT_CACHE_MAX_BYTES", "1000000000");
+        EVICTED_BYTES.store(250_000_001, Ordering::Relaxed);
+        THRASH_PURGED.store(true, Ordering::Relaxed);
+        clear_dequant_cache();
+        assert!(
+            !cache_thrashing(),
+            "clear must reset the evicted-bytes latch"
+        );
+        assert!(
+            !THRASH_PURGED.load(Ordering::Relaxed),
+            "clear must re-arm the one-shot purge"
+        );
     }
 
     #[test]
