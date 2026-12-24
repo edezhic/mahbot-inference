@@ -2767,10 +2767,7 @@ fn compile_static_with(
                     out_off: arena_local_off_elems(&arena, node.id, base),
                     op: activation_op_id(*act),
                 };
-                schedule.push(Step::Unary {
-                    params: p,
-                    f16_mirror: false,
-                });
+                schedule.push(Step::Unary { params: p });
                 let u = emit_uniform(std::mem::size_of::<UnaryParams>());
                 let bg = bind_arena_window(&dev.device, uk, &arena, base, size, &u);
                 uniforms.push(u);
@@ -8952,7 +8949,6 @@ fn compile_static_with(
                             out_off: off,
                             op: activation_op_id(a),
                         },
-                        f16_mirror: false,
                     });
                     let u = emit_uniform(std::mem::size_of::<UnaryParams>());
                     let bg = bind_arena_window(&dev.device, uk, &arena, base, size, &u);

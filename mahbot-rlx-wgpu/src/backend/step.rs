@@ -111,7 +111,6 @@ pub(crate) enum Step {
     },
     Unary {
         params: UnaryParams,
-        f16_mirror: bool,
     },
     Where {
         params: WhereParams,
@@ -1246,13 +1245,7 @@ pub(crate) fn step_may_join_batch(step: &Step) -> bool {
 
 pub(crate) fn step_needs_pass_flush(step: &Step, prev: &Step) -> bool {
     match step {
-        Step::CastF32ToF16 { .. } => matches!(
-            prev,
-            Step::Unary {
-                f16_mirror: false,
-                ..
-            }
-        ),
+        Step::CastF32ToF16 { .. } => matches!(prev, Step::Unary { .. }),
         Step::Matmul {
             compute_precision: MatmulCompute::CoopF16Vk,
             ..
@@ -1415,7 +1408,6 @@ mod tests {
     fn a_hosted_audio_step_is_walked_only_last_and_from_a_device_batch() {
         let device = || Step::Unary {
             params: bytemuck::Zeroable::zeroed(),
-            f16_mirror: false,
         };
         let host = || Step::NarrowHost {
             in_byte_off: 0,

@@ -38,8 +38,8 @@ use crate::kernels::{
     rnn_kernel, rope_kernel, round_to_format_kernel, sample_kernel, scaled_matmul_decode_kernel,
     scaled_quant_scale_kernel, scaled_quantize_kernel, scatter_add_kernel, scatter_elements_kernel,
     scatter_nd_reduce_kernel, selective_scan_kernel, snake_beta_kernel, softmax_kernel,
-    topk_kernel, transpose_kernel, transpose_vec4_kernel, unary_f16_mirror_kernel, unary_kernel,
-    welch_peaks_gpu_kernel, where_kernel,
+    topk_kernel, transpose_kernel, transpose_vec4_kernel, unary_kernel, welch_peaks_gpu_kernel,
+    where_kernel,
 };
 
 use super::*;
@@ -1500,24 +1500,13 @@ impl WgpuExecutable {
                                 }
                                 self.launch_1d(&mut pass, ck, gpu_bi, n_s, 64);
                             }
-                            Step::Unary { params, f16_mirror } => {
+                            Step::Unary { params } => {
                                 let n_s = scale(params.n);
                                 if n_s == 0 {
                                     advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
-                                if *f16_mirror {
-                                    if let Some(uk_f16) = unary_f16_mirror_kernel(&dev.device) {
-                                        pass.set_pipeline(&uk_f16.pipeline);
-                                    } else {
-                                        pass.set_pipeline(&uk.pipeline);
-                                    }
-                                } else {
-                                    pass.set_pipeline(&uk.pipeline);
-                                }
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = dispatch_dims(n_s, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, uk, gpu_bi, n_s, 64);
                             }
                             Step::Where { params } => {
                                 let n_s = scale(params.n);

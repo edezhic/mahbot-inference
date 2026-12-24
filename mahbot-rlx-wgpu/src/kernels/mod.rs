@@ -49,7 +49,6 @@ pub const FUSED_SWIGLU_WGSL: &str = include_str!("fused_swiglu.wgsl");
 pub const FUSED_CONV_BIAS_ACT_WGSL: &str = include_str!("fused_conv_bias_act.wgsl");
 pub const BINARY_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/binary.wgsl"));
 pub const UNARY_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/unary.wgsl"));
-pub const UNARY_F16_MIRROR_WGSL: &str = include_str!("unary_f16_mirror.wgsl");
 pub const COMPARE_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/compare.wgsl"));
 pub const WHERE_WGSL: &str = include_str!("where.wgsl");
 pub const FMA_WGSL: &str = include_str!("fma.wgsl");
@@ -2254,7 +2253,6 @@ static COMPLEX_NORM_SQ: OnceLock<Kernel> = OnceLock::new();
 static CONJUGATE_C64: OnceLock<Kernel> = OnceLock::new();
 static FFT_BUTTERFLY_STAGE: OnceLock<Kernel> = OnceLock::new();
 static UNARY: OnceLock<Kernel> = OnceLock::new();
-static UNARY_F16_MIRROR: OnceLock<Kernel> = OnceLock::new();
 static COMPARE: OnceLock<Kernel> = OnceLock::new();
 static WHEREK: OnceLock<Kernel> = OnceLock::new();
 static FMAK: OnceLock<Kernel> = OnceLock::new();
@@ -3076,20 +3074,6 @@ pub fn fft_butterfly_stage_kernel(device: &wgpu::Device) -> &'static Kernel {
 
 pub fn unary_kernel(device: &wgpu::Device) -> &'static Kernel {
     UNARY.get_or_init(|| build_kernel(device, "mahbot-rlx-wgpu unary", UNARY_WGSL, "unary"))
-}
-
-pub fn unary_f16_mirror_kernel(device: &wgpu::Device) -> Option<&'static Kernel> {
-    if !device.features().contains(wgpu::Features::SHADER_F16) {
-        return None;
-    }
-    Some(UNARY_F16_MIRROR.get_or_init(|| {
-        build_kernel_rw_u_rw(
-            device,
-            "mahbot-rlx-wgpu unary_f16_mirror",
-            UNARY_F16_MIRROR_WGSL,
-            "unary_f16_mirror",
-        )
-    }))
 }
 
 pub fn compare_kernel(device: &wgpu::Device) -> &'static Kernel {
