@@ -15,74 +15,42 @@ use mahbot_rlx_ir::{DType, HirNodeId, Op, Shape, sample_is_greedy};
 
 use crate::device::Cache;
 use crate::emit::{self, LoaderWeights, PairWeights};
-use crate::loader::{Head, Lfm3Config, Lfm3Layer, Model, Pair};
+use crate::loader::{ClipConfig, Head, Lfm3Config, Lfm3Layer, Model, Pair};
 use crate::readahead;
 use crate::report::Stopwatch;
 
-#[derive(Clone, Copy)]
-pub struct BlkSpec {
-    pub d: usize,
-    pub ffn: usize,
-    pub heads: usize,
-    pub kv_heads: usize,
-    pub head_dim: usize,
-    pub eps: f32,
-    pub rms: bool,
-    pub gated: bool,
-    pub qk_norm: bool,
-    pub rope: bool,
-    pub bias: bool,
-    pub causal: bool,
-    pub ls: bool,
-    pub norm1: &'static str,
-    pub norm2: &'static str,
-    pub o_name: &'static str,
-}
-
-pub fn block(
+/// One encoder transformer block: LayerNorm, MHA without RoPE, output bias, LayerNorm + GELU FFN.
+fn encoder_block(
     ctx: &mut FlowCtx<'_>,
     model: &Arc<Model>,
     p: &str,
-    b: &BlkSpec,
+    c: &ClipConfig,
     x: HirNodeId,
     m: usize,
     seq: usize,
     qkv_fused: bool,
-    rope: Option<(HirNodeId, HirNodeId)>,
 ) -> Result<HirNodeId> {
-    let h = if b.rms {
-        let gamma = emit::f32_param(ctx, model, &format!("{p}.{}.weight", b.norm1), &[b.d])?;
-        emit::rms_norm(ctx, x, gamma, b.eps, &[m, b.d])
-    } else {
-        let gamma = emit::f32_param(ctx, model, &format!("{p}.{}.weight", b.norm1), &[b.d])?;
-        let beta = emit::f32_param(ctx, model, &format!("{p}.{}.bias", b.norm1), &[b.d])?;
-        emit::ln(ctx, x, gamma, beta, b.eps)
-    };
+    let (d, ffn, heads, head_dim) = (c.dim, c.ffn, c.heads, c.head_dim);
+    let qkv = heads * head_dim;
+    let batch = (m / seq) as i64;
 
-    let q3 = vec![(m / seq) as i64, seq as i64, (b.heads * b.head_dim) as i64];
-    let kv3 = vec![
-        (m / seq) as i64,
-        seq as i64,
-        (b.kv_heads * b.head_dim) as i64,
-    ];
+    let gamma = emit::f32_param(ctx, model, &format!("{p}.ln1.weight"), &[d])?;
+    let beta = emit::f32_param(ctx, model, &format!("{p}.ln1.bias"), &[d])?;
+    let h = emit::ln(ctx, x, gamma, beta, c.eps);
 
     let [q_mm, k_mm, v_mm] = if qkv_fused {
         emit::qkv_fused(
             ctx,
-            &FlowValue::new(h, Shape::new(&[m, b.d], DType::F32)),
+            &FlowValue::new(h, Shape::new(&[m, d], DType::F32)),
             p,
-            [
-                b.heads * b.head_dim,
-                b.kv_heads * b.head_dim,
-                b.kv_heads * b.head_dim,
-            ],
+            [qkv; 3],
         )?
     } else {
         emit::qkv(
             ctx,
             h,
             m,
-            b.d,
+            d,
             [
                 &format!("{p}.attn_q.weight"),
                 &format!("{p}.attn_k.weight"),
@@ -90,111 +58,26 @@ pub fn block(
             ],
         )?
     };
+    let bq = emit::f32_param(ctx, model, &format!("{p}.attn_q.bias"), &[1, qkv])?;
+    let q = emit::add(ctx, q_mm, bq);
+    let bk = emit::f32_param(ctx, model, &format!("{p}.attn_k.bias"), &[1, qkv])?;
+    let k = emit::add(ctx, k_mm, bk);
+    let bv = emit::f32_param(ctx, model, &format!("{p}.attn_v.bias"), &[1, qkv])?;
+    let v = emit::add(ctx, v_mm, bv);
 
-    let (q, k, v) = if b.bias {
-        let bq = emit::f32_param(
-            ctx,
-            model,
-            &format!("{p}.attn_q.bias"),
-            &[1, b.heads * b.head_dim],
-        )?;
-        let q = emit::add(ctx, q_mm, bq);
-        let bk = emit::f32_param(
-            ctx,
-            model,
-            &format!("{p}.attn_k.bias"),
-            &[1, b.kv_heads * b.head_dim],
-        )?;
-        let k = emit::add(ctx, k_mm, bk);
-        let bv = emit::f32_param(
-            ctx,
-            model,
-            &format!("{p}.attn_v.bias"),
-            &[1, b.kv_heads * b.head_dim],
-        )?;
-        let v = emit::add(ctx, v_mm, bv);
-        (q, k, v)
-    } else {
-        (q_mm, k_mm, v_mm)
-    };
-
-    let (q, k) = if b.qk_norm {
-        let r = emit::reshape(ctx, q, &[(m * b.heads) as i64, b.head_dim as i64]);
-        let gamma = emit::f32_param(
-            ctx,
-            model,
-            &format!("{p}.attn_q_norm.weight"),
-            &[b.head_dim],
-        )?;
-        let r = emit::rms_norm(ctx, r, gamma, b.eps, &[m * b.heads, b.head_dim]);
-        let q = emit::reshape(ctx, r, &q3);
-        let r = emit::reshape(ctx, k, &[(m * b.kv_heads) as i64, b.head_dim as i64]);
-        let gamma = emit::f32_param(
-            ctx,
-            model,
-            &format!("{p}.attn_k_norm.weight"),
-            &[b.head_dim],
-        )?;
-        let r = emit::rms_norm(ctx, r, gamma, b.eps, &[m * b.kv_heads, b.head_dim]);
-        let k = emit::reshape(ctx, r, &kv3);
-        (q, k)
-    } else {
-        (emit::reshape(ctx, q, &q3), emit::reshape(ctx, k, &kv3))
-    };
-    let v = emit::reshape(ctx, v, &kv3);
-    let (q, k) = if b.rope {
-        let (c, s) = rope.ok_or_else(|| anyhow!("{p}: RoPE tables were not prepared"))?;
-        (
-            emit::h(ctx).rope(q, c, s, b.head_dim),
-            emit::h(ctx).rope(k, c, s, b.head_dim),
-        )
-    } else {
-        (q, k)
-    };
-
-    let q4 = emit::reshape(
-        ctx,
-        q,
-        &[
-            (m / seq) as i64,
-            seq as i64,
-            b.heads as i64,
-            b.head_dim as i64,
-        ],
-    );
-    let k4 = emit::reshape(
-        ctx,
-        k,
-        &[
-            (m / seq) as i64,
-            seq as i64,
-            b.kv_heads as i64,
-            b.head_dim as i64,
-        ],
-    );
-    let v4 = emit::reshape(
-        ctx,
-        v,
-        &[
-            (m / seq) as i64,
-            seq as i64,
-            b.kv_heads as i64,
-            b.head_dim as i64,
-        ],
-    );
+    let q3 = vec![batch, seq as i64, qkv as i64];
+    let q = emit::reshape(ctx, q, &q3);
+    let k = emit::reshape(ctx, k, &q3);
+    let v = emit::reshape(ctx, v, &q3);
+    let q4 = emit::reshape(ctx, q, &[batch, seq as i64, heads as i64, head_dim as i64]);
+    let k4 = emit::reshape(ctx, k, &[batch, seq as i64, heads as i64, head_dim as i64]);
+    let v4 = emit::reshape(ctx, v, &[batch, seq as i64, heads as i64, head_dim as i64]);
     let (q4, k4, v4) = if seq == 1 {
-        let head_major_dims = |heads: usize| {
-            [
-                (m / seq) as i64,
-                heads as i64,
-                seq as i64,
-                b.head_dim as i64,
-            ]
-        };
+        let head_major = [batch, heads as i64, seq as i64, head_dim as i64];
         (
-            emit::reshape(ctx, q4, &head_major_dims(b.heads)),
-            emit::reshape(ctx, k4, &head_major_dims(b.kv_heads)),
-            emit::reshape(ctx, v4, &head_major_dims(b.kv_heads)),
+            emit::reshape(ctx, q4, &head_major),
+            emit::reshape(ctx, k4, &head_major),
+            emit::reshape(ctx, v4, &head_major),
         )
     } else {
         (
@@ -203,101 +86,51 @@ pub fn block(
             emit::h(ctx).transpose_(v4, vec![0, 2, 1, 3]),
         )
     };
-    let kind = if b.causal {
-        MaskKind::Causal
-    } else {
-        MaskKind::None
-    };
     let a = emit::attention(
         ctx,
         q4,
         k4,
         v4,
-        b.heads,
-        b.head_dim,
-        kind,
-        &[m / seq, b.heads, seq, b.head_dim],
+        heads,
+        head_dim,
+        MaskKind::None,
+        &[m / seq, heads, seq, head_dim],
     );
     let a = if seq == 1 {
-        emit::reshape(ctx, a, &[m as i64, (b.heads * b.head_dim) as i64])
+        emit::reshape(ctx, a, &[m as i64, qkv as i64])
     } else {
         let a = emit::h(ctx).transpose_(a, vec![0, 2, 1, 3]);
-        emit::reshape(ctx, a, &[m as i64, (b.heads * b.head_dim) as i64])
+        emit::reshape(ctx, a, &[m as i64, qkv as i64])
     };
 
     let w = emit::linear(
         ctx,
-        &FlowValue::new(a, Shape::new(&[m, b.heads * b.head_dim], DType::F32)),
-        &format!("{p}.{}", b.o_name),
+        &FlowValue::new(a, Shape::new(&[m, qkv], DType::F32)),
+        &format!("{p}.attn_out.weight"),
     )?;
-    let mut o = w.hir_id();
-    if b.bias {
-        let bb = emit::f32_param(ctx, model, &format!("{p}.attn_out.bias"), &[1, b.d])?;
-        o = emit::add(ctx, o, bb);
-    }
-    if b.ls {
-        let ls = emit::f32_param(ctx, model, &format!("{p}.ls1.weight"), &[1, b.d])?;
-        o = emit::mul(ctx, o, ls);
-    }
+    let bb = emit::f32_param(ctx, model, &format!("{p}.attn_out.bias"), &[1, d])?;
+    let o = emit::add(ctx, w.hir_id(), bb);
     let x = emit::add(ctx, x, o);
 
-    let h = if b.rms {
-        let gamma = emit::f32_param(ctx, model, &format!("{p}.{}.weight", b.norm2), &[b.d])?;
-        emit::rms_norm(ctx, x, gamma, b.eps, &[m, b.d])
-    } else {
-        let gamma = emit::f32_param(ctx, model, &format!("{p}.{}.weight", b.norm2), &[b.d])?;
-        let beta = emit::f32_param(ctx, model, &format!("{p}.{}.bias", b.norm2), &[b.d])?;
-        emit::ln(ctx, x, gamma, beta, b.eps)
-    };
-
-    let f = if b.gated {
-        let w = emit::linear(
-            ctx,
-            &FlowValue::new(h, Shape::new(&[m, b.d], DType::F32)),
-            &format!("{p}.ffn_gate.weight"),
-        )?;
-        let gate = w.hir_id();
-        let w = emit::linear(
-            ctx,
-            &FlowValue::new(h, Shape::new(&[m, b.d], DType::F32)),
-            &format!("{p}.ffn_up.weight"),
-        )?;
-        let up = w.hir_id();
-        let act = emit::silu(ctx, gate, &[m, b.ffn]);
-        let act = emit::mul(ctx, act, up);
-        let w = emit::linear(
-            ctx,
-            &FlowValue::new(act, Shape::new(&[m, b.ffn], DType::F32)),
-            &format!("{p}.ffn_down.weight"),
-        )?;
-        w.hir_id()
-    } else {
-        let w = emit::linear(
-            ctx,
-            &FlowValue::new(h, Shape::new(&[m, b.d], DType::F32)),
-            &format!("{p}.ffn_up.weight"),
-        )?;
-        let up = w.hir_id();
-        let bb = emit::f32_param(ctx, model, &format!("{p}.ffn_up.bias"), &[1, b.ffn])?;
-        let up = emit::add(ctx, up, bb);
-        let act = emit::gelu(ctx, up, &[m, b.ffn]);
-        let w = emit::linear(
-            ctx,
-            &FlowValue::new(act, Shape::new(&[m, b.ffn], DType::F32)),
-            &format!("{p}.ffn_down.weight"),
-        )?;
-        let down = w.hir_id();
-        let bb = emit::f32_param(ctx, model, &format!("{p}.ffn_down.bias"), &[1, b.d])?;
-        emit::add(ctx, down, bb)
-    };
-    let f = if b.ls {
-        let ls = emit::f32_param(ctx, model, &format!("{p}.ls2.weight"), &[1, b.d])?;
-        emit::mul(ctx, f, ls)
-    } else {
-        f
-    };
-    let out = emit::add(ctx, x, f);
-    Ok(out)
+    let gamma = emit::f32_param(ctx, model, &format!("{p}.ln2.weight"), &[d])?;
+    let beta = emit::f32_param(ctx, model, &format!("{p}.ln2.bias"), &[d])?;
+    let h = emit::ln(ctx, x, gamma, beta, c.eps);
+    let w = emit::linear(
+        ctx,
+        &FlowValue::new(h, Shape::new(&[m, d], DType::F32)),
+        &format!("{p}.ffn_up.weight"),
+    )?;
+    let bb = emit::f32_param(ctx, model, &format!("{p}.ffn_up.bias"), &[1, ffn])?;
+    let up = emit::add(ctx, w.hir_id(), bb);
+    let act = emit::gelu(ctx, up, &[m, ffn]);
+    let w = emit::linear(
+        ctx,
+        &FlowValue::new(act, Shape::new(&[m, ffn], DType::F32)),
+        &format!("{p}.ffn_down.weight"),
+    )?;
+    let bb = emit::f32_param(ctx, model, &format!("{p}.ffn_down.bias"), &[1, d])?;
+    let f = emit::add(ctx, w.hir_id(), bb);
+    Ok(emit::add(ctx, x, f))
 }
 
 pub struct EncoderConvs {
@@ -368,30 +201,6 @@ pub struct EncoderTail {
     pub qkv_fused: bool,
 }
 
-impl EncoderTail {
-    fn spec(&self) -> BlkSpec {
-        let c = self.model.clip();
-        BlkSpec {
-            d: c.dim,
-            ffn: c.ffn,
-            heads: c.heads,
-            kv_heads: c.heads,
-            head_dim: c.head_dim,
-            eps: c.eps,
-            rms: false,
-            gated: false,
-            qk_norm: false,
-            rope: false,
-            bias: true,
-            causal: false,
-            ls: false,
-            norm1: "ln1",
-            norm2: "ln2",
-            o_name: "attn_out.weight",
-        }
-    }
-}
-
 impl LayerStage for EncoderTail {
     fn name(&self) -> &str {
         "asr_audio_encoder"
@@ -430,18 +239,16 @@ impl LayerStage for EncoderTail {
             emit::reshape(ctx, h, &[m as i64, c.dim as i64])
         };
 
-        let spec = self.spec();
         for i in 0..c.layers {
-            x = block(
+            x = encoder_block(
                 ctx,
                 model,
                 &format!("a.blk.{i}"),
-                &spec,
+                c,
                 x,
                 m,
                 tokens,
                 self.qkv_fused,
-                None,
             )?;
         }
         let gamma = emit::f32_param(ctx, model, "a.post_ln.weight", &[c.dim])?;
