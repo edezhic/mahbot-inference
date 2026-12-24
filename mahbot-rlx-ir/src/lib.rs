@@ -40,6 +40,7 @@ pub mod phase;
 pub mod pretty;
 pub mod provenance;
 pub mod quant;
+pub mod quiet_panic;
 pub mod region_encode;
 pub mod reproducible;
 pub mod residual;
@@ -99,6 +100,7 @@ pub use ops::attention::attention_kind_op;
 pub use phase::{Phase, PhaseSchedule, derive_phases};
 pub use provenance::{NodeOrigin, node_label, stamp_pass_origins};
 pub use quant::{QuantMap, QuantScheme, ScaleLayout, ScaledFormat};
+pub use quiet_panic::catch_quiet;
 pub use region_encode::{
     FK_BATCH_SINGLE_KERNEL_MAX, REGION_META_WORDS, REGION_PROLOGUE_NONE,
     REGION_PROLOGUE_RESIZE_NEAREST_2X_NCHW, RegionNchwDims, batch_region_slice_dst_off_f32,

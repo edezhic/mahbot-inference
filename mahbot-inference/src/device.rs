@@ -5,7 +5,6 @@
 use std::any::Any;
 use std::cell::Cell;
 use std::ffi::OsString;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -91,9 +90,6 @@ pub(crate) fn chosen() -> Option<Device> {
 }
 
 thread_local! {
-    /// Panics raised on this thread while probing or compiling are suppressed by the one hook this
-    /// module installs; every other thread's panics still reach the previous hook.
-    static QUIET_PANIC: Cell<bool> = const { Cell::new(false) };
     /// Whether the caller commits to rebuilding every graph it owns if a graphics compile failure
     /// switches the automatic choice to the processor (generation's atomic build).
     static FALLBACK_ALLOWED: Cell<bool> = const { Cell::new(false) };
@@ -120,23 +116,7 @@ fn fallback_allowed() -> bool {
     FALLBACK_ALLOWED.with(Cell::get)
 }
 
-/// `catch_unwind` with this thread's panic message suppressed by a hook installed once and chained
-/// to whatever hook was already in place. A concurrent panic on another thread keeps its message.
-pub(crate) fn catch_quiet<T>(f: impl FnOnce() -> T) -> std::result::Result<T, Box<dyn Any + Send>> {
-    static INSTALLED: OnceLock<()> = OnceLock::new();
-    INSTALLED.get_or_init(|| {
-        let previous = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            if !QUIET_PANIC.with(Cell::get) {
-                previous(info);
-            }
-        }));
-    });
-    QUIET_PANIC.with(|quiet| {
-        let _guard = FlagRestore(quiet, quiet.replace(true));
-        catch_unwind(AssertUnwindSafe(f))
-    })
-}
+pub(crate) use mahbot_rlx_ir::catch_quiet;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Arrival {

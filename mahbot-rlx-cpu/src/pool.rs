@@ -8,8 +8,7 @@
 //! once, so a width that cannot be applied is reported on stderr rather than dropped in silence.
 
 use rayon::prelude::*;
-use std::sync::Mutex;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 /// The one-time pool resolution: the width in effect, and why an asked-for width is not it (`None` when
 /// the ask was applied as asked).
@@ -32,18 +31,6 @@ pub fn ensure_pool() {
     if let Some(raw) = crate::config::unusable_workers_request() {
         report_unusable(&raw, state.width);
     }
-}
-
-/// Rayon's worker count, without the panic message `current_num_threads` emits while Rayon's global
-/// registry is unset.
-fn current_num_threads_quietly() -> Result<usize, Box<dyn std::any::Any + Send>> {
-    static HOOK: Mutex<()> = Mutex::new(());
-    let _guard = HOOK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
-    let probed = std::panic::catch_unwind(rayon::current_num_threads);
-    std::panic::set_hook(hook);
-    probed
 }
 
 /// The pool state, resolved on first call: ask for [`crate::config::requested_workers`], build the
@@ -76,7 +63,9 @@ fn resolved() -> &'static PoolState {
             Err(err) if std::error::Error::source(&err).is_some() => {
                 (1, Some(Refused::BuildFailed { want, source }))
             }
-            Err(_) => match current_num_threads_quietly() {
+            // Rayon's worker count, without the panic message `current_num_threads` emits while
+            // Rayon's global registry is unset.
+            Err(_) => match mahbot_rlx_ir::catch_quiet(rayon::current_num_threads) {
                 Ok(width) => (
                     width,
                     (width != want).then_some(Refused::PoolExists {

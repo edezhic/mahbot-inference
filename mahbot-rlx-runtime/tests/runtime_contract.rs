@@ -98,10 +98,7 @@ fn invalid_input_is_not_blamed_on_a_pass() {
     let y = g.add_node(Op::MatMul, vec![x, w], Shape::new(&[2, 5], DType::F32));
     let z = g.relu(y);
     g.set_outputs(vec![z]);
-    let prev = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
-    let r = std::panic::catch_unwind(|| Session::new(Device::Cpu).compile(g));
-    std::panic::set_hook(prev);
+    let r = mahbot_rlx_ir::catch_quiet(|| Session::new(Device::Cpu).compile(g));
     let msg = match r {
         Ok(_) => panic!("an invalid graph compiled"),
         Err(p) => p.downcast_ref::<String>().cloned().unwrap_or_default(),

@@ -4,10 +4,8 @@
 
 //! [`Session::try_compile`]: compile, or say why not, without panicking.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
-
 use mahbot_rlx_compile::CapacityRefusal;
-use mahbot_rlx_ir::{Graph, NodeId, OpKind, VerifyError};
+use mahbot_rlx_ir::{Graph, NodeId, OpKind, VerifyError, quiet_panic};
 
 use crate::{CompileOptions, CompiledGraph, Device, Session};
 
@@ -126,15 +124,7 @@ impl Session {
                 name: node.name.clone(),
             });
         }
-        let quiet = cfg!(panic = "unwind");
-        let prev = quiet.then(std::panic::take_hook);
-        if quiet {
-            std::panic::set_hook(Box::new(|_| {}));
-        }
-        let r = catch_unwind(AssertUnwindSafe(|| self.compile_with(graph, options)));
-        if let Some(prev) = prev {
-            std::panic::set_hook(prev);
-        }
+        let r = quiet_panic::catch_quiet(|| self.compile_with(graph, options));
         r.map_err(|p| {
             if let Some(refusal) = p.downcast_ref::<CapacityRefusal>() {
                 return CompileError::Capacity(refusal.clone());
