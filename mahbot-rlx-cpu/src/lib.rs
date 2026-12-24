@@ -46,7 +46,6 @@ pub mod kv_pack;
 pub mod moe_residency;
 pub mod moe_topk_capture;
 pub mod naive;
-pub mod onnx_control_flow;
 pub mod onnx_indexing;
 pub mod onnx_ref;
 pub mod op_registry;

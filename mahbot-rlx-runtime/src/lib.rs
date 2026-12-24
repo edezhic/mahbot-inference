@@ -50,7 +50,6 @@ mod deferred;
 pub mod device;
 pub mod device_ext;
 pub mod io_check;
-pub mod onnx_active;
 pub mod options;
 pub mod precision;
 pub mod precompile;

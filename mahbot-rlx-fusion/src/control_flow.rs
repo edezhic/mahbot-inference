@@ -366,11 +366,10 @@ pub fn unroll_while(g: Graph) -> Graph {
                         let mask = expand_to_shape(active, &shape, &mut out);
                         // A loop carry must keep its declared dtype. If the body
                         // produced a different dtype (e.g. an f32 result for an
-                        // i64 alignment/duration carry), cast it back so the
-                        // `Where` branches agree and the merged carry stays i64 —
-                        // otherwise inference derives the carry dtype from the
-                        // wrong branch and downstream i64 consumers (duration_mask,
-                        // ConcatFromSequence) get an f32.
+                        // i64 carry), cast it back so the `Where` branches agree
+                        // and the merged carry stays i64 — otherwise inference
+                        // derives the carry dtype from the wrong branch and
+                        // downstream i64 consumers get an f32.
                         let body_shape = out.node(*body_out).shape.clone();
                         let body_in = if body_shape.dtype() != shape.dtype() {
                             out.add_node(

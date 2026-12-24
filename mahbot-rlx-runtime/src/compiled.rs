@@ -948,10 +948,6 @@ impl CompiledGraph {
     }
 
     pub fn set_active_extent(&mut self, extent: Option<(usize, usize)>) {
-        #[cfg(feature = "cpu")]
-        if let Some((actual, _)) = extent {
-            crate::onnx_active::set_active_token_count(Some(actual))
-        }
         self.inner.set_active_extent(extent);
     }
 

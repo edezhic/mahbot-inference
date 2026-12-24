@@ -935,46 +935,6 @@ fn extend_custom_op_input_liveness(
     }
 }
 
-fn extend_onnx_duration_epilogue_liveness(
-    graph: &Graph,
-    ranges: &mut HashMap<NodeId, (usize, usize)>,
-) {
-    if !graph_exports_onnx_duration(graph) {
-        return;
-    }
-    let last_step = graph.len();
-    for &out in &graph.outputs {
-        extend_node_chain_liveness_to_end(graph, ranges, out, last_step);
-    }
-    for node in graph.nodes() {
-        let keep = match &node.op {
-            Op::Custom { name, .. }
-                if name == "onnx.ConcatFromSequence" || name == "onnx.KittenConcatFromSequence" =>
-            {
-                true
-            }
-            Op::Expand { .. } => node.shape.dtype() == mahbot_rlx_ir::DType::I64,
-            Op::Cast { to, .. } => *to == mahbot_rlx_ir::DType::I64,
-            Op::Where => node.shape.dtype() == mahbot_rlx_ir::DType::I64,
-            Op::Binary(_) => node.shape.dtype() == mahbot_rlx_ir::DType::I64,
-            _ => node.shape.dtype() == mahbot_rlx_ir::DType::I64 && node.shape.rank() <= 2,
-        };
-        if keep {
-            extend_node_chain_liveness_to_end(graph, ranges, node.id, last_step);
-            ranges.entry(node.id).and_modify(|r| r.1 = last_step);
-        }
-    }
-}
-
-/// The duration-epilogue gate tests exported I64 outputs only, not the broader
-/// ConcatFromSequence node presence.
-fn graph_exports_onnx_duration(graph: &Graph) -> bool {
-    graph
-        .outputs
-        .iter()
-        .any(|&id| graph.node(id).shape.dtype() == mahbot_rlx_ir::DType::I64)
-}
-
 /// Keep packed `[B,S,3,H,D]` QKV parents alive through Attention: liveness ends
 /// after the Narrow ops, but the fused paths still read Q/K/V from the parent.
 fn extend_packed_qkv_parent_liveness(graph: &Graph, ranges: &mut HashMap<NodeId, (usize, usize)>) {
@@ -1552,14 +1512,9 @@ fn plan_memory_aligned_once(
     let mut ranges = compute_live_ranges_opts(graph, opts.pin_output_ancestors);
     extend_packed_qkv_parent_liveness(graph, &mut ranges);
     extend_custom_op_input_liveness(graph, &mut ranges, opts.dequant_host_fallback);
-    extend_onnx_duration_epilogue_liveness(graph, &mut ranges);
     extend_static_weight_pack_liveness(graph, &mut ranges);
     if opts.fold_conv3d_epilogue {
         extend_conv3d_epilogue_fold_liveness(graph, &mut ranges);
-    }
-    let mut opts = opts;
-    if graph_exports_onnx_duration(graph) {
-        opts.arena_no_reuse = true;
     }
     struct BufInfo {
         id: NodeId,
