@@ -371,47 +371,6 @@ pub fn lower_module(hir: HirModule) -> Result<MirModule, LowerError> {
                 g.rms_norm(inputs[0], inputs[1], inputs[2], *eps)
             }
 
-            HirOp::LlamaDecoderBlock {
-                num_heads,
-                head_dim,
-                num_kv_heads,
-                eps,
-                mask,
-                rope_style,
-            } => crate::hir::blocks::lower_llama_decoder_block(
-                &mut g,
-                &inputs,
-                *num_heads,
-                *head_dim,
-                *num_kv_heads,
-                *eps,
-                *mask,
-                *rope_style,
-                node.shape,
-            )?,
-
-            HirOp::Qwen35MtpHead {
-                num_heads,
-                num_kv_heads,
-                head_dim,
-                n_rot,
-                n_embd,
-                n_ff,
-                mtp_vocab: _,
-                eps,
-            } => crate::hir::blocks::lower_qwen35_mtp_head(
-                &mut g,
-                &inputs,
-                *num_heads,
-                *num_kv_heads,
-                *head_dim,
-                *n_rot,
-                *n_embd,
-                *n_ff,
-                *eps,
-                node.shape,
-            )?,
-
             HirOp::Mir(op) => g.add_node(op.clone(), inputs, node.shape),
         };
 

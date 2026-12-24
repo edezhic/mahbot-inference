@@ -30,13 +30,11 @@ pub mod param_specialize;
 pub mod plan_check;
 pub mod precision;
 pub mod promote_f64;
-pub mod promote_params;
 pub mod refusal;
 pub mod rewrite;
 pub mod scaled_quant_insert;
 pub mod sccp;
 pub mod simplify_transposes;
-pub mod svg;
 
 pub use algebraic_simplify::{AlgebraicSimplify, algebraic_simplify};
 pub use compiler::{CompilePipeline, CompileResult};
@@ -77,7 +75,6 @@ pub use numeric_lint::{NumericLint, lint_numerics};
 pub use param_hoist::{HoistSplit, split_param_invariant};
 pub use param_specialize::{SpecializeParams, specialize_params};
 pub use precision::{AutoMixedPrecision, CastConfig, OpKind, Precision, PrecisionPolicy};
-pub use promote_params::promote_params_to_inputs;
 pub use refusal::CapacityRefusal;
 pub use rewrite::{
     legalize_or_rewrite_for_backend, legalize_or_rewrite_for_backend_with_config,

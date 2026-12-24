@@ -308,7 +308,7 @@ impl Session {
         Ok(CompiledGraph::new(executable, self.device))
     }
 
-    /// Compile a [`GraphModule`] (HIR/MIR/LIR stage) through the pipeline.
+    /// Compile a [`GraphModule`] (HIR or MIR stage) through the pipeline.
     pub fn compile_module(
         &self,
         module: GraphModule,

@@ -358,12 +358,6 @@ impl CompilePipeline {
                 let mir = module.into_mir()?;
                 Ok(self.compile_mir(mir))
             }
-            GraphStage::Lir => Ok(CompileResult {
-                lir: module
-                    .into_lir()
-                    .expect("GraphModule stage() / into_lir mismatch"),
-                fusion: FusionReport::default(),
-            }),
         }
     }
 }

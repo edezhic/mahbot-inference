@@ -4,18 +4,13 @@
 
 //! **HIR** — high-level IR.
 
-mod blocks;
 mod conv;
 mod fusion;
 mod graph_ext;
 mod lower;
-mod window;
 
-pub use blocks::lower_llama_decoder_block;
-pub use blocks::lower_qwen35_mtp_head;
 pub use fusion::FusionPolicy;
 pub use graph_ext::{GridMode, GridPad, HirGraphExt, HirMut};
-pub use window::{window_token_gather_bsn, window_token_scatter_bsn};
 
 use crate::mir::MirModule;
 use crate::op::Activation;
@@ -130,29 +125,6 @@ pub enum HirOp {
         eps: f32,
     },
 
-    LlamaDecoderBlock {
-        num_heads: usize,
-        head_dim: usize,
-        num_kv_heads: usize,
-        eps: f32,
-        mask: MaskKind,
-        /// RoPE pairing flavor (GGUF Llama → [`crate::op::RopeStyle::GptJ`]).
-        rope_style: crate::op::RopeStyle,
-    },
-
-    /// Qwen3.5 MTP draft head: hnorm∥enorm → eh_proj → full-attn → LM.
-    /// See [`blocks::lower_qwen35_mtp_head`] for the input layout.
-    Qwen35MtpHead {
-        num_heads: usize,
-        num_kv_heads: usize,
-        head_dim: usize,
-        n_rot: usize,
-        n_embd: usize,
-        n_ff: usize,
-        mtp_vocab: usize,
-        eps: f32,
-    },
-
     /// Escape hatch — embed a single MIR op verbatim.
     Mir(Op),
 }
@@ -215,17 +187,6 @@ impl HirModule {
 
     pub fn node_mut(&mut self, id: HirNodeId) -> &mut HirNode {
         &mut self.nodes[id.0 as usize]
-    }
-
-    /// Build a named block — sets `HirNode::name` on the returned node.
-    pub fn named(
-        &mut self,
-        name: impl Into<String>,
-        build: impl FnOnce(&mut Self) -> HirNodeId,
-    ) -> HirNodeId {
-        let id = build(self);
-        self.node_mut(id).name = Some(name.into());
-        id
     }
 
     fn push_block(
@@ -628,197 +589,6 @@ impl HirModule {
         )
     }
 
-    /// LLaMA / LLaMA-3.2 decoder layer (pre-norm GQA + SwiGLU).
-    pub fn llama_decoder_block(
-        &mut self,
-        x: HirNodeId,
-        ln1_g: HirNodeId,
-        ln1_b: HirNodeId,
-        q_w: HirNodeId,
-        k_w: HirNodeId,
-        v_w: HirNodeId,
-        o_w: HirNodeId,
-        ln2_g: HirNodeId,
-        ln2_b: HirNodeId,
-        gate_w: HirNodeId,
-        up_w: HirNodeId,
-        down_w: HirNodeId,
-        cos: HirNodeId,
-        sin: HirNodeId,
-        mask: Option<HirNodeId>,
-        num_heads: usize,
-        head_dim: usize,
-        num_kv_heads: usize,
-        eps: f32,
-        mask_kind: MaskKind,
-        rope_style: crate::op::RopeStyle,
-        out_shape: Shape,
-    ) -> HirNodeId {
-        let mut ins = vec![
-            x, ln1_g, ln1_b, q_w, k_w, v_w, o_w, ln2_g, ln2_b, gate_w, up_w, down_w, cos, sin,
-        ];
-        if let Some(m) = mask {
-            ins.push(m);
-        }
-        self.push_block(
-            HirOp::LlamaDecoderBlock {
-                num_heads,
-                head_dim,
-                num_kv_heads,
-                eps,
-                mask: mask_kind,
-                rope_style,
-            },
-            ins,
-            out_shape,
-            Some("llama_decoder_block".into()),
-        )
-    }
-
-    /// Standard pre-norm transformer decoder block — alias for
-    /// [`Self::llama_decoder_block`] (LLaMA / GPT-style layers).
-    pub fn transformer_block(
-        &mut self,
-        x: HirNodeId,
-        ln1_g: HirNodeId,
-        ln1_b: HirNodeId,
-        q_w: HirNodeId,
-        k_w: HirNodeId,
-        v_w: HirNodeId,
-        o_w: HirNodeId,
-        ln2_g: HirNodeId,
-        ln2_b: HirNodeId,
-        gate_w: HirNodeId,
-        up_w: HirNodeId,
-        down_w: HirNodeId,
-        cos: HirNodeId,
-        sin: HirNodeId,
-        mask: Option<HirNodeId>,
-        num_heads: usize,
-        head_dim: usize,
-        num_kv_heads: usize,
-        eps: f32,
-        mask_kind: MaskKind,
-        out_shape: Shape,
-    ) -> HirNodeId {
-        let id = self.llama_decoder_block(
-            x,
-            ln1_g,
-            ln1_b,
-            q_w,
-            k_w,
-            v_w,
-            o_w,
-            ln2_g,
-            ln2_b,
-            gate_w,
-            up_w,
-            down_w,
-            cos,
-            sin,
-            mask,
-            num_heads,
-            head_dim,
-            num_kv_heads,
-            eps,
-            mask_kind,
-            // Generic transformer alias keeps the HF/NeoX rotate-half flavor.
-            crate::op::RopeStyle::NeoX,
-            out_shape,
-        );
-        self.node_mut(id).name = Some("transformer_block".into());
-        id
-    }
-
-    /// Qwen3.5 MTP draft head — see [`blocks::lower_qwen35_mtp_head`].
-    pub fn qwen35_mtp_head(
-        &mut self,
-        h_pre_norm: HirNodeId,
-        input_ids: HirNodeId,
-        cos: HirNodeId,
-        sin: HirNodeId,
-        last_token_idx: HirNodeId,
-        embed_w: HirNodeId,
-        hnorm_w: HirNodeId,
-        hnorm_b: HirNodeId,
-        enorm_w: HirNodeId,
-        enorm_b: HirNodeId,
-        eh_w: HirNodeId,
-        fa_attn_norm_w: HirNodeId,
-        fa_attn_norm_b: HirNodeId,
-        fa_q_gate_w: HirNodeId,
-        fa_k_w: HirNodeId,
-        fa_v_w: HirNodeId,
-        fa_q_norm_w: HirNodeId,
-        fa_q_norm_b: HirNodeId,
-        fa_k_norm_w: HirNodeId,
-        fa_k_norm_b: HirNodeId,
-        fa_o_w: HirNodeId,
-        fa_post_norm_w: HirNodeId,
-        fa_post_norm_b: HirNodeId,
-        fa_gate_w: HirNodeId,
-        fa_up_w: HirNodeId,
-        fa_down_w: HirNodeId,
-        head_norm_w: HirNodeId,
-        head_norm_b: HirNodeId,
-        lm_head_w: HirNodeId,
-        num_heads: usize,
-        num_kv_heads: usize,
-        head_dim: usize,
-        n_rot: usize,
-        n_embd: usize,
-        n_ff: usize,
-        mtp_vocab: usize,
-        eps: f32,
-        out_shape: Shape,
-    ) -> HirNodeId {
-        self.push_block(
-            HirOp::Qwen35MtpHead {
-                num_heads,
-                num_kv_heads,
-                head_dim,
-                n_rot,
-                n_embd,
-                n_ff,
-                mtp_vocab,
-                eps,
-            },
-            vec![
-                h_pre_norm,
-                input_ids,
-                cos,
-                sin,
-                last_token_idx,
-                embed_w,
-                hnorm_w,
-                hnorm_b,
-                enorm_w,
-                enorm_b,
-                eh_w,
-                fa_attn_norm_w,
-                fa_attn_norm_b,
-                fa_q_gate_w,
-                fa_k_w,
-                fa_v_w,
-                fa_q_norm_w,
-                fa_q_norm_b,
-                fa_k_norm_w,
-                fa_k_norm_b,
-                fa_o_w,
-                fa_post_norm_w,
-                fa_post_norm_b,
-                fa_gate_w,
-                fa_up_w,
-                fa_down_w,
-                head_norm_w,
-                head_norm_b,
-                lm_head_w,
-            ],
-            out_shape,
-            Some("qwen35_mtp_head".into()),
-        )
-    }
-
     /// Escape hatch — embed a single MIR [`Op`] verbatim.
     pub fn mir(&mut self, op: Op, inputs: Vec<HirNodeId>, shape: Shape) -> HirNodeId {
         self.push(HirOp::Mir(op), inputs, shape, None)
@@ -853,8 +623,6 @@ pub(crate) fn default_hir_block_label(op: &HirOp) -> Option<String> {
         HirOp::RoPE { .. } => "rope".into(),
         HirOp::RmsNorm { .. } => "rms_norm".into(),
         HirOp::Mir(_) => "mir".into(),
-        HirOp::LlamaDecoderBlock { .. } => "llama_decoder_block".into(),
-        HirOp::Qwen35MtpHead { .. } => "qwen35_mtp_head".into(),
         HirOp::Input { .. } | HirOp::Param { .. } | HirOp::Constant { .. } => return None,
     })
 }

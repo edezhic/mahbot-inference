@@ -105,22 +105,17 @@ pub use stages::{
     pipeline_for,
 };
 
-pub use mahbot_rlx_ir::{AsyncCopy, BarrierToken, DoubleBuffer, SyncCopy};
 pub use mahbot_rlx_ir::{CacheBuster, Tick};
 
 pub use mahbot_rlx_compile::FusionOptions;
 pub use mahbot_rlx_compile::{OpKind, PrecisionPolicy};
 pub use mahbot_rlx_compile::{PipelineInspect, inspect_pipeline};
-pub use mahbot_rlx_ir::{
-    inspect_graph, inspect_hir, inspect_hir_stats, inspect_lir, inspect_mir, inspect_mir_stats,
-};
+pub use mahbot_rlx_ir::{inspect_hir, inspect_lir, inspect_mir, inspect_mir_stats};
 
 pub use mahbot_rlx_compile::emulate_format;
 pub use mahbot_rlx_ir::logical_kernel::{KernelDispatchConfig, KernelDispatchPolicy};
 pub use mahbot_rlx_ir::op;
-pub use mahbot_rlx_ir::{
-    BindingManifest, DType, Graph, IoBindingEntry, Node, NodeId, Op, RngBackend, RngOptions, Shape,
-};
+pub use mahbot_rlx_ir::{DType, Graph, Node, NodeId, Op, RngBackend, RngOptions, Shape};
 /// Number formats for [`CompileOptions::number_format`].
 pub use mahbot_rlx_ir::{FloatFormat, FormatScaling, NumberFormat};
 

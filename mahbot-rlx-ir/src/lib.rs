@@ -5,7 +5,6 @@
 //! RLX Tensor IR — the intermediate representation for the RLX ML compiler.
 
 pub mod arena_range;
-pub mod async_copy;
 pub mod attention_layout;
 pub mod audio;
 pub mod bytes;
@@ -49,12 +48,10 @@ pub mod retarget;
 pub mod rng;
 pub mod stateful;
 pub use nvfp4::{FP4_E2M1_LUT, NVFP4_GROUP_SIZE, fp4_e2m1_to_f32, fp8_e4m3_scale_to_f32};
-pub mod binding_manifest;
 pub mod shape;
 pub mod span;
 pub mod verify;
 
-pub use async_copy::{AsyncCopy, BarrierToken, DoubleBuffer, SyncCopy};
 pub use attention_layout::{
     AttentionGeom, Rank4Layout, Rank4Undecided, attention_geom, cpu_attention_bshd,
     cpu_attention_packed_bshd_qkv, detect_packed_bshd_qkv_attention, mask_strides_bhsd,
@@ -82,15 +79,9 @@ pub use equivalence::{
 pub use fft::{FftAlgo, FftContraction, FftMeta, FftNorm, FftPolicy, FftTwiddles, fft_meta};
 pub use fft::{apply_fft_policy, fft_policy, resolve_fft_algo, set_fft_policy};
 pub use graph::{Graph, Node, NodeId};
-pub use hir::{
-    FusionPolicy, HirGraphExt, HirModule, HirMut, HirNode, HirNodeId, HirOp,
-    window_token_gather_bsn, window_token_scatter_bsn,
-};
+pub use hir::{FusionPolicy, HirGraphExt, HirModule, HirMut, HirNode, HirNodeId, HirOp};
 pub use infer::GraphExt;
-pub use inspect::{
-    inspect_buffer_plan, inspect_graph, inspect_graph_diff, inspect_hir, inspect_hir_stats,
-    inspect_lir, inspect_mir, inspect_mir_diff, inspect_mir_stats,
-};
+pub use inspect::{inspect_graph_diff, inspect_hir, inspect_lir, inspect_mir, inspect_mir_stats};
 pub use lir::{LirBufferPlan, LirBufferSlot, LirIoManifest, LirModule, LirViewAlias};
 pub use logical_kernel::{
     KernelDispatchConfig, KernelDispatchPolicy, LogicalKernelEntry, logical_kinds_in_graph,
@@ -133,5 +124,4 @@ pub fn hir_to_graph(hir: HirModule) -> Result<Graph, hir::LowerError> {
     Ok(hir.lower_to_mir()?.into_graph())
 }
 
-pub use binding_manifest::{BindingManifest, IoBindingEntry};
 pub use shape::{Dim, DimBinding, Shape, ada_modulation_launch, ada_modulation_lead_pack};

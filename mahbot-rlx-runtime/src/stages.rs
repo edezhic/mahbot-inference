@@ -117,7 +117,7 @@ pub fn compile_hir_stages(
     Ok(maybe_specialize(pipe.compile_graph(graph), &pipe, options))
 }
 
-/// Compile a [`GraphModule`] (HIR, MIR, or LIR stage) through the pipeline.
+/// Compile a [`GraphModule`] (HIR or MIR stage) through the pipeline.
 pub fn compile_module_stages(
     device: Device,
     module: GraphModule,

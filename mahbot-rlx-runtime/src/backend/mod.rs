@@ -731,7 +731,7 @@ pub trait Backend: Send + Sync {
         Ok(self.compile_lir(result.lir, options))
     }
 
-    /// [`GraphModule`](mahbot_rlx_ir::GraphModule) compile — unified HIR/MIR/LIR entry.
+    /// [`GraphModule`](mahbot_rlx_ir::GraphModule) compile — unified HIR/MIR entry.
     fn compile_module(
         &self,
         module: mahbot_rlx_ir::GraphModule,

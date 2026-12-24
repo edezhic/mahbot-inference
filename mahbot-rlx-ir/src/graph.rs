@@ -270,40 +270,6 @@ impl Graph {
         (0..self.nodes.len()).map(|i| NodeId(i as u32))
     }
 
-    // ── HIR / MIR / LIR pipeline (higher-order DX) ─────────────────
-
-    pub fn define(
-        name: impl Into<String>,
-        build: impl FnOnce(&mut crate::hir::HirModule) -> crate::hir::HirNodeId,
-    ) -> crate::GraphModule {
-        crate::GraphModule::define(name, build)
-    }
-
-    /// Start an empty HIR-stage `GraphModule`.
-    pub fn hir(name: impl Into<String>) -> crate::GraphModule {
-        crate::GraphModule::hir(name)
-    }
-
-    /// Wrap this MIR graph in a `GraphModule` for pipeline operations.
-    pub fn module(self) -> crate::GraphModule {
-        crate::GraphModule::from_graph(self)
-    }
-
-    /// Lower a HIR module to a MIR graph.
-    pub fn from_hir(hir: crate::hir::HirModule) -> Result<Self, crate::hir::LowerError> {
-        hir.lower_to_mir().map(|m| m.into_graph())
-    }
-
-    /// Extract the MIR graph from optimized LIR.
-    pub fn from_lir(lir: crate::LirModule) -> Self {
-        lir.into_graph()
-    }
-
-    /// Annotated text dump (`inspect_graph`).
-    pub fn inspect(&self) -> String {
-        crate::inspect_graph(self)
-    }
-
     /// True if any node shape uses a `Dim::Dynamic` symbol.
     pub fn has_dynamic_dims(&self) -> bool {
         crate::dynamic::has_dynamic_dims(self)

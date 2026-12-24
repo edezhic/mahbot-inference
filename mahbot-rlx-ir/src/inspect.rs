@@ -93,11 +93,6 @@ pub fn inspect_mir_with_diff(mir: &MirModule, before: Option<&MirModule>) -> Str
     out
 }
 
-/// Diff two MIR snapshots (typically pre/post fusion).
-pub fn inspect_mir_diff(before: &MirModule, after: &MirModule) -> String {
-    inspect_graph_diff(before.as_graph(), after.as_graph())
-}
-
 /// Summarize graph changes between pipeline stages.
 pub fn inspect_graph_diff(before: &Graph, after: &Graph) -> String {
     use std::collections::BTreeMap;
@@ -160,23 +155,6 @@ pub fn inspect_lir(lir: &LirModule) -> String {
     }
     write!(out, "}}").unwrap();
     out
-}
-
-/// Annotated graph dump (MIR body). Alias for [`pretty_print`].
-pub fn inspect_graph(g: &Graph) -> String {
-    pretty_print(g)
-}
-
-/// One-line HIR summary (header + op histogram).
-pub fn inspect_hir_stats(hir: &HirModule) -> String {
-    format!(
-        "hir @{} ({} nodes, {} outputs, fusion={:?})\n{}",
-        hir.name,
-        hir.len(),
-        hir.outputs.len(),
-        hir.fusion_policy,
-        hir_op_kinds_line(hir),
-    )
 }
 
 /// One-line MIR summary.
@@ -301,8 +279,6 @@ fn hir_op_kind(op: &HirOp) -> String {
         HirOp::RoPE { .. } => "RoPE".into(),
         HirOp::RmsNorm { .. } => "RmsNorm".into(),
         HirOp::Mir(_) => "Mir".into(),
-        HirOp::LlamaDecoderBlock { .. } => "LlamaDecoderBlock".into(),
-        HirOp::Qwen35MtpHead { .. } => "Qwen35MtpHead".into(),
     }
 }
 
@@ -384,46 +360,7 @@ fn format_hir_op(op: &HirOp) -> String {
         }
         HirOp::RoPE { head_dim, n_rot } => format!("rope(d={head_dim}, n_rot={n_rot})"),
         HirOp::RmsNorm { eps } => format!("rms_norm(eps={eps})"),
-        HirOp::LlamaDecoderBlock {
-            num_heads,
-            head_dim,
-            num_kv_heads,
-            eps,
-            mask,
-            rope_style,
-        } => format!(
-            "llama_decoder_block(heads={num_heads}, dim={head_dim}, kv={num_kv_heads}, eps={eps}, mask={mask:?}, rope={rope_style:?})"
-        ),
-        HirOp::Qwen35MtpHead {
-            num_heads,
-            head_dim,
-            mtp_vocab,
-            ..
-        } => format!("qwen35_mtp_head(heads={num_heads}, dim={head_dim}, vocab={mtp_vocab})"),
         HirOp::Mir(inner) => format!("mir({inner})"),
-    }
-}
-
-// ── convenience methods on pipeline types ───────────────────────────────
-
-impl HirModule {
-    /// Text dump for inspection. Alias for [`inspect_hir`].
-    pub fn inspect(&self) -> String {
-        inspect_hir(self)
-    }
-}
-
-impl MirModule {
-    /// Text dump for inspection. Alias for [`inspect_mir`].
-    pub fn inspect(&self) -> String {
-        inspect_mir(self)
-    }
-}
-
-impl LirModule {
-    /// Text dump for inspection. Alias for [`inspect_lir`].
-    pub fn inspect(&self) -> String {
-        inspect_lir(self)
     }
 }
 
