@@ -1136,11 +1136,7 @@ pub struct PlaneForm {
 impl PlaneForm {
     pub fn of(cache: Cache, hkv: usize, head_dim: usize) -> Self {
         match cache {
-            Cache::Wide => Self {
-                dtype: DType::F32,
-                row_elems: hkv,
-                pack: None,
-            },
+            Cache::Wide => wide_plane(hkv),
             Cache::Half => Self {
                 dtype: DType::F16,
                 row_elems: hkv,
@@ -2921,6 +2917,14 @@ impl Upload {
     }
 }
 
+/// Borrow the owned inputs of a [`Runner`] call as the slice pairs the session takes.
+fn input_slices(inputs: &[(String, Vec<f32>)]) -> Vec<(&str, &[f32])> {
+    inputs
+        .iter()
+        .map(|(n, v)| (n.as_str(), v.as_slice()))
+        .collect()
+}
+
 impl Runner {
     pub fn compile(built: BuiltModel) -> Result<Self> {
         Self::compile_with(built, None)
@@ -3186,19 +3190,12 @@ impl Runner {
     }
 
     pub fn run(&mut self, inputs: &[(String, Vec<f32>)]) -> Vec<Vec<f32>> {
-        let ins: Vec<(&str, &[f32])> = inputs
-            .iter()
-            .map(|(n, v)| (n.as_str(), v.as_slice()))
-            .collect();
-        self.session.run(&ins)
+        self.session.run(&input_slices(inputs))
     }
 
     pub fn run_read(&mut self, inputs: &[(String, Vec<f32>)], read: &[usize]) -> Vec<Vec<f32>> {
-        let ins: Vec<(&str, &[f32])> = inputs
-            .iter()
-            .map(|(n, v)| (n.as_str(), v.as_slice()))
-            .collect();
-        self.session.run_read_outputs(&ins, Some(read))
+        self.session
+            .run_read_outputs(&input_slices(inputs), Some(read))
     }
 
     pub fn run_read_bytes(
@@ -3206,11 +3203,8 @@ impl Runner {
         inputs: &[(String, Vec<f32>)],
         read: &[usize],
     ) -> Vec<Option<(Vec<u8>, DType)>> {
-        let ins: Vec<(&str, &[f32])> = inputs
-            .iter()
-            .map(|(n, v)| (n.as_str(), v.as_slice()))
-            .collect();
-        self.session.run_read_output_bytes(&ins, read)
+        self.session
+            .run_read_output_bytes(&input_slices(inputs), read)
     }
 
     pub fn run_slices(&mut self, inputs: &[(&str, &[f32])]) -> Vec<Vec<f32>> {
@@ -3269,54 +3263,44 @@ impl Runner {
         bound: usize,
         form: PlaneForm,
     ) -> Result<()> {
-        let rows_max = resident_rows(capacity, bound, None);
-        let block = rows_max.min(ZERO_SEED_ROWS);
+        let block = resident_rows(capacity, bound, None).min(ZERO_SEED_ROWS);
         let row_elems = form.row_elems;
-        if let Some(pack) = form.pack {
-            let bytes = vec![0u8; block * pack.row_bytes()];
-            for sides in &plan.layers {
-                if let Lfm3Sides::Attention { plane, window, .. } = *sides {
-                    let rows = resident_rows(capacity, bound, window);
-                    let mut done = 0usize;
-                    while done < rows {
-                        let take = (rows - done).min(block);
-                        let held = &bytes[..take * pack.row_bytes()];
-                        for kind in ["k", "v"] {
-                            let name = plane_name(kind, plane);
-                            if !self.session.write_gpu_handle_bytes(
-                                &name,
-                                done,
-                                pack.row_bytes(),
-                                held,
-                            ) {
-                                bail!("the resident {name} plane refused its zero seed");
-                            }
-                        }
-                        done += take;
+        let (packed, values) = match form.pack {
+            Some(pack) => (
+                Some((pack, vec![0u8; block * pack.row_bytes()])),
+                Vec::new(),
+            ),
+            None => (None, vec![0f32; block * row_elems]),
+        };
+        for sides in &plan.layers {
+            let Lfm3Sides::Attention { plane, window, .. } = *sides else {
+                continue;
+            };
+            let rows = resident_rows(capacity, bound, window);
+            let mut done = 0usize;
+            while done < rows {
+                let take = (rows - done).min(block);
+                for kind in ["k", "v"] {
+                    let name = plane_name(kind, plane);
+                    let written = match &packed {
+                        Some((pack, bytes)) => self.session.write_gpu_handle_bytes(
+                            &name,
+                            done,
+                            pack.row_bytes(),
+                            &bytes[..take * pack.row_bytes()],
+                        ),
+                        None => self.session.write_gpu_handle_rows(
+                            &name,
+                            done,
+                            row_elems,
+                            &values[..take * row_elems],
+                        ),
+                    };
+                    if !written {
+                        bail!("the resident {name} plane refused its zero seed");
                     }
                 }
-            }
-        } else {
-            let values = vec![0f32; block * row_elems];
-            for sides in &plan.layers {
-                if let Lfm3Sides::Attention { plane, window, .. } = *sides {
-                    let rows = resident_rows(capacity, bound, window);
-                    let mut done = 0usize;
-                    while done < rows {
-                        let take = (rows - done).min(block);
-                        let held = &values[..take * row_elems];
-                        for kind in ["k", "v"] {
-                            let name = plane_name(kind, plane);
-                            if !self
-                                .session
-                                .write_gpu_handle_rows(&name, done, row_elems, held)
-                            {
-                                bail!("the resident {name} plane refused its zero seed");
-                            }
-                        }
-                        done += take;
-                    }
-                }
+                done += take;
             }
         }
         Ok(())
