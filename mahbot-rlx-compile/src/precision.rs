@@ -182,6 +182,32 @@ impl PrecisionPolicy {
     }
 }
 
+/// Appends a `Cast` node for `src`. Deliberately bypasses `cast_cache`:
+/// routing through it would change node ids/counts.
+fn cast_node(graph: &mut Graph, src: NodeId, to: DType) -> NodeId {
+    let shape = graph.node(src).shape.clone().with_dtype(to);
+    graph.add_node(Op::Cast { to }, vec![src], shape)
+}
+
+/// Promotes any F16/BF16 inputs of a rewritten node to F32, preserving order.
+fn promote_f32_inputs(
+    node: &Node,
+    id_map: &HashMap<NodeId, NodeId>,
+    new_graph: &mut Graph,
+) -> Vec<NodeId> {
+    node.inputs
+        .iter()
+        .map(|&in_id| {
+            let src = id_map[&in_id];
+            if matches!(new_graph.node(src).shape.dtype(), DType::F16 | DType::BF16) {
+                cast_node(new_graph, src, DType::F32)
+            } else {
+                src
+            }
+        })
+        .collect()
+}
+
 pub struct AutoMixedPrecision {
     pub policy: PrecisionPolicy,
     /// F32. Off by default: no backend has an f16 attention kernel.
@@ -218,25 +244,13 @@ impl Pass for AutoMixedPrecision {
         let mut cast_cache: HashMap<(NodeId, Precision), NodeId> = HashMap::new();
 
         for node in graph.nodes() {
-            // Native fp8 GEMM subgraph (from `scaled_quant_insert`): leave it alone.
+            // Native fp8 GEMM subgraph (from `scaled_quant_insert`): kept at F32,
+            // promoting only its F16/BF16 inputs.
             if matches!(
                 node.op,
                 Op::ScaledMatMul { .. } | Op::ScaledQuantize { .. } | Op::ScaledQuantScale { .. }
             ) {
-                let new_inputs: Vec<NodeId> = node
-                    .inputs
-                    .iter()
-                    .map(|&in_id| {
-                        let src = id_map[&in_id];
-                        let sd = new_graph.node(src).shape.dtype();
-                        if matches!(sd, DType::F16 | DType::BF16) {
-                            let shape = new_graph.node(src).shape.clone().with_dtype(DType::F32);
-                            new_graph.add_node(Op::Cast { to: DType::F32 }, vec![src], shape)
-                        } else {
-                            src
-                        }
-                    })
-                    .collect();
+                let new_inputs = promote_f32_inputs(node, &id_map, &mut new_graph);
                 let new_id = new_graph.add_node(node.op.clone(), new_inputs, node.shape.clone());
                 id_map.insert(node.id, new_id);
                 node_precision.insert(node.id, Precision::F32);
@@ -275,20 +289,7 @@ impl Pass for AutoMixedPrecision {
                 _ => false,
             };
             if force_f32 {
-                let new_inputs: Vec<NodeId> = node
-                    .inputs
-                    .iter()
-                    .map(|&in_id| {
-                        let src = id_map[&in_id];
-                        let sd = new_graph.node(src).shape.dtype();
-                        if matches!(sd, DType::F16 | DType::BF16) {
-                            let shape = new_graph.node(src).shape.clone().with_dtype(DType::F32);
-                            new_graph.add_node(Op::Cast { to: DType::F32 }, vec![src], shape)
-                        } else {
-                            src
-                        }
-                    })
-                    .collect();
+                let new_inputs = promote_f32_inputs(node, &id_map, &mut new_graph);
                 let new_id = new_graph.add_node(
                     node.op.clone(),
                     new_inputs,
@@ -341,14 +342,11 @@ impl Pass for AutoMixedPrecision {
                 if src_prec == target {
                     new_inputs.push(src_new_id);
                 } else {
-                    let cast_id = *cast_cache.entry((src_new_id, target)).or_insert_with(|| {
-                        let shape = new_graph
-                            .node(src_new_id)
-                            .shape
-                            .clone()
-                            .with_dtype(target.dtype());
-                        new_graph.add_node(Op::Cast { to: target.dtype() }, vec![src_new_id], shape)
-                    });
+                    // Only the general branch caches casts; the special branches
+                    // and output casts intentionally bypass the cache.
+                    let cast_id = *cast_cache
+                        .entry((src_new_id, target))
+                        .or_insert_with(|| cast_node(&mut new_graph, src_new_id, target.dtype()));
                     new_inputs.push(cast_id);
                 }
             }
@@ -379,12 +377,7 @@ impl Pass for AutoMixedPrecision {
                 if src_prec == Precision::F32 {
                     src_new_id
                 } else {
-                    let shape = new_graph
-                        .node(src_new_id)
-                        .shape
-                        .clone()
-                        .with_dtype(DType::F32);
-                    new_graph.add_node(Op::Cast { to: DType::F32 }, vec![src_new_id], shape)
+                    cast_node(&mut new_graph, src_new_id, DType::F32)
                 }
             })
             .collect();
