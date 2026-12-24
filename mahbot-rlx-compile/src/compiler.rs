@@ -95,6 +95,16 @@ fn panic_payload_message(payload: &Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
+/// Run a compile phase, printing its elapsed time when `RLX_PHASE_TIMING` is on.
+fn timed<T>(on: bool, label: &str, f: impl FnOnce() -> T) -> T {
+    let start = on.then(std::time::Instant::now);
+    let out = f();
+    if let Some(start) = start {
+        eprintln!("[phase]   {label} = {}ms", start.elapsed().as_millis());
+    }
+    out
+}
+
 impl CompilePipeline {
     pub fn new(target: FusionTarget) -> Self {
         let opts = FusionOptions::for_target(target);
@@ -304,34 +314,9 @@ impl CompilePipeline {
             crate::inspect::maybe_dump_pipeline(&dump, &name);
         }
         let dbg = mahbot_rlx_ir::env::flag("RLX_PHASE_TIMING");
-        let t = if dbg {
-            Some(std::time::Instant::now())
-        } else {
-            None
-        };
-        let mir = Self::lower_hir(hir)?;
-        if let Some(t) = t {
-            eprintln!("[phase]   lower_hir = {}ms", t.elapsed().as_millis());
-        }
-        let t = if dbg {
-            Some(std::time::Instant::now())
-        } else {
-            None
-        };
-        let (mir, fusion) = self.optimize_with_report(mir);
-        if let Some(t) = t {
-            eprintln!("[phase]   optimize = {}ms", t.elapsed().as_millis());
-        }
-        let t = if dbg {
-            Some(std::time::Instant::now())
-        } else {
-            None
-        };
-        let r = self.finish(mir, fusion);
-        if let Some(t) = t {
-            eprintln!("[phase]   finish(plan+lir) = {}ms", t.elapsed().as_millis());
-        }
-        Ok(r)
+        let mir = timed(dbg, "lower_hir", || Self::lower_hir(hir))?;
+        let (mir, fusion) = timed(dbg, "optimize", || self.optimize_with_report(mir));
+        Ok(timed(dbg, "finish(plan+lir)", || self.finish(mir, fusion)))
     }
 
     pub fn compile_mir(&self, mir: MirModule) -> CompileResult {
@@ -364,8 +349,8 @@ impl CompilePipeline {
 
 impl From<&MemoryPlan> for LirBufferPlan {
     fn from(plan: &MemoryPlan) -> Self {
-        // `in_place` is not carried: the LIR plan is built from the default
-        // options, which never enable the rule, so there is no alias to record.
+        // `in_place` is planner-only bookkeeping: in-place members already
+        // share their root's offset in `assignments`, so it is not carried.
         LirBufferPlan {
             arena_size: plan.arena_size,
             assignments: plan
@@ -415,32 +400,16 @@ pub(crate) fn lir_buffer_plan_from_memory(
     plan: &MemoryPlan,
     alignment: usize,
 ) -> LirBufferPlan {
-    let view_aliases = memory::collect_view_aliases(graph)
+    let mut out = LirBufferPlan::from(plan);
+    out.view_aliases = memory::collect_view_aliases(graph)
         .into_iter()
         .map(|(id, (root, byte_offset))| (id, LirViewAlias { root, byte_offset }))
         .collect();
-    LirBufferPlan {
-        arena_size: plan.arena_size,
-        assignments: plan
-            .assignments
-            .iter()
-            .map(|(id, slot)| {
-                (
-                    *id,
-                    LirBufferSlot {
-                        offset: slot.offset,
-                        size: slot.size,
-                    },
-                )
-            })
-            .collect(),
-        schedule: plan.schedule.clone(),
-        view_aliases,
-        phases: derive_phases(graph),
-        io: LirIoManifest::collect(graph),
-        alignment,
-        dynamic_symbols: collect_dynamic_symbols(graph),
-    }
+    out.phases = derive_phases(graph);
+    out.io = LirIoManifest::collect(graph);
+    out.alignment = alignment;
+    out.dynamic_symbols = collect_dynamic_symbols(graph);
+    out
 }
 
 #[cfg(test)]
