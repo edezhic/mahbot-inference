@@ -460,7 +460,9 @@ impl Tagger {
                 .typed_params
                 .push((plan.name.clone(), bytes, DType::F16));
         }
-        let compiled = graphs::compile_encoder(built)?;
+        let mut options = mahbot_rlx_runtime::CompileOptions::new();
+        options.fusion_opts.no_weight_concat = true;
+        let compiled = graphs::Compiled::new_with_options(built, &options)?;
         drop(model);
         Ok(Self {
             config,

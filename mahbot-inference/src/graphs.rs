@@ -334,16 +334,6 @@ impl LayerStage for ProjectorStage {
     }
 }
 
-pub fn compile_encoder(built: BuiltModel) -> Result<Compiled> {
-    static FUSION_SCOPE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _scope = FUSION_SCOPE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let _fusions =
-        mahbot_rlx_ir::env::RuntimeOverrides::install([("RLX_NO_WEIGHT_CONCAT_FUSION", "1")]);
-    Compiled::new(built)
-}
-
 pub struct BodyStateStage {
     pub model: Arc<Model>,
     pub m: usize,
