@@ -51,14 +51,8 @@ fn static_dims(shape: &mahbot_rlx_ir::shape::Shape) -> Vec<usize> {
 }
 
 #[allow(unused_variables)]
-pub(crate) fn compile_ada_layer_norm(
-    node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    matmul_fold: &std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    rng_shared: &std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    rng: mahbot_rlx_ir::RngOptions,
-) -> Thunk {
+pub(crate) fn compile_ada_layer_norm(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
+    let CompileCtx { graph, arena, .. } = *cx;
     let Op::AdaLayerNorm { norm, eps } = &node.op else {
         unreachable!()
     };
@@ -91,14 +85,8 @@ pub(crate) fn compile_ada_layer_norm(
 }
 
 #[allow(unused_variables)]
-pub(crate) fn compile_gated_residual(
-    node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    matmul_fold: &std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    rng_shared: &std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    rng: mahbot_rlx_ir::RngOptions,
-) -> Thunk {
+pub(crate) fn compile_gated_residual(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
+    let CompileCtx { graph, arena, .. } = *cx;
     debug_assert!(matches!(node.op, Op::GatedResidual));
     let h = node.shape.dim(node.shape.rank() - 1).unwrap_static();
     let total = node.shape.num_elements().unwrap();
@@ -119,14 +107,8 @@ pub(crate) fn compile_gated_residual(
 }
 
 #[allow(unused_variables)]
-pub(crate) fn compile_fused_residual_l_n(
-    node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    matmul_fold: &std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    rng_shared: &std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    rng: mahbot_rlx_ir::RngOptions,
-) -> Thunk {
+pub(crate) fn compile_fused_residual_l_n(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
+    let CompileCtx { arena, .. } = *cx;
     let Op::FusedResidualLN { has_bias, eps } = &node.op else {
         unreachable!()
     };
@@ -157,12 +139,9 @@ pub(crate) fn compile_fused_residual_l_n(
 #[allow(unused_variables)]
 pub(crate) fn compile_fused_residual_rms_norm(
     node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    matmul_fold: &std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    rng_shared: &std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    rng: mahbot_rlx_ir::RngOptions,
+    cx: &CompileCtx<'_>,
 ) -> Thunk {
+    let CompileCtx { arena, .. } = *cx;
     let Op::FusedResidualRmsNorm { has_bias, eps } = &node.op else {
         unreachable!()
     };
@@ -191,14 +170,8 @@ pub(crate) fn compile_fused_residual_rms_norm(
 }
 
 #[allow(unused_variables)]
-pub(crate) fn compile_rms_norm(
-    node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    matmul_fold: &std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    rng_shared: &std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    rng: mahbot_rlx_ir::RngOptions,
-) -> Thunk {
+pub(crate) fn compile_rms_norm(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
+    let CompileCtx { arena, .. } = *cx;
     let Op::RmsNorm { eps, .. } = &node.op else {
         unreachable!()
     };
@@ -218,14 +191,8 @@ pub(crate) fn compile_rms_norm(
 }
 
 #[allow(unused_variables)]
-pub(crate) fn compile_layer_norm(
-    node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    matmul_fold: &std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    rng_shared: &std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    rng: mahbot_rlx_ir::RngOptions,
-) -> Thunk {
+pub(crate) fn compile_layer_norm(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
+    let CompileCtx { arena, .. } = *cx;
     let Op::LayerNorm { eps, .. } = &node.op else {
         unreachable!()
     };
@@ -245,14 +212,8 @@ pub(crate) fn compile_layer_norm(
 }
 
 #[allow(unused_variables)]
-pub(crate) fn compile_group_norm(
-    node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    matmul_fold: &std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    rng_shared: &std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    rng: mahbot_rlx_ir::RngOptions,
-) -> Thunk {
+pub(crate) fn compile_group_norm(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
+    let CompileCtx { graph, arena, .. } = *cx;
     let Op::GroupNorm { num_groups, eps } = &node.op else {
         unreachable!()
     };
@@ -277,12 +238,9 @@ pub(crate) fn compile_group_norm(
 #[allow(unused_variables)]
 pub(crate) fn compile_batch_norm_inference(
     node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    matmul_fold: &std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    rng_shared: &std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    rng: mahbot_rlx_ir::RngOptions,
+    cx: &CompileCtx<'_>,
 ) -> Thunk {
+    let CompileCtx { graph, arena, .. } = *cx;
     let Op::BatchNormInference { eps } = &node.op else {
         unreachable!()
     };
@@ -307,14 +265,8 @@ pub(crate) fn compile_batch_norm_inference(
 }
 
 #[allow(unused_variables)]
-pub(crate) fn compile_layer_norm2d(
-    node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    matmul_fold: &std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    rng_shared: &std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    rng: mahbot_rlx_ir::RngOptions,
-) -> Thunk {
+pub(crate) fn compile_layer_norm2d(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
+    let CompileCtx { graph, arena, .. } = *cx;
     let Op::LayerNorm2d { eps } = &node.op else {
         unreachable!()
     };

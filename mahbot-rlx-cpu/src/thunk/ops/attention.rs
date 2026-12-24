@@ -126,14 +126,8 @@ pub(crate) fn apply_synthetic_mask_row(
 }
 
 #[allow(unused_variables)]
-pub(crate) fn compile_axial_rope2d(
-    node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    matmul_fold: &std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    rng_shared: &std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    rng: mahbot_rlx_ir::RngOptions,
-) -> Thunk {
+pub(crate) fn compile_axial_rope2d(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
+    let CompileCtx { graph, arena, .. } = *cx;
     let Op::AxialRope2d {
         end_x,
         end_y,
@@ -167,14 +161,8 @@ pub(crate) fn compile_axial_rope2d(
 }
 
 #[allow(unused_variables)]
-pub(crate) fn compile_attention(
-    node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    matmul_fold: &std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    rng_shared: &std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    rng: mahbot_rlx_ir::RngOptions,
-) -> Thunk {
+pub(crate) fn compile_attention(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
+    let CompileCtx { graph, arena, .. } = *cx;
     let Op::Attention {
         num_heads,
         head_dim,
@@ -378,12 +366,9 @@ pub(crate) fn compile_attention(
 #[allow(unused_variables)]
 pub(crate) fn compile_fused_attention_block(
     node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    matmul_fold: &std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    rng_shared: &std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    rng: mahbot_rlx_ir::RngOptions,
+    cx: &CompileCtx<'_>,
 ) -> Thunk {
+    let CompileCtx { graph, arena, .. } = *cx;
     let Op::FusedAttentionBlock {
         num_heads,
         head_dim,
@@ -456,14 +441,8 @@ pub(crate) fn compile_fused_attention_block(
 }
 
 #[allow(unused_variables)]
-pub(crate) fn compile_rope(
-    node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    matmul_fold: &std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    rng_shared: &std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    rng: mahbot_rlx_ir::RngOptions,
-) -> Thunk {
+pub(crate) fn compile_rope(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
+    let CompileCtx { graph, arena, .. } = *cx;
     let Op::Rope {
         head_dim,
         n_rot,
@@ -518,14 +497,8 @@ pub(crate) fn compile_rope(
 }
 
 #[allow(unused_variables)]
-pub(crate) fn compile_fused_swi_g_l_u(
-    node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    matmul_fold: &std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    rng_shared: &std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    rng: mahbot_rlx_ir::RngOptions,
-) -> Thunk {
+pub(crate) fn compile_fused_swi_g_l_u(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
+    let CompileCtx { arena, .. } = *cx;
     let Op::FusedSwiGLU {
         cast_to: _,
         gate_first,

@@ -5,14 +5,8 @@
 use crate::thunk::*;
 
 #[allow(unused_variables)]
-pub(crate) fn compile_fft_q(
-    node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    matmul_fold: &std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    rng_shared: &std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    rng: mahbot_rlx_ir::RngOptions,
-) -> Thunk {
+pub(crate) fn compile_fft_q(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
+    let CompileCtx { arena, .. } = *cx;
     let Op::FftQ {
         inverse,
         norm,
@@ -39,14 +33,8 @@ pub(crate) fn compile_fft_q(
 }
 
 #[allow(unused_variables)]
-pub(crate) fn compile_fft(
-    node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    matmul_fold: &std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    rng_shared: &std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    rng: mahbot_rlx_ir::RngOptions,
-) -> Thunk {
+pub(crate) fn compile_fft(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
+    let CompileCtx { arena, .. } = *cx;
     let Op::Fft {
         inverse,
         norm,
@@ -82,12 +70,9 @@ pub(crate) fn compile_fft(
 #[allow(unused_variables)]
 pub(crate) fn compile_fft_butterfly_stage(
     node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    matmul_fold: &std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    rng_shared: &std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    rng: mahbot_rlx_ir::RngOptions,
+    cx: &CompileCtx<'_>,
 ) -> Thunk {
+    let CompileCtx { graph, arena, .. } = *cx;
     let Op::FftButterflyStage { stage, n_fft } = &node.op else {
         unreachable!()
     };
@@ -114,14 +99,8 @@ pub(crate) fn compile_fft_butterfly_stage(
 }
 
 #[allow(unused_variables)]
-pub(crate) fn compile_log_mel(
-    node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    matmul_fold: &std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    rng_shared: &std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    rng: mahbot_rlx_ir::RngOptions,
-) -> Thunk {
+pub(crate) fn compile_log_mel(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
+    let CompileCtx { graph, arena, .. } = *cx;
     let Op::LogMel = &node.op else { unreachable!() };
     {
         let spec_shape = graph.node(node.inputs[0]).shape.clone();
@@ -141,14 +120,8 @@ pub(crate) fn compile_log_mel(
 }
 
 #[allow(unused_variables)]
-pub(crate) fn compile_welch_peaks(
-    node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    matmul_fold: &std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    rng_shared: &std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    rng: mahbot_rlx_ir::RngOptions,
-) -> Thunk {
+pub(crate) fn compile_welch_peaks(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
+    let CompileCtx { graph, arena, .. } = *cx;
     let Op::WelchPeaks { k, n_segments } = &node.op else {
         unreachable!()
     };

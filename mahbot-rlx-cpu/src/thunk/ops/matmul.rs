@@ -7,12 +7,9 @@ use crate::thunk::*;
 #[allow(unused_variables)]
 pub(crate) fn compile_fused_mat_mul_bias_act(
     node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    matmul_fold: &std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    rng_shared: &std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    rng: mahbot_rlx_ir::RngOptions,
+    cx: &CompileCtx<'_>,
 ) -> Thunk {
+    let CompileCtx { graph, arena, .. } = *cx;
     let Op::FusedMatMulBiasAct { activation } = &node.op else {
         unreachable!()
     };
@@ -43,14 +40,13 @@ pub(crate) fn compile_fused_mat_mul_bias_act(
 }
 
 #[allow(unused_variables)]
-pub(crate) fn compile_mat_mul(
-    node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    matmul_fold: &std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    rng_shared: &std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    rng: mahbot_rlx_ir::RngOptions,
-) -> Thunk {
+pub(crate) fn compile_mat_mul(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
+    let CompileCtx {
+        graph,
+        arena,
+        matmul_fold,
+        ..
+    } = *cx;
     let Op::MatMul = &node.op else { unreachable!() };
     {
         let shape = &node.shape;
@@ -230,14 +226,13 @@ pub(crate) fn compile_mat_mul(
 }
 
 #[allow(unused_variables)]
-pub(crate) fn compile_grouped_mat_mul(
-    node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    matmul_fold: &std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    rng_shared: &std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    rng: mahbot_rlx_ir::RngOptions,
-) -> Thunk {
+pub(crate) fn compile_grouped_mat_mul(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
+    let CompileCtx {
+        graph,
+        arena,
+        matmul_fold,
+        ..
+    } = *cx;
     let Op::GroupedMatMul = &node.op else {
         unreachable!()
     };

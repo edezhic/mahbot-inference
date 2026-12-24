@@ -44,14 +44,8 @@ pub(crate) fn conv_ncdhw_dims(shape: &Shape) -> (u32, u32, u32, u32, u32) {
 }
 
 #[allow(unused_variables)]
-pub(crate) fn compile_conv_transpose2d(
-    node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    matmul_fold: &std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    rng_shared: &std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    rng: mahbot_rlx_ir::RngOptions,
-) -> Thunk {
+pub(crate) fn compile_conv_transpose2d(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
+    let CompileCtx { graph, arena, .. } = *cx;
     let Op::ConvTranspose2d {
         kernel_size,
         stride,
@@ -93,14 +87,8 @@ pub(crate) fn compile_conv_transpose2d(
 }
 
 #[allow(unused_variables)]
-pub(crate) fn compile_resize_nearest2x(
-    node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    matmul_fold: &std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    rng_shared: &std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    rng: mahbot_rlx_ir::RngOptions,
-) -> Thunk {
+pub(crate) fn compile_resize_nearest2x(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
+    let CompileCtx { graph, arena, .. } = *cx;
     let Op::ResizeNearest2x = &node.op else {
         unreachable!()
     };
@@ -119,14 +107,8 @@ pub(crate) fn compile_resize_nearest2x(
 }
 
 #[allow(unused_variables)]
-pub(crate) fn compile_conv(
-    node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    matmul_fold: &std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    rng_shared: &std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    rng: mahbot_rlx_ir::RngOptions,
-) -> Thunk {
+pub(crate) fn compile_conv(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
+    let CompileCtx { graph, arena, .. } = *cx;
     let Op::Conv {
         kernel_size,
         stride,
@@ -233,14 +215,8 @@ pub(crate) fn compile_conv(
 }
 
 #[allow(unused_variables)]
-pub(crate) fn compile_conv3d(
-    node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    matmul_fold: &std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    rng_shared: &std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    rng: mahbot_rlx_ir::RngOptions,
-) -> Thunk {
+pub(crate) fn compile_conv3d(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
+    let CompileCtx { graph, arena, .. } = *cx;
     let Op::Conv3d {
         stride,
         padding,
@@ -296,14 +272,8 @@ pub(crate) fn compile_conv3d(
 }
 
 #[allow(unused_variables)]
-pub(crate) fn compile_conv_transpose3d(
-    node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    matmul_fold: &std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    rng_shared: &std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    rng: mahbot_rlx_ir::RngOptions,
-) -> Thunk {
+pub(crate) fn compile_conv_transpose3d(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
+    let CompileCtx { graph, arena, .. } = *cx;
     let Op::ConvTranspose3d {
         stride,
         padding,
@@ -359,14 +329,8 @@ pub(crate) fn compile_conv_transpose3d(
 }
 
 #[allow(unused_variables)]
-pub(crate) fn compile_pool(
-    node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    matmul_fold: &std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    rng_shared: &std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    rng: mahbot_rlx_ir::RngOptions,
-) -> Thunk {
+pub(crate) fn compile_pool(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
+    let CompileCtx { graph, arena, .. } = *cx;
     let Op::Pool {
         kind,
         kernel_size,
@@ -428,14 +392,8 @@ pub(crate) fn compile_pool(
 }
 
 #[allow(unused_variables)]
-pub(crate) fn compile_im2_col(
-    node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    matmul_fold: &std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    rng_shared: &std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    rng: mahbot_rlx_ir::RngOptions,
-) -> Thunk {
+pub(crate) fn compile_im2_col(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
+    let CompileCtx { graph, arena, .. } = *cx;
     let Op::Im2Col {
         kernel_size,
         stride,

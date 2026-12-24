@@ -5,14 +5,8 @@
 use crate::thunk::*;
 
 #[allow(unused_variables)]
-pub(crate) fn compile_complex_norm_sq(
-    node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    matmul_fold: &std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    rng_shared: &std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    rng: mahbot_rlx_ir::RngOptions,
-) -> Thunk {
+pub(crate) fn compile_complex_norm_sq(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
+    let CompileCtx { arena, .. } = *cx;
     let Op::ComplexNormSq = &node.op else {
         unreachable!()
     };
@@ -31,14 +25,8 @@ pub(crate) fn compile_complex_norm_sq(
 }
 
 #[allow(unused_variables)]
-pub(crate) fn compile_conjugate(
-    node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    matmul_fold: &std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    rng_shared: &std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    rng: mahbot_rlx_ir::RngOptions,
-) -> Thunk {
+pub(crate) fn compile_conjugate(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
+    let CompileCtx { arena, .. } = *cx;
     let Op::Conjugate = &node.op else {
         unreachable!()
     };

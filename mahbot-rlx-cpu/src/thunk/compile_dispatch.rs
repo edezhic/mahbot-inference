@@ -300,6 +300,12 @@ pub fn compile_thunks_with_rng(
             mahbot_rlx_compile::fusion_pipeline::FusionTarget::Cpu,
         ),
     );
+    let cx = CompileCtx {
+        graph,
+        arena,
+        matmul_fold: &matmul_fold,
+        rng,
+    };
     for node in graph.nodes() {
         // View ops (Reshape / same-dtype Cast / axis-0 Narrow) are aliased to their parent's slot by the
         // memory planner — no copy needed.
@@ -376,16 +382,12 @@ pub fn compile_thunks_with_rng(
         let t = match &node.op {
             Op::Input { .. } | Op::Param { .. } | Op::Constant { .. } => Thunk::Nop,
 
-            Op::FusedMatMulBiasAct { activation } => {
-                compile_fused_mat_mul_bias_act(node, graph, arena, &matmul_fold, &rng_shared, rng)
-            }
-            Op::FusedResidualLN { has_bias, eps } => {
-                compile_fused_residual_l_n(node, graph, arena, &matmul_fold, &rng_shared, rng)
-            }
+            Op::FusedMatMulBiasAct { activation } => compile_fused_mat_mul_bias_act(node, &cx),
+            Op::FusedResidualLN { has_bias, eps } => compile_fused_residual_l_n(node, &cx),
             Op::FusedResidualRmsNorm { has_bias, eps } => {
-                compile_fused_residual_rms_norm(node, graph, arena, &matmul_fold, &rng_shared, rng)
+                compile_fused_residual_rms_norm(node, &cx)
             }
-            Op::MatMul => compile_mat_mul(node, graph, arena, &matmul_fold, &rng_shared, rng),
+            Op::MatMul => compile_mat_mul(node, &cx),
             Op::Binary(op) => {
                 if let Some(&(param, vel, grad, v_new, lr, mom, len)) = sgd_fold.get(&node.id) {
                     // Folded SGD-momentum: this `Sub` (p') drives a single SgdMomentum thunk that also writes v''s slot.
@@ -592,15 +594,9 @@ pub fn compile_thunks_with_rng(
                 }
             }
 
-            Op::Gather { axis } => {
-                compile_gather(node, graph, arena, &matmul_fold, &rng_shared, rng)
-            }
-            Op::Narrow { axis, start, len } => {
-                compile_narrow(node, graph, arena, &matmul_fold, &rng_shared, rng)
-            }
-            Op::Reverse { axes } => {
-                compile_reverse(node, graph, arena, &matmul_fold, &rng_shared, rng)
-            }
+            Op::Gather { axis } => compile_gather(node, &cx),
+            Op::Narrow { axis, start, len } => compile_narrow(node, &cx),
+            Op::Reverse { axes } => compile_reverse(node, &cx),
             Op::Reshape { .. } => {
                 // Pure layout change: same total element count, plain copy.
                 let len = node.shape.num_elements().unwrap();
@@ -625,12 +621,12 @@ pub fn compile_thunks_with_rng(
                 }
             }
 
-            Op::Cast { to } => compile_cast(node, graph, arena, &matmul_fold, &rng_shared, rng),
+            Op::Cast { to } => compile_cast(node, &cx),
             Op::Quantize {
                 axis,
                 scales,
                 zero_points,
-            } => compile_quantize(node, graph, arena, &matmul_fold, &rng_shared, rng),
+            } => compile_quantize(node, &cx),
             Op::DoubleSingle(op) => {
                 use mahbot_rlx_ir::double_single::{DfPlan, logical_dims};
                 let dims = |id: NodeId| -> Vec<usize> {
@@ -677,29 +673,15 @@ pub fn compile_thunks_with_rng(
                 axis,
                 scales,
                 zero_points,
-            } => compile_dequantize(node, graph, arena, &matmul_fold, &rng_shared, rng),
-            Op::Expand { .. } => compile_expand(node, graph, arena, &matmul_fold, &rng_shared, rng),
-            Op::RmsNorm { eps, .. } => {
-                compile_rms_norm(node, graph, arena, &matmul_fold, &rng_shared, rng)
-            }
-            Op::LayerNorm { eps, .. } => {
-                compile_layer_norm(node, graph, arena, &matmul_fold, &rng_shared, rng)
-            }
-            Op::AdaLayerNorm { .. } => {
-                compile_ada_layer_norm(node, graph, arena, &matmul_fold, &rng_shared, rng)
-            }
-            Op::GatedResidual => {
-                compile_gated_residual(node, graph, arena, &matmul_fold, &rng_shared, rng)
-            }
-            Op::GroupNorm { num_groups, eps } => {
-                compile_group_norm(node, graph, arena, &matmul_fold, &rng_shared, rng)
-            }
-            Op::BatchNormInference { eps } => {
-                compile_batch_norm_inference(node, graph, arena, &matmul_fold, &rng_shared, rng)
-            }
-            Op::LayerNorm2d { eps } => {
-                compile_layer_norm2d(node, graph, arena, &matmul_fold, &rng_shared, rng)
-            }
+            } => compile_dequantize(node, &cx),
+            Op::Expand { .. } => compile_expand(node, &cx),
+            Op::RmsNorm { eps, .. } => compile_rms_norm(node, &cx),
+            Op::LayerNorm { eps, .. } => compile_layer_norm(node, &cx),
+            Op::AdaLayerNorm { .. } => compile_ada_layer_norm(node, &cx),
+            Op::GatedResidual => compile_gated_residual(node, &cx),
+            Op::GroupNorm { num_groups, eps } => compile_group_norm(node, &cx),
+            Op::BatchNormInference { eps } => compile_batch_norm_inference(node, &cx),
+            Op::LayerNorm2d { eps } => compile_layer_norm2d(node, &cx),
             Op::ConvTranspose2d {
                 kernel_size,
                 stride,
@@ -707,10 +689,8 @@ pub fn compile_thunks_with_rng(
                 dilation,
                 output_padding: _,
                 groups,
-            } => compile_conv_transpose2d(node, graph, arena, &matmul_fold, &rng_shared, rng),
-            Op::ResizeNearest2x => {
-                compile_resize_nearest2x(node, graph, arena, &matmul_fold, &rng_shared, rng)
-            }
+            } => compile_conv_transpose2d(node, &cx),
+            Op::ResizeNearest2x => compile_resize_nearest2x(node, &cx),
             Op::AxialRope2d {
                 end_x,
                 end_y,
@@ -718,7 +698,7 @@ pub fn compile_thunks_with_rng(
                 num_heads,
                 theta,
                 repeat_factor,
-            } => compile_axial_rope2d(node, graph, arena, &matmul_fold, &rng_shared, rng),
+            } => compile_axial_rope2d(node, &cx),
             Op::Softmax { axis } => {
                 let rank = node.shape.rank();
                 let ax = if *axis < 0 {
@@ -750,72 +730,64 @@ pub fn compile_thunks_with_rng(
                 }
             }
 
-            Op::SelectiveScan { state_size } => {
-                compile_selective_scan(node, graph, arena, &matmul_fold, &rng_shared, rng)
-            }
-            Op::GatedDeltaNet { .. } => {
-                compile_gated_delta_net(node, graph, arena, &matmul_fold, &rng_shared, rng)
-            }
+            Op::SelectiveScan { state_size } => compile_selective_scan(node, &cx),
+            Op::GatedDeltaNet { .. } => compile_gated_delta_net(node, &cx),
             Op::Lstm {
                 hidden_size,
                 num_layers,
                 bidirectional,
                 carry,
-            } => compile_lstm(node, graph, arena, &matmul_fold, &rng_shared, rng),
+            } => compile_lstm(node, &cx),
             Op::Gru {
                 hidden_size,
                 num_layers,
                 bidirectional,
                 carry,
-            } => compile_gru(node, graph, arena, &matmul_fold, &rng_shared, rng),
+            } => compile_gru(node, &cx),
             Op::Rnn {
                 hidden_size,
                 num_layers,
                 bidirectional,
                 carry,
                 relu,
-            } => compile_rnn(node, graph, arena, &matmul_fold, &rng_shared, rng),
+            } => compile_rnn(node, &cx),
             Op::Mamba2 {
                 head_dim,
                 state_size,
-            } => compile_mamba2(node, graph, arena, &matmul_fold, &rng_shared, rng),
-            Op::DequantMatMul { scheme } => {
-                compile_dequant_mat_mul(node, graph, arena, &matmul_fold, &rng_shared, rng)
-            }
+            } => compile_mamba2(node, &cx),
+            Op::DequantMatMul { scheme } => compile_dequant_mat_mul(node, &cx),
             Op::ScaledMatMul {
                 lhs_format,
                 rhs_format,
                 scale_layout,
-            } => compile_scaled_mat_mul(node, graph, arena, &matmul_fold, &rng_shared, rng),
+            } => compile_scaled_mat_mul(node, &cx),
             Op::ScaledQuantize {
                 format,
                 scale_layout,
-            } => compile_scaled_quantize(node, graph, arena, &matmul_fold, &rng_shared, rng),
+            } => compile_scaled_quantize(node, &cx),
             Op::ScaledQuantScale {
                 format,
                 scale_layout,
-            } => compile_scaled_quant_scale(node, graph, arena, &matmul_fold, &rng_shared, rng),
+            } => compile_scaled_quant_scale(node, &cx),
             Op::Sample {
                 top_k,
                 top_p,
                 temperature,
                 seed,
-            } => compile_sample(node, graph, arena, &matmul_fold, &rng_shared, rng),
+            } => compile_sample(node, &cx),
             Op::RngNormal {
                 mean,
                 scale,
                 key,
                 op_seed,
-            } => compile_rng_normal(node, graph, arena, &matmul_fold, &rng_shared, rng),
+            } => compile_rng_normal(node, &cx),
             Op::RngUniform {
                 low,
                 high,
                 key,
                 op_seed,
-            } => compile_rng_uniform(node, graph, arena, &matmul_fold, &rng_shared, rng),
-            Op::Cumsum { axis, exclusive } => {
-                compile_cumsum(node, graph, arena, &matmul_fold, &rng_shared, rng)
-            }
+            } => compile_rng_uniform(node, &cx),
+            Op::Cumsum { axis, exclusive } => compile_cumsum(node, &cx),
             Op::CumProd { axis, exclusive } | Op::CumMax { axis, exclusive } => {
                 compile_cum_scan(node, arena)
             }
@@ -827,80 +799,55 @@ pub fn compile_thunks_with_rng(
                 score_scale,
                 attn_logit_softcap,
                 ..
-            } => compile_attention(node, graph, arena, &matmul_fold, &rng_shared, rng),
+            } => compile_attention(node, &cx),
             Op::FusedAttentionBlock {
                 num_heads,
                 head_dim,
                 has_bias,
                 has_rope,
-            } => compile_fused_attention_block(node, graph, arena, &matmul_fold, &rng_shared, rng),
+            } => compile_fused_attention_block(node, &cx),
             Op::Rope {
                 head_dim,
                 n_rot,
                 style,
-            } => compile_rope(node, graph, arena, &matmul_fold, &rng_shared, rng),
+            } => compile_rope(node, &cx),
             Op::FusedSwiGLU {
                 cast_to: _,
                 gate_first,
-            } => compile_fused_swi_g_l_u(node, graph, arena, &matmul_fold, &rng_shared, rng),
+            } => compile_fused_swi_g_l_u(node, &cx),
             Op::Conv {
                 kernel_size,
                 stride,
                 padding,
                 dilation,
                 groups,
-            } => compile_conv(node, graph, arena, &matmul_fold, &rng_shared, rng),
-            Op::Conv3d { .. } => compile_conv3d(node, graph, arena, &matmul_fold, &rng_shared, rng),
-            Op::ConvTranspose3d { .. } => {
-                compile_conv_transpose3d(node, graph, arena, &matmul_fold, &rng_shared, rng)
-            }
+            } => compile_conv(node, &cx),
+            Op::Conv3d { .. } => compile_conv3d(node, &cx),
+            Op::ConvTranspose3d { .. } => compile_conv_transpose3d(node, &cx),
             Op::Pool {
                 kind,
                 kernel_size,
                 stride,
                 padding,
-            } => compile_pool(node, graph, arena, &matmul_fold, &rng_shared, rng),
-            Op::Transpose { perm } => {
-                compile_transpose(node, graph, arena, &matmul_fold, &rng_shared, rng)
+            } => compile_pool(node, &cx),
+            Op::Transpose { perm } => compile_transpose(node, &cx),
+            Op::ScatterAdd { .. } => compile_scatter_add(node, &cx),
+            Op::ScatterNd { .. } => compile_scatter_nd(node, &cx),
+            Op::ScatterElements { .. } => compile_scatter_elements(node, &cx),
+            Op::GatherNd { .. } => compile_gather_nd(node, &cx),
+            Op::GatherElements { .. } => compile_gather_elements(node, &cx),
+            Op::GroupedMatMul => compile_grouped_mat_mul(node, &cx),
+            Op::DequantGroupedMatMul { scheme } => compile_dequant_grouped_mat_mul(node, &cx),
+            Op::DequantGroupedMatMulMlx { scheme } => {
+                compile_dequant_grouped_mat_mul_mlx(node, &cx)
             }
-            Op::ScatterAdd { .. } => {
-                compile_scatter_add(node, graph, arena, &matmul_fold, &rng_shared, rng)
-            }
-            Op::ScatterNd { .. } => {
-                compile_scatter_nd(node, graph, arena, &matmul_fold, &rng_shared, rng)
-            }
-            Op::ScatterElements { .. } => {
-                compile_scatter_elements(node, graph, arena, &matmul_fold, &rng_shared, rng)
-            }
-            Op::GatherNd { .. } => {
-                compile_gather_nd(node, graph, arena, &matmul_fold, &rng_shared, rng)
-            }
-            Op::GatherElements { .. } => {
-                compile_gather_elements(node, graph, arena, &matmul_fold, &rng_shared, rng)
-            }
-            Op::GroupedMatMul => {
-                compile_grouped_mat_mul(node, graph, arena, &matmul_fold, &rng_shared, rng)
-            }
-            Op::DequantGroupedMatMul { scheme } => {
-                compile_dequant_grouped_mat_mul(node, graph, arena, &matmul_fold, &rng_shared, rng)
-            }
-            Op::DequantGroupedMatMulMlx { scheme } => compile_dequant_grouped_mat_mul_mlx(
-                node,
-                graph,
-                arena,
-                &matmul_fold,
-                &rng_shared,
-                rng,
-            ),
-            Op::DequantMoEWeights { scheme } => {
-                compile_dequant_mo_e_weights(node, graph, arena, &matmul_fold, &rng_shared, rng)
-            }
-            Op::TopK { k } => compile_top_k(node, graph, arena, &matmul_fold, &rng_shared, rng),
+            Op::DequantMoEWeights { scheme } => compile_dequant_mo_e_weights(node, &cx),
+            Op::TopK { k } => compile_top_k(node, &cx),
             Op::Reduce {
                 op,
                 axes,
                 keep_dim: _,
-            } => compile_reduce(node, graph, arena, &matmul_fold, &rng_shared, rng),
+            } => compile_reduce(node, &cx),
             Op::Histogram { .. } => compile_histogram(node, graph, arena),
             Op::ArgMax { axis, keep_dim: _ } | Op::ArgMin { axis, keep_dim: _ } => {
                 let in_shape = &graph.node(node.inputs[0]).shape;
@@ -924,20 +871,18 @@ pub fn compile_thunks_with_rng(
                 }
             }
 
-            Op::Compare(cmp) => compile_compare(node, graph, arena, &matmul_fold, &rng_shared, rng),
-            Op::Where => compile_where(node, graph, arena, &matmul_fold, &rng_shared, rng),
-            Op::Fma => compile_fma(node, graph, arena, &matmul_fold, &rng_shared, rng),
-            Op::ComplexNormSq => {
-                compile_complex_norm_sq(node, graph, arena, &matmul_fold, &rng_shared, rng)
-            }
-            Op::Conjugate => compile_conjugate(node, graph, arena, &matmul_fold, &rng_shared, rng),
+            Op::Compare(cmp) => compile_compare(node, &cx),
+            Op::Where => compile_where(node, &cx),
+            Op::Fma => compile_fma(node, &cx),
+            Op::ComplexNormSq => compile_complex_norm_sq(node, &cx),
+            Op::Conjugate => compile_conjugate(node, &cx),
 
             Op::Im2Col {
                 kernel_size,
                 stride,
                 padding,
                 dilation,
-            } => compile_im2_col(node, graph, arena, &matmul_fold, &rng_shared, rng),
+            } => compile_im2_col(node, &cx),
             Op::While { .. } => compile_while(node, arena),
             Op::Scan {
                 body,
@@ -945,10 +890,8 @@ pub fn compile_thunks_with_rng(
                 save_trajectory,
                 num_bcast,
                 num_xs,
-            } => compile_scan(node, graph, arena, &matmul_fold, &rng_shared, rng),
-            Op::Concat { axis } => {
-                compile_concat(node, graph, arena, &matmul_fold, &rng_shared, rng)
-            }
+            } => compile_scan(node, &cx),
+            Op::Concat { axis } => compile_concat(node, &cx),
             Op::DynamicUpdateSlice { axis } => {
                 let operand = &graph.node(node.inputs[0]).shape;
                 let update = &graph.node(node.inputs[1]).shape;
@@ -1025,32 +968,24 @@ pub fn compile_thunks_with_rng(
                     rows: rows as u32,
                 }
             }
-            Op::Custom { name, attrs, .. } => {
-                compile_custom(node, graph, arena, &matmul_fold, &rng_shared, rng)
-            }
-            Op::Fft { inverse, norm, .. } => {
-                compile_fft(node, graph, arena, &matmul_fold, &rng_shared, rng)
-            }
-            Op::FftQ { .. } => compile_fft_q(node, graph, arena, &matmul_fold, &rng_shared, rng),
-            Op::FftButterflyStage { stage, n_fft } => {
-                compile_fft_butterfly_stage(node, graph, arena, &matmul_fold, &rng_shared, rng)
-            }
-            Op::LogMel => compile_log_mel(node, graph, arena, &matmul_fold, &rng_shared, rng),
-            Op::WelchPeaks { k, n_segments } => {
-                compile_welch_peaks(node, graph, arena, &matmul_fold, &rng_shared, rng)
-            }
+            Op::Custom { name, attrs, .. } => compile_custom(node, &cx),
+            Op::Fft { inverse, norm, .. } => compile_fft(node, &cx),
+            Op::FftQ { .. } => compile_fft_q(node, &cx),
+            Op::FftButterflyStage { stage, n_fft } => compile_fft_butterfly_stage(node, &cx),
+            Op::LogMel => compile_log_mel(node, &cx),
+            Op::WelchPeaks { k, n_segments } => compile_welch_peaks(node, &cx),
             Op::CustomFn {
                 fwd_body,
                 num_inputs,
                 ..
-            } => compile_custom_fn(node, graph, arena, &matmul_fold, &rng_shared, rng),
+            } => compile_custom_fn(node, &cx),
             Op::ElementwiseRegion {
                 chain,
                 scalar_input_mask,
                 input_modulus,
                 prologue,
                 ..
-            } => compile_elementwise_region(node, graph, arena, &matmul_fold, &rng_shared, rng),
+            } => compile_elementwise_region(node, &cx),
             _ => Thunk::Nop,
         };
         thunks.push(t);

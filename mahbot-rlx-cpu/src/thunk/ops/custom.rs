@@ -5,14 +5,8 @@
 use crate::thunk::*;
 
 #[allow(unused_variables)]
-pub(crate) fn compile_custom(
-    node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    matmul_fold: &std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    rng_shared: &std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    rng: mahbot_rlx_ir::RngOptions,
-) -> Thunk {
+pub(crate) fn compile_custom(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
+    let CompileCtx { graph, arena, .. } = *cx;
     let Op::Custom { name, attrs, .. } = &node.op else {
         unreachable!()
     };
@@ -76,14 +70,10 @@ pub(crate) fn compile_f64_custom(
 }
 
 #[allow(unused_variables)]
-pub(crate) fn compile_custom_fn(
-    node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    matmul_fold: &std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    rng_shared: &std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    rng: mahbot_rlx_ir::RngOptions,
-) -> Thunk {
+pub(crate) fn compile_custom_fn(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
+    let CompileCtx {
+        graph, arena, rng, ..
+    } = *cx;
     let Op::CustomFn {
         fwd_body,
         num_inputs,

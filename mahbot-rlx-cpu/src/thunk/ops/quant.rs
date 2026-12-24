@@ -485,14 +485,8 @@ pub(crate) unsafe fn lowp_read_scales(
 }
 
 #[allow(unused_variables)]
-pub(crate) fn compile_quantize(
-    node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    matmul_fold: &std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    rng_shared: &std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    rng: mahbot_rlx_ir::RngOptions,
-) -> Thunk {
+pub(crate) fn compile_quantize(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
+    let CompileCtx { arena, .. } = *cx;
     let Op::Quantize {
         axis,
         scales,
@@ -517,14 +511,8 @@ pub(crate) fn compile_quantize(
 }
 
 #[allow(unused_variables)]
-pub(crate) fn compile_dequantize(
-    node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    matmul_fold: &std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    rng_shared: &std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    rng: mahbot_rlx_ir::RngOptions,
-) -> Thunk {
+pub(crate) fn compile_dequantize(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
+    let CompileCtx { arena, .. } = *cx;
     let Op::Dequantize {
         axis,
         scales,
@@ -549,14 +537,8 @@ pub(crate) fn compile_dequantize(
 }
 
 #[allow(unused_variables)]
-pub(crate) fn compile_dequant_mat_mul(
-    node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    matmul_fold: &std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    rng_shared: &std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    rng: mahbot_rlx_ir::RngOptions,
-) -> Thunk {
+pub(crate) fn compile_dequant_mat_mul(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
+    let CompileCtx { graph, arena, .. } = *cx;
     let Op::DequantMatMul { scheme } = &node.op else {
         unreachable!()
     };
@@ -677,14 +659,8 @@ pub(crate) fn compile_dequant_mat_mul(
 }
 
 #[allow(unused_variables)]
-pub(crate) fn compile_scaled_mat_mul(
-    node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    matmul_fold: &std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    rng_shared: &std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    rng: mahbot_rlx_ir::RngOptions,
-) -> Thunk {
+pub(crate) fn compile_scaled_mat_mul(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
+    let CompileCtx { graph, arena, .. } = *cx;
     let Op::ScaledMatMul {
         lhs_format,
         rhs_format,
@@ -717,14 +693,8 @@ pub(crate) fn compile_scaled_mat_mul(
 }
 
 #[allow(unused_variables)]
-pub(crate) fn compile_scaled_quantize(
-    node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    matmul_fold: &std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    rng_shared: &std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    rng: mahbot_rlx_ir::RngOptions,
-) -> Thunk {
+pub(crate) fn compile_scaled_quantize(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
+    let CompileCtx { graph, arena, .. } = *cx;
     let Op::ScaledQuantize {
         format,
         scale_layout,
@@ -749,14 +719,8 @@ pub(crate) fn compile_scaled_quantize(
 }
 
 #[allow(unused_variables)]
-pub(crate) fn compile_scaled_quant_scale(
-    node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    matmul_fold: &std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    rng_shared: &std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    rng: mahbot_rlx_ir::RngOptions,
-) -> Thunk {
+pub(crate) fn compile_scaled_quant_scale(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
+    let CompileCtx { graph, arena, .. } = *cx;
     let Op::ScaledQuantScale {
         format,
         scale_layout,
@@ -782,12 +746,9 @@ pub(crate) fn compile_scaled_quant_scale(
 #[allow(unused_variables)]
 pub(crate) fn compile_dequant_grouped_mat_mul(
     node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    matmul_fold: &std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    rng_shared: &std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    rng: mahbot_rlx_ir::RngOptions,
+    cx: &CompileCtx<'_>,
 ) -> Thunk {
+    let CompileCtx { graph, arena, .. } = *cx;
     let Op::DequantGroupedMatMul { scheme } = &node.op else {
         unreachable!()
     };
@@ -820,12 +781,9 @@ pub(crate) fn compile_dequant_grouped_mat_mul(
 #[allow(unused_variables)]
 pub(crate) fn compile_dequant_grouped_mat_mul_mlx(
     node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    matmul_fold: &std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    rng_shared: &std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    rng: mahbot_rlx_ir::RngOptions,
+    cx: &CompileCtx<'_>,
 ) -> Thunk {
+    let CompileCtx { graph, arena, .. } = *cx;
     let Op::DequantGroupedMatMulMlx { scheme } = &node.op else {
         unreachable!()
     };
@@ -1119,12 +1077,9 @@ pub unsafe fn execute_dequant_grouped_matmul_mlx_f32(
 #[allow(unused_variables)]
 pub(crate) fn compile_dequant_mo_e_weights(
     node: &mahbot_rlx_ir::Node,
-    graph: &Graph,
-    arena: &crate::arena::Arena,
-    matmul_fold: &std::collections::HashMap<NodeId, (NodeId, bool, NodeId, bool)>,
-    rng_shared: &std::sync::Arc<std::sync::RwLock<mahbot_rlx_ir::RngOptions>>,
-    rng: mahbot_rlx_ir::RngOptions,
+    cx: &CompileCtx<'_>,
 ) -> Thunk {
+    let CompileCtx { graph, arena, .. } = *cx;
     let Op::DequantMoEWeights { scheme } = &node.op else {
         unreachable!()
     };
