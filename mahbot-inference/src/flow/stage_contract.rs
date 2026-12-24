@@ -8,15 +8,15 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
-use crate::context::FlowCtx;
-use crate::value::FlowValue;
+use crate::flow::context::FlowCtx;
+use crate::flow::value::FlowValue;
 
 /// Layer stage that transforms the primary hidden tensor.
 pub trait LayerStage: Send + Sync {
     fn emit_layer(&self, ctx: &mut FlowCtx<'_>, input: FlowValue) -> Result<FlowValue>;
 }
 
-/// Type-erased [`LayerStage`] handle stored by [`crate::ModelFlow`].
+/// Type-erased [`LayerStage`] handle stored by [`crate::flow::ModelFlow`].
 #[derive(Clone)]
 pub struct DynStage(pub Arc<dyn LayerStage>);
 

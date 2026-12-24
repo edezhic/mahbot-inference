@@ -114,7 +114,7 @@ fn operand_index(
     if src_len <= 1 {
         return Some((1, 1));
     }
-    let (rep, len) = mahbot_rlx_unfuse::simple_broadcast(out, src)?;
+    let (rep, len) = mahbot_rlx_fusion::unfuse::simple_broadcast(out, src)?;
     (len as usize == src_len).then_some((rep as usize, len as usize))
 }
 

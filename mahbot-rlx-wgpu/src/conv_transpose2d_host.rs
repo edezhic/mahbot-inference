@@ -95,7 +95,7 @@ pub fn run_conv_transpose2d(
         return;
     }
     let mut a = WgpuArena::new(arena, device, queue);
-    mahbot_rlx_gpu_host::run_conv_transpose2d_nchw(
+    crate::vision_host::run_conv_transpose2d_nchw(
         &mut a, src, weight, dst, n, c_in, h, w_in, c_out, h_out, w_out, kh, kw, sh, sw, ph, pw,
         dh, dw, groups,
     );

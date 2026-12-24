@@ -27,14 +27,14 @@ impl Backend for WgpuBackend {
         });
         let graph = crate::precompile::precompile_cleanup(graph, options);
         let graph = mahbot_rlx_compile::LegalizeBroadcast.run(graph);
-        let compile_result = crate::stages::compile_graph_stages_for_backend(
+        let (mir, fusion) = crate::stages::optimize_graph_for_backend(
             crate::Device::Gpu,
             graph,
             options,
             mahbot_rlx_wgpu::SUPPORTED_OPS,
         );
-        crate::stages::maybe_log_fusion(&compile_result.fusion);
-        let graph = compile_result.lir.into_graph();
+        crate::stages::maybe_log_fusion(&fusion);
+        let graph = mir.into_graph();
         let (graph, io_manifest) = cpu_low_precision::prepare_f32_exec_graph(graph);
         Box::new(WgpuExecutableWrapper {
             inner: WgpuExecutable::compile_with_gemm_coop(graph, options.wgpu_gemm_coop),
@@ -42,9 +42,9 @@ impl Backend for WgpuBackend {
         })
     }
 
-    fn compile_lir(&self, lir: LirModule, options: &CompileOptions) -> Box<dyn ExecutableGraph> {
+    fn compile_mir(&self, mir: MirModule, options: &CompileOptions) -> Box<dyn ExecutableGraph> {
         use mahbot_rlx_fusion::Pass as _;
-        let graph = mahbot_rlx_compile::LegalizeBroadcast.run(lir.into_graph());
+        let graph = mahbot_rlx_compile::LegalizeBroadcast.run(mir.into_graph());
         let graph = prepare_fused_graph(graph, options, mahbot_rlx_wgpu::SUPPORTED_OPS, "wgpu");
         let (graph, io_manifest) = cpu_low_precision::prepare_f32_exec_graph(graph);
         Box::new(WgpuExecutableWrapper {

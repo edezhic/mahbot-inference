@@ -5,8 +5,7 @@
 //! Host-side Int8 block `Op::DequantMatMul` for discrete wgpu (Vulkan/DX12).
 
 use crate::buffer::Arena;
-use crate::host_stage::{WgpuArena, dtoh_f32};
-use mahbot_rlx_gpu_host::DeviceArena;
+use crate::host_stage::{DeviceArena, WgpuArena, dtoh_f32};
 
 pub fn run_dequant_matmul_int8(
     arena: &Arena,
@@ -28,7 +27,7 @@ pub fn run_dequant_matmul_int8(
     let scale_elems = blocks * n;
 
     let x = dtoh_f32(&mut a, x_byte_off, m * k);
-    let w_raw = mahbot_rlx_gpu_host::dtoh_packed_bytes(&mut a, w_byte_off, k * n);
+    let w_raw = crate::host_stage::dtoh_packed_bytes(&mut a, w_byte_off, k * n);
     let w_i8: Vec<i8> = w_raw.iter().map(|&b| b as i8).collect();
     let scales = dtoh_f32(&mut a, scale_byte_off, scale_elems);
     let zps = if is_asymmetric {

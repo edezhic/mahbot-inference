@@ -461,7 +461,6 @@ dependencies = [
  "half",
  "libc",
  "mahbot-rlx-cpu",
- "mahbot-rlx-flow",
  "mahbot-rlx-gguf",
  "mahbot-rlx-ir",
  "mahbot-rlx-runtime",
@@ -493,7 +492,6 @@ dependencies = [
  "mahbot-rlx-ir",
  "mahbot-rlx-libm",
  "mahbot-rlx-mlx-io",
- "mahbot-rlx-unfuse",
  "rayon",
  "strum_macros",
 ]
@@ -502,14 +500,6 @@ dependencies = [
 name = "mahbot-rlx-fastmath"
 version = "0.4.0"
 dependencies = [
- "mahbot-rlx-ir",
-]
-
-[[package]]
-name = "mahbot-rlx-flow"
-version = "0.4.0"
-dependencies = [
- "anyhow",
  "mahbot-rlx-ir",
 ]
 
@@ -533,21 +523,6 @@ dependencies = [
  "memmap2",
  "rayon",
  "tempfile",
-]
-
-[[package]]
-name = "mahbot-rlx-gpu-dispatch"
-version = "0.4.0"
-
-[[package]]
-name = "mahbot-rlx-gpu-host"
-version = "0.4.0"
-dependencies = [
- "bytemuck",
- "half",
- "mahbot-rlx-cpu",
- "mahbot-rlx-ir",
- "mahbot-rlx-mlx-io",
 ]
 
 [[package]]
@@ -588,13 +563,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mahbot-rlx-unfuse"
-version = "0.4.0"
-dependencies = [
- "mahbot-rlx-ir",
-]
-
-[[package]]
 name = "mahbot-rlx-wgpu"
 version = "0.4.0"
 dependencies = [
@@ -604,11 +572,9 @@ dependencies = [
  "mahbot-rlx-cpu",
  "mahbot-rlx-fusion",
  "mahbot-rlx-gguf",
- "mahbot-rlx-gpu-dispatch",
- "mahbot-rlx-gpu-host",
  "mahbot-rlx-ir",
+ "mahbot-rlx-mlx-io",
  "mahbot-rlx-runtime",
- "mahbot-rlx-unfuse",
  "mahbot-rlxsl",
  "naga 29.0.4",
  "pollster",

@@ -3379,8 +3379,8 @@ pub fn planned_largest_tensor_bytes(graph: Graph) -> usize {
 }
 
 fn planned(graph: Graph) -> (Graph, MemoryPlan) {
-    let g = crate::unfuse::unfuse(graph);
-    let g = crate::unfuse::collapse_reshapes(g);
+    let g = crate::unfuse::unfuse_graph(graph);
+    let g = mahbot_rlx_fusion::unfuse::collapse_reshapes(g);
     let g = crate::unfuse::fold_expand_into_binary(g);
     let plan = plan_f32_uniform(&g, 16);
     (g, plan)

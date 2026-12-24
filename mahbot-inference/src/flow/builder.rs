@@ -9,10 +9,10 @@ use std::collections::HashMap;
 use anyhow::Result;
 use mahbot_rlx_ir::{Graph, GraphModule, GraphStage, Shape, hir_to_graph};
 
-use crate::context::{FlowCtx, FlowState};
-use crate::stage_contract::{DynStage, LayerStage};
-use crate::value::FlowValue;
-use crate::weight::WeightSource;
+use crate::flow::context::{FlowCtx, FlowState};
+use crate::flow::stage_contract::{DynStage, LayerStage};
+use crate::flow::value::FlowValue;
+use crate::flow::weight::WeightSource;
 
 /// Layer-stage builder for model authors.
 pub struct ModelFlow {
@@ -112,7 +112,7 @@ impl BuiltModel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::weight::WeightSource;
+    use crate::flow::weight::WeightSource;
     use mahbot_rlx_ir::hir::HirOp;
     use mahbot_rlx_ir::quant::QuantScheme;
     use mahbot_rlx_ir::{DType, Shape};
@@ -133,15 +133,18 @@ mod tests {
             ))
         }
 
-        fn take_packed(&mut self, _key: &str) -> anyhow::Result<Option<crate::GgufPackedLinear>> {
+        fn take_packed(
+            &mut self,
+            _key: &str,
+        ) -> anyhow::Result<Option<crate::flow::GgufPackedLinear>> {
             // Q4_K: 256 elems / 144 bytes per super-block, one block per row.
             let n = self.out_dim * (self.in_dim / 256).max(1) * 144;
             let w_q = if self.declared {
-                crate::PackedBlob::declared(n)
+                crate::flow::PackedBlob::declared(n)
             } else {
                 vec![0u8; n].into()
             };
-            Ok(Some(crate::GgufPackedLinear {
+            Ok(Some(crate::flow::GgufPackedLinear {
                 w_q,
                 scheme: QuantScheme::GgufQ4K,
                 out_dim: self.out_dim,

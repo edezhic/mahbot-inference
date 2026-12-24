@@ -86,8 +86,8 @@ pub fn cpu_pool_width() -> usize {
 pub use mahbot_rlx_ir::env::{self, RuntimeOverrides};
 pub use session::Session;
 pub use stages::{
-    compile_graph_stages, compile_graph_stages_for_backend, compile_hir_stages,
-    compile_module_stages, maybe_log_fusion, options_with_supported_ops, pipeline_for,
+    maybe_log_fusion, optimize_graph_for_backend, optimize_hir, optimize_module,
+    options_with_supported_ops, pipeline_for,
 };
 
 pub use mahbot_rlx_ir::Tick;

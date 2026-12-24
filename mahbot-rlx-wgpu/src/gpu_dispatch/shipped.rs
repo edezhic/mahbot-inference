@@ -4,7 +4,7 @@
 
 //! **Per-hardware tuning that ships with the crate.**
 //!
-//! `tuning/shipped.tsv` carries measured winners in the ordinary tuning-cache
+//! `gpu_dispatch/shipped.tsv` carries measured winners in the ordinary tuning-cache
 //! format, arch-tagged, so they apply on every machine of the same arch and are
 //! inert elsewhere. Backends load it *before* their user cache, so a local re-tune
 //! of the same key overrides the shipped row.
@@ -12,9 +12,9 @@
 //! Rows are admitted only with evidence — a measured speedup and at least one
 //! confirming held-out shape — and the test below enforces it.
 
-use crate::dispatch::{LoadReport, load_overrides};
+use super::dispatch::{LoadReport, load_overrides};
 
-pub const SHIPPED_TSV: &str = include_str!("../tuning/shipped.tsv");
+pub const SHIPPED_TSV: &str = include_str!("shipped.tsv");
 
 /// Install the shipped rows into the process table. Call before loading the user
 /// cache so local measurements win.

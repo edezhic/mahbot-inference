@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! HIR → MIR → LIR compile pipeline: fusion orchestration, legalization,
-//! memory planning, and diagnostics.
+//! HIR → MIR compile pipeline: fusion orchestration, legalization, memory
+//! planning primitives, and diagnostics.
 
 pub mod algebraic_simplify;
 pub mod compiler;
@@ -22,7 +22,7 @@ pub mod rewrite;
 pub mod simplify_transposes;
 
 pub use algebraic_simplify::{AlgebraicSimplify, algebraic_simplify};
-pub use compiler::{CompilePipeline, CompileResult};
+pub use compiler::CompilePipeline;
 pub use const_fold::ConstantFolding;
 pub use cse::CommonSubexpressionElimination;
 pub use dce::DeadCodeElimination;
@@ -33,7 +33,7 @@ pub use memory::{
     ArenaWidthPolicy, MemoryPlanOptions, ReaderIndex, is_elidable_folded_transpose,
     is_elidable_matmul_transpose, is_elidable_matmul_transpose_indexed, is_pure_view,
     plan_memory_f32_uniform, plan_memory_native, plan_memory_native_in_order,
-    plan_memory_native_in_order_params, plan_memory_with_options,
+    plan_memory_native_in_order_shared, plan_memory_with_options,
 };
 pub use param_hoist::{HoistSplit, split_param_invariant};
 pub use param_specialize::{SpecializeParams, specialize_params};

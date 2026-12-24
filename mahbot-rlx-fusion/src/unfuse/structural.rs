@@ -2,151 +2,22 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! IR-level "unfusion" pass for the wgpu backend.
-//!
-//! Decomposes composed ops into primitives and gives Binary a
-//! broadcast prologue when input shapes mismatch. Device divergence is confined
-//! to [`DecomposePolicy`]; the default is a neutral all-off policy. The processor
-//! does not run [`unfuse`] (it uses `mahbot_rlx_fusion::unfuse::unfuse_fused_ops`),
-//! but still uses [`simple_broadcast`].
+//! Structural helpers for the unfuse engine: broadcast prologues, rank-3
+//! attention promotion, transpose elision and reshape collapsing.
 
 use std::collections::HashMap;
 
-use mahbot_rlx_ir::op::{Activation, BinaryOp, MaskKind};
+use mahbot_rlx_ir::op::MaskKind;
 use mahbot_rlx_ir::{DType, Graph, NodeId, Op, Shape};
 
-/// Knobs that steer the decompose pass; wgpu overrides only the decisions
-/// where its lowering diverges.
-pub trait DecomposePolicy {
-    fn should_unfuse(&self, op: &Op) -> bool {
-        match op {
-            Op::FusedSwiGLU { .. } => !self.swiglu_native(),
-            _ => false,
-        }
-    }
-
-    /// Keep `Op::FusedSwiGLU` for a native kernel; default decomposes to Narrow + Silu + Mul.
-    fn swiglu_native(&self) -> bool {
-        false
-    }
-
-    /// True when the backend's `Op::Binary` kernel broadcasts via `(i/rep)%len`
-    /// itself, so no `Expand` prologue is needed. See [`simple_broadcast`].
-    fn binary_broadcast_native(&self) -> bool {
-        false
-    }
-
-    /// True when the Attention kernel reads rank-3 `[B, S, H·D]` via per-axis
-    /// strides, skipping the rank-4 promotion. Default: false ⇒ materialize rank-4.
-    fn attention_accepts_rank3(&self) -> bool {
-        false
-    }
-}
-
-pub fn unfuse(graph: Graph, policy: &dyn DecomposePolicy) -> Graph {
-    // Rebuild only when some op needs rewriting: the element-wise kernels are
-    // strict-shape-matched, so a shape mismatch needs a broadcast prologue.
-    let needs_rewrite = graph.nodes().iter().any(|n| {
-        policy.should_unfuse(&n.op)
-            || needs_broadcast_prologue(&graph, n, policy)
-            || needs_attn_rank3_promotion(&graph, n)
-    });
-    if !needs_rewrite {
-        return graph;
-    }
-
-    let mut out = Graph::new(&graph.name);
-    let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
-
-    for node in graph.nodes() {
-        let new_inputs: Vec<NodeId> = node.inputs.iter().map(|&id| id_map[&id]).collect();
-
-        let new_id = match &node.op {
-            Op::FusedSwiGLU { gate_first, .. } => expand_swiglu(
-                &mut out,
-                &graph,
-                node.inputs[0],
-                &new_inputs,
-                &node.shape,
-                *gate_first,
-            ),
-            // Promote rank-3 [B, S, H*D] Attention inputs to rank-4 unless the
-            // kernel accepts rank-3.
-            Op::Attention {
-                num_heads,
-                head_dim,
-                v_head_dim,
-                mask_kind,
-                score_scale,
-                attn_logit_softcap,
-                kv_pack,
-                ..
-            } => {
-                let q_dims = graph.node(node.inputs[0]).shape.dims();
-                // A packed plane is bytes a head, not a head of elements, so it is read in the
-                // rank-3 spelling it was written in and the rank-4 promotion does not apply.
-                if q_dims.len() == 3 && kv_pack.is_none() {
-                    // Trap: the rank-4 promotion reshapes V with `head_dim` and
-                    // cannot express an asymmetric (MLA) v_head_dim.
-                    assert!(
-                        v_head_dim.is_none_or(|v| v == *head_dim)
-                            || policy.attention_accepts_rank3(),
-                        "unfuse: asymmetric v_head_dim (MLA) needs a rank-3-capable \
-                         Attention kernel (rank-4 promotion can't reshape asymmetric V)"
-                    );
-                    expand_attention_rank3(
-                        &mut out,
-                        &graph,
-                        &node.inputs,
-                        &new_inputs,
-                        &node.shape,
-                        *num_heads,
-                        *head_dim,
-                        *v_head_dim,
-                        *mask_kind,
-                        *score_scale,
-                        *attn_logit_softcap,
-                        policy,
-                    )
-                } else {
-                    out.add_node(node.op.clone(), new_inputs, node.shape.clone())
-                }
-            }
-            // Element-wise kernels are strict-shape-matched; others auto-broadcast.
-            Op::Binary(_) => {
-                // A lane-wise Expand would corrupt the interleaved `[re, im]` lanes;
-                // the backend's complex kernel broadcasts in complex-element units.
-                if node.shape.dtype().is_complex() {
-                    out.add_node(node.op.clone(), new_inputs, node.shape.clone())
-                } else {
-                    let native = matches!(node.op, Op::Binary(_))
-                        && policy.binary_broadcast_native()
-                        && node.inputs.iter().all(|&id| {
-                            simple_broadcast(&node.shape, &graph.node(id).shape).is_some()
-                        });
-                    if native {
-                        out.add_node(node.op.clone(), new_inputs, node.shape.clone())
-                    } else {
-                        let broadcasted = broadcast_inputs(&mut out, &new_inputs, &node.shape);
-                        out.add_node(node.op.clone(), broadcasted, node.shape.clone())
-                    }
-                }
-            }
-            _ => out.add_node(node.op.clone(), new_inputs, node.shape.clone()),
-        };
-        id_map.insert(node.id, new_id);
-    }
-
-    out.set_outputs(graph.outputs.iter().map(|&id| id_map[&id]).collect());
-    elide_layout_preserving_transposes(out)
-}
+use super::DecomposePolicy;
 
 /// Rewrite layout-preserving `Transpose` nodes into zero-copy `Reshape`s: a
 /// permutation whose axes of size > 1 keep their relative order moves only
 /// row-major bytes, so the rewrite is bit-identical and drops a copy kernel.
 ///
 /// `RLX_DISABLE_TRANSPOSE_ELISION=1` keeps the transposes (A/B + safety valve).
-pub fn elide_layout_preserving_transposes(mut graph: Graph) -> Graph {
+pub(super) fn elide_layout_preserving_transposes(mut graph: Graph) -> Graph {
     if mahbot_rlx_ir::env::flag("RLX_DISABLE_TRANSPOSE_ELISION") {
         return graph;
     }
@@ -271,7 +142,7 @@ pub fn simple_broadcast(target: &Shape, src: &Shape) -> Option<(u32, u32)> {
 }
 
 /// True if `node` is element-wise with mismatched input element counts.
-fn needs_broadcast_prologue(
+pub(super) fn needs_broadcast_prologue(
     graph: &Graph,
     node: &mahbot_rlx_ir::Node,
     policy: &dyn DecomposePolicy,
@@ -308,7 +179,7 @@ fn needs_broadcast_prologue(
 }
 
 /// True if the node is a rank-3 attention op a rank-4-only kernel can't take.
-fn needs_attn_rank3_promotion(graph: &Graph, node: &mahbot_rlx_ir::Node) -> bool {
+pub(super) fn needs_attn_rank3_promotion(graph: &Graph, node: &mahbot_rlx_ir::Node) -> bool {
     if !matches!(node.op, Op::Attention { kv_pack: None, .. }) {
         return false;
     }
@@ -316,51 +187,6 @@ fn needs_attn_rank3_promotion(graph: &Graph, node: &mahbot_rlx_ir::Node) -> bool
 }
 
 // ── Expansions ───────────────────────────────────────────────────
-
-fn expand_swiglu(
-    out: &mut Graph,
-    src_graph: &Graph,
-    orig_src_id: NodeId,
-    inputs: &[NodeId],
-    out_shape: &Shape,
-    // Passed in by the caller: `orig_src_id` is the FusedSwiGLU's input, not the
-    // node, so the flag cannot be recovered here.
-    gate_first: bool,
-) -> NodeId {
-    // Input is concatenated [up, gate], last dim half: y = up * silu(gate).
-    // Trap: `gate_first` flips that to [gate, up]; ignoring it silently computes
-    // `gate · silu(up)`.
-    let src_dims = src_graph.node(orig_src_id).shape.dims();
-    let last_idx = src_dims.len() - 1;
-    let last = src_dims[last_idx].unwrap_static();
-    let half = last / 2;
-
-    let mut half_dims: Vec<usize> = src_graph.node(orig_src_id).shape.static_dims();
-    half_dims[last_idx] = half;
-    let half_shape = Shape::new(&half_dims, src_graph.node(orig_src_id).shape.dtype());
-
-    let (up_start, gate_start) = if gate_first { (half, 0) } else { (0, half) };
-    let up = out.add_node(
-        Op::Narrow {
-            axis: last_idx,
-            start: up_start,
-            len: half,
-        },
-        vec![inputs[0]],
-        half_shape.clone(),
-    );
-    let gate = out.add_node(
-        Op::Narrow {
-            axis: last_idx,
-            start: gate_start,
-            len: half,
-        },
-        vec![inputs[0]],
-        half_shape.clone(),
-    );
-    let silu_g = out.activation(Activation::Silu, gate, half_shape.clone());
-    out.binary(BinaryOp::Mul, up, silu_g, out_shape.clone())
-}
 
 /// `[B, S, H·D] → [B, H, S, D]`: reshape then transpose heads ahead of sequence.
 fn to_bhsd(
@@ -410,7 +236,7 @@ fn from_bhsd(
     )
 }
 
-fn broadcast_inputs(out: &mut Graph, inputs: &[NodeId], target: &Shape) -> Vec<NodeId> {
+pub(super) fn broadcast_inputs(out: &mut Graph, inputs: &[NodeId], target: &Shape) -> Vec<NodeId> {
     inputs
         .iter()
         .map(|&id| broadcast_to(out, id, target))
@@ -462,7 +288,7 @@ fn broadcast_to(out: &mut Graph, src: NodeId, target: &Shape) -> NodeId {
 /// A rank-4-only kernel gets reshape+transpose to `[B, H, S, D]` and an
 /// expanded `[B, H, S_q, S_k]` mask; a stride-capable one takes the rank-3
 /// tensors and the mask on its native strides.
-fn expand_attention_rank3(
+pub(super) fn expand_attention_rank3(
     out: &mut Graph,
     src: &Graph,
     orig_inputs: &[NodeId],
@@ -602,6 +428,7 @@ fn expand_attention_rank3(
 
 #[cfg(test)]
 mod tests {
+    use super::super::unfuse;
     use super::*;
 
     struct Defaults;

@@ -5,8 +5,8 @@
 //! Host-side NCHW Conv2d for discrete wgpu (Vulkan/DX12).
 
 use crate::buffer::Arena;
-use crate::host_stage::{WgpuArena, dtoh_f32};
-use mahbot_rlx_gpu_host::{DeviceArena, HostTensorCache};
+use crate::host_stage::{DeviceArena, WgpuArena, dtoh_f32};
+use crate::scan_host::HostTensorCache;
 
 fn dtoh_f32_cached(
     a: &mut WgpuArena<'_>,

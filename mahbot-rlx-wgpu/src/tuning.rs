@@ -13,16 +13,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// and GL, and which matmul path wins differs per backend at least as much as per GPU — Metal's
 /// `simdgroup_float8x8` CoopF32 and the portable 8×8 CoopF32 a discrete Vulkan adapter reaches are
 /// different kernels with different eligibility.
-pub fn gpu_arch() -> &'static mahbot_rlx_gpu_dispatch::dispatch::GpuArch {
-    static ARCH: OnceLock<mahbot_rlx_gpu_dispatch::dispatch::GpuArch> = OnceLock::new();
+pub fn gpu_arch() -> &'static crate::gpu_dispatch::dispatch::GpuArch {
+    static ARCH: OnceLock<crate::gpu_dispatch::dispatch::GpuArch> = OnceLock::new();
     ARCH.get_or_init(|| {
         ensure_tuning_cache_loaded();
         match crate::device::wgpu_device() {
-            Some(d) => mahbot_rlx_gpu_dispatch::dispatch::GpuArch::wgpu(
-                &format!("{:?}", d.backend),
-                &d.name,
-            ),
-            None => mahbot_rlx_gpu_dispatch::dispatch::GpuArch::unknown(),
+            Some(d) => {
+                crate::gpu_dispatch::dispatch::GpuArch::wgpu(&format!("{:?}", d.backend), &d.name)
+            }
+            None => crate::gpu_dispatch::dispatch::GpuArch::unknown(),
         }
     })
 }
@@ -58,7 +57,7 @@ pub fn ensure_tuning_cache_loaded() {
 
     LOADED.get_or_init(|| {
         if !mahbot_rlx_ir::env::flag("RLX_GPU_NO_SHIPPED_TUNING") {
-            mahbot_rlx_gpu_dispatch::shipped::load();
+            crate::gpu_dispatch::shipped::load();
         }
         let Some(path) = tuning_cache_path() else {
             return;
@@ -66,7 +65,7 @@ pub fn ensure_tuning_cache_loaded() {
         let Ok(text) = std::fs::read_to_string(&path) else {
             return;
         };
-        let report = mahbot_rlx_gpu_dispatch::dispatch::load_overrides(&text);
+        let report = crate::gpu_dispatch::dispatch::load_overrides(&text);
         OVERRIDES_APPLIED.store(report.applied, Ordering::Relaxed);
         if mahbot_rlx_ir::env::flag("RLX_VERBOSE") {
             eprintln!(
@@ -81,13 +80,14 @@ pub fn ensure_tuning_cache_loaded() {
 
 #[cfg(test)]
 mod tests {
-    use mahbot_rlx_gpu_dispatch::dispatch::{
+    use crate::gpu_dispatch::dispatch::{
         GpuArch, ShapeBucket, WgpuMatmul, clear_overrides, load_overrides, resolve_matmul,
         save_overrides, set_override,
     };
 
     #[test]
     fn arch_key_survives_the_cache_format() {
+        let _g = crate::gpu_dispatch::dispatch::test_lock();
         let arch = GpuArch::wgpu("Metal", "Apple M4 Pro");
         let bucket = ShapeBucket::of_axes([1, 4096, 4096]);
         clear_overrides();

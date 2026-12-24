@@ -6,16 +6,26 @@
 
 use std::collections::{HashMap, HashSet};
 
+use mahbot_rlx_fusion::unfuse::DecomposePolicy;
 use mahbot_rlx_ir::{Graph, NodeId, Op};
-use mahbot_rlx_unfuse::DecomposePolicy;
 
 /// wgpu's decompose policy: pass rank-3 Q/K/V/ mask straight to the stride-driven Attention
-/// kernel and keep binary broadcasts unmaterialised.
+/// kernel, keep binary broadcasts unmaterialised, and stand down the fused ops whose env
+/// switches are set.
 pub(crate) struct WgpuPolicy {
     swiglu_native: bool,
+    residual_rms_standdown: bool,
 }
 
 impl DecomposePolicy for WgpuPolicy {
+    fn should_unfuse(&self, op: &Op) -> bool {
+        match op {
+            Op::FusedSwiGLU { .. } => !self.swiglu_native,
+            Op::FusedResidualRmsNorm { .. } => self.residual_rms_standdown,
+            _ => false,
+        }
+    }
+
     fn attention_accepts_rank3(&self) -> bool {
         true
     }
@@ -27,22 +37,14 @@ impl DecomposePolicy for WgpuPolicy {
     fn binary_broadcast_native(&self) -> bool {
         true
     }
-
-    fn swiglu_native(&self) -> bool {
-        self.swiglu_native
-    }
 }
 
-pub fn unfuse(graph: Graph) -> Graph {
-    unfuse_with(graph)
-}
-
-pub fn unfuse_with(graph: Graph) -> Graph {
+pub fn unfuse_graph(graph: Graph) -> Graph {
     let policy = WgpuPolicy {
         swiglu_native: !mahbot_rlx_ir::env::flag("RLX_WGPU_NO_FUSED_SWIGLU"),
+        residual_rms_standdown: mahbot_rlx_ir::env::flag("RLX_WGPU_NO_FUSED_RESIDUAL_RMS"),
     };
-    let g = expand_unsupported_fusions(graph);
-    mahbot_rlx_unfuse::unfuse(g, &policy)
+    mahbot_rlx_fusion::unfuse::unfuse(graph, &policy)
 }
 
 /// Peel the broadcast copy `LegalizeBroadcast` materialises in front of an `Op::Binary` operand
@@ -87,7 +89,7 @@ pub fn binary_broadcast_expand_elisions(graph: &Graph) -> Vec<(NodeId, NodeId)> 
             let ok = matches!(&node.op, Op::Binary(_))
                 && node.shape.dtype().size_bytes() <= 4
                 && node.shape.num_elements() != src_shape.num_elements()
-                && mahbot_rlx_unfuse::simple_broadcast(&node.shape, src_shape).is_some()
+                && mahbot_rlx_fusion::unfuse::simple_broadcast(&node.shape, src_shape).is_some()
                 // A parameter's storage is only read as lanes when its dtype says so: the typed upload stores
                 // `U8`/`I8`/`BF16` raw, so peeling would hand the step the model's packed bytes. Keeping the copy
                 // keeps whatever refusal that operand already hit at the expand's own arm.
@@ -110,33 +112,6 @@ pub fn binary_broadcast_expand_elisions(graph: &Graph) -> Vec<(NodeId, NodeId)> 
         })
         .map(|n| (n.id, n.inputs[0]))
         .collect()
-}
-
-fn expand_unsupported_fusions(g: Graph) -> Graph {
-    if !mahbot_rlx_ir::env::flag("RLX_WGPU_NO_FUSED_RESIDUAL_RMS") {
-        return g;
-    }
-    let unsupported = |n: &mahbot_rlx_ir::Node| matches!(&n.op, Op::FusedResidualRmsNorm { .. });
-    if !g.nodes().iter().any(unsupported) {
-        return g;
-    }
-    let mut out = Graph::new(g.name.clone());
-    let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
-    for node in g.nodes() {
-        let new_inputs: Vec<NodeId> = node.inputs.iter().map(|i| id_map[i]).collect();
-        let new_id = if unsupported(node) {
-            mahbot_rlx_fusion::inline_unfused_op(&mut out, &node.op, &new_inputs, &node.shape)
-        } else {
-            out.add_node(node.op.clone(), new_inputs, node.shape.clone())
-        };
-        id_map.insert(node.id, new_id);
-    }
-    out.set_outputs(g.outputs.iter().map(|i| id_map[i]).collect());
-    out
-}
-
-pub fn collapse_reshapes(graph: Graph) -> Graph {
-    mahbot_rlx_unfuse::collapse_reshapes(graph)
 }
 
 /// Read a broadcast `Binary` operand from the tensor an `Expand` was fed, instead of from the

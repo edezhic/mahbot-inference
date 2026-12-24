@@ -73,7 +73,7 @@ impl WgpuExecutable {
         step_i: usize,
         scale: &impl Fn(u32) -> u32,
         one_op_per_pass: bool,
-        host_cache: &mahbot_rlx_gpu_host::HostTensorCache,
+        host_cache: &crate::scan_host::HostTensorCache,
         dev: &crate::device::WgpuDevice,
     ) -> bool {
         let step = &self.schedule[step_i];
@@ -95,7 +95,7 @@ impl WgpuExecutable {
     fn buffer_copy_route_now(
         &self,
         step: &Step,
-        host_cache: &mahbot_rlx_gpu_host::HostTensorCache,
+        host_cache: &crate::scan_host::HostTensorCache,
         dev: &crate::device::WgpuDevice,
     ) -> Option<CopyRoute> {
         copy_route_for(
@@ -110,7 +110,7 @@ impl WgpuExecutable {
         &self,
         step: &Step,
         one_op_per_pass: bool,
-        host_cache: &mahbot_rlx_gpu_host::HostTensorCache,
+        host_cache: &crate::scan_host::HostTensorCache,
         dev: &crate::device::WgpuDevice,
     ) -> Option<(u64, u64)> {
         if one_op_per_pass {
@@ -879,7 +879,7 @@ impl WgpuExecutable {
         let mut enc_steps = 0usize;
         let mut step_i = 0;
         let mut gpu_bi = 0usize;
-        let mut host_cache = mahbot_rlx_gpu_host::HostTensorCache::new();
+        let mut host_cache = crate::scan_host::HostTensorCache::new();
         // The batch's encoder. Never `Some` when the loop exits: the loop condition keeps iterating until
         // the carried encoder has been submitted, and every other `break` out of the loop happens after a
         // submission — the snapshot break below is the one that does not, and it cannot see a carried
@@ -2845,7 +2845,7 @@ fn advance_skipped(step: &Step, gpu_bi: &mut usize, step_i: &mut usize) {
 }
 
 fn deliver_deferred(
-    host_cache: &mut mahbot_rlx_gpu_host::HostTensorCache,
+    host_cache: &mut crate::scan_host::HostTensorCache,
     arena: &crate::buffer::Arena,
     dev: &crate::device::WgpuDevice,
 ) {
@@ -2882,7 +2882,7 @@ fn write_uniform<T: bytemuck::Pod>(queue: &wgpu::Queue, buffer: &wgpu::Buffer, p
     queue.write_buffer(buffer, 0, bytemuck::bytes_of(params));
 }
 fn clear_mirror(
-    host_cache: &mut mahbot_rlx_gpu_host::HostTensorCache,
+    host_cache: &mut crate::scan_host::HostTensorCache,
     arena: &Arena,
     dev: &crate::device::WgpuDevice,
 ) {

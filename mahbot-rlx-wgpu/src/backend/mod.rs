@@ -3187,7 +3187,7 @@ fn apply_matmul_tuning(
     default: MatmulCompute,
     eligible: MatmulEligibility,
 ) -> MatmulCompute {
-    let Some(want) = mahbot_rlx_gpu_dispatch::dispatch::resolve_matmul(
+    let Some(want) = crate::gpu_dispatch::dispatch::resolve_matmul(
         crate::tuning::gpu_arch(),
         m as usize,
         k as usize,
@@ -3216,9 +3216,9 @@ fn apply_matmul_tuning(
 /// `CoopF16F32Acc`: the table can name that family (which then means whichever of the two the
 /// caller's eligibility admits, `CoopF16F32Acc` first), but no cached tuning entry can select it.
 pub(crate) fn matmul_compute_from_dispatch(
-    v: mahbot_rlx_gpu_dispatch::dispatch::WgpuMatmul,
+    v: crate::gpu_dispatch::dispatch::WgpuMatmul,
 ) -> MatmulCompute {
-    use mahbot_rlx_gpu_dispatch::dispatch::WgpuMatmul as D;
+    use crate::gpu_dispatch::dispatch::WgpuMatmul as D;
     match v {
         D::F32 => MatmulCompute::F32,
         D::F16 => MatmulCompute::F16,

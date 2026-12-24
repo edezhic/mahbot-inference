@@ -71,8 +71,6 @@ mahbot-rlx-gguf = { workspace = true }
 memmap2 = "0.9"
 # Graph IR + HIR builder (`HirMut`, `HirGraphExt`) used by the emitted blocks.
 mahbot-rlx-ir = { workspace = true }
-# Block assembly line: `ModelFlow` / `FlowCtx` / `WeightSource` — the graphs are built on it.
-mahbot-rlx-flow = { workspace = true }
 # `gpu` pulls in the wgpu backend; `cpu` is named here rather than inherited from the
 # runtime's default feature set, because it is the path a run continues on when no usable
 # graphics device can be obtained (`src/device.rs`) — a build that lost it would lose the

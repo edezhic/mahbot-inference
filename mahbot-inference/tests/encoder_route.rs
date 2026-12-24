@@ -37,7 +37,7 @@ fn every_encoder_block_takes_one_wide_projection() {
     // have no resolvable bytes and the compile refuses rather than run on zeros.
     let cases: [(
         &str,
-        fn(&Pair) -> anyhow::Result<mahbot_rlx_flow::BuiltModel>,
+        fn(&Pair) -> anyhow::Result<mahbot_inference::flow::BuiltModel>,
     ); 2] = [
         ("the wake window's whole encoder", |pair| {
             graphs::asr_encoder(pair.sound.clone(), MEL_FRAMES, 1)

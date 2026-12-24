@@ -7,8 +7,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::flow::{FlowCtx, GgufPackedLinear, PackedBlob, WeightSource};
 use anyhow::{Result, anyhow, bail};
-use mahbot_rlx_flow::{FlowCtx, GgufPackedLinear, PackedBlob, WeightSource};
 use mahbot_rlx_gguf::bytes_for_public;
 use mahbot_rlx_ir::hir::{HirGraphExt, HirMut};
 use mahbot_rlx_ir::op::{Activation, MaskKind, PadMode, ReduceOp};
@@ -660,9 +660,9 @@ pub fn conv_transpose_param(
 
 pub fn linear(
     ctx: &mut FlowCtx<'_>,
-    x: &mahbot_rlx_flow::FlowValue,
+    x: &crate::flow::FlowValue,
     key: &str,
-) -> Result<mahbot_rlx_flow::FlowValue> {
+) -> Result<crate::flow::FlowValue> {
     ctx.linear(x, key, false)
 }
 
@@ -672,17 +672,17 @@ pub fn linear_2d(
     x: HirNodeId,
     dims: [usize; 2],
     key: &str,
-) -> Result<mahbot_rlx_flow::FlowValue> {
+) -> Result<crate::flow::FlowValue> {
     linear(
         ctx,
-        &mahbot_rlx_flow::FlowValue::new(x, Shape::new(&dims, DType::F32)),
+        &crate::flow::FlowValue::new(x, Shape::new(&dims, DType::F32)),
         key,
     )
 }
 
 pub fn linear_fused<const N: usize>(
     ctx: &mut FlowCtx<'_>,
-    x: &mahbot_rlx_flow::FlowValue,
+    x: &crate::flow::FlowValue,
     key: &str,
     dims: [usize; N],
 ) -> Result<[HirNodeId; N]> {
@@ -699,7 +699,7 @@ pub fn linear_fused<const N: usize>(
 
 pub fn qkv_fused(
     ctx: &mut FlowCtx<'_>,
-    x: &mahbot_rlx_flow::FlowValue,
+    x: &crate::flow::FlowValue,
     p: &str,
     widths: [usize; 3],
 ) -> Result<[HirNodeId; 3]> {
@@ -713,7 +713,7 @@ pub fn qkv(
     d: usize,
     keys: [&str; 3],
 ) -> Result<[HirNodeId; 3]> {
-    let value = mahbot_rlx_flow::FlowValue::new(x, Shape::new(&[m, d], DType::F32));
+    let value = crate::flow::FlowValue::new(x, Shape::new(&[m, d], DType::F32));
     let mut out = [x; 3];
     for (i, key) in keys.iter().enumerate() {
         out[i] = linear(ctx, &value, key)?.hir_id();
@@ -983,8 +983,8 @@ mod tests {
 
     #[test]
     fn a_stacked_tensors_step_is_read_from_its_own_bytes() {
+        use crate::flow::WeightSource;
         use crate::loader::Model;
-        use mahbot_rlx_flow::WeightSource;
 
         const K: usize = 64;
         const N: usize = 8;

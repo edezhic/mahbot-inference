@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Flow context — the emission surface a [`crate::LayerStage`] receives.
+//! Flow context — the emission surface a [`crate::flow::LayerStage`] receives.
 
 use std::collections::HashMap;
 
@@ -11,18 +11,18 @@ use mahbot_rlx_ir::hir::{HirModule, HirMut, HirNodeId};
 use mahbot_rlx_ir::quant::QuantScheme;
 use mahbot_rlx_ir::{DType, Dim, GraphModule, HirGraphExt, Shape};
 
-use crate::GgufPackedLinear;
-use crate::value::FlowValue;
-use crate::weight::WeightSource;
+use crate::flow::GgufPackedLinear;
+use crate::flow::value::FlowValue;
+use crate::flow::weight::WeightSource;
 
 /// Cross-stage shared handles (loaded params, side outputs, packed linears).
 #[derive(Debug, Default)]
 pub struct FlowState {
     /// Reuse param nodes when several stages in one layer load the same key.
     pub loaded_params: HashMap<String, HirNodeId>,
-    /// Auxiliary graph outputs, appended after the primary output by [`crate::ModelFlow::build`].
+    /// Auxiliary graph outputs, appended after the primary output by [`crate::flow::ModelFlow::build`].
     pub side_outputs: Vec<HirNodeId>,
-    /// Packed U8 quant blobs, drained into [`crate::BuiltModel::typed_params`].
+    /// Packed U8 quant blobs, drained into [`crate::flow::BuiltModel::typed_params`].
     pub typed_params: Vec<(String, Vec<u8>, DType)>,
     /// Trap: a second `take_packed` on a consuming loader sees `None` and would wrongly fall back to F32, so a shared projection reuses this entry.
     pub packed_linears: HashMap<String, (HirNodeId, usize, QuantScheme)>,
@@ -87,7 +87,7 @@ impl FlowCtx<'_> {
     }
 }
 
-/// Primitive builders for [`crate::LayerStage`] authors.
+/// Primitive builders for [`crate::flow::LayerStage`] authors.
 impl FlowCtx<'_> {
     /// Linear projection `input @ W[weight_key]`.
     pub fn linear(

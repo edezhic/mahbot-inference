@@ -820,7 +820,7 @@ pub fn plan_memory_aligned(graph: &Graph, alignment: usize) -> MemoryPlan {
 
 /// The output-ancestor pin [`plan_memory_f32_uniform`] derives — host indexing plus
 /// the `RLX_PIN_OUTPUT_ANCESTORS` override, which both this planner and
-/// `plan_memory_native_in_order_params` honour.
+/// `plan_memory_native_in_order` honour.
 fn f32_uniform_output_ancestor_pin(graph: &Graph) -> bool {
     graph_has_host_indexing(graph) || mahbot_rlx_ir::env::flag("RLX_PIN_OUTPUT_ANCESTORS")
 }
@@ -851,27 +851,50 @@ pub fn plan_memory_native(graph: &Graph, alignment: usize) -> MemoryPlan {
 /// schedule order and never defers a dequant, so the host-fallback pin buys nothing and only
 /// destroys slot reuse (61.9 GB pinned vs ~4 GB reused on a qwen3.5 8K packed prefill).
 pub fn plan_memory_native_in_order(graph: &Graph, alignment: usize) -> MemoryPlan {
-    plan_memory_native_in_order_params(graph, alignment, true)
-}
-
-pub fn plan_memory_native_in_order_params(
-    graph: &Graph,
-    alignment: usize,
-    allocate_params: bool,
-) -> MemoryPlan {
-    let opts = MemoryPlanOptions {
-        allocate_params,
-        pin_output_ancestors: mahbot_rlx_ir::env::flag("RLX_PIN_OUTPUT_ANCESTORS"),
-        dequant_host_fallback: false,
-        ..MemoryPlanOptions::default()
-    };
     plan_memory_aligned_inner(
         graph,
         alignment,
-        opts,
-        ArenaWidthPolicy::NativeHalfWidened,
+        native_in_order_options(),
+        NATIVE_IN_ORDER_WIDTH,
         true,
     )
+}
+
+const NATIVE_IN_ORDER_WIDTH: ArenaWidthPolicy = ArenaWidthPolicy::NativeHalfWidened;
+
+fn native_in_order_options() -> MemoryPlanOptions {
+    MemoryPlanOptions {
+        allocate_params: true,
+        pin_output_ancestors: mahbot_rlx_ir::env::flag("RLX_PIN_OUTPUT_ANCESTORS"),
+        dequant_host_fallback: false,
+        ..MemoryPlanOptions::default()
+    }
+}
+
+/// Plan the activation-only arena and return the slot sizes the full plan gives every planned
+/// node. The processor's weight-sharing layout uses the sizes to place the weights itself.
+pub fn plan_memory_native_in_order_shared(
+    graph: &Graph,
+    alignment: usize,
+) -> (MemoryPlan, HashMap<NodeId, usize>) {
+    let width = NATIVE_IN_ORDER_WIDTH;
+    let keep_native = native_width_nodes(graph, width);
+    let full_opts = native_in_order_options();
+    let compact_opts = MemoryPlanOptions {
+        allocate_params: false,
+        ..full_opts
+    };
+    let mut sizes = HashMap::new();
+    let plan = plan_memory_aligned_once(
+        graph,
+        alignment,
+        compact_opts,
+        width,
+        &keep_native,
+        true,
+        Some((&mut sizes, full_opts)),
+    );
+    (plan, sizes)
 }
 
 /// Which named planner a [`plan_memory_with_dequant_guard`] call stands in for: the
@@ -1078,6 +1101,22 @@ fn node_slot_bytes(
     }
 }
 
+/// Slot bytes [`plan_memory_aligned_once`] reserves for one buffer node: the width-policy size,
+/// or the minimum boundary slot when that is zero.
+fn planned_slot_bytes(
+    node: &mahbot_rlx_ir::Node,
+    policy: ArenaWidthPolicy,
+    keep_native: bool,
+    alignment: usize,
+) -> usize {
+    let raw = node_slot_bytes(node, policy, keep_native);
+    if raw == 0 {
+        boundary_min_slot_bytes(&node.op, alignment)
+    } else {
+        raw
+    }
+}
+
 /// Elementwise steps that may write their result into the buffer they read: the
 /// operand is not broadcast (same dims, dtype AND slot size — the shape test
 /// misses the width policy splitting them), is read exactly once in the graph,
@@ -1182,7 +1221,16 @@ fn plan_memory_aligned_inner(
     width: ArenaWidthPolicy,
     elide_folded_transposes: bool,
 ) -> MemoryPlan {
-    let plan = plan_memory_aligned_once(graph, alignment, opts, width, elide_folded_transposes);
+    let keep_native = native_width_nodes(graph, width);
+    let plan = plan_memory_aligned_once(
+        graph,
+        alignment,
+        opts,
+        width,
+        &keep_native,
+        elide_folded_transposes,
+        None,
+    );
     if !opts.elementwise_in_place || plan.in_place.is_empty() {
         return plan;
     }
@@ -1194,7 +1242,9 @@ fn plan_memory_aligned_inner(
             ..opts
         },
         width,
+        &keep_native,
         elide_folded_transposes,
+        None,
     );
     let (chosen, rule) = if plain.arena_size < plan.arena_size {
         (plain, "off")
@@ -1210,12 +1260,16 @@ fn plan_memory_aligned_inner(
     chosen
 }
 
+/// Build one arena plan. `sizes_out`, when present, records each planned node's slot size
+/// using the supplied full-plan options, independently of the options the returned plan uses.
 fn plan_memory_aligned_once(
     graph: &Graph,
     alignment: usize,
     opts: MemoryPlanOptions,
     width: ArenaWidthPolicy,
+    keep_native: &std::collections::HashSet<NodeId>,
     elide_folded_transposes: bool,
+    mut sizes_out: Option<(&mut HashMap<NodeId, usize>, MemoryPlanOptions)>,
 ) -> MemoryPlan {
     let mut ranges = compute_live_ranges_opts(graph, opts.pin_output_ancestors);
     extend_packed_qkv_parent_liveness(graph, &mut ranges);
@@ -1228,9 +1282,8 @@ fn plan_memory_aligned_once(
         death: usize,
     }
 
-    let keep_native = native_width_nodes(graph, width);
     let in_place = if opts.elementwise_in_place && !opts.arena_no_reuse {
-        elementwise_in_place_chains(graph, width, &keep_native)
+        elementwise_in_place_chains(graph, width, keep_native)
     } else {
         HashMap::new()
     };
@@ -1252,12 +1305,14 @@ fn plan_memory_aligned_once(
         {
             continue;
         }
-        let raw_size = node_slot_bytes(node, width, keep_native.contains(&node.id));
-        let size = if raw_size == 0 {
-            boundary_min_slot_bytes(&node.op, alignment)
-        } else {
-            raw_size
-        };
+        let size = planned_slot_bytes(node, width, keep_native.contains(&node.id), alignment);
+        if let Some((sizes, size_opts)) = sizes_out.as_mut()
+            && size > 0
+            && ranges.contains_key(&node.id)
+            && plans_boundary_buffer(&node.op, *size_opts)
+        {
+            sizes.insert(node.id, size);
+        }
         if size > 0
             && let Some(&(birth, death)) = ranges.get(&node.id)
             && plans_boundary_buffer(&node.op, opts)
@@ -1387,8 +1442,8 @@ fn plan_memory_aligned_once(
     for node in graph.nodes() {
         if pure_view_offset(graph, node).is_some() {
             let (root, off) = resolve_view_root(graph, node.id);
+            let view_size = node_slot_bytes(node, width, keep_native.contains(&node.id));
             if let Some(root_slot) = assignments.get(&root).cloned() {
-                let view_size = node_slot_bytes(node, width, keep_native.contains(&node.id));
                 assignments.insert(
                     node.id,
                     BufferSlot {
@@ -1396,6 +1451,11 @@ fn plan_memory_aligned_once(
                         size: view_size,
                     },
                 );
+            }
+            if let Some((sizes, _)) = sizes_out.as_mut()
+                && sizes.contains_key(&root)
+            {
+                sizes.insert(node.id, view_size);
             }
         }
     }

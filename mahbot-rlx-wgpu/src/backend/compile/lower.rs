@@ -557,7 +557,7 @@ fn assert_host_route_stageable(graph: &Graph, arena: &Arena, node: &mahbot_rlx_i
 }
 
 /// Refuse an `Op::Custom` operand or output whose arena slot the generic host bridge would misread.
-/// The bridge stages each operand at [`mahbot_rlx_gpu_host::host_slot_bytes`] bytes per element: an
+/// The bridge stages each operand at [`crate::custom_host::host_slot_bytes`] bytes per element: an
 /// activation's slot width is the arena's record ([`Arena::elem_bytes`]), while a parameter's is the
 /// typed upload's storage record ([`Arena::param_storage_at`]) — a parameter keeps its own width
 /// outside the narrow sets, so `elem_bytes` cannot answer for it. A U8/I8 activation is four bytes a
@@ -596,7 +596,7 @@ fn custom_host_slot_refusal(graph: &Graph, arena: &Arena, id: NodeId) -> Option<
     if dt.is_complex() {
         return Some("complex tensors have no f32-lane slot the bridge can stage".into());
     }
-    let width = mahbot_rlx_gpu_host::host_slot_bytes(dt);
+    let width = crate::custom_host::host_slot_bytes(dt);
     if crate::buffer::is_parameter_storage(graph, id) {
         let stored_as_staged = matches!(
             dt,
@@ -843,8 +843,8 @@ pub(crate) fn compile_with_gemm_coop(
     }
     let mut mark = crate::compile_report::Phase::start("unfuse");
 
-    let graph = crate::unfuse::unfuse_with(graph);
-    let graph = crate::unfuse::collapse_reshapes(graph);
+    let graph = crate::unfuse::unfuse_graph(graph);
+    let graph = mahbot_rlx_fusion::unfuse::collapse_reshapes(graph);
     let graph = crate::unfuse::fold_expand_into_binary(graph);
     // Multi-head attention matmuls read Q / Kᵀ / V through strided views of the qkv projection instead
     // of narrow + transpose copies (Metal coop only).
@@ -1960,7 +1960,8 @@ pub(crate) fn compile_with_gemm_coop(
                     let src = &graph.node(id).shape;
                     assert!(
                         src.num_elements() == node.shape.num_elements()
-                            || mahbot_rlx_unfuse::simple_broadcast(&node.shape, src).is_some(),
+                            || mahbot_rlx_fusion::unfuse::simple_broadcast(&node.shape, src)
+                                .is_some(),
                         "mahbot-rlx-wgpu Binary: operand {:?} broadcasts to {:?} in a way \
                          `(i/rep)%len` cannot express",
                         src.dims(),
@@ -1986,7 +1987,7 @@ pub(crate) fn compile_with_gemm_coop(
                     if src.num_elements() == node.shape.num_elements() {
                         return (1, 0); // dense
                     }
-                    mahbot_rlx_unfuse::simple_broadcast(&node.shape, src).unwrap_or((1, 0))
+                    mahbot_rlx_fusion::unfuse::simple_broadcast(&node.shape, src).unwrap_or((1, 0))
                 };
                 let (a_rep, a_len) = bcast(a_id);
                 let (b_rep, b_len) = bcast(b_id);
@@ -7071,7 +7072,7 @@ pub(crate) fn compile_with_gemm_coop(
                     // list (its GGUF and Int8 sub-paths are host steps and must keep that route).
                     let whole_at_zero = arena.binds_whole_at_base_zero(max_bind as u64);
                     let parked_operand = any_parked_operand(&arena, node);
-                    if mahbot_rlx_gpu_host::mlx_dequant_gpu_disabled()
+                    if crate::gguf_host::mlx_dequant_gpu_disabled()
                         || weight_host
                         || parked_operand
                         || !whole_at_zero

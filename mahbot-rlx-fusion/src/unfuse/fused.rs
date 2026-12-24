@@ -2,14 +2,29 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! `fused` — extracted from the `unfuse` module for navigability (see `mod.rs`).
+//! Tier-2 fused-op expansions used by the unfuse engine.
 
 use mahbot_rlx_ir::shape::Shape as IrShape;
 use mahbot_rlx_ir::{Dim, Graph, NodeId, Op};
 
 use super::*;
 
-pub(super) fn unfuse_fused_mat_mul_bias_act(
+pub(super) fn expand_fused(
+    node: &mahbot_rlx_ir::Node,
+    new_inputs: Vec<NodeId>,
+    out: &mut Graph,
+) -> NodeId {
+    match &node.op {
+        Op::FusedMatMulBiasAct { .. } => expand_mat_mul_bias_act(node, new_inputs, out),
+        Op::FusedConvBiasAct { .. } => expand_conv_bias_act(node, new_inputs, out),
+        Op::FusedResidualLN { .. } => expand_residual_l_n(node, new_inputs, out),
+        Op::FusedResidualRmsNorm { .. } => expand_residual_rms_norm(node, new_inputs, out),
+        Op::FusedSwiGLU { .. } => expand_swiglu(node, new_inputs, out),
+        _ => unreachable!("unfuse: no expansion for {}", node.op),
+    }
+}
+
+fn expand_mat_mul_bias_act(
     node: &mahbot_rlx_ir::Node,
     new_inputs: Vec<NodeId>,
     out: &mut Graph,
@@ -43,7 +58,7 @@ pub(super) fn unfuse_fused_mat_mul_bias_act(
     }
 }
 
-pub(super) fn unfuse_fused_conv_bias_act(
+fn expand_conv_bias_act(
     node: &mahbot_rlx_ir::Node,
     new_inputs: Vec<NodeId>,
     out: &mut Graph,
@@ -115,7 +130,7 @@ pub(super) fn unfuse_fused_conv_bias_act(
     }
 }
 
-pub(super) fn unfuse_fused_residual_l_n(
+fn expand_residual_l_n(
     node: &mahbot_rlx_ir::Node,
     new_inputs: Vec<NodeId>,
     out: &mut Graph,
@@ -153,7 +168,7 @@ pub(super) fn unfuse_fused_residual_l_n(
     }
 }
 
-pub(super) fn unfuse_fused_residual_rms_norm(
+fn expand_residual_rms_norm(
     node: &mahbot_rlx_ir::Node,
     new_inputs: Vec<NodeId>,
     out: &mut Graph,
@@ -192,11 +207,7 @@ pub(super) fn unfuse_fused_residual_rms_norm(
     }
 }
 
-pub(super) fn unfuse_fused_swi_g_l_u(
-    node: &mahbot_rlx_ir::Node,
-    new_inputs: Vec<NodeId>,
-    out: &mut Graph,
-) -> NodeId {
+fn expand_swiglu(node: &mahbot_rlx_ir::Node, new_inputs: Vec<NodeId>, out: &mut Graph) -> NodeId {
     let Op::FusedSwiGLU {
         cast_to,
         gate_first,

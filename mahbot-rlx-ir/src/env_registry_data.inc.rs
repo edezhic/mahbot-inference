@@ -387,14 +387,6 @@
         layer: EnvLayer::Backend("cpu"),
     },
     EnvVarEntry {
-        name: "RLX_PHASE_TIMING",
-        group: "misc",
-        summary: "Print wall time for each compiler phase",
-        kind: EnvKind::Bool,
-        stability: EnvStability::Bisect,
-        layer: EnvLayer::Tooling,
-    },
-    EnvVarEntry {
         name: "RLX_POISON_ARENA",
         group: "debug",
         summary: "CPU scratch starts as 0xFF (NaN) instead of zeros, at allocation and before each run, so unwritten outputs read NaN",
@@ -405,7 +397,7 @@
     EnvVarEntry {
         name: "RLX_PROFILE_COMPILE",
         group: "misc",
-        summary: "Report time spent compiling each LIR kernel",
+        summary: "Report wall time for each CPU compile_mir stage",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
         layer: EnvLayer::Tooling,
@@ -1246,11 +1238,11 @@
     },
     EnvVarEntry {
         name: "RLX_HD_PROFILE",
-        group: "gpu-host",
+        group: "wgpu",
         summary: "Accumulate nanoseconds spent in each host-delegate phase",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        layer: EnvLayer::Backend("gpu-host"),
+        layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
         name: "RLX_MADV",

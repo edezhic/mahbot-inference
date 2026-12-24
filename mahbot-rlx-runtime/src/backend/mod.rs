@@ -7,7 +7,7 @@
 use crate::CompileOptions;
 use mahbot_rlx_ir::Graph;
 use mahbot_rlx_ir::hir::HirModule;
-use mahbot_rlx_ir::lir::LirModule;
+use mahbot_rlx_ir::mir::MirModule;
 #[cfg(feature = "cpu")]
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
@@ -626,9 +626,10 @@ pub trait Backend: Send + Sync {
     /// Compile a graph for this backend with the given options.
     fn compile(&self, graph: Graph, options: &CompileOptions) -> Box<dyn ExecutableGraph>;
 
-    /// Compile pre-optimized LIR (HIR → MIR → LIR pipeline output).
-    fn compile_lir(&self, lir: LirModule, options: &CompileOptions) -> Box<dyn ExecutableGraph> {
-        self.compile(lir.into_graph(), options)
+    /// Compile pre-optimized MIR (the fusion pipeline has already run). The backend plans its
+    /// own lowered graph once.
+    fn compile_mir(&self, mir: MirModule, options: &CompileOptions) -> Box<dyn ExecutableGraph> {
+        self.compile(mir.into_graph(), options)
     }
 
     /// HIR-first compile: lower blocks, run fusion pipeline, emit executable.
@@ -638,9 +639,9 @@ pub trait Backend: Send + Sync {
         device: crate::Device,
         options: &CompileOptions,
     ) -> Result<Box<dyn ExecutableGraph>, mahbot_rlx_ir::hir::LowerError> {
-        let result = crate::stages::compile_hir_stages(device, hir, options)?;
-        crate::stages::maybe_log_fusion(&result.fusion);
-        Ok(self.compile_lir(result.lir, options))
+        let (mir, fusion) = crate::stages::optimize_hir(device, hir, options)?;
+        crate::stages::maybe_log_fusion(&fusion);
+        Ok(self.compile_mir(mir, options))
     }
 
     /// [`GraphModule`](mahbot_rlx_ir::GraphModule) compile — unified HIR/MIR entry.
@@ -650,9 +651,9 @@ pub trait Backend: Send + Sync {
         device: crate::Device,
         options: &CompileOptions,
     ) -> Result<Box<dyn ExecutableGraph>, mahbot_rlx_ir::hir::LowerError> {
-        let result = crate::stages::compile_module_stages(device, module, options)?;
-        crate::stages::maybe_log_fusion(&result.fusion);
-        Ok(self.compile_lir(result.lir, options))
+        let (mir, fusion) = crate::stages::optimize_module(device, module, options)?;
+        crate::stages::maybe_log_fusion(&fusion);
+        Ok(self.compile_mir(mir, options))
     }
 
     /// PLAN L4: declare which `OpKind`s this backend can lower.
@@ -661,8 +662,8 @@ pub trait Backend: Send + Sync {
     }
 }
 
-/// Prepare a fused MIR graph from LIR for backend executable construction.
-/// Skips the fusion pipeline — LIR must come from `compile_*_stages`.
+/// Legalize and rewrite an optimized MIR graph for backend executable construction.
+/// Skips the fusion pipeline — the graph must come from the runtime's optimize stages.
 #[allow(dead_code)]
 fn prepare_fused_graph(
     graph: Graph,

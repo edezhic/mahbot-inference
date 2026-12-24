@@ -2,36 +2,26 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! HIR → MIR → LIR: lower, optimize, plan buffers.
+//! HIR → MIR: lower and optimize.
 //!
-//! Backends consume [`CompileResult`] / [`LirModule`]: optimized MIR + buffer
-//! plan + fusion report.
+//! [`CompilePipeline::prepare_mir`] stops after optimization: the runtime backends plan
+//! their own lowered graph once.
 
+use mahbot_rlx_ir::Graph;
 use mahbot_rlx_ir::hir::HirModule;
-use mahbot_rlx_ir::lir::{LirBufferPlan, LirBufferSlot, LirIoManifest, LirModule, LirViewAlias};
 use mahbot_rlx_ir::mir::MirModule;
-use mahbot_rlx_ir::phase::derive_phases;
-use mahbot_rlx_ir::{Graph, GraphModule, GraphStage};
 
 use crate::debug_assert_graph;
 use crate::fusion_pipeline::{DEFAULT_SUPPORTED, FusionOptions, fusion_passes_for_supported};
 use crate::legalize::{format_legalize_error, legalize_for_backend};
-use crate::memory::{self, MemoryPlan};
 use crate::rewrite::rewrite_for_backend;
 use mahbot_rlx_fusion::fusion_report::FusionReport;
 use mahbot_rlx_fusion::pass::run_passes;
 use mahbot_rlx_ir::OpKind;
 
-#[derive(Debug, Clone)]
-pub struct CompileResult {
-    pub lir: LirModule,
-    pub fusion: FusionReport,
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct CompilePipeline {
     pub opts: FusionOptions,
-    pub arena_alignment: usize,
     pub assert_fusion_clean: bool,
     pub supported_ops: Option<&'static [OpKind]>,
     pub backend_label: Option<&'static str>,
@@ -42,7 +32,6 @@ impl Default for CompilePipeline {
     fn default() -> Self {
         Self {
             opts: FusionOptions::default(),
-            arena_alignment: 64,
             assert_fusion_clean: false,
             supported_ops: None,
             backend_label: None,
@@ -60,16 +49,6 @@ fn panic_payload_message(payload: &Box<dyn std::any::Any + Send>) -> String {
     } else {
         "unknown panic".to_string()
     }
-}
-
-/// Run a compile phase, printing its elapsed time when `RLX_PHASE_TIMING` is on.
-fn timed<T>(on: bool, label: &str, f: impl FnOnce() -> T) -> T {
-    let start = on.then(std::time::Instant::now);
-    let out = f();
-    if let Some(start) = start {
-        eprintln!("[phase]   {label} = {}ms", start.elapsed().as_millis());
-    }
-    out
 }
 
 impl CompilePipeline {
@@ -156,21 +135,6 @@ impl CompilePipeline {
         self.optimize_with_report(mir).0
     }
 
-    pub fn plan_lir(&self, mir: MirModule) -> LirModule {
-        self.plan_lir_with_options(mir, memory::MemoryPlanOptions::default())
-    }
-
-    pub fn plan_lir_with_options(
-        &self,
-        mir: MirModule,
-        opts: memory::MemoryPlanOptions,
-    ) -> LirModule {
-        let graph = mir.as_graph();
-        let plan = memory::plan_memory_with_options(graph, self.arena_alignment, opts);
-        let buffers = lir_buffer_plan_from_memory(graph, &plan, self.arena_alignment);
-        LirModule::new(mir, buffers)
-    }
-
     /// Refuse a graph whose leaf names are not unique: `set_param` / `run` bind by
     /// name and reach a single declaration. Not debug-gated.
     fn assert_unique_leaf_names(mir: &MirModule) {
@@ -190,138 +154,29 @@ impl CompilePipeline {
         );
     }
 
-    fn finish(&self, mir: MirModule, fusion: FusionReport) -> CompileResult {
-        Self::assert_unique_leaf_names(&mir);
-        debug_assert_graph!(mir.as_graph(), "pre-lir");
+    fn finish_checks(&self, mir: &MirModule, fusion: &FusionReport) {
+        Self::assert_unique_leaf_names(mir);
+        debug_assert_graph!(mir.as_graph(), "prepared");
         if self.assert_fusion_clean && !fusion.missed.is_empty() {
             panic!(
                 "fusion contract violated: {} missed patterns\n{fusion}",
                 fusion.missed.len()
             );
         }
-        CompileResult {
-            lir: self.plan_lir(mir),
-            fusion,
-        }
     }
 
-    /// Compile a HIR module. A verifier failure is returned as an error, never a
-    /// panic: this runs on model-build threads, where an escaping panic aborts.
-    pub fn compile_hir(
-        &self,
-        hir: HirModule,
-    ) -> Result<CompileResult, mahbot_rlx_ir::hir::LowerError> {
-        let name = hir.name.clone();
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.compile_hir_inner(hir)))
-        {
-            Ok(r) => r,
-            Err(payload) => {
-                let message = format!("compile of '{name}': {}", panic_payload_message(&payload));
-                Err(mahbot_rlx_ir::hir::LowerError::Panicked { message })
-            }
-        }
-    }
-
-    fn compile_hir_inner(
-        &self,
-        hir: HirModule,
-    ) -> Result<CompileResult, mahbot_rlx_ir::hir::LowerError> {
-        let dbg = mahbot_rlx_ir::env::flag("RLX_PHASE_TIMING");
-        let mir = timed(dbg, "lower_hir", || Self::lower_hir(hir))?;
-        let (mir, fusion) = timed(dbg, "optimize", || self.optimize_with_report(mir));
-        Ok(timed(dbg, "finish(plan+lir)", || self.finish(mir, fusion)))
-    }
-
-    pub fn compile_mir(&self, mir: MirModule) -> CompileResult {
+    /// Optimize and check a MIR graph without planning buffers. The runtime backends plan
+    /// their own lowered graph once.
+    pub fn prepare_mir(&self, mir: MirModule) -> (MirModule, FusionReport) {
         let (mir, fusion) = self.optimize_with_report(mir);
-        self.finish(mir, fusion)
+        self.finish_checks(&mir, &fusion);
+        (mir, fusion)
     }
 
-    pub fn compile_graph(&self, graph: Graph) -> CompileResult {
-        self.compile_mir(MirModule::from_graph(graph))
+    /// [`Self::prepare_mir`] from a MIR graph.
+    pub fn prepare_graph(&self, graph: Graph) -> (MirModule, FusionReport) {
+        self.prepare_mir(MirModule::from_graph(graph))
     }
-
-    pub fn compile_module(
-        &self,
-        module: GraphModule,
-    ) -> Result<CompileResult, mahbot_rlx_ir::hir::LowerError> {
-        match module.stage() {
-            GraphStage::Hir => {
-                let hir = module
-                    .into_hir()
-                    .expect("GraphModule stage() / into_hir mismatch");
-                self.compile_hir(hir)
-            }
-            GraphStage::Mir => {
-                let mir = module.into_mir()?;
-                Ok(self.compile_mir(mir))
-            }
-        }
-    }
-}
-
-impl From<&MemoryPlan> for LirBufferPlan {
-    fn from(plan: &MemoryPlan) -> Self {
-        // `in_place` is planner-only bookkeeping: in-place members already
-        // share their root's offset in `assignments`, so it is not carried.
-        LirBufferPlan {
-            arena_size: plan.arena_size,
-            assignments: plan
-                .assignments
-                .iter()
-                .map(|(id, slot)| {
-                    (
-                        *id,
-                        LirBufferSlot {
-                            offset: slot.offset,
-                            size: slot.size,
-                        },
-                    )
-                })
-                .collect(),
-            schedule: plan.schedule.clone(),
-            ..Default::default()
-        }
-    }
-}
-
-impl From<&LirBufferPlan> for MemoryPlan {
-    fn from(plan: &LirBufferPlan) -> Self {
-        MemoryPlan {
-            arena_size: plan.arena_size,
-            assignments: plan
-                .assignments
-                .iter()
-                .map(|(id, slot)| {
-                    (
-                        *id,
-                        memory::BufferSlot {
-                            offset: slot.offset,
-                            size: slot.size,
-                        },
-                    )
-                })
-                .collect(),
-            schedule: plan.schedule.clone(),
-            in_place: std::collections::HashMap::new(),
-        }
-    }
-}
-
-pub(crate) fn lir_buffer_plan_from_memory(
-    graph: &Graph,
-    plan: &MemoryPlan,
-    alignment: usize,
-) -> LirBufferPlan {
-    let mut out = LirBufferPlan::from(plan);
-    out.view_aliases = memory::collect_view_aliases(graph)
-        .into_iter()
-        .map(|(id, (root, byte_offset))| (id, LirViewAlias { root, byte_offset }))
-        .collect();
-    out.phases = derive_phases(graph);
-    out.io = LirIoManifest::collect(graph);
-    out.alignment = alignment;
-    out
 }
 
 #[cfg(test)]
@@ -348,13 +203,10 @@ mod tests {
             hir
         };
         let pipe = CompilePipeline::default();
-        let result = pipe
-            .compile_hir(ffn(FusionPolicy::Direct))
-            .expect("compile");
+        let (direct, _) =
+            pipe.prepare_mir(CompilePipeline::lower_hir(ffn(FusionPolicy::Direct)).expect("lower"));
         assert!(
-            result
-                .lir
-                .mir
+            direct
                 .as_graph()
                 .nodes()
                 .iter()
@@ -369,6 +221,7 @@ mod tests {
                 .iter()
                 .any(|n| matches!(n.op, Op::MatMul))
         );
-        assert!(pipe.compile_mir(mir).fusion.fused_swiglu >= 1);
+        let (_, fusion) = pipe.prepare_mir(mir);
+        assert!(fusion.fused_swiglu >= 1);
     }
 }

@@ -10,6 +10,7 @@ pub mod corpus;
 pub mod device;
 pub mod emit;
 mod enrolment;
+pub mod flow;
 pub mod generate;
 pub mod graphs;
 pub mod guard;

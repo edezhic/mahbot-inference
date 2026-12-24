@@ -29,14 +29,11 @@ mahbot-rlxsl = { workspace = true }
 [dependencies]
 mahbot-rlx-ir = { workspace = true }
 mahbot-rlxsl = { workspace = true }
-# Shape-keyed kernel-variant dispatch table.
-mahbot-rlx-gpu-dispatch = { workspace = true }
-mahbot-rlx-unfuse = { workspace = true }
 mahbot-rlx-compile = { workspace = true }
 mahbot-rlx-fusion = { workspace = true }
 mahbot-rlx-cpu = { workspace = true }
-mahbot-rlx-gpu-host = { workspace = true }
 mahbot-rlx-gguf = { workspace = true }
+mahbot-rlx-mlx-io = { workspace = true }
 
 # wgpu 30: WebGPU-spec dispatch/present renames, `get_mapped_range` → Result,
 # signed `%` fix on Vulkan SPIR-V, Metal bindless storage buffers, etc.

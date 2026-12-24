@@ -2466,7 +2466,7 @@ fn ceiling_refusal(
 
 /// The planned footprint of one built graph on `device`; the graph is never compiled or run.
 fn planned_figure(
-    built: mahbot_rlx_flow::BuiltModel,
+    built: crate::flow::BuiltModel,
     device: mahbot_rlx_runtime::Device,
 ) -> Result<GraphFigure> {
     let graph = built.into_graph()?;

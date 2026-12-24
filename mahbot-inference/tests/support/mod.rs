@@ -7,11 +7,11 @@
 use std::sync::Arc;
 
 use mahbot_inference::emit::LoaderWeights;
+use mahbot_inference::flow::{BuiltModel, ModelFlow};
 use mahbot_inference::graphs;
 use mahbot_inference::loader::{self, Class, Model, Pair, Role, Store};
 use mahbot_inference::tokenizer::Decoder;
 use mahbot_inference::transcribe::Transcriber;
-use mahbot_rlx_flow::{BuiltModel, ModelFlow};
 use mahbot_rlx_gguf::GgmlType;
 use mahbot_rlx_ir::{DType, Graph, Op, Shape, Tick};
 

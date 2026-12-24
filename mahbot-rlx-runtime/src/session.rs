@@ -38,7 +38,7 @@ impl Session {
         self.device
     }
 
-    /// Compile a MIR graph through the fusion-first pipeline (`GraphModule` → LIR).
+    /// Compile a MIR graph through the fusion-first pipeline.
     pub fn compile(&self, graph: Graph) -> CompiledGraph {
         self.compile_with(graph, &self.default_options())
     }

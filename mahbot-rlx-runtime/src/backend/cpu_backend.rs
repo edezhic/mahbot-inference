@@ -34,17 +34,17 @@ impl Backend for CpuBackend {
             );
         }
         let graph = crate::precompile::precompile_cleanup(graph, options);
-        let compile_result = crate::stages::compile_graph_stages_for_backend(
+        let (mir, fusion) = crate::stages::optimize_graph_for_backend(
             crate::Device::Cpu,
             graph,
             options,
             mahbot_rlx_cpu::SUPPORTED_OPS,
         );
-        crate::stages::maybe_log_fusion(&compile_result.fusion);
-        self.compile_lir(compile_result.lir, options)
+        crate::stages::maybe_log_fusion(&fusion);
+        self.compile_mir(mir, options)
     }
 
-    fn compile_lir(&self, lir: LirModule, options: &CompileOptions) -> Box<dyn ExecutableGraph> {
+    fn compile_mir(&self, mir: MirModule, options: &CompileOptions) -> Box<dyn ExecutableGraph> {
         use mahbot_rlx_fusion::Pass as _;
         let prof = mahbot_rlx_ir::env::flag("RLX_PROFILE_COMPILE");
         let tt = if prof {
@@ -52,8 +52,8 @@ impl Backend for CpuBackend {
         } else {
             None
         };
-        let alignment = lir.buffers.alignment.max(options.arena_alignment);
-        let graph = mahbot_rlx_cpu::prepare_graph_for_thunks(lir.into_graph());
+        let alignment = options.arena_alignment;
+        let graph = mahbot_rlx_cpu::prepare_graph_for_thunks(mir.into_graph());
         let graph = mahbot_rlx_compile::LegalizeBroadcast.run(graph);
         let io_manifest = cpu_low_precision::IoDtypeManifest::from_graph(&graph);
         let exec_graph = if cpu_low_precision::needs_f32_exec(&graph) {
@@ -67,23 +67,14 @@ impl Backend for CpuBackend {
         } else {
             None
         };
-        let plan = memory::plan_memory_native_in_order(&exec_graph, alignment);
+        let (arena, shared_present, shared_to_write) = build_arena(&exec_graph, alignment);
         let t_plan = t1.map(|t| t.elapsed());
         if prof {
             eprintln!(
-                "[compile_lir] {} nodes: into_graph+passes={:?} plan_memory={:?}",
+                "[compile_mir] {} nodes: into_graph+passes={:?} plan_memory={:?}",
                 exec_graph.nodes().len(),
                 t_prep.unwrap(),
                 t_plan.unwrap(),
-            );
-        }
-        let cfg = mahbot_rlx_cpu::config::RuntimeConfig::global();
-        if cfg.verbose >= 1 {
-            eprintln!(
-                "[rlx] compile_lir: arena {} bytes ({} buffers, alignment {})",
-                plan.arena_size,
-                plan.assignments.len(),
-                alignment,
             );
         }
         let t2 = if prof {
@@ -91,9 +82,15 @@ impl Backend for CpuBackend {
         } else {
             None
         };
-        let exe = build_cpu_executable(exec_graph, plan, io_manifest, alignment);
+        let exe = build_cpu_executable(
+            exec_graph,
+            arena,
+            io_manifest,
+            shared_present,
+            shared_to_write,
+        );
         if let Some(t2) = t2 {
-            eprintln!("[compile_lir] build_thunks={:?}", t2.elapsed());
+            eprintln!("[compile_mir] build_thunks={:?}", t2.elapsed());
         }
         Box::new(exe)
     }
@@ -127,19 +124,24 @@ fn refused_once(scope: &str, refusal: Refusal, note: impl FnOnce() -> String) {
     eprintln!("[mahbot-rlx-cpu] {}", note());
 }
 
-fn build_cpu_executable(
-    graph: Graph,
-    plan: MemoryPlan,
-    io_manifest: cpu_low_precision::IoDtypeManifest,
+/// Build the arena, planning once: with weight sharing the compact activation plan is built
+/// first, and the full plan only on the existing fallback when the shared arena cannot map.
+fn build_arena(
+    graph: &Graph,
     alignment: usize,
-) -> CpuExecutable {
+) -> (
+    Arena,
+    std::collections::HashSet<String>,
+    std::collections::HashMap<String, usize>,
+) {
     crate::backend::claim_cpu_pool();
     let mut shared_present = std::collections::HashSet::new();
     let mut shared_to_write = std::collections::HashMap::new();
     let shared = mahbot_rlx_cpu::shared_params::scope()
         .filter(|_| mahbot_rlx_cpu::shared_params::SUPPORTED)
         .and_then(|scope| {
-            let (plan, slots) = shared_weight_plan(&graph, &plan, alignment)?;
+            let (plan, slots) = shared_weight_plan(graph, alignment)?;
+            let buffers = plan.assignments.len();
             let keys: Vec<(String, usize, usize)> = slots
                 .iter()
                 .map(|(name, nbytes, off)| (name.clone(), *nbytes, *off))
@@ -192,12 +194,34 @@ fn build_cpu_executable(
                     slots.len()
                 );
             }
-            Some(arena)
+            Some((arena, buffers))
         });
-    let mut arena = match shared {
+    let (arena, buffers) = match shared {
         Some(a) => a,
-        None => Arena::from_plan(plan),
+        None => {
+            let plan = memory::plan_memory_native_in_order(graph, alignment);
+            let buffers = plan.assignments.len();
+            (Arena::from_plan(plan), buffers)
+        }
     };
+    if mahbot_rlx_cpu::config::RuntimeConfig::global().verbose >= 1 {
+        eprintln!(
+            "[rlx] compile_mir: arena {} bytes ({} buffers, alignment {})",
+            arena.size(),
+            buffers,
+            alignment,
+        );
+    }
+    (arena, shared_present, shared_to_write)
+}
+
+fn build_cpu_executable(
+    graph: Graph,
+    mut arena: Arena,
+    io_manifest: cpu_low_precision::IoDtypeManifest,
+    shared_present: std::collections::HashSet<String>,
+    shared_to_write: std::collections::HashMap<String, usize>,
+) -> CpuExecutable {
     let mut input_ids = HashMap::new();
     let mut param_ids = HashMap::new();
     for node in graph.nodes() {
@@ -313,7 +337,6 @@ fn reads_weight_only(op: &Op) -> bool {
 
 fn shared_weight_plan(
     graph: &Graph,
-    full: &MemoryPlan,
     alignment: usize,
 ) -> Option<(MemoryPlan, Vec<(String, usize, usize)>)> {
     let views = memory::collect_view_aliases(graph);
@@ -352,13 +375,13 @@ fn shared_weight_plan(
         (Op::Param { name: x }, Op::Param { name: y }) => x.cmp(y),
         _ => std::cmp::Ordering::Equal,
     });
+    let (mut plan, sizes) = memory::plan_memory_native_in_order_shared(graph, alignment);
     let page = mahbot_rlx_cpu::shared_params::page_size();
-    let mut plan = memory::plan_memory_native_in_order_params(graph, alignment, false);
     let mut slots = Vec::with_capacity(shared.len());
     let mut weights_end = 0usize;
     let mut placed = HashMap::new();
     for node in &shared {
-        let size = full.assignments[&node.id].size;
+        let size = sizes[&node.id];
         let Op::Param { name } = &node.op else {
             unreachable!()
         };
@@ -383,25 +406,20 @@ fn shared_weight_plan(
         if !matches!(node.op, Op::Param { .. }) || shared_ids.contains(&node.id) {
             continue;
         }
-        if let Some(slot) = full.assignments.get(&node.id) {
+        if let Some(&size) = sizes.get(&node.id) {
             tail = tail.next_multiple_of(align);
-            plan.assignments.insert(
-                node.id,
-                memory::BufferSlot {
-                    offset: tail,
-                    size: slot.size,
-                },
-            );
-            tail += slot.size;
+            plan.assignments
+                .insert(node.id, memory::BufferSlot { offset: tail, size });
+            tail += size;
         }
     }
     for (&view, &(root, off)) in &views {
         if matches!(graph.node(root).op, Op::Param { .. })
-            && let (Some(r), Some(v)) = (plan.assignments.get(&root), full.assignments.get(&view))
+            && let (Some(r), Some(&size)) = (plan.assignments.get(&root), sizes.get(&view))
         {
             let slot = memory::BufferSlot {
                 offset: r.offset + off,
-                size: v.size,
+                size,
             };
             plan.assignments.insert(view, slot);
         }

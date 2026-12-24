@@ -6,9 +6,9 @@
 
 use anyhow::Result;
 
-use crate::GgufPackedLinear;
+use crate::flow::GgufPackedLinear;
 
-/// Abstract weight source for stage emission; keeps the flow crate independent of file formats.
+/// Abstract weight source for stage emission, implemented by the model-builder weight adapters.
 pub trait WeightSource {
     fn take(&mut self, key: &str, transpose: bool) -> Result<(Vec<f32>, Vec<usize>)>;
 

@@ -37,6 +37,7 @@ pub mod device;
 pub use device::{fast_math, set_fast_math};
 pub mod gguf_gpu;
 pub mod gguf_host;
+pub mod gpu_dispatch;
 pub mod host_stage;
 pub mod int8_host;
 pub mod iq_grid;

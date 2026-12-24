@@ -20,7 +20,7 @@ impl Stopwatch {
 
 pub(crate) fn compiled(
     kind: &str,
-    build: impl FnOnce() -> anyhow::Result<mahbot_rlx_flow::BuiltModel>,
+    build: impl FnOnce() -> anyhow::Result<crate::flow::BuiltModel>,
 ) -> anyhow::Result<crate::graphs::Compiled> {
     compiled_with(kind, build, crate::graphs::Compiled::new)
 }
@@ -28,7 +28,7 @@ pub(crate) fn compiled(
 pub(crate) fn compiled_with_options(
     kind: &str,
     options: &mahbot_rlx_runtime::CompileOptions,
-    build: impl FnOnce() -> anyhow::Result<mahbot_rlx_flow::BuiltModel>,
+    build: impl FnOnce() -> anyhow::Result<crate::flow::BuiltModel>,
 ) -> anyhow::Result<crate::graphs::Compiled> {
     compiled_with(kind, build, |built| {
         crate::graphs::Compiled::new_with_options(built, options)
@@ -37,8 +37,8 @@ pub(crate) fn compiled_with_options(
 
 fn compiled_with(
     kind: &str,
-    build: impl FnOnce() -> anyhow::Result<mahbot_rlx_flow::BuiltModel>,
-    compile: impl FnOnce(mahbot_rlx_flow::BuiltModel) -> anyhow::Result<crate::graphs::Compiled>,
+    build: impl FnOnce() -> anyhow::Result<crate::flow::BuiltModel>,
+    compile: impl FnOnce(crate::flow::BuiltModel) -> anyhow::Result<crate::graphs::Compiled>,
 ) -> anyhow::Result<crate::graphs::Compiled> {
     let t = Stopwatch::start();
     let built = build()?;

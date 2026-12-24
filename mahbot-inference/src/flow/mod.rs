@@ -4,15 +4,15 @@
 
 //! Layer-stage model graph assembly for RLX.
 
+mod builder;
 mod context;
-mod flow;
 mod stage_contract;
 mod value;
 mod weight;
 
 // `FlowCtx` is the emission surface a downstream `LayerStage` receives, so it must be nameable outside the crate for the extension seam to be usable.
+pub use builder::{BuiltModel, ModelFlow};
 pub use context::FlowCtx;
-pub use flow::{BuiltModel, ModelFlow};
 pub use stage_contract::LayerStage;
 pub use value::FlowValue;
 pub use weight::WeightSource;

@@ -273,15 +273,19 @@ pub struct LoadReport {
     pub skipped: usize,
 }
 
+/// Serialize tests that read or mutate the process-global override table.
+#[cfg(test)]
+pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// `resolve` reads a process-global table.
-    static LOCK: Mutex<()> = Mutex::new(());
-
     fn clean(f: impl FnOnce()) {
-        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = test_lock();
         clear_overrides();
         f();
         clear_overrides();

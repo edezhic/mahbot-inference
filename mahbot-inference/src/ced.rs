@@ -7,8 +7,8 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use crate::flow::{FlowCtx, FlowValue, LayerStage, ModelFlow};
 use anyhow::{Context, Result, anyhow, bail};
-use mahbot_rlx_flow::{FlowCtx, FlowValue, LayerStage, ModelFlow};
 use mahbot_rlx_ir::hir::HirGraphExt;
 use mahbot_rlx_ir::op::{Activation, MaskKind};
 use mahbot_rlx_ir::{DType, HirNodeId, Shape};

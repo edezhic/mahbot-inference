@@ -7,8 +7,8 @@
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+use crate::flow::{BuiltModel, FlowCtx, FlowValue, LayerStage, ModelFlow};
 use anyhow::{Result, anyhow, bail};
-use mahbot_rlx_flow::{BuiltModel, FlowCtx, FlowValue, LayerStage, ModelFlow};
 use mahbot_rlx_ir::hir::HirGraphExt;
 use mahbot_rlx_ir::op::{Activation, KvPack, MaskKind, PadMode};
 use mahbot_rlx_ir::{DType, HirNodeId, Op, Shape, sample_is_greedy};
@@ -4038,7 +4038,7 @@ pub fn mel_frontend(frames: usize, bins: usize, batch: usize) -> Result<BuiltMod
 
 pub struct NoWeights;
 
-impl mahbot_rlx_flow::WeightSource for NoWeights {
+impl crate::flow::WeightSource for NoWeights {
     fn take(&mut self, key: &str, _transpose: bool) -> Result<(Vec<f32>, Vec<usize>)> {
         bail!("the mel front end has no weights, but `{key}` was asked for")
     }
