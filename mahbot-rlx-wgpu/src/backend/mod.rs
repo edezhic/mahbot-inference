@@ -556,11 +556,6 @@ pub struct WgpuExecutable {
     /// so run() just writes new bytes per step.
     uniforms: Vec<wgpu::Buffer>,
     bind_groups: Vec<wgpu::BindGroup>,
-    /// Per-step metadata storage buffers, for the steps that need per-axis
-    /// geometry their uniform cannot carry: `Transpose`, `Expand`, `IndexingNd`
-    /// and `Reverse`. Indexed by each step's `meta_idx`.
-    meta_buffers: Vec<wgpu::Buffer>,
-
     // ── Lazy dynamic-shape state ─────────────────────────────────
     /// The originally-supplied graph (pre-resolution). Only set when
     /// the input graph contained `Dim::Dynamic` entries — otherwise
@@ -955,7 +950,6 @@ impl WgpuExecutable {
         self.param_offsets = fresh.param_offsets;
         self.uniforms = fresh.uniforms;
         self.bind_groups = fresh.bind_groups;
-        self.meta_buffers = fresh.meta_buffers;
         self.last_binding = Some(binding);
         self.uniforms_active_extent = None;
         self.gemm_coop = fresh.gemm_coop;
@@ -1048,7 +1042,6 @@ impl WgpuExecutable {
             param_offsets: HashMap::new(),
             uniforms: Vec::new(),
             bind_groups: Vec::new(),
-            meta_buffers: Vec::new(),
             unresolved: Some(graph),
             last_binding: None,
             pending_params: HashMap::new(),

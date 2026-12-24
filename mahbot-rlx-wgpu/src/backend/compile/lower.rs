@@ -1672,7 +1672,6 @@ fn compile_static_with(
     let mut schedule = Vec::new();
     let mut uniforms = Vec::new();
     let mut bind_groups = Vec::new();
-    let mut meta_buffers: Vec<wgpu::Buffer> = Vec::new();
     let mut coop_f16_b_param: HashMap<u32, String> = HashMap::new();
     let mut coop_f16_vk_wide_bind_groups: HashMap<usize, wgpu::BindGroup> = HashMap::new();
     let mut coop_f16_vk_a_off: HashMap<usize, u32> = HashMap::new();
@@ -1981,7 +1980,6 @@ fn compile_static_with(
     let emit_transpose = |schedule: &mut Vec<Step>,
                           uniforms: &mut Vec<wgpu::Buffer>,
                           bind_groups: &mut Vec<wgpu::BindGroup>,
-                          meta_buffers: &mut Vec<wgpu::Buffer>,
                           arena: &Arena,
                           label: &str,
                           base: u64,
@@ -2004,8 +2002,6 @@ fn compile_static_with(
         });
         dev.queue
             .write_buffer(&meta_buf, 0, bytemuck::cast_slice(&meta_data));
-        let meta_idx = meta_buffers.len();
-        meta_buffers.push(meta_buf);
         let p = TransposeParams {
             rank: rank as u32,
             out_total: out_dims.iter().product(),
@@ -2018,10 +2014,7 @@ fn compile_static_with(
             grid_z: vec4.map_or(1, |v| v.grid_z),
             inner: vec4.map_or(0, |v| v.inner),
         };
-        schedule.push(Step::Transpose {
-            params: p,
-            meta_idx,
-        });
+        schedule.push(Step::Transpose { params: p });
         let tk = if vec4.is_some() {
             transpose_vec4_kernel(&dev.device)
         } else {
@@ -2045,7 +2038,7 @@ fn compile_static_with(
             },
             wgpu::BindGroupEntry {
                 binding: 2,
-                resource: meta_buffers[meta_idx].as_entire_binding(),
+                resource: meta_buf.as_entire_binding(),
             },
         ];
         if vec4.is_some() {
@@ -4198,7 +4191,6 @@ fn compile_static_with(
                     &mut schedule,
                     &mut uniforms,
                     &mut bind_groups,
-                    &mut meta_buffers,
                     &arena,
                     "mahbot-rlx-wgpu transpose meta",
                     base,
@@ -5372,7 +5364,6 @@ fn compile_static_with(
                         &mut schedule,
                         &mut uniforms,
                         &mut bind_groups,
-                        &mut meta_buffers,
                         &arena,
                         "mahbot-rlx-wgpu attention route transpose meta",
                         base,
@@ -5403,7 +5394,6 @@ fn compile_static_with(
                             &mut schedule,
                             &mut uniforms,
                             &mut bind_groups,
-                            &mut meta_buffers,
                             &arena,
                             "mahbot-rlx-wgpu attention route transpose meta",
                             base,
@@ -5421,7 +5411,6 @@ fn compile_static_with(
                             &mut schedule,
                             &mut uniforms,
                             &mut bind_groups,
-                            &mut meta_buffers,
                             &arena,
                             "mahbot-rlx-wgpu attention route transpose meta",
                             base,
@@ -5549,7 +5538,6 @@ fn compile_static_with(
                                 &mut schedule,
                                 &mut uniforms,
                                 &mut bind_groups,
-                                &mut meta_buffers,
                                 &arena,
                                 "mahbot-rlx-wgpu attention route transpose meta",
                                 base,
@@ -5649,7 +5637,6 @@ fn compile_static_with(
                         &mut schedule,
                         &mut uniforms,
                         &mut bind_groups,
-                        &mut meta_buffers,
                         &arena,
                         "mahbot-rlx-wgpu attention route transpose meta",
                         base,
@@ -5669,7 +5656,6 @@ fn compile_static_with(
                             &mut schedule,
                             &mut uniforms,
                             &mut bind_groups,
-                            &mut meta_buffers,
                             &arena,
                             "mahbot-rlx-wgpu attention route transpose meta",
                             base,
@@ -5750,7 +5736,6 @@ fn compile_static_with(
                             &mut schedule,
                             &mut uniforms,
                             &mut bind_groups,
-                            &mut meta_buffers,
                             &arena,
                             "mahbot-rlx-wgpu attention route transpose meta",
                             base,
@@ -5784,7 +5769,6 @@ fn compile_static_with(
                             &mut schedule,
                             &mut uniforms,
                             &mut bind_groups,
-                            &mut meta_buffers,
                             &arena,
                             "mahbot-rlx-wgpu attention route transpose meta",
                             base,
@@ -5906,7 +5890,6 @@ fn compile_static_with(
                     params: p,
                     band,
                     kv: kv_read,
-                    mask_buf: None,
                 });
                 if let Some((tmp_byte, bytes)) = attn_scratch_copy {
                     schedule.push(Step::BufferCopy {
@@ -6201,9 +6184,6 @@ fn compile_static_with(
                 });
                 dev.queue
                     .write_buffer(&meta_buf, 0, bytemuck::cast_slice(&meta_data));
-                let meta_idx = meta_buffers.len();
-                meta_buffers.push(meta_buf);
-
                 let bucket_outermost = if in_dims[0] == out_dims[0] {
                     1u32
                 } else {
@@ -6268,10 +6248,7 @@ fn compile_static_with(
                     _p2: 0,
                     _p3: 0,
                 };
-                schedule.push(Step::Expand {
-                    params: p,
-                    meta_idx,
-                });
+                schedule.push(Step::Expand { params: p });
                 // Do NOT mark Expand as run-once: planner lifetimes often reuse Expand outputs as activation
                 // scratch.
                 let ek = expand_kernel(&dev.device);
@@ -6297,7 +6274,7 @@ fn compile_static_with(
                         },
                         wgpu::BindGroupEntry {
                             binding: 2,
-                            resource: meta_buffers[meta_idx].as_entire_binding(),
+                            resource: meta_buf.as_entire_binding(),
                         },
                     ],
                 });
@@ -9583,8 +9560,6 @@ fn compile_static_with(
                     });
                     dev.queue
                         .write_buffer(&meta_buf, 0, bytemuck::cast_slice(&meta_data));
-                    let meta_idx = meta_buffers.len();
-                    meta_buffers.push(meta_buf);
                     let scale_leading = if rev_mask.first().copied().unwrap_or(false) {
                         0u32
                     } else {
@@ -9613,10 +9588,7 @@ fn compile_static_with(
                         _p0: 0,
                         _p1: 0,
                     };
-                    schedule.push(Step::Reverse {
-                        params: p,
-                        meta_idx,
-                    });
+                    schedule.push(Step::Reverse { params: p });
                     let rk = reverse_kernel(&dev.device);
                     let u = emit_uniform(std::mem::size_of::<ReverseParams>());
                     let bg = dev.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -9640,7 +9612,7 @@ fn compile_static_with(
                             },
                             wgpu::BindGroupEntry {
                                 binding: 2,
-                                resource: meta_buffers[meta_idx].as_entire_binding(),
+                                resource: meta_buf.as_entire_binding(),
                             },
                         ],
                     });
@@ -10596,9 +10568,6 @@ fn compile_static_with(
                 });
                 dev.queue
                     .write_buffer(&meta_buf, 0, bytemuck::cast_slice(&l.meta));
-                let meta_idx = meta_buffers.len();
-                meta_buffers.push(meta_buf);
-
                 let base_params = IndexingNdParams {
                     n: l.n,
                     data_off,
@@ -10648,14 +10617,13 @@ fn compile_static_with(
                             },
                             wgpu::BindGroupEntry {
                                 binding: 2,
-                                resource: meta_buffers[meta_idx].as_entire_binding(),
+                                resource: meta_buf.as_entire_binding(),
                             },
                         ],
                     });
                     schedule.push(Step::IndexingNd {
                         params,
                         kernel: which,
-                        meta_idx,
                     });
                     uniforms.push(u);
                     bind_groups.push(bg);
@@ -11890,7 +11858,6 @@ fn compile_static_with(
         param_offsets,
         uniforms,
         bind_groups,
-        meta_buffers,
         unresolved: None,
         last_binding: None,
         pending_params: HashMap::new(),

@@ -6,18 +6,18 @@ use crate::kernels::{
     AdaLayerNormParams, ArgmaxParams, AttentionMaskParams, AttentionParams, AxialRope2dParams,
     BatchElementwiseRegionParams, BatchNormInferenceParams, BinaryC64Params, BinaryParams,
     CastParams, ComplexCastParams, ComplexWirtingerParams, ConcatManyParams, Conv1dImplicitParams,
-    Conv1dParams, Conv2dParams, Conv3dParams, CopyParams, CumScanParams, CumsumParams,
-    DequantMatmulMlxParams, DequantMatmulParams, ElementwiseRegionParams, ExpandParams,
-    FftButterflyStageParams, FmaParams, FramesParams, FusedConvBiasActParams,
-    FusedResidualLnParams, FusedResidualLnTeeParams, FusedResidualRmsNormParams, FusedSwiGLUParams,
-    GatedDeltaNetParams, GatedResidualParams, GatherAxisParams, GatherPackedParams, GatherParams,
-    GroupNormParams, GroupedMatmulParams, GruParams, Im2Col2dParams, IndexingNdParams,
-    KvPackParams, KvRead, KvUnpackParams, LayerNorm2dParams, LayerNormParams, LstmParams,
-    Mamba2Params, MatmulQkvParams, MatmulStridedParams, NarrowConcatParams, NarrowSplitParams,
-    NormRopeParams, Pool1dParams, Pool2dParams, Pool3dParams, QuantI8Params, ReduceParams,
-    ResizeNearest2xParams, ReverseParams, RnnParams, RopeParams, RoundToFormatParams, SampleParams,
-    ScaledLowpParams, ScatterAddParams, SelectiveScanParams, SnakeBetaParams, SoftmaxParams,
-    TopKParams, TransposeParams, UnaryParams, WelchPeaksGpuParams, WhereParams,
+    Conv1dParams, Conv2dParams, Conv3dParams, CumScanParams, CumsumParams, DequantMatmulMlxParams,
+    DequantMatmulParams, ElementwiseRegionParams, ExpandParams, FftButterflyStageParams, FmaParams,
+    FramesParams, FusedConvBiasActParams, FusedResidualLnParams, FusedResidualLnTeeParams,
+    FusedResidualRmsNormParams, FusedSwiGLUParams, GatedDeltaNetParams, GatedResidualParams,
+    GatherAxisParams, GatherPackedParams, GatherParams, GroupNormParams, GroupedMatmulParams,
+    GruParams, Im2Col2dParams, IndexingNdParams, KvPackParams, KvRead, KvUnpackParams,
+    LayerNorm2dParams, LayerNormParams, LstmParams, Mamba2Params, MatmulQkvParams,
+    MatmulStridedParams, NarrowConcatParams, NarrowSplitParams, NormRopeParams, Pool1dParams,
+    Pool2dParams, Pool3dParams, QuantI8Params, ReduceParams, ResizeNearest2xParams, ReverseParams,
+    RnnParams, RopeParams, RoundToFormatParams, SampleParams, ScaledLowpParams, ScatterAddParams,
+    SelectiveScanParams, SnakeBetaParams, SoftmaxParams, TopKParams, TransposeParams, UnaryParams,
+    WelchPeaksGpuParams, WhereParams,
 };
 
 use super::RowMove;
@@ -67,11 +67,6 @@ pub(crate) enum IndexingNdKernel {
     CopySanitize,
 }
 
-/// One dispatch step in the compiled schedule. `dead_code` is allowed at the enum level: several
-/// variants carry fields (mask_buf, meta_idx, compute_precision discriminants) that are only
-/// consulted at compile time during bind-group construction, or are kept to extend buffer lifetimes
-/// (mask_buf).
-#[allow(dead_code)]
 pub(crate) enum Step {
     CastF32ToF16 {
         params: CastF32ToF16Params,
@@ -188,7 +183,6 @@ pub(crate) enum Step {
     IndexingNd {
         params: IndexingNdParams,
         kernel: IndexingNdKernel,
-        meta_idx: usize,
     },
     ScaledLowp {
         params: ScaledLowpParams,
@@ -276,9 +270,6 @@ pub(crate) enum Step {
         src_stride: u32,
         dst_stride: u32,
     },
-    Copy {
-        params: CopyParams,
-    },
     Cast {
         params: CastParams,
     },
@@ -305,7 +296,6 @@ pub(crate) enum Step {
     },
     Transpose {
         params: TransposeParams,
-        meta_idx: usize,
     },
     TransposeHost {
         in_byte_off: usize,
@@ -376,7 +366,6 @@ pub(crate) enum Step {
         /// The uniform cannot carry it: the width is settled when the module is validated, so the
         /// variant is picked here.
         kv: KvRead,
-        mask_buf: Option<wgpu::Buffer>,
     },
     /// One f32 row into a resident plane's packed form. `pack` picks the module the step was
     /// lowered against: its head width and block are the module's own literals.
@@ -397,13 +386,11 @@ pub(crate) enum Step {
     },
     Expand {
         params: ExpandParams,
-        meta_idx: usize,
     },
     /// Native WGSL `Op::Reverse` (per-axis flip), per-axis dims/strides/flags in the meta storage
     /// buffer.
     Reverse {
         params: ReverseParams,
-        meta_idx: usize,
     },
     ExpandHost {
         in_byte_off: usize,
@@ -913,7 +900,6 @@ impl Step {
             | Step::GatedResidual { .. }
             | Step::Cumsum { .. }
             | Step::CumScan { .. }
-            | Step::Copy { .. }
             | Step::Cast { .. }
             | Step::ComplexCast { .. }
             | Step::BinaryC64 { .. }
@@ -1008,8 +994,7 @@ impl Step {
             Step::SelectiveScan { .. } => true,
             // GatedDeltaNet: same seq_stride discipline as SelectiveScan. Host fallback does not scale (full
             // arena readback).
-            Step::GatedDeltaNet { use_gpu: true, .. } => true,
-            Step::GatedDeltaNet { use_gpu: false, .. } => true,
+            Step::GatedDeltaNet { .. } => true,
             // Mamba2: same seq_stride discipline as SelectiveScan.
             Step::Mamba2 { .. } => true,
             // GRU/RNN: per-batch workgroups; seq_stride is full-extent, seq is the loop bound only.
@@ -1075,7 +1060,6 @@ pub(crate) fn step_name(step: &Step) -> &'static str {
         Step::RngUniformHost { .. } => "rng_uniform_host",
         Step::BufferCopy { .. } => "buffer_copy",
         Step::BufferCopyRows { .. } => "buffer_copy_rows",
-        Step::Copy { .. } => "copy",
         Step::Cast { .. } => "cast",
         Step::ComplexCast { .. } => "complex_cast",
         Step::BinaryC64 { .. } => "binary_c64",

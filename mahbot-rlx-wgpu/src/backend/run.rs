@@ -18,7 +18,7 @@ use crate::kernels::{
     complex_norm_sq_kernel, concat_kernel, concat_many_kernel, concat_vec4_kernel,
     conjugate_c64_kernel, conv_transpose2d_kernel, conv_transpose3d_kernel, conv1d_implicit_kernel,
     conv1d_kernel, conv1d_tiled_kernel, conv2d_kernel, conv3d_ctile_kernel, conv3d_kernel,
-    copy_kernel, copy_sanitize_kernel, cum_scan_kernel, cumsum_kernel, dequant_matmul_kernel,
+    copy_sanitize_kernel, cum_scan_kernel, cumsum_kernel, dequant_matmul_kernel,
     dequant_matmul_mlx_kernel, dequantize_i8_kernel, elementwise_region_kernel,
     elementwise_region_spatial_kernel, expand_kernel, fft_butterfly_stage_kernel, fma_kernel,
     frames_kernel, fused_conv_bias_act_kernel, fused_residual_ln_kernel,
@@ -918,12 +918,6 @@ impl WgpuExecutable {
                     Step::CumScan { params } => {
                         let mut p = *params;
                         p.outer = scale(p.outer);
-                        dev.queue
-                            .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
-                    }
-                    Step::Copy { params } => {
-                        let mut p = *params;
-                        p.n = scale(p.n);
                         dev.queue
                             .write_buffer(&self.uniforms[gpu_ui], 0, bytemuck::bytes_of(&p));
                     }
@@ -2018,21 +2012,6 @@ impl WgpuExecutable {
                                 pass.set_pipeline(&ck2.pipeline);
                                 pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
                                 let (gx, gy, gz) = dispatch_dims(outer_s, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
-                            }
-                            Step::Copy { params } => {
-                                let n_s = scale(params.n);
-                                if n_s == 0 {
-                                    if step_owns_slot(step) {
-                                        gpu_bi += 1;
-                                    }
-                                    step_i += 1;
-                                    continue;
-                                }
-                                let ck2 = copy_kernel(&dev.device);
-                                pass.set_pipeline(&ck2.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = dispatch_dims(n_s, 64);
                                 pass.dispatch_workgroups(gx, gy, gz);
                             }
                             Step::Cast { params } => {
