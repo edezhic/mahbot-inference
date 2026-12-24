@@ -2,8 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! glibc 2.43's `tanh`, `cbrt`, `cosh`, `sinh`, `log10`, `exp2` and `exp10`,
-//! line for line.
+//! glibc 2.43's `tanh`, `cbrt`, `cosh`, `sinh`, `log10` and `exp2`, line for line.
 
 pub fn tanh(x: f64) -> f64 {
     let bits = x.to_bits();
@@ -55,11 +54,6 @@ fn frexp(x: f64) -> (f64, i32) {
 }
 
 pub fn cbrt(x: f64) -> f64 {
-    cbrt_impl::<false>(x)
-}
-
-/// `cbrt`; `FMA`: aarch64 fuses the Horner steps (the others are exact).
-pub(crate) fn cbrt_impl<const FMA: bool>(x: f64) -> f64 {
     const CBRT2: f64 = 1.259_921_049_894_873_164_8;
     const SQR_CBRT2: f64 = 1.587_401_051_968_199_474_8;
     const FACTOR: [f64; 5] = [1.0 / SQR_CBRT2, 1.0 / CBRT2, 1.0, CBRT2, SQR_CBRT2];
@@ -67,27 +61,16 @@ pub(crate) fn cbrt_impl<const FMA: bool>(x: f64) -> f64 {
     if xe == 0 && (x == 0.0 || !x.is_finite()) {
         return x + x;
     }
-    let u = if FMA {
-        let f = crate::fma;
-        let p = f(-0.145_263_899_385_486_377, xm, 0.784_932_344_976_639_262);
-        let p = f(p, xm, -1.834_692_774_836_130_86);
-        let p = f(p, xm, 2.446_931_225_635_344_30);
-        let p = f(p, xm, -2.114_994_941_673_712_87);
-        let p = f(p, xm, 1.508_191_937_815_848_96);
-        f(p, xm, 0.354_895_765_043_919_860)
-    } else {
-        0.354_895_765_043_919_860
-            + ((1.508_191_937_815_848_96
-                + ((-2.114_994_941_673_712_87
-                    + ((2.446_931_225_635_344_30
-                        + ((-1.834_692_774_836_130_86
-                            + (0.784_932_344_976_639_262 - 0.145_263_899_385_486_377 * xm)
-                                * xm)
-                            * xm))
+    let u = 0.354_895_765_043_919_860
+        + ((1.508_191_937_815_848_96
+            + ((-2.114_994_941_673_712_87
+                + ((2.446_931_225_635_344_30
+                    + ((-1.834_692_774_836_130_86
+                        + (0.784_932_344_976_639_262 - 0.145_263_899_385_486_377 * xm) * xm)
                         * xm))
                     * xm))
-                * xm)
-    };
+                * xm))
+            * xm);
     let t2 = u * u * u;
     let ym = u * (t2 + 2.0 * xm) / (2.0 * t2 + xm) * FACTOR[(2 + xe % 3) as usize];
     // `ldexp`: |xe / 3| ≤ 358 and ym is near 1, so the scale is exact
@@ -188,14 +171,10 @@ pub fn log10(x: f64) -> f64 {
     z + y * LOG10_2HI
 }
 
-/// The shared subnormal / overflow tail of `exp2` and `exp10`; `FMA`: `scale·tmp`
-/// is fused only in the `k > 0` arm.
-fn exp_scale_special<const FMA: bool>(tmp: f64, sbits: u64, ki: u64) -> f64 {
+/// The shared subnormal / overflow tail of `exp2`.
+fn exp_scale_special(tmp: f64, sbits: u64, ki: u64) -> f64 {
     if ki & 0x8000_0000 == 0 {
         let scale = f64::from_bits(sbits.wrapping_sub(1 << 52));
-        if FMA {
-            return 2.0 * crate::fma(scale, tmp, scale);
-        }
         return 2.0 * (scale + scale * tmp);
     }
     let scale = f64::from_bits(sbits.wrapping_add(1022 << 52));
@@ -215,11 +194,6 @@ fn exp_scale_special<const FMA: bool>(tmp: f64, sbits: u64, ki: u64) -> f64 {
 
 /// `exp2`; no FMA build on x86-64.
 pub fn exp2(x: f64) -> f64 {
-    exp2_impl::<false>(x)
-}
-
-/// `exp2`; `FMA`: aarch64 fuses every product whose uses are all adds.
-pub(crate) fn exp2_impl<const FMA: bool>(x: f64) -> f64 {
     use crate::tables::{EXP_DATA as D, EXP_TAB, EXP2_POLY, EXP2_SHIFT};
     const N: u64 = 128;
     let top12 = |v: f64| (v.to_bits() >> 52) as u32;
@@ -242,7 +216,7 @@ pub(crate) fn exp2_impl<const FMA: bool>(x: f64) -> f64 {
                 return crate::uflow(false);
             }
         }
-        if 2 * x.to_bits() > 2 * 928.0f64.to_bits() {
+        if x.to_bits().wrapping_mul(2) > 2 * 928.0f64.to_bits() {
             abstop = 0;
         }
     }
@@ -257,89 +231,10 @@ pub(crate) fn exp2_impl<const FMA: bool>(x: f64) -> f64 {
     let tail = f64::from_bits(D[EXP_TAB + idx]);
     let sbits = D[EXP_TAB + idx + 1].wrapping_add(top);
     let r2 = r * r;
-    let tmp = if FMA {
-        let f = crate::fma;
-        let t = f(r, c(0), tail);
-        let t = f(r2, f(r, c(2), c(1)), t);
-        f(r2 * r2, f(r, c(4), c(3)), t)
-    } else {
-        tail + r * c(0) + r2 * (c(1) + r * c(2)) + r2 * r2 * (c(3) + r * c(4))
-    };
+    let tmp = tail + r * c(0) + r2 * (c(1) + r * c(2)) + r2 * r2 * (c(3) + r * c(4));
     if abstop == 0 {
-        return exp_scale_special::<FMA>(tmp, sbits, ki);
+        return exp_scale_special(tmp, sbits, ki);
     }
     let scale = f64::from_bits(sbits);
-    if FMA {
-        return crate::fma(scale, tmp, scale);
-    }
     scale + scale * tmp
-}
-
-/// `exp10`; no FMA build on x86-64.
-pub fn exp10(x: f64) -> f64 {
-    exp10_impl::<false>(x)
-}
-
-/// `exp10`; `AARCH64`: `k` by `round` and every product whose uses are all adds
-/// fused.
-pub(crate) fn exp10_impl<const AARCH64: bool>(x: f64) -> f64 {
-    use crate::tables::{EXP_DATA as D, EXP_SHIFT, EXP_TAB};
-    const SMALL_TOP: u32 = 0x3c6;
-    const THRESH: u32 = 0x41;
-    let c = |i: usize| f64::from_bits(D[16 + i]);
-    let ix = x.to_bits();
-    let mut abstop = ((ix >> 52) & 0x7ff) as u32;
-    if abstop.wrapping_sub(SMALL_TOP) >= THRESH {
-        if abstop.wrapping_sub(SMALL_TOP) >= 0x8000_0000 {
-            return x + 1.0;
-        }
-        if abstop == 0x7ff {
-            return if ix == f64::NEG_INFINITY.to_bits() {
-                0.0
-            } else {
-                x + 1.0
-            };
-        }
-        if x >= f64::from_bits(0x4073_4413_509f_79ff) {
-            return crate::oflow(false);
-        }
-        if x < -350.0 {
-            return crate::uflow(false);
-        }
-        abstop = 0;
-    }
-    let shift = f64::from_bits(D[EXP_SHIFT]);
-    let z = f64::from_bits(D[277]) * x;
-    let (kd, ki) = if AARCH64 {
-        let kd = crate::round(z);
-        (kd, kd as i64 as u64)
-    } else {
-        let kd0 = z + shift;
-        (kd0 - shift, kd0.to_bits())
-    };
-    let f = |a: f64, b: f64, c: f64| {
-        if AARCH64 {
-            crate::fma(a, b, c)
-        } else {
-            a * b + c
-        }
-    };
-    let mut r = x;
-    r = f(f64::from_bits(D[14]), kd, r);
-    r = f(f64::from_bits(D[15]), kd, r);
-    let e = ki << (52 - 7);
-    let i = ((ki & 127) * 2) as usize;
-    let sbits = D[EXP_TAB + i + 1].wrapping_add(e);
-    let tail = f64::from_bits(D[EXP_TAB + i]);
-    let r2 = r * r;
-    let p = f(r, c(1), c(0));
-    let mut y = f(r, c(3), c(2));
-    y = f(r2, c(4), y);
-    y = f(r2, y, p);
-    y = f(y, r, tail);
-    if abstop == 0 {
-        return exp_scale_special::<AARCH64>(y, sbits, ki);
-    }
-    let s = f64::from_bits(sbits);
-    f(s, y, s)
 }

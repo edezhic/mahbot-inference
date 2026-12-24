@@ -113,62 +113,6 @@ pub fn rint(x: f64) -> f64 {
     r.copysign(x)
 }
 
-/// C's `fmod`: `x mod y` with the sign of `x`, exact by long division.
-pub fn fmod(x: f64, y: f64) -> f64 {
-    let (mut ux, mut uy) = (x.to_bits(), y.to_bits());
-    let mut ex = ((ux >> 52) & 0x7ff) as i64;
-    let mut ey = ((uy >> 52) & 0x7ff) as i64;
-    let sx = ux & (1 << 63);
-    if uy << 1 == 0 || y.is_nan() || ex == 0x7ff {
-        return (x * y) / (x * y); // y = 0, NaN operand or infinite x: NaN
-    }
-    if ux << 1 <= uy << 1 {
-        return if ux << 1 == uy << 1 { 0.0 * x } else { x };
-    }
-    if ex == 0 {
-        let sh = (ux << 12).leading_zeros() as i64;
-        ex -= sh;
-        ux <<= sh + 1;
-    } else {
-        ux &= u64::MAX >> 12;
-        ux |= 1 << 52;
-    }
-    if ey == 0 {
-        let sh = (uy << 12).leading_zeros() as i64;
-        ey -= sh;
-        uy <<= sh + 1;
-    } else {
-        uy &= u64::MAX >> 12;
-        uy |= 1 << 52;
-    }
-    while ex > ey {
-        if ux >= uy {
-            ux -= uy;
-            if ux == 0 {
-                return 0.0 * x;
-            }
-        }
-        ux <<= 1;
-        ex -= 1;
-    }
-    if ux >= uy {
-        ux -= uy;
-        if ux == 0 {
-            return 0.0 * x;
-        }
-    }
-    let sh = ux.leading_zeros() as i64 - 11;
-    ux <<= sh;
-    ex -= sh;
-    if ex > 0 {
-        ux -= 1 << 52;
-        ux |= (ex as u64) << 52;
-    } else {
-        ux >>= 1 - ex;
-    }
-    f64::from_bits(ux | sx)
-}
-
 /// C's `fdim`: `x − y` when `x > y`, else `+0`.
 pub fn fdim(x: f64, y: f64) -> f64 {
     if x.is_nan() || y.is_nan() {
@@ -178,10 +122,6 @@ pub fn fdim(x: f64, y: f64) -> f64 {
     } else {
         0.0
     }
-}
-
-pub fn fmodf(x: f32, y: f32) -> f32 {
-    fmod(x as f64, y as f64) as f32
 }
 
 pub fn fdimf(x: f32, y: f32) -> f32 {
@@ -246,29 +186,9 @@ mod tests {
             assert!(same(floor(x), f64::floor(x)), "floor {x:e}");
             assert!(same(round(x), f64::round(x)), "round {x:e}");
             assert!(same(rint(x), f64::round_ties_even(x)), "rte {x:e}");
-            let y = if i % 3 == 0 {
-                f64::from_bits(r())
-            } else {
-                (r() >> 40) as f64 * 0.37 - 1e6
-            };
-            assert!(same(fmod(x, y), x % y), "fmod {x:e} {y:e}");
-            let (a, b) = (x as f32, y as f32);
+            let a = x as f32;
             let same32 = |p: f32, q: f32| p.to_bits() == q.to_bits() || (p.is_nan() && q.is_nan());
-            assert!(same32(fmodf(a, b), a % b), "fmodf {a:e} {b:e}");
             assert!(same32(sqrtf(a), a.sqrt()), "sqrtf {a:e}");
-        }
-        for (x, y) in [
-            (5.5, 0.0),
-            (f64::INFINITY, 2.0),
-            (3.0, f64::INFINITY),
-            (-0.0, 1.0),
-            (-7.0, 7.0),
-            (5e-324, 3e-324),
-            (1e308, 3e-324),
-            (-1.0, f64::NAN),
-            (f64::MAX, f64::MIN_POSITIVE),
-        ] {
-            assert!(same(fmod(x, y), x % y), "fmod {x:e} {y:e}");
         }
         for x in [
             0.5,

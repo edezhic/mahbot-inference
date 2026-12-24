@@ -14,11 +14,10 @@
 
 pub use mahbot_rlx_libm::{
     acos, acosf, acosh, acoshf, asin, asinf, asinh, asinhf, atan, atan2, atan2f, atanf, atanh,
-    atanhf, cbrt, cbrtf, ceil, ceilf, cos, cosh, coshf, erf, erfc, erfcf, erff, exp, exp2, exp2f,
-    exp10, exp10f, expf, expm1, expm1f, fdim, fdimf, floor, floorf, fmaf, fmod, fmodf, hypot,
-    hypotf, lgamma, lgamma_r, lgammaf, log, log1p, log1pf, log2, log2f, log10, log10f, logf, pow,
-    powf, rint, rintf, round, roundf, sin, sinh, sinhf, sqrt, sqrtf, tan, tanf, tanh, tanhf,
-    tgamma, tgammaf, trunc, truncf,
+    atanhf, cbrt, cbrtf, ceil, ceilf, cos, cosh, coshf, exp, exp2, exp2f, expf, expm1, expm1f,
+    fdim, fdimf, floor, floorf, fmaf, hypot, hypotf, log, log1p, log1pf, log2, log2f, log10,
+    log10f, logf, pow, powf, rint, rintf, round, roundf, sin, sinh, sinhf, sqrt, sqrtf, tan, tanf,
+    tanh, tanhf, trunc, truncf,
 };
 
 /// `fma(a, b, c)`, correctly rounded.
@@ -64,26 +63,6 @@ pub fn copysign(x: f64, y: f64) -> f64 {
 /// The magnitude of `x` with the sign of `y`.
 pub fn copysignf(x: f32, y: f32) -> f32 {
     x.copysign(y)
-}
-
-/// C's `fmax` (a NaN operand yields the other).
-pub fn fmax(x: f64, y: f64) -> f64 {
-    x.max(y)
-}
-
-/// C's `fmaxf`.
-pub fn fmaxf(x: f32, y: f32) -> f32 {
-    x.max(y)
-}
-
-/// C's `fmin`.
-pub fn fmin(x: f64, y: f64) -> f64 {
-    x.min(y)
-}
-
-/// C's `fminf`.
-pub fn fminf(x: f32, y: f32) -> f32 {
-    x.min(y)
 }
 
 #[cfg(test)]

@@ -9,17 +9,8 @@ use mahbot_rlx_libm as l;
 
 pub type F32Fn = (&'static str, fn(f32) -> f32);
 
-/// `aarch64`: `expf`, the one f32 function whose builds differ.
-pub fn f32_unary(aarch64: bool) -> Vec<F32Fn> {
-    let mut v = F32_UNARY.to_vec();
-    if aarch64 {
-        for e in &mut v {
-            if e.0 == "expf" {
-                e.1 = l::aarch64::expf;
-            }
-        }
-    }
-    v
+pub fn f32_unary() -> Vec<F32Fn> {
+    F32_UNARY.to_vec()
 }
 
 const F32_UNARY: &[F32Fn] = &[
@@ -38,16 +29,11 @@ const F32_UNARY: &[F32Fn] = &[
     ("cosf", |x| l::sincosf(x).1),
     ("expf", l::expf),
     ("exp2f", l::exp2f),
-    ("exp10f", l::exp10f),
     ("expm1f", l::expm1f),
     ("logf", l::logf),
     ("log2f", l::log2f),
     ("log10f", l::log10f),
     ("log1pf", l::log1pf),
-    ("erff", l::erff),
-    ("erfcf", l::erfcf),
-    ("lgammaf", l::lgammaf),
-    ("tgammaf", l::tgammaf),
     ("sqrtf", l::sqrtf),
     ("floorf", l::floorf),
     ("ceilf", l::ceilf),

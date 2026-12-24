@@ -14,16 +14,11 @@ sinf bd4c8eda5c144c1d
 cosf fcf837dd5d5fb725
 expf 3380e124ca15e6b5
 exp2f 2ce37ebd6e40ea84
-exp10f 858dc0b245e60322
 expm1f f834512ed0448cce
 logf 543a5f8c07f99d49
 log2f 4b9edd2ea98a34fc
 log10f 516838b9f0fc6606
 log1pf c4c2b512328beaab
-erff e484795fd2a03e5b
-erfcf 45e80e4bea18799d
-lgammaf 1a6c40cf0bf633c0
-tgammaf 10d9462645ae7b5a
 sqrtf 1df925c733047db5
 floorf e3337f2dfb2c0aa1
 ceilf b6cd649a5c41524a

@@ -3,7 +3,7 @@ name = "mahbot-rlx-libm"
 version                = "0.4.0"
 edition.workspace      = true
 rust-version.workspace = true
-description = "glibc 2.43's libm (x86_64 FMA variants) reproduced bit-for-bit in pure Rust: exp, log, pow, trig, inverse trig, hyperbolic, erf, gamma, f32 and f64"
+description = "glibc 2.43's libm (x86_64 FMA variants) reproduced bit-for-bit in pure Rust: exp, log, pow, trig, inverse trig, hyperbolic, erf, f32 and f64"
 authors.workspace      = true
 license.workspace      = true
 keywords = ["libm", "glibc", "math", "parity"]
@@ -16,10 +16,6 @@ name = "mahbot_rlx_libm"
 path = "src/lib.rs"
 
 [features]
-# The platform's C libm (Apple's libSystem) for `reference` on Apple
-# targets, so ports agree bit for bit with NumPy / SciPy / torch running on
-# macOS. Off: the pure-Rust ports (glibc's algorithms) everywhere.
-libm = []
 # Targets gated behind this feature are the hand-run circle:
 # `cargo test -p mahbot-rlx-libm --features hand-run --tests` runs them, a routine
 # `cargo test` does not build them.
@@ -30,10 +26,6 @@ workspace = true
 
 [[test]]
 name = "f32_exhaustive"
-required-features = ["hand-run"]
-
-[[test]]
-name = "glibc"
 required-features = ["hand-run"]
 
 [[test]]

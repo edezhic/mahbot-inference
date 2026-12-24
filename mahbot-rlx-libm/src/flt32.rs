@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! glibc 2.43's single-precision `powf`, `exp2f`, `log2f`, `exp10f`, `hypotf`
+//! glibc 2.43's single-precision `powf`, `exp2f`, `log2f`, `hypotf`
 //! and `atan2f`, line for line.
 
 use crate::{d, fma};
@@ -206,7 +206,7 @@ fn zeroinfnan(ix: u32) -> bool {
 }
 
 fn issignaling(x: f32) -> bool {
-    2 * (x.to_bits() ^ 0x0040_0000) > 2 * 0x7fc0_0000
+    (x.to_bits() ^ 0x0040_0000).wrapping_mul(2) > 2 * 0x7fc0_0000
 }
 
 pub fn powf(x: f32, y: f32) -> f32 {
@@ -348,49 +348,6 @@ pub fn log2f(x: f32) -> f32 {
     let y = fma(A[0], r2, y);
     let p = fma(A[3], r, y0);
     fma(y, r2, p) as f32
-}
-
-/// glibc `exp10f`; x86-64 has no FMA variant of it, so nothing here is fused.
-pub fn exp10f(x: f32) -> f32 {
-    const INVLN10N: f64 = f64::from_bits(0x400a934f0979a371) * 32.0;
-    let c = [
-        EXP2F_C[0] / 32.0 / 32.0 / 32.0,
-        EXP2F_C[1] / 32.0 / 32.0,
-        EXP2F_C[2] / 32.0,
-    ];
-    let xd = x as f64;
-    let abstop = (x.to_bits() >> 19) & 0xfff;
-    if abstop >= (38.0f32.to_bits() >> 19) {
-        if x.to_bits() == f32::NEG_INFINITY.to_bits() {
-            return 0.0;
-        }
-        if abstop >= (f32::INFINITY.to_bits() >> 19) {
-            return x + x;
-        }
-        // 0x26.8826ap0: the largest x with 10^x < 2^128
-        if x > f32::from_bits(0x421a_209a) {
-            return oflowf(false);
-        }
-        // -0x2d.278d4p0: the smallest x with 10^x > 2^-150
-        if x < f32::from_bits(0xc234_9e35) {
-            return uflowf(false);
-        }
-        if x < f32::from_bits(0xc233_69f4) {
-            return may_uflowf(false);
-        }
-    }
-    let z = INVLN10N * xd;
-    let kd0 = z + SHIFT;
-    let ki = kd0.to_bits();
-    let kd = kd0 - SHIFT;
-    let r = z - kd;
-    let t = EXP2F_TAB[(ki % EXP2F_N) as usize].wrapping_add(ki << (52 - 5));
-    let s = d(t);
-    let z = c[0] * r + c[1];
-    let r2 = r * r;
-    let y = c[2] * r + 1.0;
-    let y = z * r2 + y;
-    (y * s) as f32
 }
 
 /// `sqrt(x² + y²)` in double, rounded once.

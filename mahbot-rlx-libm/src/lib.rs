@@ -29,44 +29,32 @@ mod complex;
 mod core_math_f32;
 mod dbl64;
 mod dd;
-mod erfc;
+mod erf;
+mod expm1_log1p;
 mod flt32;
 mod fma;
-pub use fma::{fma_emulated, fma_exact, fmaf};
-pub mod aarch64;
-mod expm1_log1p;
 mod fp;
-mod lgamma;
-pub mod platform;
 mod sin;
-#[cfg(any(all(test, unix), all(target_vendor = "apple", feature = "libm")))]
-mod sys;
 mod tables;
-mod tgamma;
 pub use acosh::acosh;
 pub use asin::{acos, asin};
 pub use asinh::asinh;
 pub use atan::{atan, atan2};
 pub use atanh::atanh;
-pub use complex::{cexp, csqrt, hypot};
+pub use complex::hypot;
 pub use core_math_f32::{
-    acosf, acoshf, asinf, asinhf, atanf, atanhf, cbrtf, coshf, erfcf, erff, expm1f, lgammaf,
-    log10f, sinhf, tanf, tanhf, tgammaf,
+    acosf, acoshf, asinf, asinhf, atanf, atanhf, cbrtf, coshf, expm1f, log10f, sinhf, tanf, tanhf,
 };
-pub use dbl64::{cbrt, cosh, exp2, exp10, log10, sinh, tanh};
-#[doc(hidden)]
-pub use erfc::hard_cases as erfc_hard_cases;
-pub use erfc::{erf, erfc};
+pub use dbl64::{cbrt, cosh, exp2, log10, sinh, tanh};
+pub use erf::erf;
 pub use expm1_log1p::{expm1, log1p};
-pub use flt32::{atan2f, exp2f, exp10f, hypotf, log2f, powf};
+pub use flt32::{atan2f, exp2f, hypotf, log2f, powf};
+pub use fma::{fma_emulated, fmaf};
 pub use fp::{
-    ceil, ceilf, fdim, fdimf, floor, floorf, fmod, fmodf, rint, rintf, round, roundf, sqrt, sqrtf,
-    trunc, truncf,
+    ceil, ceilf, fdim, fdimf, floor, floorf, rint, rintf, round, roundf, sqrt, sqrtf, trunc, truncf,
 };
-pub use lgamma::{lgamma, lgamma_r};
 pub use sin::{cos, sin, tan};
 use tables::*;
-pub use tgamma::tgamma;
 
 #[inline(always)]
 fn d(bits: u64) -> f64 {
@@ -711,11 +699,6 @@ pub fn log1pf(x: f32) -> f32 {
 }
 
 pub fn expf(x: f32) -> f32 {
-    expf_impl::<false>(x)
-}
-
-/// `expf`; `TOINT`: the aarch64 build, `k` by `round` from the unfused `z`.
-fn expf_impl<const TOINT: bool>(x: f32) -> f32 {
     const N: u64 = 32;
     const INVLN2N: f64 = f64::from_bits(0x3ff71547652b82fe) * 32.0;
     const SHIFT: f64 = f64::from_bits(0x4338000000000000); // 0x1.8p52
@@ -740,15 +723,9 @@ fn expf_impl<const TOINT: bool>(x: f32) -> f32 {
             return f32::from_bits(0x10000000) * f32::from_bits(0x10000000);
         }
     }
-    let (ki, r) = if TOINT {
-        let z = INVLN2N * xd;
-        let kd = round(z);
-        (kd as i64 as u64, z - kd)
-    } else {
-        let kd0 = fma(INVLN2N, xd, SHIFT);
-        let kd = kd0 - SHIFT;
-        (kd0.to_bits(), fma(INVLN2N, xd, -kd))
-    };
+    let kd0 = fma(INVLN2N, xd, SHIFT);
+    let kd = kd0 - SHIFT;
+    let (ki, r) = (kd0.to_bits(), fma(INVLN2N, xd, -kd));
     let t = EXP_DATA[EXP_TAB + 2 * (4 * (ki % N)) as usize + 1].wrapping_add(ki << (52 - 5));
     let s = d(t);
     let z = fma(C0, r, C1);
@@ -757,218 +734,8 @@ fn expf_impl<const TOINT: bool>(x: f32) -> f32 {
     let y = fma(z, r2, y);
     (y * s) as f32
 }
-
-/// The libm NumPy / SciPy / torch computes with: these ports, or Apple's libm.
-pub mod reference {
-    /// The platform libm while [`crate::platform::apple_reference`] holds.
-    macro_rules! apple_or {
-        ($apple:expr, $port:expr) => {{
-            #[cfg(all(target_vendor = "apple", feature = "libm"))]
-            {
-                if crate::platform::apple_reference() {
-                    $apple
-                } else {
-                    $port
-                }
-            }
-            #[cfg(not(all(target_vendor = "apple", feature = "libm")))]
-            {
-                $port
-            }
-        }};
-    }
-
-    pub fn log(x: f64) -> f64 {
-        apple_or!(crate::sys::log(x), super::log(x))
-    }
-    pub fn exp(x: f64) -> f64 {
-        apple_or!(crate::sys::exp(x), super::exp(x))
-    }
-    pub fn log2(x: f64) -> f64 {
-        apple_or!(crate::sys::log2(x), super::log2(x))
-    }
-    pub fn pow(x: f64, y: f64) -> f64 {
-        apple_or!(crate::sys::pow(x, y), super::pow(x, y))
-    }
-    pub fn sin(x: f64) -> f64 {
-        apple_or!(crate::sys::sin(x), super::sin(x))
-    }
-    pub fn cos(x: f64) -> f64 {
-        apple_or!(crate::sys::cos(x), super::cos(x))
-    }
-    pub fn erfc(x: f64) -> f64 {
-        apple_or!(crate::sys::erfc(x), super::erfc(x))
-    }
-    pub fn tan(x: f64) -> f64 {
-        apple_or!(crate::sys::tan(x), super::tan(x))
-    }
-    pub fn hypot(x: f64, y: f64) -> f64 {
-        apple_or!(crate::sys::hypot(x, y), super::hypot(x, y))
-    }
-    pub fn expm1(x: f64) -> f64 {
-        apple_or!(crate::sys::expm1(x), super::expm1(x))
-    }
-    pub fn log1p(x: f64) -> f64 {
-        apple_or!(crate::sys::log1p(x), super::log1p(x))
-    }
-    pub fn logf(x: f32) -> f32 {
-        apple_or!(crate::sys::logf(x), super::logf(x))
-    }
-    pub fn log1pf(x: f32) -> f32 {
-        apple_or!(crate::sys::log1pf(x), super::log1pf(x))
-    }
-    pub fn expf(x: f32) -> f32 {
-        apple_or!(crate::sys::expf(x), super::expf(x))
-    }
-    pub fn tanhf(x: f32) -> f32 {
-        apple_or!(crate::sys::tanhf(x), super::tanhf(x))
-    }
-    /// Apple's `__sincos_stret`.
-    pub fn sincos(x: f64) -> (f64, f64) {
-        #[cfg(all(target_os = "macos", feature = "libm"))]
-        if crate::platform::macos_reference() {
-            return crate::sys::sincos(x);
-        }
-        (sin(core::hint::black_box(x)), cos(core::hint::black_box(x)))
-    }
-    /// `sinf` / `cosf` share `sincosf`'s reduction and polynomials.
-    pub fn sincosf(x: f32) -> (f32, f32) {
-        apple_or!(
-            (crate::sys::sinf(x), crate::sys::cosf(x)),
-            super::sincosf(x)
-        )
-    }
-    /// Apple's `__sincosf_stret` on macOS.
-    pub fn sincosf_merged(x: f32) -> (f32, f32) {
-        #[cfg(all(target_os = "macos", feature = "libm"))]
-        if crate::platform::macos_reference() {
-            return crate::sys::sincosf_stret(x);
-        }
-        super::sincosf(x)
-    }
-    pub fn asin(x: f64) -> f64 {
-        apple_or!(crate::sys::asin(x), super::asin(x))
-    }
-    pub fn cexp(re: f64, im: f64) -> (f64, f64) {
-        apple_or!(
-            {
-                let z = crate::sys::cfn(c"cexp", crate::sys::Cplx { re, im });
-                (z.re, z.im)
-            },
-            super::cexp(re, im)
-        )
-    }
-    pub fn csqrt(re: f64, im: f64) -> (f64, f64) {
-        apple_or!(
-            {
-                let z = crate::sys::cfn(c"csqrt", crate::sys::Cplx { re, im });
-                (z.re, z.im)
-            },
-            super::csqrt(re, im)
-        )
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    /// The ports against the platform's libm, every 257th bit pattern.
-    // `reference` IS the platform libm only off Apple, or on Apple with `libm`.
-    #[cfg(all(unix, any(not(target_vendor = "apple"), feature = "libm")))]
-    #[test]
-    fn reference_f32_functions_are_the_platforms() {
-        for (name, ours, theirs) in [
-            (
-                "expf",
-                super::reference::expf as fn(f32) -> f32,
-                crate::sys::expf as fn(f32) -> f32,
-            ),
-            ("tanhf", super::reference::tanhf, crate::sys::tanhf),
-            ("log1pf", super::reference::log1pf, crate::sys::log1pf),
-        ] {
-            let mut bad = Vec::new();
-            let mut i: u64 = 0;
-            while i < (1u64 << 32) {
-                let x = f32::from_bits(i as u32);
-                let (a, b) = (ours(x), theirs(x));
-                if a.to_bits() != b.to_bits() && !(a.is_nan() && b.is_nan()) {
-                    bad.push((x, a, b));
-                }
-                i += 257;
-            }
-            assert!(
-                bad.is_empty(),
-                "{name}: {} mismatches, first {:?}",
-                bad.len(),
-                bad.first()
-            );
-        }
-    }
-
-    /// The 9 inputs the 257-stride sweep misses.
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    #[test]
-    fn log1pf_hard_cases_are_glibcs() {
-        for b in [
-            0x3540_0003u32,
-            0x3710_001b,
-            0x3efd_81ad,
-            0x4107_8feb,
-            0x65d8_90d3,
-            0x6f31_a8ec,
-            0xb53f_fffd,
-            0xb70f_ffe5,
-            0xbb0e_c8c4,
-        ] {
-            let x = f32::from_bits(b);
-            assert_eq!(
-                super::log1pf(x).to_bits(),
-                crate::sys::log1pf(x).to_bits(),
-                "log1pf({x:e})"
-            );
-            assert_ne!(
-                (super::log1p(x as f64) as f32).to_bits(),
-                crate::sys::log1pf(x).to_bits(),
-                "{b:#x} is not hard"
-            );
-        }
-    }
-
-    #[cfg(all(unix, any(not(target_vendor = "apple"), feature = "libm")))]
-    #[test]
-    fn reference_is_the_platform_libm_on_fft_twiddle_angles() {
-        use super::reference as r;
-        let mut bad = Vec::new();
-        for log2n in 1..=16u32 {
-            let n = 1usize << log2n;
-            for sign in [-1.0f64, 1.0] {
-                let step = sign * 2.0 * std::f64::consts::PI / (n as f64);
-                for k in 0..n.min(4096) {
-                    let theta = sign * std::f64::consts::PI * (k as f64) / (n as f64);
-                    for t in [step, theta] {
-                        if r::cos(t).to_bits() != crate::sys::cos(t).to_bits()
-                            || r::sin(t).to_bits() != crate::sys::sin(t).to_bits()
-                        {
-                            bad.push(t);
-                        }
-                    }
-                    let tf = theta as f32;
-                    let (s, c) = r::sincosf(tf);
-                    if s.to_bits() != crate::sys::sinf(tf).to_bits()
-                        || c.to_bits() != crate::sys::cosf(tf).to_bits()
-                    {
-                        bad.push(theta);
-                    }
-                }
-            }
-        }
-        assert!(
-            bad.is_empty(),
-            "{} angles differ from the platform libm, e.g. {:?}",
-            bad.len(),
-            &bad[..bad.len().min(4)]
-        );
-    }
-
     #[test]
     fn sane() {
         assert_eq!(super::exp(0.0), 1.0);

@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Every one-argument f32 port on all 2^32 inputs, against glibc 2.43, on any
-//! OS: `tests/vectors/glibc_*_2_43_f32_exhaustive.txt` hold hashes of glibc's
-//! outputs. Slow
+//! OS: `tests/vectors/glibc_x86_64_2_43_f32_exhaustive.txt` holds hashes of
+//! glibc's outputs. Slow
 //! (minutes on every core), so ignored by default: `cargo test --release -p
 //! mahbot-rlx-libm --features hand-run --test f32_exhaustive -- --ignored`.
 
@@ -13,14 +13,14 @@ mod f32_unary;
 
 use f32_unary::*;
 
-fn check(file: &str, text: &str, aarch64: bool) {
+fn check(file: &str, text: &str) {
     let want: std::collections::HashMap<&str, &str> = text
         .lines()
         .filter(|l| !l.starts_with('#') && !l.is_empty())
         .map(|l| l.split_once(' ').unwrap())
         .collect();
     let mut bad = Vec::new();
-    for (name, port) in f32_unary(aarch64) {
+    for (name, port) in f32_unary() {
         let w = want
             .get(name)
             .unwrap_or_else(|| panic!("{file}: no line for {name}"));
@@ -37,18 +37,8 @@ fn check(file: &str, text: &str, aarch64: bool) {
 #[test]
 #[ignore = "all 2^32 inputs of every f32 function"]
 fn every_f32_port_matches_glibc_on_every_input() {
-    for (file, text, aarch64) in [
-        (
-            "glibc_x86_64_2_43_f32_exhaustive.txt",
-            include_str!("vectors/glibc_x86_64_2_43_f32_exhaustive.txt"),
-            false,
-        ),
-        (
-            "glibc_aarch64_2_43_f32_exhaustive.txt",
-            include_str!("vectors/glibc_aarch64_2_43_f32_exhaustive.txt"),
-            true,
-        ),
-    ] {
-        check(file, text, aarch64);
-    }
+    check(
+        "glibc_x86_64_2_43_f32_exhaustive.txt",
+        include_str!("vectors/glibc_x86_64_2_43_f32_exhaustive.txt"),
+    );
 }

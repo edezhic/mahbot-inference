@@ -54,9 +54,5 @@ correctly_rounded! {
     tanf = crate::tan, [];
     expm1f = crate::expm1, [];
     log10f = crate::log10, [(0x0efe_ee7a, 0xc1e9_9d23)];
-    erff = crate::erf, [];
-    erfcf = crate::erfc, [(0xb76c_9f62, 0x3f80_0085)];
-    lgammaf = crate::lgamma, [(0x3b7c_53aa, 0x40b1_d661), (0xb0d6_f2ca, 0x41a2_3559)];
     tanhf = crate::tanh, [];
-    tgammaf = crate::tgamma, [(0x27de_86a9, 0x5713_4133), (0x27e0_5475, 0x5712_1211)];
 }

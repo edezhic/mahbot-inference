@@ -6,20 +6,11 @@
 //! build's output bits over input sets regenerated from integer operations. Zero
 //! tolerance.
 
-/// The vector files, by build.
-const VECTOR_FILES: &[(&str, &str)] = &[
-    (
-        "glibc_x86_64_2_43.txt",
-        include_str!("vectors/glibc_x86_64_2_43.txt"),
-    ),
-    (
-        "glibc_aarch64_2_43.txt",
-        include_str!("vectors/glibc_aarch64_2_43.txt"),
-    ),
-];
-
-/// Where the aarch64 build rounds differently.
-const AARCH64_DIFFERS: &[&str] = &["expf", "exp2", "exp10", "cbrt", "hypot"];
+/// The vector file.
+const VECTOR_FILE: (&str, &str) = (
+    "glibc_x86_64_2_43.txt",
+    include_str!("vectors/glibc_x86_64_2_43.txt"),
+);
 
 const M: u64 = u64::MAX;
 
@@ -85,20 +76,9 @@ macro_rules! f32_2 {
     };
 }
 
-fn port(name: &str, aarch64: bool) -> Option<Fun> {
+fn port(name: &str) -> Option<Fun> {
     use Fun::*;
     use mahbot_rlx_libm as l;
-    if aarch64 && AARCH64_DIFFERS.contains(&name) {
-        use l::aarch64 as a;
-        return Some(match name {
-            "expf" => f32_1!(a::expf),
-            "exp2" => U(false, a::exp2),
-            "exp10" => U(false, a::exp10),
-            "cbrt" => U(false, a::cbrt),
-            "hypot" => B(false, a::hypot),
-            _ => unreachable!(),
-        });
-    }
     Some(match name {
         "acosf" => f32_1!(l::acosf),
         "asinf" => f32_1!(l::asinf),
@@ -112,12 +92,7 @@ fn port(name: &str, aarch64: bool) -> Option<Fun> {
         "tanf" => f32_1!(l::tanf),
         "expm1f" => f32_1!(l::expm1f),
         "log10f" => f32_1!(l::log10f),
-        "erff" => f32_1!(l::erff),
-        "erfcf" => f32_1!(l::erfcf),
-        "lgammaf" => f32_1!(l::lgammaf),
-        "tgammaf" => f32_1!(l::tgammaf),
         "exp2f" => f32_1!(l::exp2f),
-        "exp10f" => f32_1!(l::exp10f),
         "log2f" => f32_1!(l::log2f),
         "expf" => f32_1!(l::expf),
         "logf" => f32_1!(l::logf),
@@ -137,7 +112,6 @@ fn port(name: &str, aarch64: bool) -> Option<Fun> {
         "powf" => f32_2!(l::powf),
         "atan2f" => f32_2!(l::atan2f),
         "hypotf" => f32_2!(l::hypotf),
-        "fmodf" => f32_2!(l::fmodf),
         "fdimf" => f32_2!(l::fdimf),
         "fmaf" => T(true, |a, b, c| l::fmaf(a as f32, b as f32, c as f32) as f64),
         "tanh" => U(false, l::tanh),
@@ -146,17 +120,13 @@ fn port(name: &str, aarch64: bool) -> Option<Fun> {
         "sinh" => U(false, l::sinh),
         "log10" => U(false, l::log10),
         "exp2" => U(false, l::exp2),
-        "exp10" => U(false, l::exp10),
         "erf" => U(false, l::erf),
-        "erfc" => U(false, l::erfc),
         "atan" => U(false, l::atan),
         "asin" => U(false, l::asin),
         "acos" => U(false, l::acos),
         "atanh" => U(false, l::atanh),
         "asinh" => U(false, l::asinh),
         "acosh" => U(false, l::acosh),
-        "tgamma" => U(false, l::tgamma),
-        "lgamma" => U(false, l::lgamma),
         "exp" => U(false, l::exp),
         "log" => U(false, l::log),
         "log2" => U(false, l::log2),
@@ -174,7 +144,6 @@ fn port(name: &str, aarch64: bool) -> Option<Fun> {
         "atan2" => B(false, l::atan2),
         "pow" => B(false, l::pow),
         "hypot" => B(false, l::hypot),
-        "fmod" => B(false, l::fmod),
         "fdim" => B(false, l::fdim),
         "fma" => T(false, l::fma_emulated),
         _ => return None,
@@ -207,15 +176,10 @@ fn value(bits: u64, f32: bool) -> f64 {
 
 #[test]
 fn ports_match_glibc_2_43_x86_64() {
-    check_file(VECTOR_FILES[0].0, VECTOR_FILES[0].1, false);
+    check_file(VECTOR_FILE.0, VECTOR_FILE.1);
 }
 
-#[test]
-fn aarch64_ports_match_glibc_2_43_aarch64() {
-    check_file(VECTOR_FILES[1].0, VECTOR_FILES[1].1, true);
-}
-
-fn check_file(file: &str, text: &str, aarch64: bool) {
+fn check_file(file: &str, text: &str) {
     let (mut checked, mut bad) = (0, Vec::new());
     for line in text
         .lines()
@@ -234,7 +198,7 @@ fn check_file(file: &str, text: &str, aarch64: bool) {
                 s => s,
             }
         });
-        let f = port(name, aarch64).unwrap_or_else(|| panic!("{file}: unknown function {name}"));
+        let f = port(name).unwrap_or_else(|| panic!("{file}: unknown function {name}"));
         let f32 = match f {
             Fun::U(w, _) | Fun::B(w, _) | Fun::T(w, _) | Fun::Sc(w, _) => w,
         };
@@ -268,7 +232,7 @@ fn check_file(file: &str, text: &str, aarch64: bool) {
             bad.push(line.to_string());
         }
     }
-    assert!(checked > 150, "{file}: only {checked} vector lines");
+    assert!(checked > 130, "{file}: only {checked} vector lines");
     assert!(
         bad.is_empty(),
         "{file}: differ from glibc:\n{}",
