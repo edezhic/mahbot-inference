@@ -2,11 +2,14 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //
-// Assembles the standalone unary/activation WGSL kernel: the activation
-// dispatch (`rlx_activation_apply`) is @generated from the single scalar-
-// expression manifest in `mahbot_rlxsl`, then prepended to the hand-written
-// kernel plumbing in `src/kernels/unary_main.wgsl`. The combined shader is
-// written to `$OUT_DIR/unary.wgsl` and `include_str!`d by `src/kernels/mod.rs`.
+// Assembles the generated WGSL shaders in `$OUT_DIR`, each `include_str!`d by
+// `src/kernels/mod.rs`: the unary/activation, binary, elementwise-region and
+// compare kernels (their dispatch switches are @generated from the single
+// scalar-expression manifest in `mahbot_rlxsl` and prepended to the hand-written
+// plumbing in `src/kernels/*_main.wgsl` / `elementwise_region.wgsl`), the
+// batch-norm kernel, and the conv3d / conv3d_ctile / group-norm kernels (plus
+// the `conv3d_ctile_split` and `group_norm_split` arena-striped variants) whose
+// folded activation reuses the generated unary math.
 
 use std::{env, fs, path::Path};
 
@@ -15,7 +18,8 @@ fn main() {
     let main_src = fs::read_to_string("src/kernels/unary_main.wgsl")
         .expect("read src/kernels/unary_main.wgsl");
     // The generated modules call the correctly-rounded helpers but do not
-    // define them; each shader gets exactly one copy.
+    // define them; every shader except `compare` (which uses no `rlx_*`
+    // helpers) gets exactly one copy.
     let helpers = mahbot_rlxsl::exact::wgsl_numeric_helpers();
     let activation = mahbot_rlxsl::wgsl_activation_module(mahbot_rlxsl::OpcodeScheme::ReluFirst);
     let combined = format!("{helpers}\n{activation}\n{main_src}");
@@ -66,30 +70,51 @@ fn main() {
 
     // conv3d and group-norm kernels: the store applies an optional folded activation with
     // the same generated math as the unary kernel.
+    // `put` / `got` write the output into the arena binding, or in a
+    // `{k}_split.wgsl` variant into binding 2, the output's own window — for an
+    // arena striped past one storage binding, where input and output sit in
+    // different stripes (`Conv3dParams::split`, `GroupNormParams::split`).
+    // Each kernel gets only the helpers its source calls: conv3d writes the
+    // arena directly and uses neither, conv3d_ctile calls only `put`, and
+    // group_norm calls both — update this table when a kernel's source changes.
+    let io_prelude = |target: &str, got: bool| {
+        let mut s = format!("fn put(i: u32, v: f32) {{ {target}[i] = v; }}\n");
+        if got {
+            s.push_str(&format!(
+                "fn got(i: u32) -> f32 {{ return {target}[i]; }}\n"
+            ));
+        }
+        s
+    };
+    const DST_BINDING: &str = "@group(0) @binding(2) var<storage, read_write> dst: array<f32>;\n";
     for k in ["conv3d", "conv3d_ctile", "group_norm"] {
         let src = fs::read_to_string(format!("src/kernels/{k}.wgsl"))
             .unwrap_or_else(|e| panic!("read src/kernels/{k}.wgsl: {e}"));
-        // The output goes through `put` / `got`: into the arena binding, or
-        // (`{k}_split.wgsl`) into binding 2, the output's own window — for an
-        // arena striped past one storage binding, where input and output sit
-        // in different stripes (`Conv3dParams::split`, `GroupNormParams::split`).
-        let one =
-            "fn put(i: u32, v: f32) { arena[i] = v; }\nfn got(i: u32) -> f32 { return arena[i]; }";
-        let split = "@group(0) @binding(2) var<storage, read_write> dst: array<f32>;\n\
-                     fn put(i: u32, v: f32) { dst[i] = v; }\nfn got(i: u32) -> f32 { return dst[i]; }";
-        for (name, io) in [(k.to_string(), one), (format!("{k}_split"), split)] {
+        let io = match k {
+            "conv3d" => String::new(),
+            "conv3d_ctile" => io_prelude("arena", false),
+            _ => io_prelude("arena", true),
+        };
+        let split = match k {
+            "conv3d" => String::new(),
+            _ => format!("{DST_BINDING}{}", io_prelude("dst", k == "group_norm")),
+        };
+        for (name, io) in [(k.to_string(), io), (format!("{k}_split"), split)] {
             if name.ends_with("_split") && k == "conv3d" {
                 continue;
             }
             fs::write(
                 Path::new(&out_dir).join(format!("{name}.wgsl")),
-                format!("{helpers}\n{activation}\n{io}\n{src}"),
+                format!("{helpers}\n{activation}\n{io}{src}"),
             )
             .unwrap_or_else(|e| panic!("write $OUT_DIR/{name}.wgsl: {e}"));
         }
         println!("cargo:rerun-if-changed=src/kernels/{k}.wgsl");
     }
 
+    // Rebuild tracking is already correct: every read file is listed here, and
+    // Cargo re-runs on a path build-dependency (`mahbot-rlxsl`) change, so no
+    // `../mahbot-rlxsl/src/...` paths are needed.
     println!("cargo:rerun-if-changed=src/kernels/unary_main.wgsl");
     println!("cargo:rerun-if-changed=src/kernels/binary_main.wgsl");
     println!("cargo:rerun-if-changed=src/kernels/compare_main.wgsl");

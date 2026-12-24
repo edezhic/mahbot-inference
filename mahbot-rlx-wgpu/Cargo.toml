@@ -21,8 +21,9 @@ name = "mahbot_rlx_wgpu"
 hand-run = []
 
 [build-dependencies]
-# Generates the standalone unary/activation WGSL switch from the shared
-# scalar-expression manifest (single source across backends).
+# Generates the unary/binary/elementwise-region/compare WGSL switches from the
+# shared scalar-expression manifest and supplies the numeric/activation helpers
+# prepended to the hand-written shader mains.
 mahbot-rlxsl = { workspace = true }
 
 [dependencies]
