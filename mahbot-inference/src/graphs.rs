@@ -19,6 +19,14 @@ use crate::loader::{ClipConfig, Head, Lfm3Config, Lfm3Layer, Model, Pair};
 use crate::readahead;
 use crate::report::Stopwatch;
 
+/// A stage whose only artifact is its hidden output, in the shape it publishes.
+fn hidden_out(id: HirNodeId, shape: Shape) -> Result<(FlowValue, StageArtifacts)> {
+    Ok((
+        FlowValue::new(id, shape.clone()),
+        StageArtifacts::hidden_only(shape),
+    ))
+}
+
 /// One encoder transformer block: LayerNorm, MHA without RoPE, output bias, LayerNorm + GELU FFN.
 fn encoder_block(
     ctx: &mut FlowCtx<'_>,
@@ -187,10 +195,7 @@ impl LayerStage for EncoderConvs {
         let t = emit::h(ctx).transpose_(x, vec![0, 3, 1, 2]);
         let t = emit::reshape(ctx, t, &[(batch * tokens) as i64, flat as i64]);
         let sh = Shape::new(&[batch * tokens, flat], DType::F32);
-        Ok((
-            FlowValue::new(t, sh.clone()),
-            StageArtifacts::hidden_only(sh),
-        ))
+        hidden_out(t, sh)
     }
 }
 
@@ -255,10 +260,7 @@ impl LayerStage for EncoderTail {
         let beta = emit::f32_param(ctx, model, "a.post_ln.bias", &[c.dim])?;
         let out = emit::ln(ctx, x, gamma, beta, c.eps);
         let sh = Shape::new(&[m, c.dim], DType::F32);
-        Ok((
-            FlowValue::new(out, sh.clone()),
-            StageArtifacts::hidden_only(sh),
-        ))
+        hidden_out(out, sh)
     }
 }
 
@@ -354,10 +356,7 @@ impl LayerStage for ProjectorStage {
         let b = emit::f32_param(ctx, model, "mm.a.mlp.2.bias", &[1, out_dim])?;
         let out = emit::add(ctx, out.hir_id(), b);
         let sh = Shape::new(&[m, out_dim], DType::F32);
-        Ok((
-            FlowValue::new(out, sh.clone()),
-            StageArtifacts::hidden_only(sh),
-        ))
+        hidden_out(out, sh)
     }
 }
 
@@ -798,10 +797,7 @@ impl LayerStage for BodyStateStage {
                 &FlowValue::new(out, Shape::new(&[out_rows, vocab], DType::F32)),
             );
         }
-        Ok((
-            FlowValue::new(x, sh.clone()),
-            StageArtifacts::hidden_only(sh),
-        ))
+        hidden_out(x, sh)
     }
 }
 
@@ -1720,37 +1716,18 @@ impl LayerStage for Lfm3Stage {
         // key-mask row over the plane's slots; a prompt chunk's are per-query bias rows over the
         // resident plane's rows plus the chunk's own rows (the append's scratch row included and
         // masked out).
-        let masks = match self.pass {
-            Lfm3Pass::Step => {
-                let shape = |window| {
-                    Shape::new(
-                        &[1, resident_rows(self.capacity, self.bound, window)],
-                        DType::F32,
-                    )
-                };
-                Some((
-                    emit::h(ctx).input("mask_global", shape(None)),
-                    emit::h(ctx).input("mask_window", shape(Some(cfg.window))),
-                ))
-            }
-            Lfm3Pass::Chunk => {
-                let shape = |window| {
-                    Shape::new(
-                        &[
-                            1,
-                            1,
-                            rows,
-                            resident_rows(self.capacity, self.bound, window) + rows,
-                        ],
-                        DType::F32,
-                    )
-                };
-                Some((
-                    emit::h(ctx).input("mask_global", shape(None)),
-                    emit::h(ctx).input("mask_window", shape(Some(cfg.window))),
-                ))
-            }
+        let mask_shape = |window| {
+            let slots = resident_rows(self.capacity, self.bound, window);
+            let dims: &[usize] = match self.pass {
+                Lfm3Pass::Step => &[1, slots],
+                Lfm3Pass::Chunk => &[1, 1, rows, slots + rows],
+            };
+            Shape::new(dims, DType::F32)
         };
+        let (mask_global, mask_window) = (
+            emit::h(ctx).input("mask_global", mask_shape(None)),
+            emit::h(ctx).input("mask_window", mask_shape(Some(cfg.window))),
+        );
 
         let mut x = input.hir_id();
         // One value per side output, in the plan's order; the plan names them when they are
@@ -1894,34 +1871,21 @@ impl LayerStage for Lfm3Stage {
                         }
                     };
                     let shape = Shape::new(&[1, rows, nh * hd], DType::F32);
-                    let a = match masks {
-                        Some((global, windowed_mask)) => {
-                            let mask = if window.is_some() {
-                                windowed_mask
-                            } else {
-                                global
-                            };
-                            match form.pack {
-                                Some(pack) if step => emit::h(ctx)
-                                    .attention_packed(q, k_all, v_all, mask, nh, hd, pack, shape),
-                                Some(_) => emit::h(ctx)
-                                    .attention_bias(q, k_all, v_all, mask, nh, hd, shape),
-                                None if step => {
-                                    emit::h(ctx).attention(q, k_all, v_all, mask, nh, hd, shape)
-                                }
-                                None => emit::h(ctx)
-                                    .attention_bias(q, k_all, v_all, mask, nh, hd, shape),
-                            }
+                    let mask = if window.is_some() {
+                        mask_window
+                    } else {
+                        mask_global
+                    };
+                    let a = match form.pack {
+                        Some(pack) if step => emit::h(ctx)
+                            .attention_packed(q, k_all, v_all, mask, nh, hd, pack, shape),
+                        Some(_) => {
+                            emit::h(ctx).attention_bias(q, k_all, v_all, mask, nh, hd, shape)
                         }
-                        None => emit::h(ctx).attention_kind(
-                            q,
-                            k_all,
-                            v_all,
-                            nh,
-                            hd,
-                            window.map_or(MaskKind::Causal, MaskKind::SlidingWindow),
-                            shape,
-                        ),
+                        None if step => {
+                            emit::h(ctx).attention(q, k_all, v_all, mask, nh, hd, shape)
+                        }
+                        None => emit::h(ctx).attention_bias(q, k_all, v_all, mask, nh, hd, shape),
                     };
                     // The gate is one value per query head, so it scales the head's answer and can
                     // never be folded into the output projection.
@@ -2041,10 +2005,7 @@ impl LayerStage for Lfm3Stage {
                 ctx.publish_side_output(format!("vraw{plane}"), &FlowValue::new(v, shape.clone()));
             }
         }
-        Ok((
-            FlowValue::new(x, hidden.clone()),
-            StageArtifacts::hidden_only(hidden),
-        ))
+        hidden_out(x, hidden)
     }
 }
 
@@ -2082,10 +2043,7 @@ impl LayerStage for Lfm3HeadStage {
         let cfg = self.model.lfm3();
         let logits = lfm3_logits(ctx, &self.model, input.hir_id())?;
         let logits_shape = Shape::new(&[1, cfg.head.vocab()], DType::F32);
-        Ok((
-            FlowValue::new(logits, logits_shape.clone()),
-            StageArtifacts::hidden_only(logits_shape),
-        ))
+        hidden_out(logits, logits_shape)
     }
 }
 
@@ -2220,10 +2178,7 @@ impl LayerStage for SpeakerStage {
         let spk = speaker_conv(ctx, model, "mm.a.fc", stats, out, 1, 1, 1)?;
         let spk = emit::reshape(ctx, spk, &[1, out as i64]);
         let sh = Shape::new(&[1, out], DType::F32);
-        Ok((
-            FlowValue::new(spk, sh.clone()),
-            StageArtifacts::hidden_only(sh),
-        ))
+        hidden_out(spk, sh)
     }
 }
 
@@ -2279,7 +2234,6 @@ impl DacStage {
         l: usize,
         k: usize,
         pad: usize,
-        groups: usize,
         dilation: usize,
     ) -> Result<HirNodeId> {
         let w = emit::conv_param(ctx, &self.model, name)?;
@@ -2291,7 +2245,7 @@ impl DacStage {
             [1, 1],
             [0, pad],
             [1, dilation],
-            groups,
+            1,
             Shape::new(&[1, cout, 1, l], DType::F32),
         );
         Ok(nchw)
@@ -2302,9 +2256,8 @@ impl DacStage {
         ctx: &mut FlowCtx<'_>,
         x: HirNodeId,
         name: &str,
-        (_cin, cout): (usize, usize),
+        cout: usize,
         l: usize,
-        _k: usize,
         s: usize,
     ) -> Result<(HirNodeId, usize)> {
         let h_out = l * s;
@@ -2344,15 +2297,8 @@ impl LayerStage for DacStage {
                 continue;
             }
             let p = format!("a.gen.wav.up.blk.{i}");
-            let (cur_new, l_new) = self.transpose_conv1d(
-                ctx,
-                cur,
-                &format!("{p}.conv.weight"),
-                (1024, 1024),
-                l,
-                2,
-                2,
-            )?;
+            let (cur_new, l_new) =
+                self.transpose_conv1d(ctx, cur, &format!("{p}.conv.weight"), 1024, l, 2)?;
             cur = cur_new;
             l = l_new;
             let b = emit::conv_bias(ctx, model, &format!("{p}.conv.bias"), 1024)?;
@@ -2408,14 +2354,13 @@ impl LayerStage for DacStage {
         }
 
         if self.stages.contains(&2) {
-            let e =
-                self.conv_conv1d(ctx, cur, "a.gen.wav.dac.entry.weight", 1536, l, 7, 6, 1, 1)?;
+            let e = self.conv_conv1d(ctx, cur, "a.gen.wav.dac.entry.weight", 1536, l, 7, 6, 1)?;
             let eb = emit::conv_bias(ctx, model, "a.gen.wav.dac.entry.bias", 1536)?;
             cur = emit::add(ctx, e, eb);
             ch = 1536;
         }
 
-        for (i, &(k, s, c_out)) in DAC_UPSAMPLE.iter().enumerate() {
+        for (i, &(_, s, c_out)) in DAC_UPSAMPLE.iter().enumerate() {
             if !self.stages.contains(&(DAC_UPSAMPLE_STAGE + i)) {
                 continue;
             }
@@ -2424,7 +2369,7 @@ impl LayerStage for DacStage {
             let b = emit::f32_param(ctx, model, &format!("{p}.snake.beta"), &[1, ch, 1, 1])?;
             cur = emit::snake_beta(ctx, cur, a, b, ch, l);
             let (y, l_new) =
-                self.transpose_conv1d(ctx, cur, &format!("{p}.conv.weight"), (ch, c_out), l, k, s)?;
+                self.transpose_conv1d(ctx, cur, &format!("{p}.conv.weight"), c_out, l, s)?;
             cur = y;
             l = l_new;
             let bias = emit::conv_bias(ctx, model, &format!("{p}.conv.bias"), c_out)?;
@@ -2449,14 +2394,13 @@ impl LayerStage for DacStage {
                     l,
                     7,
                     6 * dilation,
-                    1,
                     dilation,
                 )?;
                 let bb = emit::conv_bias(ctx, model, &format!("{rp}.conv1.bias"), c_out)?;
                 let h1 = emit::add(ctx, c1, bb);
                 let h2 = emit::snake_beta(ctx, h1, a2, b2, c_out, l);
                 let c2 =
-                    self.conv_conv1d(ctx, h2, &format!("{rp}.conv2.weight"), c_out, l, 1, 0, 1, 1)?;
+                    self.conv_conv1d(ctx, h2, &format!("{rp}.conv2.weight"), c_out, l, 1, 0, 1)?;
                 let bb = emit::conv_bias(ctx, model, &format!("{rp}.conv2.bias"), c_out)?;
                 let h2 = emit::add(ctx, c2, bb);
                 cur = emit::add(ctx, cur, h2);
@@ -2466,16 +2410,13 @@ impl LayerStage for DacStage {
 
         if !self.stages.contains(&7) {
             let sh = Shape::new(&[1, ch, 1, l], DType::F32);
-            return Ok((
-                FlowValue::new(cur, sh.clone()),
-                StageArtifacts::hidden_only(sh),
-            ));
+            return hidden_out(cur, sh);
         }
 
         let a = emit::f32_param(ctx, model, "a.gen.wav.dac.post_snake.alpha", &[1, ch, 1, 1])?;
         let b = emit::f32_param(ctx, model, "a.gen.wav.dac.post_snake.beta", &[1, ch, 1, 1])?;
         cur = emit::snake_beta(ctx, cur, a, b, ch, l);
-        let out = self.conv_conv1d(ctx, cur, "a.gen.wav.dac.post_conv.weight", 1, l, 7, 6, 1, 1)?;
+        let out = self.conv_conv1d(ctx, cur, "a.gen.wav.dac.post_conv.weight", 1, l, 7, 6, 1)?;
         let pb = emit::f32_param(ctx, model, "a.gen.wav.dac.post_conv.bias", &[1, 1, 1, 1])?;
         let out = emit::add(ctx, out, pb);
         let out = emit::h(ctx).add_node(
@@ -2487,10 +2428,7 @@ impl LayerStage for DacStage {
             Shape::new(&[1, 1, 1, l], DType::F32),
         );
         let sh = Shape::new(&[1, 1, 1, l], DType::F32);
-        Ok((
-            FlowValue::new(out, sh.clone()),
-            StageArtifacts::hidden_only(sh),
-        ))
+        hidden_out(out, sh)
     }
 }
 
@@ -2825,10 +2763,7 @@ impl LayerStage for CodePredictorFrameStage {
             );
         }
         let sh = Shape::new(&[self.steps], DType::F32);
-        Ok((
-            FlowValue::new(codes, sh.clone()),
-            StageArtifacts::hidden_only(sh),
-        ))
+        hidden_out(codes, sh)
     }
 }
 
@@ -2966,10 +2901,7 @@ impl LayerStage for WaveTfmStage {
         let b = emit::f32_param(ctx, model, "a.gen.wav.tfm.out_proj.bias", &[1, d_in])?;
         let out = emit::add(ctx, out.hir_id(), b);
         let sh = Shape::new(&[l, d_in], DType::F32);
-        Ok((
-            FlowValue::new(out, sh.clone()),
-            StageArtifacts::hidden_only(sh),
-        ))
+        hidden_out(out, sh)
     }
 }
 
@@ -3182,10 +3114,7 @@ impl LayerStage for QuantDecodeStage {
         )?;
         let hidden = emit::add(ctx, sem.hir_id(), ac.hir_id());
         let sh = Shape::new(&[frames, out_dim], DType::F32);
-        Ok((
-            FlowValue::new(hidden, sh.clone()),
-            StageArtifacts::hidden_only(sh),
-        ))
+        hidden_out(hidden, sh)
     }
 }
 
@@ -3389,8 +3318,7 @@ impl Runner {
         let mut uploaded = 0u64;
         let mut skipped = 0u64;
         let upload_start = Stopwatch::start();
-        while let Some(name) = built.params.keys().next().cloned() {
-            let values = built.params.remove(&name).expect("key just read");
+        for (name, values) in std::mem::take(&mut built.params) {
             if host_width.contains_key(&name) {
                 continue;
             }
@@ -4167,10 +4095,7 @@ impl LayerStage for LcToNchwStage {
         let t = emit::h(ctx).transpose_(input.hir_id(), vec![1, 0]);
         let x = emit::reshape(ctx, t, &[1, c as i64, 1, l as i64]);
         let sh = Shape::new(&[1, c, 1, l], DType::F32);
-        Ok((
-            FlowValue::new(x, sh.clone()),
-            StageArtifacts::hidden_only(sh),
-        ))
+        hidden_out(x, sh)
     }
 }
 
@@ -4187,12 +4112,6 @@ pub fn windows(rows: usize, window: usize, margin: usize) -> Vec<(usize, usize, 
     debug_assert!(margin < window);
     let mut v = Vec::new();
     let mut a = 0;
-    if rows > 0 {
-        let b = window.min(rows);
-        let (p0, p1) = window_span(rows, a, b, margin, 0);
-        v.push((p0, p1, a, b));
-        a = b;
-    }
     while a < rows {
         let b = (a + window).min(rows);
         let (p0, p1) = window_span(rows, a, b, margin, 0);
@@ -4466,10 +4385,7 @@ impl LayerStage for MelStage {
         let t1 = emit::h(ctx).transpose_(out, vec![0, 2, 1]);
         let y = emit::reshape(ctx, t1, &[batch as i64, 1, bins as i64, t as i64]);
         let sh = Shape::new(&[batch, 1, bins, t], DType::F32);
-        Ok((
-            FlowValue::new(y, sh.clone()),
-            StageArtifacts::hidden_only(sh),
-        ))
+        hidden_out(y, sh)
     }
 }
 
