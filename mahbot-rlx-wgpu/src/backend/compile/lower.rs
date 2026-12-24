@@ -136,68 +136,19 @@ fn stages_out_of_window_operands(op: &Op, arena: &crate::buffer::Arena) -> bool 
 
 /// Whether this node has to run as a generic `HostOp` — the form that stages each operand on its
 /// own and resolves a parked or past-4 GiB address — instead of the step its op would otherwise
-/// lower to.
+/// lower to. Ops addressing the arena by absolute offset are handled earlier by
+/// `should_host_at_ceiling`, which classifies them via `supported_ops::ABSOLUTE_OFFSET_KINDS`;
+/// that list must stay a superset of them.
 fn must_run_as_generic_host_op(
-    device: &wgpu::Device,
     op: &Op,
     node: &mahbot_rlx_ir::Node,
     arena: &crate::buffer::Arena,
     graph: &Graph,
 ) -> bool {
-    let absolute_offsets_wrong =
-        lowers_with_absolute_offsets(op) && !absolute_offsets_ok(device, arena, node);
     let u32_offsets_wrong = lowers_to_u32_offset_host_step(op)
         && !whole_arena_host_ok(arena, node)
         && !stages_out_of_window_operands(op, arena);
-    (absolute_offsets_wrong || u32_offsets_wrong) && !two_window_ok(arena, node, graph)
-}
-
-fn lowers_with_absolute_offsets(op: &Op) -> bool {
-    matches!(
-        op,
-        Op::Sample { .. }
-            | Op::Pool { .. }
-            | Op::Cumsum { .. }
-            | Op::CumProd { .. }
-            | Op::CumMax { .. }
-            | Op::SelectiveScan { .. }
-            | Op::Mamba2 { .. }
-            | Op::Gru { .. }
-            | Op::Rnn { .. }
-            | Op::BatchNormInference { .. }
-            | Op::Quantize { .. }
-            | Op::ScaledQuantScale { .. }
-            | Op::ScaledQuantize { .. }
-            | Op::ScaledMatMul { .. }
-            | Op::GroupedMatMul
-            | Op::TopK { .. }
-            | Op::ScatterAdd { .. }
-    )
-}
-
-fn absolute_offsets_ok(
-    device: &wgpu::Device,
-    arena: &crate::buffer::Arena,
-    node: &mahbot_rlx_ir::Node,
-) -> bool {
-    let ids: Vec<NodeId> = node
-        .inputs
-        .iter()
-        .chain(std::iter::once(&node.id))
-        .copied()
-        .filter(|&id| arena.has(id))
-        .collect();
-    if ids
-        .iter()
-        .any(|&id| crate::buffer::is_weight_off(arena.offset(id)))
-    {
-        return false;
-    }
-    let (base, size) = arena_window_for_nodes(device, arena, &[node.id]);
-    base == 0
-        && ids
-            .iter()
-            .all(|&id| (arena.offset(id) + arena.len_of(id)) as u64 <= size)
+    u32_offsets_wrong && !two_window_ok(arena, node, graph)
 }
 
 fn builtin_gpu_window(
@@ -2248,7 +2199,7 @@ fn compile_static_with(
         // A parked param's offset carries `WEIGHT_BUF_TAG` (bit 62) and a past-4 GiB activation's does not
         // fit a `u32` either, so a step that keeps the offset as a word drops the high bits and reads
         // whatever sits at the remainder.
-        if must_run_as_generic_host_op(&dev.device, &node.op, node, &arena, &graph) {
+        if must_run_as_generic_host_op(&node.op, node, &arena, &graph) {
             schedule.push(host_op_step(&graph, node, &arena));
             continue;
         }
