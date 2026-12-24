@@ -20,9 +20,6 @@ pub enum LowerError {
         expected: &'static str,
         got: usize,
     },
-    MissingBias {
-        op: &'static str,
-    },
     Panicked {
         message: String,
     },
@@ -34,7 +31,6 @@ impl core::fmt::Display for LowerError {
             Self::WrongInputCount { op, expected, got } => {
                 write!(f, "{op}: expected {expected} inputs, got {got}")
             }
-            Self::MissingBias { op } => write!(f, "{op}: bias input required"),
             Self::Panicked { message } => write!(f, "compilation panicked: {message}"),
         }
     }
@@ -43,6 +39,22 @@ impl core::fmt::Display for LowerError {
 impl core::error::Error for LowerError {}
 
 type SharedPairKey = (HirNodeId, HirNodeId, HirNodeId);
+
+fn expect_inputs(
+    node: &crate::hir::HirNode,
+    op: &'static str,
+    expected: &'static str,
+    n: usize,
+) -> Result<(), LowerError> {
+    if node.inputs.len() != n {
+        return Err(LowerError::WrongInputCount {
+            op,
+            expected,
+            got: node.inputs.len(),
+        });
+    }
+    Ok(())
+}
 
 pub fn lower_module(hir: HirModule) -> Result<MirModule, LowerError> {
     let policy = hir.fusion_policy;
@@ -77,14 +89,8 @@ pub fn lower_module(hir: HirModule) -> Result<MirModule, LowerError> {
                 activation,
                 has_bias,
             } => {
-                let expected = if *has_bias { 3 } else { 2 };
-                if node.inputs.len() != expected {
-                    return Err(LowerError::WrongInputCount {
-                        op: "Linear",
-                        expected: if *has_bias { "3" } else { "2" },
-                        got: node.inputs.len(),
-                    });
-                }
+                let (expected, label) = if *has_bias { (3, "3") } else { (2, "2") };
+                expect_inputs(&node, "Linear", label, expected)?;
                 let x = inputs[0];
                 let w = inputs[1];
                 if policy.is_direct() && *has_bias {
@@ -97,24 +103,12 @@ pub fn lower_module(hir: HirModule) -> Result<MirModule, LowerError> {
             }
 
             HirOp::LinearFused { activation } => {
-                if node.inputs.len() != 3 {
-                    return Err(LowerError::WrongInputCount {
-                        op: "LinearFused",
-                        expected: "3",
-                        got: node.inputs.len(),
-                    });
-                }
+                expect_inputs(&node, "LinearFused", "3", 3)?;
                 g.fused_matmul_bias_act(inputs[0], inputs[1], inputs[2], *activation, node.shape)
             }
 
             HirOp::SharedLinearPair { slot } => {
-                if node.inputs.len() != 3 {
-                    return Err(LowerError::WrongInputCount {
-                        op: "SharedLinearPair",
-                        expected: "3",
-                        got: node.inputs.len(),
-                    });
-                }
+                expect_inputs(&node, "SharedLinearPair", "3", 3)?;
                 let key = (node.inputs[0], node.inputs[1], node.inputs[2]);
                 let pair = *shared_pairs
                     .entry(key)
@@ -123,13 +117,7 @@ pub fn lower_module(hir: HirModule) -> Result<MirModule, LowerError> {
             }
 
             HirOp::SwiGLU => {
-                if node.inputs.len() != 4 {
-                    return Err(LowerError::WrongInputCount {
-                        op: "SwiGLU",
-                        expected: "4",
-                        got: node.inputs.len(),
-                    });
-                }
+                expect_inputs(&node, "SwiGLU", "4", 4)?;
                 if policy.is_direct() {
                     g.fused_swiglu_ffn(inputs[0], inputs[1], inputs[2], inputs[3])
                 } else {
@@ -138,13 +126,7 @@ pub fn lower_module(hir: HirModule) -> Result<MirModule, LowerError> {
             }
 
             HirOp::ResidualRmsNorm { eps } => {
-                if node.inputs.len() != 4 {
-                    return Err(LowerError::WrongInputCount {
-                        op: "ResidualRmsNorm",
-                        expected: "4",
-                        got: node.inputs.len(),
-                    });
-                }
+                expect_inputs(&node, "ResidualRmsNorm", "4", 4)?;
                 if policy.is_direct() {
                     g.fused_residual_rms_norm(
                         inputs[0], inputs[1], None, inputs[2], inputs[3], *eps, node.shape,
@@ -161,19 +143,12 @@ pub fn lower_module(hir: HirModule) -> Result<MirModule, LowerError> {
                 mask,
             } => {
                 use crate::op::MaskKind;
-                if node.inputs.len()
-                    != if matches!(mask, MaskKind::Custom | MaskKind::Bias) {
-                        4
-                    } else {
-                        3
-                    }
-                {
-                    return Err(LowerError::WrongInputCount {
-                        op: "Attention",
-                        expected: "3 or 4",
-                        got: node.inputs.len(),
-                    });
-                }
+                let expected = if matches!(mask, MaskKind::Custom | MaskKind::Bias) {
+                    4
+                } else {
+                    3
+                };
+                expect_inputs(&node, "Attention", "3 or 4", expected)?;
                 let q = inputs[0];
                 let k = inputs[1];
                 let v = inputs[2];
@@ -189,13 +164,7 @@ pub fn lower_module(hir: HirModule) -> Result<MirModule, LowerError> {
             }
 
             HirOp::DepthwiseConv1dCausal { kernel_size } => {
-                if node.inputs.len() != 3 {
-                    return Err(LowerError::WrongInputCount {
-                        op: "DepthwiseConv1dCausal",
-                        expected: "3",
-                        got: node.inputs.len(),
-                    });
-                }
+                expect_inputs(&node, "DepthwiseConv1dCausal", "3", 3)?;
                 crate::hir::conv::lower_depthwise_conv1d_causal(
                     &mut g,
                     inputs[0],
@@ -207,14 +176,8 @@ pub fn lower_module(hir: HirModule) -> Result<MirModule, LowerError> {
             }
 
             HirOp::DequantMatMul { scheme } => {
-                let expected = if scheme.is_gguf() { 2 } else { 4 };
-                if node.inputs.len() != expected {
-                    return Err(LowerError::WrongInputCount {
-                        op: "DequantMatMul",
-                        expected: if scheme.is_gguf() { "2" } else { "4" },
-                        got: node.inputs.len(),
-                    });
-                }
+                let (expected, label) = if scheme.is_gguf() { (2, "2") } else { (4, "4") };
+                expect_inputs(&node, "DequantMatMul", label, expected)?;
                 if scheme.is_gguf() {
                     g.dequant_matmul_packed(inputs[0], inputs[1], *scheme, node.shape)
                 } else {
@@ -229,14 +192,8 @@ pub fn lower_module(hir: HirModule) -> Result<MirModule, LowerError> {
                 carry_state,
                 gate_per_channel,
             } => {
-                let expected = if *carry_state { 6 } else { 5 };
-                if node.inputs.len() != expected {
-                    return Err(LowerError::WrongInputCount {
-                        op: "GatedDeltaNet",
-                        expected: if *carry_state { "6" } else { "5" },
-                        got: node.inputs.len(),
-                    });
-                }
+                let (expected, label) = if *carry_state { (6, "6") } else { (5, "5") };
+                expect_inputs(&node, "GatedDeltaNet", label, expected)?;
                 match (*carry_state, *gate_per_channel) {
                     (true, false) => g.gated_delta_net_carry(
                         inputs[0],
@@ -285,14 +242,8 @@ pub fn lower_module(hir: HirModule) -> Result<MirModule, LowerError> {
                 bidirectional,
                 carry,
             } => {
-                let expected = if *carry { 6 } else { 4 };
-                if node.inputs.len() != expected {
-                    return Err(LowerError::WrongInputCount {
-                        op: "Lstm",
-                        expected: if *carry { "6" } else { "4" },
-                        got: node.inputs.len(),
-                    });
-                }
+                let (expected, label) = if *carry { (6, "6") } else { (4, "4") };
+                expect_inputs(&node, "Lstm", label, expected)?;
                 if *carry {
                     g.lstm_carry(
                         inputs[0],
@@ -326,14 +277,8 @@ pub fn lower_module(hir: HirModule) -> Result<MirModule, LowerError> {
                 bidirectional,
                 carry,
             } => {
-                let expected = if *carry { 6 } else { 5 };
-                if node.inputs.len() != expected {
-                    return Err(LowerError::WrongInputCount {
-                        op: "Gru",
-                        expected: if *carry { "6" } else { "5" },
-                        got: node.inputs.len(),
-                    });
-                }
+                let (expected, label) = if *carry { (6, "6") } else { (5, "5") };
+                expect_inputs(&node, "Gru", label, expected)?;
                 let h0 = if *carry { Some(inputs[5]) } else { None };
                 g.gru(
                     inputs[0],
@@ -350,24 +295,12 @@ pub fn lower_module(hir: HirModule) -> Result<MirModule, LowerError> {
             }
 
             HirOp::RoPE { head_dim, n_rot } => {
-                if node.inputs.len() != 3 {
-                    return Err(LowerError::WrongInputCount {
-                        op: "RoPE",
-                        expected: "3",
-                        got: node.inputs.len(),
-                    });
-                }
+                expect_inputs(&node, "RoPE", "3", 3)?;
                 g.rope_n(inputs[0], inputs[1], inputs[2], *head_dim, *n_rot)
             }
 
             HirOp::RmsNorm { eps } => {
-                if node.inputs.len() != 3 {
-                    return Err(LowerError::WrongInputCount {
-                        op: "RmsNorm",
-                        expected: "3",
-                        got: node.inputs.len(),
-                    });
-                }
+                expect_inputs(&node, "RmsNorm", "3", 3)?;
                 g.rms_norm(inputs[0], inputs[1], inputs[2], *eps)
             }
 
