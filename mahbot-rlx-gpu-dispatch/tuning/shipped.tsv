@@ -1,9 +1,9 @@
-# rlx gpu dispatch tuning cache v2
+# rlx gpu dispatch tuning cache v3
 # Shipped per-hardware tuning: measured winners loaded BELOW the user cache
 # (`RLX_GPU_TUNING_CACHE`), so a local re-tune of the same key always wins.
 # Every row must carry its evidence (speedup, holdouts >= 1) — see shipped.rs.
 # Disable at runtime with RLX_GPU_NO_SHIPPED_TUNING=1.
-# arch	op	bucket	choice	speedup	holdouts
+# arch	bucket	choice	speedup	holdouts
 #
 # wgpu over Metal, Apple M4 Pro (20-core GPU), 2026-10-24:
 # `cargo run --release -p mahbot-rlx-wgpu --example wgpu_tune_dispatch` — default and candidate
@@ -14,8 +14,8 @@
 # Second clean run (controls 0.97-1.01x) re-confirmed those and added the fused
 # QKV / gate-up bucket 0.10.12 (holdouts 2.18x/2.35x) and the vocab head 0.10.17
 # (holdouts 1.82x/1.83x) — together ~3/4 of Qwen3-0.6B's per-token GEMV bytes.
-wgpu-Metal-Apple M4 Pro	matmul	0.10.11	wgpu_matmul:f32	3.4728	2
-wgpu-Metal-Apple M4 Pro	matmul	0.11.10	wgpu_matmul:f32	4.2787	2
-wgpu-Metal-Apple M4 Pro	matmul	0.12.12	wgpu_matmul:f32	3.5456	2
-wgpu-Metal-Apple M4 Pro	matmul	0.10.12	wgpu_matmul:f32	3.1170	2
-wgpu-Metal-Apple M4 Pro	matmul	0.10.17	wgpu_matmul:f32	1.8814	2
+wgpu-Metal-Apple M4 Pro	0.10.11	f32	3.4728	2
+wgpu-Metal-Apple M4 Pro	0.11.10	f32	4.2787	2
+wgpu-Metal-Apple M4 Pro	0.12.12	f32	3.5456	2
+wgpu-Metal-Apple M4 Pro	0.10.12	f32	3.1170	2
+wgpu-Metal-Apple M4 Pro	0.10.17	f32	1.8814	2

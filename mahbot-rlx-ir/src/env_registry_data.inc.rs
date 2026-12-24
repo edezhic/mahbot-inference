@@ -563,7 +563,7 @@
     EnvVarEntry {
         name: "RLX_GPU_TUNING_CACHE",
         group: "misc",
-        summary: "Path to the persisted GPU dispatch tuning cache (measured kernel-variant + tile winners per arch/op/shape-bucket); unset = under $XDG_CACHE_HOME",
+        summary: "Path to the persisted GPU dispatch tuning cache (measured wgpu matmul winners per arch/shape-bucket); unset = under $XDG_CACHE_HOME",
         kind: EnvKind::Path,
         stability: EnvStability::Public,
         aliases: &[],

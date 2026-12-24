@@ -3,11 +3,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Shape-keyed GPU kernel-variant dispatch: *decisions* (which physical schedule
-//! runs for which shape on which device) and the parameter space they range over.
-//! It holds no kernel sources, so a backend reads a dispatch table without
-//! linking a single shader.
+//! runs for which shape on which device). It holds no kernel sources, so a backend
+//! reads a dispatch table without linking a single shader.
 
 pub mod dispatch;
 pub mod indexing;
 pub mod shipped;
-pub mod tiles;

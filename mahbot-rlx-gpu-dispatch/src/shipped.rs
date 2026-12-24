@@ -37,9 +37,9 @@ mod tests {
     #[test]
     fn every_shipped_row_carries_evidence() {
         for f in rows() {
-            assert_eq!(f.len(), 6, "row needs speedup + holdouts: {f:?}");
-            let sp: f32 = f[4].parse().expect("speedup must be measured, not '-'");
-            let holdouts: u16 = f[5].parse().expect("holdout count");
+            assert_eq!(f.len(), 5, "row needs speedup + holdouts: {f:?}");
+            let sp: f32 = f[3].parse().expect("speedup must be measured, not '-'");
+            let holdouts: u16 = f[4].parse().expect("holdout count");
             assert!(sp > 1.0, "a shipped row must be a win: {f:?}");
             assert!(
                 holdouts >= 1,

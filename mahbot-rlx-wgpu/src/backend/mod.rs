@@ -3554,7 +3554,6 @@ fn apply_matmul_tuning(
         k as usize,
         n as usize,
     )
-    .as_wgpu_matmul()
     .map(matmul_compute_from_dispatch) else {
         return default;
     };

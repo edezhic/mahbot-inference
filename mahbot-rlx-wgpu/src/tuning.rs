@@ -80,41 +80,27 @@ pub fn ensure_tuning_cache_loaded() {
     });
 }
 
-pub fn save_tuning_cache() -> Option<PathBuf> {
-    let path = tuning_cache_path()?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).ok()?;
-    }
-    std::fs::write(&path, mahbot_rlx_gpu_dispatch::dispatch::save_overrides()).ok()?;
-    Some(path)
-}
-
 #[cfg(test)]
 mod tests {
-    use mahbot_rlx_gpu_dispatch::dispatch::{Choice, WgpuMatmul};
+    use mahbot_rlx_gpu_dispatch::dispatch::{
+        GpuArch, ShapeBucket, WgpuMatmul, clear_overrides, load_overrides, resolve_matmul,
+        save_overrides, set_override,
+    };
 
     #[test]
     fn arch_key_survives_the_cache_format() {
-        let arch = mahbot_rlx_gpu_dispatch::dispatch::GpuArch::wgpu("Metal", "Apple M4 Pro");
-        let w = mahbot_rlx_gpu_dispatch::dispatch::Workload::Matmul {
-            m: 1,
-            k: 4096,
-            n: 4096,
-        };
-        mahbot_rlx_gpu_dispatch::dispatch::clear_overrides();
-        mahbot_rlx_gpu_dispatch::dispatch::set_override(
-            w.key(&arch),
-            Choice::WgpuMatmul(WgpuMatmul::CoopF32),
-        )
-        .expect("legal override");
-        let text = mahbot_rlx_gpu_dispatch::dispatch::save_overrides();
-        mahbot_rlx_gpu_dispatch::dispatch::clear_overrides();
-        let report = mahbot_rlx_gpu_dispatch::dispatch::load_overrides(&text);
+        let arch = GpuArch::wgpu("Metal", "Apple M4 Pro");
+        let bucket = ShapeBucket::of_axes([1, 4096, 4096]);
+        clear_overrides();
+        set_override(&arch, bucket, WgpuMatmul::CoopF32);
+        let text = save_overrides();
+        clear_overrides();
+        let report = load_overrides(&text);
         assert_eq!(report.applied, 1, "arch key did not survive a round-trip");
         assert_eq!(
-            mahbot_rlx_gpu_dispatch::dispatch::resolve(&arch, &w),
-            Choice::WgpuMatmul(WgpuMatmul::CoopF32)
+            resolve_matmul(&arch, 1, 4096, 4096),
+            Some(WgpuMatmul::CoopF32)
         );
-        mahbot_rlx_gpu_dispatch::dispatch::clear_overrides();
+        clear_overrides();
     }
 }
