@@ -1020,15 +1020,8 @@ fn window_offsets(
 ) -> (u64, u64, Vec<u32>) {
     let fits = arena_span_bytes(arena, win) <= device.limits().max_storage_buffer_binding_size;
     let mut scratch = arena.scratch_off as u64;
-    let (mut base, mut size, param_anchor) = arena_multi_op_window(
-        device,
-        arena,
-        graph,
-        param_offsets,
-        schedule,
-        &mut scratch,
-        win,
-    );
+    let (mut base, mut size, param_anchor) =
+        arena_multi_op_window(device, arena, graph, param_offsets, &mut scratch, win);
     if !fits && !param_anchor {
         base = arena_bind_window_covering_scratch_if_needed(arena, base, size, scratch);
     }
@@ -1047,9 +1040,7 @@ fn window_offsets(
         ));
     }
     for (&id, off) in ids.iter().zip(offsets.iter_mut()) {
-        if arena_tensor_in_window(arena, id, base, size) {
-            *off = arena_local_off_elems(arena, id, base);
-        }
+        *off = in_window_off(arena, id, base, size, *off);
     }
     (base, size, offsets)
 }
@@ -2190,7 +2181,6 @@ fn compile_static_with(
                 &arena,
                 &graph,
                 &param_offsets,
-                &mut schedule,
                 &mut scratch,
                 &win_ids,
             );
@@ -2218,13 +2208,7 @@ fn compile_static_with(
                 None => 0,
             };
             let out_off = off(node.id, &mut base, &mut size);
-            let rebase = |id: NodeId, had: u32| -> u32 {
-                if arena_tensor_in_window(&arena, id, base, size) {
-                    arena_local_off_elems(&arena, id, base)
-                } else {
-                    had
-                }
-            };
+            let rebase = |id: NodeId, had: u32| in_window_off(&arena, id, base, size, had);
             let x_off = rebase(plan.x, x_off);
             let alpha_off = rebase(plan.alpha, alpha_off);
             let beta_off = rebase(plan.beta, beta_off);
@@ -2474,11 +2458,7 @@ fn compile_static_with(
                         &mut size,
                     )
                 };
-                let a_off_f32 = if arena_tensor_in_window(&arena, a_id, base, size) {
-                    arena_local_off_elems(&arena, a_id, base)
-                } else {
-                    a_off_f32
-                };
+                let a_off_f32 = in_window_off(&arena, a_id, base, size, a_off_f32);
                 let b_off_f32 = if b_in_arena && arena_tensor_in_window(&arena, b_id, base, size) {
                     arena_local_off_elems(&arena, b_id, base)
                 } else {
@@ -2612,72 +2592,18 @@ fn compile_static_with(
                     }
                     let a_id = node.inputs[0];
                     let b_id = node.inputs[1];
-                    let win_ids = [node.id, a_id, b_id];
-                    let max_binding = dev.device.limits().max_storage_buffer_binding_size;
-                    let fits = arena_span_bytes(&arena, &win_ids) <= max_binding;
-                    let mut scratch = arena.scratch_off as u64;
-                    let (mut base, mut size, param_anchor) = arena_multi_op_window(
+                    let (base, size, offs) = window_offsets(
                         &dev.device,
                         &arena,
                         &graph,
                         &param_offsets,
                         &mut schedule,
-                        &mut scratch,
-                        &win_ids,
+                        &[node.id, a_id, b_id],
+                        &[a_id, b_id, node.id],
                     );
-                    if !fits && !param_anchor {
-                        base = arena_bind_window_covering_scratch_if_needed(
-                            &arena, base, size, scratch,
-                        );
-                    }
-                    let a_off = arena_off_in_bind_window(
-                        &graph,
-                        &param_offsets,
-                        &dev.device,
-                        &arena,
-                        &mut schedule,
-                        &mut scratch,
-                        a_id,
-                        &mut base,
-                        &mut size,
-                    );
-                    let b_off = arena_off_in_bind_window(
-                        &graph,
-                        &param_offsets,
-                        &dev.device,
-                        &arena,
-                        &mut schedule,
-                        &mut scratch,
-                        b_id,
-                        &mut base,
-                        &mut size,
-                    );
-                    let c_off = arena_off_in_bind_window(
-                        &graph,
-                        &param_offsets,
-                        &dev.device,
-                        &arena,
-                        &mut schedule,
-                        &mut scratch,
-                        node.id,
-                        &mut base,
-                        &mut size,
-                    );
-                    let a_off = if arena_tensor_in_window(&arena, a_id, base, size) {
-                        arena_local_off_elems(&arena, a_id, base)
-                    } else {
-                        a_off
-                    };
-                    let b_off = if arena_tensor_in_window(&arena, b_id, base, size) {
-                        arena_local_off_elems(&arena, b_id, base)
-                    } else {
-                        b_off
-                    };
-                    let c_off = if arena_tensor_in_window(&arena, node.id, base, size) {
-                        arena_local_off_elems(&arena, node.id, base)
-                    } else {
-                        c_off
-                    };
+                    let a_off = offs[0];
+                    let b_off = offs[1];
+                    let c_off = offs[2];
                     let n_a = graph.node(a_id).shape.num_elements().unwrap_or(0) as u32;
                     let n_b = graph.node(b_id).shape.num_elements().unwrap_or(0) as u32;
                     let p = BinaryC64Params {
@@ -2727,71 +2653,18 @@ fn compile_static_with(
                 }
                 let a_id = node.inputs[0];
                 let b_id = node.inputs[1];
-                let win_ids = [node.id, a_id, b_id];
-                let max_binding = dev.device.limits().max_storage_buffer_binding_size;
-                let fits = arena_span_bytes(&arena, &win_ids) <= max_binding;
-                let mut scratch = arena.scratch_off as u64;
-                let (mut base, mut size, param_anchor) = arena_multi_op_window(
+                let (base, size, offs) = window_offsets(
                     &dev.device,
                     &arena,
                     &graph,
                     &param_offsets,
                     &mut schedule,
-                    &mut scratch,
-                    &win_ids,
+                    &[node.id, a_id, b_id],
+                    &[a_id, b_id, node.id],
                 );
-                if !fits && !param_anchor {
-                    base =
-                        arena_bind_window_covering_scratch_if_needed(&arena, base, size, scratch);
-                }
-                let a_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    a_id,
-                    &mut base,
-                    &mut size,
-                );
-                let b_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    b_id,
-                    &mut base,
-                    &mut size,
-                );
-                let c_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    node.id,
-                    &mut base,
-                    &mut size,
-                );
-                let a_off = if arena_tensor_in_window(&arena, a_id, base, size) {
-                    arena_local_off_elems(&arena, a_id, base)
-                } else {
-                    a_off
-                };
-                let b_off = if arena_tensor_in_window(&arena, b_id, base, size) {
-                    arena_local_off_elems(&arena, b_id, base)
-                } else {
-                    b_off
-                };
-                let c_off = if arena_tensor_in_window(&arena, node.id, base, size) {
-                    arena_local_off_elems(&arena, node.id, base)
-                } else {
-                    c_off
-                };
+                let a_off = offs[0];
+                let b_off = offs[1];
+                let c_off = offs[2];
                 let bcast = |id: mahbot_rlx_ir::NodeId| -> (u32, u32) {
                     let src = &graph.node(id).shape;
                     if src.num_elements() == node.shape.num_elements() {
@@ -2923,7 +2796,6 @@ fn compile_static_with(
                     &arena,
                     &graph,
                     &param_offsets,
-                    &mut schedule,
                     &mut scratch,
                     &win_ids,
                 );
@@ -3177,7 +3049,6 @@ fn compile_static_with(
                     &arena,
                     &graph,
                     &param_offsets,
-                    &mut schedule,
                     &mut scratch,
                     &win_ids,
                 );
@@ -3309,7 +3180,6 @@ fn compile_static_with(
                     &arena,
                     &graph,
                     &param_offsets,
-                    &mut schedule,
                     &mut scratch,
                     &win_ids,
                 );
@@ -3391,34 +3261,16 @@ fn compile_static_with(
                 let outer: u32 = dims_u32[..ax_first].iter().product();
                 let reduce_dim: u32 = dims_u32[ax_first..=ax_last].iter().product();
                 let inner: u32 = dims_u32[ax_last + 1..].iter().product();
-                let red_ids = [node.id, in_id];
-                let max_binding = dev.device.limits().max_storage_buffer_binding_size;
-                let red_fits = arena_span_bytes(&arena, &red_ids) <= max_binding;
-                let mut scratch = arena.scratch_off as u64;
-                let (mut base, mut size, param_anchor) = arena_multi_op_window(
+                let (base, size, offs) = window_offsets(
                     &dev.device,
                     &arena,
                     &graph,
                     &param_offsets,
                     &mut schedule,
-                    &mut scratch,
-                    &red_ids,
+                    &[node.id, in_id],
+                    &[in_id],
                 );
-                if !red_fits && !param_anchor {
-                    base =
-                        arena_bind_window_covering_scratch_if_needed(&arena, base, size, scratch);
-                }
-                let in_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    in_id,
-                    &mut base,
-                    &mut size,
-                );
+                let in_off = offs[0];
                 let p = ReduceParams {
                     outer,
                     reduce_dim,
@@ -3448,55 +3300,17 @@ fn compile_static_with(
                 let inner = in_shape[in_shape.len() - 1].unwrap_static() as u32;
                 let total: u32 = in_shape.iter().map(|d| d.unwrap_static() as u32).product();
                 let outer = total / inner.max(1);
-                let sm_ids = [node.id, in_id];
-                let max_binding = dev.device.limits().max_storage_buffer_binding_size;
-                let sm_fits = arena_span_bytes(&arena, &sm_ids) <= max_binding;
-                let mut scratch = arena.scratch_off as u64;
-                let (mut base, mut size, param_anchor) = arena_multi_op_window(
+                let (base, size, offs) = window_offsets(
                     &dev.device,
                     &arena,
                     &graph,
                     &param_offsets,
                     &mut schedule,
-                    &mut scratch,
-                    &sm_ids,
+                    &[node.id, in_id],
+                    &[in_id, node.id],
                 );
-                if !sm_fits && !param_anchor {
-                    base =
-                        arena_bind_window_covering_scratch_if_needed(&arena, base, size, scratch);
-                }
-                let in_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    in_id,
-                    &mut base,
-                    &mut size,
-                );
-                let out_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    node.id,
-                    &mut base,
-                    &mut size,
-                );
-                let in_off = if arena_tensor_in_window(&arena, in_id, base, size) {
-                    arena_local_off_elems(&arena, in_id, base)
-                } else {
-                    in_off
-                };
-                let out_off = if arena_tensor_in_window(&arena, node.id, base, size) {
-                    arena_local_off_elems(&arena, node.id, base)
-                } else {
-                    out_off
-                };
+                let in_off = offs[0];
+                let out_off = offs[1];
                 let p = SoftmaxParams {
                     outer,
                     inner,
@@ -3539,7 +3353,6 @@ fn compile_static_with(
                         &arena,
                         &graph,
                         &param_offsets,
-                        &mut schedule,
                         &mut scratch,
                         &frlt_win,
                     );
@@ -3603,33 +3416,11 @@ fn compile_static_with(
                         &mut base,
                         &mut size,
                     );
-                    // Same stale-offset trap as FusedResidualLN: staging gamma/beta can widen `base`, leaving earlier
-                    // locals pointing at the wrong stripe (zeros / wrong tensors).
-                    let in_off = if arena_tensor_in_window(&arena, h_id, base, size) {
-                        arena_local_off_elems(&arena, h_id, base)
-                    } else {
-                        in_off
-                    };
-                    let residual_off = if arena_tensor_in_window(&arena, delta_id, base, size) {
-                        arena_local_off_elems(&arena, delta_id, base)
-                    } else {
-                        residual_off
-                    };
-                    let sum_off = if arena_tensor_in_window(&arena, sum_id, base, size) {
-                        arena_local_off_elems(&arena, sum_id, base)
-                    } else {
-                        sum_off
-                    };
-                    let gamma_off = if arena_tensor_in_window(&arena, gamma_id, base, size) {
-                        arena_local_off_elems(&arena, gamma_id, base)
-                    } else {
-                        gamma_off
-                    };
-                    let beta_off = if arena_tensor_in_window(&arena, beta_id, base, size) {
-                        arena_local_off_elems(&arena, beta_id, base)
-                    } else {
-                        beta_off
-                    };
+                    let in_off = in_window_off(&arena, h_id, base, size, in_off);
+                    let residual_off = in_window_off(&arena, delta_id, base, size, residual_off);
+                    let sum_off = in_window_off(&arena, sum_id, base, size, sum_off);
+                    let gamma_off = in_window_off(&arena, gamma_id, base, size, gamma_off);
+                    let beta_off = in_window_off(&arena, beta_id, base, size, beta_off);
                     let ln_out_off = arena_local_off_elems(&arena, node.id, base);
                     let frl_tee_vec4 = crate::backend::norm_vec4_ok(
                         inner,
@@ -3690,73 +3481,18 @@ fn compile_static_with(
                     }
                     v
                 };
-                let max_binding = dev.device.limits().max_storage_buffer_binding_size;
-                let ln_fits = arena_span_bytes(&arena, &ln_win) <= max_binding;
-                let mut scratch = arena.scratch_off as u64;
-                let (mut base, mut size, param_anchor) = arena_multi_op_window(
+                let (base, size, offs) = window_offsets(
                     &dev.device,
                     &arena,
                     &graph,
                     &param_offsets,
                     &mut schedule,
-                    &mut scratch,
                     &ln_win,
+                    &[in_id, gamma_id, beta_id],
                 );
-                if !ln_fits && !param_anchor {
-                    base =
-                        arena_bind_window_covering_scratch_if_needed(&arena, base, size, scratch);
-                }
-                let in_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    in_id,
-                    &mut base,
-                    &mut size,
-                );
-                let gamma_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    gamma_id,
-                    &mut base,
-                    &mut size,
-                );
-                let beta_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    beta_id,
-                    &mut base,
-                    &mut size,
-                );
-                // Same stale-offset trap as FusedResidualLN/FusedResidualLnTee: staging gamma/beta after `in_off`
-                // was resolved can widen or relocate `base`, leaving `in_off` pointing at the wrong stripe (reads
-                // zeros/garbage — this is the plain, non-tee LayerNorm/RmsNorm path used by every DiT block).
-                let in_off = if arena_tensor_in_window(&arena, in_id, base, size) {
-                    arena_local_off_elems(&arena, in_id, base)
-                } else {
-                    in_off
-                };
-                let gamma_off = if arena_tensor_in_window(&arena, gamma_id, base, size) {
-                    arena_local_off_elems(&arena, gamma_id, base)
-                } else {
-                    gamma_off
-                };
-                let beta_off = if arena_tensor_in_window(&arena, beta_id, base, size) {
-                    arena_local_off_elems(&arena, beta_id, base)
-                } else {
-                    beta_off
-                };
+                let in_off = offs[0];
+                let gamma_off = offs[1];
+                let beta_off = offs[2];
                 let out_off = arena_local_off_elems(&arena, node.id, base);
                 let vec4 =
                     crate::backend::norm_vec4_ok(inner, &[in_off, out_off, gamma_off, beta_off]);
@@ -3795,56 +3531,17 @@ fn compile_static_with(
                     .map(|d| d.unwrap_static() as u32)
                     .product();
                 let outer = out_total / n_half.max(1);
-                let sg_win = vec![node.id, in_id];
-                let max_binding = dev.device.limits().max_storage_buffer_binding_size;
-                let sg_fits = arena_span_bytes(&arena, &sg_win) <= max_binding;
-                let mut scratch = arena.scratch_off as u64;
-                let (mut base, mut size, param_anchor) = arena_multi_op_window(
+                let (base, size, offs) = window_offsets(
                     &dev.device,
                     &arena,
                     &graph,
                     &param_offsets,
                     &mut schedule,
-                    &mut scratch,
-                    &sg_win,
+                    &[node.id, in_id],
+                    &[node.id, in_id],
                 );
-                if !sg_fits && !param_anchor {
-                    base =
-                        arena_bind_window_covering_scratch_if_needed(&arena, base, size, scratch);
-                }
-                let out_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    node.id,
-                    &mut base,
-                    &mut size,
-                );
-                let in_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    in_id,
-                    &mut base,
-                    &mut size,
-                );
-                // Re-resolve if staging relocated `base` (stale-offset trap).
-                let out_off = if arena_tensor_in_window(&arena, node.id, base, size) {
-                    arena_local_off_elems(&arena, node.id, base)
-                } else {
-                    out_off
-                };
-                let in_off = if arena_tensor_in_window(&arena, in_id, base, size) {
-                    arena_local_off_elems(&arena, in_id, base)
-                } else {
-                    in_off
-                };
+                let out_off = offs[0];
+                let in_off = offs[1];
                 let p = FusedSwiGLUParams {
                     n_half,
                     outer,
@@ -3946,7 +3643,6 @@ fn compile_static_with(
                         &arena,
                         &graph,
                         &param_offsets,
-                        &mut schedule,
                         &mut scratch,
                         &win_ids,
                     );
@@ -4027,7 +3723,6 @@ fn compile_static_with(
                         &arena,
                         &graph,
                         &param_offsets,
-                        &mut schedule,
                         &mut scratch,
                         &win_ids,
                     );
@@ -4102,7 +3797,6 @@ fn compile_static_with(
                         &arena,
                         &graph,
                         &param_offsets,
-                        &mut schedule,
                         &mut scratch,
                         &win_ids,
                     );
@@ -4377,55 +4071,17 @@ fn compile_static_with(
                     });
                     continue;
                 }
-                let win_ids = [node.id, in_id];
-                let max_binding = dev.device.limits().max_storage_buffer_binding_size;
-                let fits = arena_span_bytes(&arena, &win_ids) <= max_binding;
-                let mut scratch = arena.scratch_off as u64;
-                let (mut base, mut size, param_anchor) = arena_multi_op_window(
+                let (base, size, offs) = window_offsets(
                     &dev.device,
                     &arena,
                     &graph,
                     &param_offsets,
                     &mut schedule,
-                    &mut scratch,
-                    &win_ids,
+                    &[node.id, in_id],
+                    &[in_id, node.id],
                 );
-                if !fits && !param_anchor {
-                    base =
-                        arena_bind_window_covering_scratch_if_needed(&arena, base, size, scratch);
-                }
-                let in_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    in_id,
-                    &mut base,
-                    &mut size,
-                );
-                let out_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    node.id,
-                    &mut base,
-                    &mut size,
-                );
-                let in_off = if arena_tensor_in_window(&arena, in_id, base, size) {
-                    arena_local_off_elems(&arena, in_id, base)
-                } else {
-                    in_off
-                };
-                let out_off = if arena_tensor_in_window(&arena, node.id, base, size) {
-                    arena_local_off_elems(&arena, node.id, base)
-                } else {
-                    out_off
-                };
+                let in_off = offs[0];
+                let out_off = offs[1];
                 let lanes: u32 = match node.shape.dtype() {
                     mahbot_rlx_ir::DType::C64 => 2,
                     mahbot_rlx_ir::DType::C128 => 4,
@@ -4556,7 +4212,6 @@ fn compile_static_with(
                     &arena,
                     &graph,
                     &param_offsets,
-                    &mut schedule,
                     &mut scratch,
                     &win_ids,
                 );
@@ -4634,7 +4289,6 @@ fn compile_static_with(
                     &arena,
                     &graph,
                     &param_offsets,
-                    &mut schedule,
                     &mut scratch,
                     &win_ids,
                 );
@@ -5136,7 +4790,6 @@ fn compile_static_with(
                     &arena,
                     &graph,
                     &param_offsets,
-                    &mut schedule,
                     &mut scratch,
                     &attn_ids,
                 );
@@ -5147,20 +4800,10 @@ fn compile_static_with(
                 let rebase = |base: u64, size: u64, prev: (u32, u32, u32, u32, u32)| {
                     // An operand's offset is in its own element units: f32 words, or a half plane's
                     // two-byte elements, which is what `kv_at` indexes.
-                    let read = |id: NodeId, off: u32| {
-                        if arena_tensor_in_window(&arena, id, base, size) {
-                            arena_local_off_elems(&arena, id, base)
-                        } else {
-                            off
-                        }
-                    };
+                    let read = |id: NodeId, off: u32| in_window_off(&arena, id, base, size, off);
                     let (q, k, v, out, mask) = prev;
                     let (q, k, v) = if let Some((parent, head_width)) = packed_parent {
-                        let p = if arena_tensor_in_window(&arena, parent, base, size) {
-                            arena_local_off_elems(&arena, parent, base)
-                        } else {
-                            q
-                        };
+                        let p = in_window_off(&arena, parent, base, size, q);
                         (
                             p,
                             p.saturating_add(head_width),
@@ -6113,7 +5756,6 @@ fn compile_static_with(
                     &arena,
                     &graph,
                     &param_offsets,
-                    &mut schedule,
                     &mut scratch,
                     &rope_win,
                 );
@@ -6272,55 +5914,17 @@ fn compile_static_with(
                 } else {
                     0u32
                 };
-                let exp_ids = [node.id, in_id];
-                let max_binding = dev.device.limits().max_storage_buffer_binding_size;
-                let exp_fits = arena_span_bytes(&arena, &exp_ids) <= max_binding;
-                let mut scratch = arena.scratch_off as u64;
-                let (mut base, mut size, param_anchor) = arena_multi_op_window(
+                let (base, size, offs) = window_offsets(
                     &dev.device,
                     &arena,
                     &graph,
                     &param_offsets,
                     &mut schedule,
-                    &mut scratch,
-                    &exp_ids,
+                    &[node.id, in_id],
+                    &[in_id, node.id],
                 );
-                if !exp_fits && !param_anchor {
-                    base =
-                        arena_bind_window_covering_scratch_if_needed(&arena, base, size, scratch);
-                }
-                let in_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    in_id,
-                    &mut base,
-                    &mut size,
-                );
-                let out_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    node.id,
-                    &mut base,
-                    &mut size,
-                );
-                let in_off = if arena_tensor_in_window(&arena, in_id, base, size) {
-                    arena_local_off_elems(&arena, in_id, base)
-                } else {
-                    in_off
-                };
-                let out_off = if arena_tensor_in_window(&arena, node.id, base, size) {
-                    arena_local_off_elems(&arena, node.id, base)
-                } else {
-                    out_off
-                };
+                let in_off = offs[0];
+                let out_off = offs[1];
                 let p = ExpandParams {
                     rank: rank as u32,
                     out_total: elems * lanes,
@@ -6434,7 +6038,6 @@ fn compile_static_with(
                     &arena,
                     &graph,
                     &param_offsets,
-                    &mut schedule,
                     &mut scratch,
                     &gather_win,
                 );
@@ -7203,7 +6806,6 @@ fn compile_static_with(
                     &arena,
                     &graph,
                     &param_offsets,
-                    &mut schedule,
                     &mut scratch,
                     &win_ids,
                 );
@@ -7770,7 +7372,6 @@ fn compile_static_with(
                     &arena,
                     &graph,
                     &param_offsets,
-                    &mut schedule,
                     &mut scratch,
                     &win_ids,
                 );
@@ -8828,7 +8429,6 @@ fn compile_static_with(
                         &arena,
                         &graph,
                         &param_offsets,
-                        &mut schedule,
                         &mut scratch,
                         &ct_win,
                     );
@@ -8960,7 +8560,6 @@ fn compile_static_with(
                     &arena,
                     &graph,
                     &param_offsets,
-                    &mut schedule,
                     &mut scratch,
                     &win_ids,
                 );
@@ -9174,7 +8773,6 @@ fn compile_static_with(
                         &arena,
                         &graph,
                         &param_offsets,
-                        &mut schedule,
                         &mut scratch,
                         &ct_win,
                     );
@@ -9291,7 +8889,6 @@ fn compile_static_with(
                     &arena,
                     &graph,
                     &param_offsets,
-                    &mut schedule,
                     &mut scratch,
                     &gn_win,
                 );
@@ -9338,21 +8935,9 @@ fn compile_static_with(
                 );
                 // Same stale-offset trap as LayerNorm: staging gamma/beta can relocate or widen `base` after
                 // `in_off` was resolved, leaving it pointing into the wrong stripe.
-                let in_off = if arena_tensor_in_window(&arena, in_id, base, size) {
-                    arena_local_off_elems(&arena, in_id, base)
-                } else {
-                    in_off
-                };
-                let gamma_off = if arena_tensor_in_window(&arena, gamma_id, base, size) {
-                    arena_local_off_elems(&arena, gamma_id, base)
-                } else {
-                    gamma_off
-                };
-                let beta_off = if arena_tensor_in_window(&arena, beta_id, base, size) {
-                    arena_local_off_elems(&arena, beta_id, base)
-                } else {
-                    beta_off
-                };
+                let in_off = in_window_off(&arena, in_id, base, size, in_off);
+                let gamma_off = in_window_off(&arena, gamma_id, base, size, gamma_off);
+                let beta_off = in_window_off(&arena, beta_id, base, size, beta_off);
                 let out_win = two.then(|| arena_window_for_nodes(&dev.device, &arena, &[node.id]));
                 let p = GroupNormParams {
                     groups_total: n * g,
@@ -9562,7 +9147,6 @@ fn compile_static_with(
                         &arena,
                         &graph,
                         &param_offsets,
-                        &mut schedule,
                         &mut scratch,
                         &win,
                     );
@@ -9820,7 +9404,6 @@ fn compile_static_with(
                         &arena,
                         &graph,
                         &param_offsets,
-                        &mut schedule,
                         &mut scratch,
                         &win,
                     );
@@ -10108,119 +9691,21 @@ fn compile_static_with(
                 let rev = node.inputs[2];
                 let tw_re = node.inputs[3];
                 let tw_im = node.inputs[4];
-                let win_ids = [node.id, state, gate, rev, tw_re, tw_im];
-                let max_binding = dev.device.limits().max_storage_buffer_binding_size;
-                let fits = arena_span_bytes(&arena, &win_ids) <= max_binding;
-                let mut scratch = arena.scratch_off as u64;
-                let (mut base, mut size, param_anchor) = arena_multi_op_window(
+                let (base, size, offs) = window_offsets(
                     &dev.device,
                     &arena,
                     &graph,
                     &param_offsets,
                     &mut schedule,
-                    &mut scratch,
-                    &win_ids,
+                    &[node.id, state, gate, rev, tw_re, tw_im],
+                    &[state, gate, rev, tw_re, tw_im, node.id],
                 );
-                if !fits && !param_anchor {
-                    base =
-                        arena_bind_window_covering_scratch_if_needed(&arena, base, size, scratch);
-                }
-                let state_raw = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    state,
-                    &mut base,
-                    &mut size,
-                );
-                let gate_raw = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    gate,
-                    &mut base,
-                    &mut size,
-                );
-                let rev_raw = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    rev,
-                    &mut base,
-                    &mut size,
-                );
-                let tw_re_raw = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    tw_re,
-                    &mut base,
-                    &mut size,
-                );
-                let tw_im_raw = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    tw_im,
-                    &mut base,
-                    &mut size,
-                );
-                let out_raw = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    node.id,
-                    &mut base,
-                    &mut size,
-                );
-                let state_off = if arena_tensor_in_window(&arena, state, base, size) {
-                    arena_local_off_elems(&arena, state, base)
-                } else {
-                    state_raw
-                };
-                let gate_off = if arena_tensor_in_window(&arena, gate, base, size) {
-                    arena_local_off_elems(&arena, gate, base)
-                } else {
-                    gate_raw
-                };
-                let rev_off = if arena_tensor_in_window(&arena, rev, base, size) {
-                    arena_local_off_elems(&arena, rev, base)
-                } else {
-                    rev_raw
-                };
-                let tw_re_off = if arena_tensor_in_window(&arena, tw_re, base, size) {
-                    arena_local_off_elems(&arena, tw_re, base)
-                } else {
-                    tw_re_raw
-                };
-                let tw_im_off = if arena_tensor_in_window(&arena, tw_im, base, size) {
-                    arena_local_off_elems(&arena, tw_im, base)
-                } else {
-                    tw_im_raw
-                };
-                let out_off = if arena_tensor_in_window(&arena, node.id, base, size) {
-                    arena_local_off_elems(&arena, node.id, base)
-                } else {
-                    out_raw
-                };
+                let state_off = offs[0];
+                let gate_off = offs[1];
+                let rev_off = offs[2];
+                let tw_re_off = offs[3];
+                let tw_im_off = offs[4];
+                let out_off = offs[5];
                 let batch = state_shape.dim(0).unwrap_static() as u32;
                 let half = *n_fft / 2;
                 let p = FftButterflyStageParams {
@@ -10258,55 +9743,17 @@ fn compile_static_with(
                         graph.node(src).shape.dtype()
                     );
                 }
-                let win_ids = [node.id, src];
-                let max_binding = dev.device.limits().max_storage_buffer_binding_size;
-                let fits = arena_span_bytes(&arena, &win_ids) <= max_binding;
-                let mut scratch = arena.scratch_off as u64;
-                let (mut base, mut size, param_anchor) = arena_multi_op_window(
+                let (base, size, offs) = window_offsets(
                     &dev.device,
                     &arena,
                     &graph,
                     &param_offsets,
                     &mut schedule,
-                    &mut scratch,
-                    &win_ids,
+                    &[node.id, src],
+                    &[src, node.id],
                 );
-                if !fits && !param_anchor {
-                    base =
-                        arena_bind_window_covering_scratch_if_needed(&arena, base, size, scratch);
-                }
-                let src_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    src,
-                    &mut base,
-                    &mut size,
-                );
-                let dst_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    node.id,
-                    &mut base,
-                    &mut size,
-                );
-                let src_off = if arena_tensor_in_window(&arena, src, base, size) {
-                    arena_local_off_elems(&arena, src, base)
-                } else {
-                    src_off
-                };
-                let dst_off = if arena_tensor_in_window(&arena, node.id, base, size) {
-                    arena_local_off_elems(&arena, node.id, base)
-                } else {
-                    dst_off
-                };
+                let src_off = offs[0];
+                let dst_off = offs[1];
                 let p = ComplexWirtingerParams {
                     n: elems,
                     a_off: src_off,
@@ -10338,55 +9785,17 @@ fn compile_static_with(
                         graph.node(src).shape.dtype()
                     );
                 }
-                let win_ids = [node.id, src];
-                let max_binding = dev.device.limits().max_storage_buffer_binding_size;
-                let fits = arena_span_bytes(&arena, &win_ids) <= max_binding;
-                let mut scratch = arena.scratch_off as u64;
-                let (mut base, mut size, param_anchor) = arena_multi_op_window(
+                let (base, size, offs) = window_offsets(
                     &dev.device,
                     &arena,
                     &graph,
                     &param_offsets,
                     &mut schedule,
-                    &mut scratch,
-                    &win_ids,
+                    &[node.id, src],
+                    &[src, node.id],
                 );
-                if !fits && !param_anchor {
-                    base =
-                        arena_bind_window_covering_scratch_if_needed(&arena, base, size, scratch);
-                }
-                let src_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    src,
-                    &mut base,
-                    &mut size,
-                );
-                let dst_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    node.id,
-                    &mut base,
-                    &mut size,
-                );
-                let src_off = if arena_tensor_in_window(&arena, src, base, size) {
-                    arena_local_off_elems(&arena, src, base)
-                } else {
-                    src_off
-                };
-                let dst_off = if arena_tensor_in_window(&arena, node.id, base, size) {
-                    arena_local_off_elems(&arena, node.id, base)
-                } else {
-                    dst_off
-                };
+                let src_off = offs[0];
+                let dst_off = offs[1];
                 let p = ComplexWirtingerParams {
                     n: elems,
                     a_off: src_off,
@@ -10438,7 +9847,6 @@ fn compile_static_with(
                     &arena,
                     &graph,
                     &param_offsets,
-                    &mut schedule,
                     &mut scratch,
                     &win,
                 );
@@ -10491,7 +9899,6 @@ fn compile_static_with(
                     &arena,
                     &graph,
                     &param_offsets,
-                    &mut schedule,
                     &mut scratch,
                     &win,
                 );
@@ -10588,60 +9995,19 @@ fn compile_static_with(
 
                 // Bind window over every operand: an absolute offset with an output-only binding is how
                 // FusedResidualLN wrote all zeros on F5-scale arenas. All four must land inside one window.
-                let win_ids = [node.id, data_id, idx_id, upd_id];
-                let max_binding = dev.device.limits().max_storage_buffer_binding_size;
-                let fits = arena_span_bytes(&arena, &win_ids) <= max_binding;
-                let mut scratch = arena.scratch_off as u64;
-                let (mut base, mut size, param_anchor) = arena_multi_op_window(
+                let (base, size, offs) = window_offsets(
                     &dev.device,
                     &arena,
                     &graph,
                     &param_offsets,
                     &mut schedule,
-                    &mut scratch,
-                    &win_ids,
+                    &[node.id, data_id, idx_id, upd_id],
+                    &[data_id, idx_id, upd_id, node.id],
                 );
-                if !fits && !param_anchor {
-                    base =
-                        arena_bind_window_covering_scratch_if_needed(&arena, base, size, scratch);
-                }
-                let mut local_off = |id, base: &mut u64, size: &mut u64| -> u32 {
-                    let off = arena_off_in_bind_window(
-                        &graph,
-                        &param_offsets,
-                        &dev.device,
-                        &arena,
-                        &mut schedule,
-                        &mut scratch,
-                        id,
-                        base,
-                        size,
-                    );
-                    if arena_tensor_in_window(&arena, id, *base, *size) {
-                        arena_local_off_elems(&arena, id, *base)
-                    } else {
-                        off
-                    }
-                };
-                let data_off = local_off(data_id, &mut base, &mut size);
-                let idx_off = local_off(idx_id, &mut base, &mut size);
-                let upd_off = local_off(upd_id, &mut base, &mut size);
-                let dst_off = local_off(node.id, &mut base, &mut size);
-                let data_off = if arena_tensor_in_window(&arena, data_id, base, size) {
-                    arena_local_off_elems(&arena, data_id, base)
-                } else {
-                    data_off
-                };
-                let idx_off = if arena_tensor_in_window(&arena, idx_id, base, size) {
-                    arena_local_off_elems(&arena, idx_id, base)
-                } else {
-                    idx_off
-                };
-                let upd_off = if arena_tensor_in_window(&arena, upd_id, base, size) {
-                    arena_local_off_elems(&arena, upd_id, base)
-                } else {
-                    upd_off
-                };
+                let data_off = offs[0];
+                let idx_off = offs[1];
+                let upd_off = offs[2];
+                let dst_off = offs[3];
 
                 let meta_buf = dev.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("mahbot-rlx-wgpu indexing_nd meta"),
@@ -10775,7 +10141,6 @@ fn compile_static_with(
                         &arena,
                         &graph,
                         &param_offsets,
-                        &mut schedule,
                         &mut scratch,
                         &ids,
                     );
@@ -11200,109 +10565,21 @@ fn compile_static_with(
                 let inner = in_dims[in_dims.len() - 1].unwrap_static() as u32;
                 let total: u32 = in_dims.iter().map(|d| d.unwrap_static() as u32).product();
                 let outer = total / inner.max(1);
-                let win_ids = [node.id, x_id, r_id, bias_id, g_id, b_id];
-                let max_binding = dev.device.limits().max_storage_buffer_binding_size;
-                let fits = arena_span_bytes(&arena, &win_ids) <= max_binding;
-                let mut scratch = arena.scratch_off as u64;
-                let (mut base, mut size, param_anchor) = arena_multi_op_window(
+                let (base, size, offs) = window_offsets(
                     &dev.device,
                     &arena,
                     &graph,
                     &param_offsets,
                     &mut schedule,
-                    &mut scratch,
-                    &win_ids,
+                    &[node.id, x_id, r_id, bias_id, g_id, b_id],
+                    &[x_id, r_id, bias_id, g_id, b_id],
                 );
-                if !fits && !param_anchor {
-                    base =
-                        arena_bind_window_covering_scratch_if_needed(&arena, base, size, scratch);
-                }
-                let in_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    x_id,
-                    &mut base,
-                    &mut size,
-                );
-                let residual_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    r_id,
-                    &mut base,
-                    &mut size,
-                );
-                let bias_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    bias_id,
-                    &mut base,
-                    &mut size,
-                );
-                let gamma_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    g_id,
-                    &mut base,
-                    &mut size,
-                );
-                let beta_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    b_id,
-                    &mut base,
-                    &mut size,
-                );
+                let in_off = offs[0];
+                let residual_off = offs[1];
+                let bias_off = offs[2];
+                let gamma_off = offs[3];
+                let beta_off = offs[4];
                 let out_off = arena_local_off_elems(&arena, node.id, base);
-                let in_off = if arena_tensor_in_window(&arena, x_id, base, size) {
-                    arena_local_off_elems(&arena, x_id, base)
-                } else {
-                    in_off
-                };
-                let residual_off = if arena_tensor_in_window(&arena, r_id, base, size) {
-                    arena_local_off_elems(&arena, r_id, base)
-                } else {
-                    residual_off
-                };
-                let bias_off = if arena_tensor_in_window(&arena, bias_id, base, size) {
-                    arena_local_off_elems(&arena, bias_id, base)
-                } else {
-                    bias_off
-                };
-                let gamma_off = if arena_tensor_in_window(&arena, g_id, base, size) {
-                    arena_local_off_elems(&arena, g_id, base)
-                } else {
-                    gamma_off
-                };
-                let beta_off = if arena_tensor_in_window(&arena, b_id, base, size) {
-                    arena_local_off_elems(&arena, b_id, base)
-                } else {
-                    beta_off
-                };
-                let out_off = if arena_tensor_in_window(&arena, node.id, base, size) {
-                    arena_local_off_elems(&arena, node.id, base)
-                } else {
-                    out_off
-                };
                 let p = FusedResidualLnParams {
                     outer,
                     inner,
@@ -11336,78 +10613,21 @@ fn compile_static_with(
                 let inner = in_dims[in_dims.len() - 1].unwrap_static() as u32;
                 let total: u32 = in_dims.iter().map(|d| d.unwrap_static() as u32).product();
                 let outer = total / inner.max(1);
-                let win_ids = [node.id, x_id, r_id, bias_id, g_id, b_id];
-                let max_binding = dev.device.limits().max_storage_buffer_binding_size;
-                let fits = arena_span_bytes(&arena, &win_ids) <= max_binding;
-                let mut scratch = arena.scratch_off as u64;
-                let (mut base, mut size, param_anchor) = arena_multi_op_window(
+                let (base, size, offs) = window_offsets(
                     &dev.device,
                     &arena,
                     &graph,
                     &param_offsets,
                     &mut schedule,
-                    &mut scratch,
-                    &win_ids,
+                    &[node.id, x_id, r_id, bias_id, g_id, b_id],
+                    &[x_id, r_id, bias_id, g_id, b_id],
                 );
-                if !fits && !param_anchor {
-                    base =
-                        arena_bind_window_covering_scratch_if_needed(&arena, base, size, scratch);
-                }
-                let in_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    x_id,
-                    &mut base,
-                    &mut size,
-                );
-                let residual_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    r_id,
-                    &mut base,
-                    &mut size,
-                );
-                let bias_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    bias_id,
-                    &mut base,
-                    &mut size,
-                );
-                let gamma_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    g_id,
-                    &mut base,
-                    &mut size,
-                );
-                let beta_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    b_id,
-                    &mut base,
-                    &mut size,
-                );
+                let in_off = offs[0];
+                let residual_off = offs[1];
+                let bias_off = offs[2];
+                let gamma_off = offs[3];
+                let beta_off = offs[4];
+                let out_off = arena_local_off_elems(&arena, node.id, base);
                 let p = FusedResidualRmsNormParams {
                     outer,
                     inner,
@@ -11416,7 +10636,7 @@ fn compile_static_with(
                     bias_off,
                     gamma_off,
                     beta_off,
-                    out_off: arena_local_off_elems(&arena, node.id, base),
+                    out_off,
                     eps_bits: eps.to_bits(),
                     has_bias: if *has_bias { 1 } else { 0 },
                     _p0: 0,
@@ -11446,72 +10666,19 @@ fn compile_static_with(
                     .map(|d| d.unwrap_static())
                     .collect();
                 let lead_pack = ada_modulation_lead_pack(&x_dims, &mod_dims);
-                let win_ids = [node.id, x_id, scale_id, shift_id];
-                let max_binding = dev.device.limits().max_storage_buffer_binding_size;
-                let fits = arena_span_bytes(&arena, &win_ids) <= max_binding;
-                let mut scratch = arena.scratch_off as u64;
-                let (mut base, mut size, param_anchor) = arena_multi_op_window(
+                let (base, size, offs) = window_offsets(
                     &dev.device,
                     &arena,
                     &graph,
                     &param_offsets,
                     &mut schedule,
-                    &mut scratch,
-                    &win_ids,
+                    &[node.id, x_id, scale_id, shift_id],
+                    &[x_id, scale_id, shift_id],
                 );
-                if !fits && !param_anchor {
-                    base =
-                        arena_bind_window_covering_scratch_if_needed(&arena, base, size, scratch);
-                }
-                let in_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    x_id,
-                    &mut base,
-                    &mut size,
-                );
-                let scale_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    scale_id,
-                    &mut base,
-                    &mut size,
-                );
-                let shift_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    shift_id,
-                    &mut base,
-                    &mut size,
-                );
+                let in_off = offs[0];
+                let scale_off = offs[1];
+                let shift_off = offs[2];
                 let out_off = arena_local_off_elems(&arena, node.id, base);
-                let in_off = if arena_tensor_in_window(&arena, x_id, base, size) {
-                    arena_local_off_elems(&arena, x_id, base)
-                } else {
-                    in_off
-                };
-                let scale_off = if arena_tensor_in_window(&arena, scale_id, base, size) {
-                    arena_local_off_elems(&arena, scale_id, base)
-                } else {
-                    scale_off
-                };
-                let shift_off = if arena_tensor_in_window(&arena, shift_id, base, size) {
-                    arena_local_off_elems(&arena, shift_id, base)
-                } else {
-                    shift_off
-                };
                 let p = AdaLayerNormParams {
                     outer,
                     inner,
@@ -11547,72 +10714,19 @@ fn compile_static_with(
                     .map(|d| d.unwrap_static())
                     .collect();
                 let lead_pack = ada_modulation_lead_pack(&x_dims, &gate_dims);
-                let win_ids = [node.id, x_id, y_id, gate_id];
-                let max_binding = dev.device.limits().max_storage_buffer_binding_size;
-                let fits = arena_span_bytes(&arena, &win_ids) <= max_binding;
-                let mut scratch = arena.scratch_off as u64;
-                let (mut base, mut size, param_anchor) = arena_multi_op_window(
+                let (base, size, offs) = window_offsets(
                     &dev.device,
                     &arena,
                     &graph,
                     &param_offsets,
                     &mut schedule,
-                    &mut scratch,
-                    &win_ids,
+                    &[node.id, x_id, y_id, gate_id],
+                    &[x_id, y_id, gate_id],
                 );
-                if !fits && !param_anchor {
-                    base =
-                        arena_bind_window_covering_scratch_if_needed(&arena, base, size, scratch);
-                }
-                let x_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    x_id,
-                    &mut base,
-                    &mut size,
-                );
-                let y_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    y_id,
-                    &mut base,
-                    &mut size,
-                );
-                let gate_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    gate_id,
-                    &mut base,
-                    &mut size,
-                );
+                let x_off = offs[0];
+                let y_off = offs[1];
+                let gate_off = offs[2];
                 let out_off = arena_local_off_elems(&arena, node.id, base);
-                let x_off = if arena_tensor_in_window(&arena, x_id, base, size) {
-                    arena_local_off_elems(&arena, x_id, base)
-                } else {
-                    x_off
-                };
-                let y_off = if arena_tensor_in_window(&arena, y_id, base, size) {
-                    arena_local_off_elems(&arena, y_id, base)
-                } else {
-                    y_off
-                };
-                let gate_off = if arena_tensor_in_window(&arena, gate_id, base, size) {
-                    arena_local_off_elems(&arena, gate_id, base)
-                } else {
-                    gate_off
-                };
                 let p = GatedResidualParams {
                     outer,
                     inner,

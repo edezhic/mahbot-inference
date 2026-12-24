@@ -2449,6 +2449,16 @@ fn arena_tensor_in_window(arena: &Arena, id: NodeId, base: u64, size: u64) -> bo
     src >= base && src.saturating_add(len) <= base.saturating_add(size)
 }
 
+/// Re-resolve `id`'s offset against the final bind window after staging may have relocated or
+/// widened it.
+fn in_window_off(arena: &Arena, id: NodeId, base: u64, size: u64, off: u32) -> u32 {
+    if arena_tensor_in_window(arena, id, base, size) {
+        arena_local_off_elems(arena, id, base)
+    } else {
+        off
+    }
+}
+
 fn arena_tensors_overlap(arena: &Arena, a: NodeId, b: NodeId) -> bool {
     if a == b {
         return true;
@@ -2660,7 +2670,6 @@ fn arena_multi_op_window(
     arena: &Arena,
     graph: &Graph,
     param_offsets: &HashMap<String, NodeId>,
-    _schedule: &mut Vec<Step>,
     scratch: &mut u64,
     ids: &[NodeId],
 ) -> (u64, u64, bool) {
