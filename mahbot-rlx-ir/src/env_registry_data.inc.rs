@@ -8,7 +8,6 @@
         summary: "Arena buffer alignment in bytes (default 64)",
         kind: EnvKind::U64,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("cpu"),
     },
     EnvVarEntry {
@@ -17,7 +16,6 @@
         summary: "Give every tensor its own arena slot; disables slot reuse",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("cpu"),
     },
     EnvVarEntry {
@@ -26,7 +24,6 @@
         summary: "Ignore the shipped per-arch dispatch tuning rows (user cache still applies)",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Tooling,
     },
     EnvVarEntry {
@@ -35,7 +32,6 @@
         summary: "Share one copy of each read-only weight across a scope's CPU executables, in files of the temp directory (default on; set 0 to opt out)",
         kind: EnvKind::BoolOr { default: true },
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("cpu"),
     },
     EnvVarEntry {
@@ -44,7 +40,6 @@
         summary: "Always use the f16 weight mirror (default: only past the binding-size limit)",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -53,7 +48,6 @@
         summary: "Pretend the adapter cannot hold 16-bit storage, so a resident plane keeps the 32-bit cache (the announced fallback)",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -62,7 +56,6 @@
         summary: "Pin columns per workgroup for wgpu decode GEMV (64 / 32 / 16 / 8)",
         kind: EnvKind::U64,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -71,7 +64,6 @@
         summary: "Panic when a fold writes two of its own targets into the same arena bytes (set this in CI; a printed hazard ships as a plausible cosine)",
         kind: EnvKind::Bool,
         stability: EnvStability::Public,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -80,7 +72,6 @@
         summary: "Keep packed GGUF weights inside a small graph's activation arena instead of a weight buffer other executables can share",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -89,7 +80,6 @@
         summary: "Use the tiled matmul for m <= 4 too, instead of the decode GEMV kernel",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -98,7 +88,6 @@
         summary: "Turn off the graphics memory planner's elementwise in-place rule — a chain like conv → bias-add → activation gets two blocks instead of one; the A/B arm for the rule's exactness and arena reading",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -107,7 +96,6 @@
         summary: "First step RLX_WGPU_SNAPSHOT reports (default 1); the prefix still runs, so values stay real",
         kind: EnvKind::U64,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -116,7 +104,6 @@
         summary: "Last step RLX_WGPU_SNAPSHOT reports (default = all); bounds the O(n^2) replay to a window",
         kind: EnvKind::U64,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -125,7 +112,6 @@
         summary: "Dump the memory plan (offset/size/op/live-range, sorted by offset) to stderr; print-only, so the failing layout is unchanged",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("cpu"),
     },
     EnvVarEntry {
@@ -134,7 +120,6 @@
         summary: "Pin slot reuse for selected op kinds only, e.g. Transpose,Narrow:0-9 (narrows down which op's reuse a backend mis-executes)",
         kind: EnvKind::String,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("cpu"),
     },
     EnvVarEntry {
@@ -143,7 +128,6 @@
         summary: "Log the arena byte range each CPU thunk dirties (finds slot aliasing/overruns)",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("cpu"),
     },
     EnvVarEntry {
@@ -152,7 +136,6 @@
         summary: "Print CPU attention thunk selection and shapes",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Tooling,
     },
     EnvVarEntry {
@@ -161,7 +144,6 @@
         summary: "Bench dispatch overhead only, skipping the compute",
         kind: EnvKind::String,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Tooling,
     },
     EnvVarEntry {
@@ -170,7 +152,6 @@
         summary: "Panic when a BLAS operand overlaps its destination (finds arena slot aliasing)",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("cpu"),
     },
     EnvVarEntry {
@@ -179,7 +160,6 @@
         summary: "Hoist param-invariant subgraph into prepare-once graph",
         kind: EnvKind::Bool,
         stability: EnvStability::Public,
-        aliases: &[],
         layer: EnvLayer::Compile,
     },
     EnvVarEntry {
@@ -188,7 +168,6 @@
         summary: "Accumulate the CPU matmul K-reduction in f64 (precision/validated mode; default-off, vendor-BLAS fast path untouched)",
         kind: EnvKind::Bool,
         stability: EnvStability::Public,
-        aliases: &[],
         layer: EnvLayer::Backend("cpu"),
     },
     EnvVarEntry {
@@ -197,7 +176,6 @@
         summary: "Also print this flat element index when dumping a diverging node",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Tooling,
     },
     EnvVarEntry {
@@ -206,7 +184,6 @@
         summary: "Print per-node max|x| and nonzero counts during execution",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Tooling,
     },
     EnvVarEntry {
@@ -215,7 +192,6 @@
         summary: "Cap how many nodes the CPU dump writes (default 2000)",
         kind: EnvKind::U64,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Tooling,
     },
     EnvVarEntry {
@@ -224,7 +200,6 @@
         summary: "Log host custom-op staging (onnx.* dtype bridge) on GPU backends",
         kind: EnvKind::Bool,
         stability: EnvStability::Public,
-        aliases: &[],
         layer: EnvLayer::Runtime,
     },
     EnvVarEntry {
@@ -233,7 +208,6 @@
         summary: "Print each wgpu execution step as it runs",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Runtime,
     },
     EnvVarEntry {
@@ -242,7 +216,6 @@
         summary: "Runtime NaN/Inf localizer (1 or abort)",
         kind: EnvKind::Enum(&["", "1", "abort"]),
         stability: EnvStability::Public,
-        aliases: &[],
         layer: EnvLayer::Runtime,
     },
     EnvVarEntry {
@@ -251,7 +224,6 @@
         summary: "Decompose fusion regions back to primitives before lowering",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Tooling,
     },
     EnvVarEntry {
@@ -260,7 +232,6 @@
         summary: "Cache dequantized weights; set 0 to disable caching entirely",
         kind: EnvKind::Path,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Tooling,
     },
     EnvVarEntry {
@@ -269,7 +240,6 @@
         summary: "Opt in to the direct (non-im2col) convolution path",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Tooling,
     },
     EnvVarEntry {
@@ -278,7 +248,6 @@
         summary: "Skip Conv+Bias+Act fusion",
         kind: EnvKind::Bool,
         stability: EnvStability::Public,
-        aliases: &[],
         layer: EnvLayer::Compile,
     },
     EnvVarEntry {
@@ -287,7 +256,6 @@
         summary: "Disable the Nomic-embed fusion pattern for an A/B",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Tooling,
     },
     EnvVarEntry {
@@ -296,7 +264,6 @@
         summary: "Print legalize/dispatch report during compile (1 = on)",
         kind: EnvKind::Bool,
         stability: EnvStability::Public,
-        aliases: &[],
         layer: EnvLayer::Compile,
     },
     EnvVarEntry {
@@ -305,17 +272,7 @@
         summary: "Enable whole-transformer-layer fusion",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Tooling,
-    },
-    EnvVarEntry {
-        name: "RLX_ENV_DEPRECATIONS",
-        group: "debug",
-        summary: "Emit one-shot messages when deprecated RLX_* aliases are used",
-        kind: EnvKind::Bool,
-        stability: EnvStability::Public,
-        aliases: &[],
-        layer: EnvLayer::Runtime,
     },
     EnvVarEntry {
         name: "RLX_FAST_CONV",
@@ -323,7 +280,6 @@
         summary: "CPU Conv2d im2col+BLAS path (default on; set 0 for scalar nested loops)",
         kind: EnvKind::BoolOr { default: true },
         stability: EnvStability::Public,
-        aliases: &[],
         layer: EnvLayer::Backend("cpu"),
     },
     EnvVarEntry {
@@ -332,7 +288,6 @@
         summary: "Which FFT a default (Native) Op::Fft runs: native (each backend's own, fastest), portable (pocketfft as the Linux x86-64 SciPy wheel: the same bits on every device), scipy (this platform's scipy.fft), pocketfft-nofma",
         kind: EnvKind::Enum(&["native", "portable", "scipy", "pocketfft-nofma"]),
         stability: EnvStability::Public,
-        aliases: &[],
         layer: EnvLayer::Compile,
     },
     EnvVarEntry {
@@ -341,7 +296,6 @@
         summary: "Rayon-parallelize the CPU FFT batch loop; set 0 to serialize",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Tooling,
     },
     EnvVarEntry {
@@ -350,7 +304,6 @@
         summary: "Radix-4 CPU FFT for pure powers of four; set 0 to disable",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Tooling,
     },
     EnvVarEntry {
@@ -359,7 +312,6 @@
         summary: "Emit one fused kernel for the batched FK path",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Tooling,
     },
     EnvVarEntry {
@@ -368,7 +320,6 @@
         summary: "Report how many Conv3D epilogue folds extended a live range (absorbed / read-through)",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Compile,
     },
     EnvVarEntry {
@@ -377,7 +328,6 @@
         summary: "Keep software adapters (llvmpipe, WARP) instead of skipping them",
         kind: EnvKind::Bool,
         stability: EnvStability::Public,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -386,7 +336,6 @@
         summary: "Write every shader module's WGSL source to this directory (native only)",
         kind: EnvKind::Path,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Tooling,
     },
     EnvVarEntry {
@@ -395,7 +344,6 @@
         summary: "CPU backend computes with the portable arithmetic (mahbot_rlx_cpu::config::portable)",
         kind: EnvKind::Bool,
         stability: EnvStability::Public,
-        aliases: &[],
         layer: EnvLayer::Runtime,
     },
     EnvVarEntry {
@@ -404,7 +352,6 @@
         summary: "x86-64 vector level this process may use: `baseline` caps at SSE4/AVX1 with no AVX2 or FMA (Ivy Bridge class) and keeps every BLAS entry and Accelerate vForce transcendental on RLX's own baseline route instead of a vendor library, `full` (or unset) uses what the processor reports; latched for the process and a malformed value refuses the process",
         kind: EnvKind::Enum(&["baseline", "full"]),
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("cpu"),
     },
     EnvVarEntry {
@@ -413,7 +360,6 @@
         summary: "CPU: allow the linked vendor library to serve CBLAS entries and Accelerate vForce transcendentals; 0 keeps both on RLX's own route (a stock Windows build links none); any set value screens a record take",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("cpu"),
     },
     EnvVarEntry {
@@ -422,7 +368,6 @@
         summary: "Fixed device and kernel choices instead of host-dependent ones (see mahbot_rlx_ir::reproducible)",
         kind: EnvKind::Bool,
         stability: EnvStability::Public,
-        aliases: &[],
         layer: EnvLayer::Runtime,
     },
     EnvVarEntry {
@@ -431,7 +376,6 @@
         summary: "Sequence length above which attention fusion engages",
         kind: EnvKind::U64,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Compile,
     },
     EnvVarEntry {
@@ -440,7 +384,6 @@
         summary: "Merge parallel region slices into BatchElementwiseRegion; 0 disables",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Compile,
     },
     EnvVarEntry {
@@ -449,7 +392,6 @@
         summary: "Fold ResizeNearest2x into the ElementwiseRegion prologue; 0 disables",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Compile,
     },
     EnvVarEntry {
@@ -458,7 +400,6 @@
         summary: "Disable sparse conditional constant propagation (A/B the pass)",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Compile,
     },
     EnvVarEntry {
@@ -467,7 +408,6 @@
         summary: "Print fusion pass before/after report",
         kind: EnvKind::Bool,
         stability: EnvStability::Public,
-        aliases: &[],
         layer: EnvLayer::Compile,
     },
     EnvVarEntry {
@@ -476,7 +416,6 @@
         summary: "aarch64 NEON or x86-64 SSE4.1: a batch of 2..=8 rows against one packed Q4_K or Q6_K weight is dotted from one read and one unpack of each block, instead of the f32 tile route; 0 restores the tile route for an A/B take",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("cpu"),
     },
     EnvVarEntry {
@@ -485,7 +424,6 @@
         summary: "Use the legacy GGUF matmul dispatch instead of gguf_matmul_bt_dispatch",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Tooling,
     },
     EnvVarEntry {
@@ -494,7 +432,6 @@
         summary: "CPU: decode a packed weight row straight into the destination's f32 slab instead of a per-block staging copy, and decode Q4_K with fixed-size slices, the inlined scale/minimum unpack and a four-lane store; 0 keeps the staged reference decode",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Tooling,
     },
     EnvVarEntry {
@@ -503,7 +440,6 @@
         summary: "CPU: dequantise a packed weight a tile of rows at a time and hand each tile to the vendor BLAS for every multi-row (m > 1) multiply; 0 keeps the fused dequant-and-dot GEMM",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Tooling,
     },
     EnvVarEntry {
@@ -512,7 +448,6 @@
         summary: "Trace GGUF header and tensor parsing",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Tooling,
     },
     EnvVarEntry {
@@ -521,7 +456,6 @@
         summary: "Path to the persisted GPU dispatch tuning cache (measured wgpu matmul winners per arch/shape-bucket); unset = under $XDG_CACHE_HOME",
         kind: EnvKind::Path,
         stability: EnvStability::Public,
-        aliases: &[],
         layer: EnvLayer::Tooling,
     },
     EnvVarEntry {
@@ -530,7 +464,6 @@
         summary: "Force full-arena mirror for indexing host-fallback (bisect; slow on discrete GPUs)",
         kind: EnvKind::Bool,
         stability: EnvStability::Public,
-        aliases: &[],
         layer: EnvLayer::Runtime,
     },
     EnvVarEntry {
@@ -539,7 +472,6 @@
         summary: "Write a full pipeline IR dump to this path prefix or directory",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Tooling,
     },
     EnvVarEntry {
@@ -548,7 +480,6 @@
         summary: "Keep fused ElementwiseRegion nodes through lowering",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Tooling,
     },
     EnvVarEntry {
@@ -557,7 +488,6 @@
         summary: "common|native|force_common|force_native kernel dispatch policy",
         kind: EnvKind::Enum(&["common", "native", "force_common", "force_native"]),
         stability: EnvStability::Public,
-        aliases: &[],
         layer: EnvLayer::Compile,
     },
     EnvVarEntry {
@@ -566,7 +496,6 @@
         summary: "Static provable NaN/Inf lint during compile",
         kind: EnvKind::Bool,
         stability: EnvStability::Public,
-        aliases: &[],
         layer: EnvLayer::Compile,
     },
     EnvVarEntry {
@@ -575,7 +504,6 @@
         summary: "Log why an F64 graph was left unlowered (no double-single form) on a GPU backend",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Compile,
     },
     EnvVarEntry {
@@ -584,7 +512,6 @@
         summary: "Force host-staged MLX DequantMatMul on all GPU backends",
         kind: EnvKind::Bool,
         stability: EnvStability::Public,
-        aliases: &[],
         layer: EnvLayer::Runtime,
     },
     EnvVarEntry {
@@ -593,7 +520,6 @@
         summary: "Disable fold_strided_bmm (attention matmuls read Q/K/V through strided views of the qkv projection)",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -602,7 +528,6 @@
         summary: "Keep TransformRegion/BatchElementwiseRegion in MIR for native lowering",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Compile,
     },
     EnvVarEntry {
@@ -611,7 +536,6 @@
         summary: "Disable the FKL fusion passes",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Compile,
     },
     EnvVarEntry {
@@ -620,7 +544,6 @@
         summary: "Disable compile-time IO-gated peaks-only fusion",
         kind: EnvKind::Bool,
         stability: EnvStability::Public,
-        aliases: &[],
         layer: EnvLayer::Compile,
     },
     EnvVarEntry {
@@ -629,7 +552,6 @@
         summary: "Force FK regions to decompose rather than lower natively",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Tooling,
     },
     EnvVarEntry {
@@ -638,7 +560,6 @@
         summary: "Opt out of sharing one matmul across consumers of the same input",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Tooling,
     },
     EnvVarEntry {
@@ -647,7 +568,6 @@
         summary: "Minimum element count before an op dispatches in parallel",
         kind: EnvKind::U64,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("cpu"),
     },
     EnvVarEntry {
@@ -656,7 +576,6 @@
         summary: "Print wall time for each compiler phase",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Tooling,
     },
     EnvVarEntry {
@@ -665,7 +584,6 @@
         summary: "Re-derive every memory-plan offset with the O(N^3) candidate scan and assert the sweep agrees",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Compile,
     },
     EnvVarEntry {
@@ -674,7 +592,6 @@
         summary: "CPU scratch starts as 0xFF (NaN) instead of zeros, at allocation and before each run, so unwritten outputs read NaN",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("cpu"),
     },
     EnvVarEntry {
@@ -683,7 +600,6 @@
         summary: "Report time spent compiling each LIR kernel",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Tooling,
     },
     EnvVarEntry {
@@ -692,7 +608,6 @@
         summary: "Time each thunk to see which ops dominate a step",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Tooling,
     },
     EnvVarEntry {
@@ -701,7 +616,6 @@
         summary: "Opt out of the default: a missing device is a test FAILURE, not a silent skip (RLX_REQUIRE_DEVICE=0 on a host run without one)",
         kind: EnvKind::Bool,
         stability: EnvStability::Public,
-        aliases: &[],
         layer: EnvLayer::Tooling,
     },
     EnvVarEntry {
@@ -710,7 +624,6 @@
         summary: "Sequence length above which SDPA switches from NEON dots to BLAS sgemm",
         kind: EnvKind::U64,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("cpu"),
     },
     EnvVarEntry {
@@ -719,7 +632,6 @@
         summary: "Remove transposes that cancel / compose / fold / sink through elementwise ops",
         kind: EnvKind::Bool,
         stability: EnvStability::Public,
-        aliases: &[],
         layer: EnvLayer::Compile,
     },
     EnvVarEntry {
@@ -728,7 +640,6 @@
         summary: "Materialise step-invariant weight packs once and skip after; `=0` opts out",
         kind: EnvKind::Bool,
         stability: EnvStability::Public,
-        aliases: &[],
         layer: EnvLayer::Compile,
     },
     EnvVarEntry {
@@ -737,7 +648,6 @@
         summary: "Write a Perfetto trace to this path",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Tooling,
     },
     EnvVarEntry {
@@ -746,7 +656,6 @@
         summary: "Print each CPU thunk as it executes",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Tooling,
     },
     EnvVarEntry {
@@ -755,7 +664,6 @@
         summary: "CPU vmath exp/tanh/log/sqrt: use Accelerate/libm accurate path (default 0 = SIMD *_fast)",
         kind: EnvKind::BoolOr { default: false },
         stability: EnvStability::Public,
-        aliases: &[],
         layer: EnvLayer::Backend("cpu"),
     },
     EnvVarEntry {
@@ -764,7 +672,6 @@
         summary: "Extra runtime logging",
         kind: EnvKind::Bool,
         stability: EnvStability::Public,
-        aliases: &[],
         layer: EnvLayer::Runtime,
     },
     EnvVarEntry {
@@ -773,7 +680,6 @@
         summary: "Trace each wgpu dispatch as it is submitted",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -782,7 +688,6 @@
         summary: "Warn instead of refusing when the activation arena would be striped across buffers (wrong results)",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -791,7 +696,6 @@
         summary: "Report which tensors dominate the activation arena after planning",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -800,7 +704,6 @@
         summary: "Print a compile's phase breakdown: unfuse, plan, arena, init, steps (the schedule and its bind groups), and restarts when the lowering compiled twice",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -809,7 +712,6 @@
         summary: "Run Concat on the host instead of a wgpu kernel",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -818,7 +720,6 @@
         summary: "Force the one-element-per-thread Conv3D kernel instead of the 4-channel tiled one",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -827,7 +728,6 @@
         summary: "Store conv3d/group-norm activations as packed f16 (half the arena; f32 math, labels may differ slightly; a graph that already declares f16 is left alone)",
         kind: EnvKind::Bool,
         stability: EnvStability::Public,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -836,7 +736,6 @@
         summary: "Tile Conv3D over four output channels per thread instead of eight (conv3d_ctile_w4, not conv3d_ctile_w4c8)",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -845,7 +744,6 @@
         summary: "Keep an element-wise max over a 2-D 3x3 conv's output as its own pass instead of taking it in the conv's store (rlx_wgpu.conv3d_k3)",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -854,7 +752,6 @@
         summary: "Run 2-D 3x3 Conv3D (kernel [1,3,3], pad [0,1,1]) on the eight-channel tile instead of conv3d_k3_c8 (weights in workgroup memory)",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -863,7 +760,6 @@
         summary: "Tile Conv3D over one W position per thread instead of four (conv3d_ctile, not conv3d_ctile_w4)",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -872,7 +768,6 @@
         summary: "Tile Conv3D over two W positions per thread instead of four (conv3d_ctile_w2, not conv3d_ctile_w4)",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
 
@@ -882,7 +777,6 @@
         summary: "Accelerated conv routes on wgpu — im2col+GEMM, the mirrored 1-D tiled lift, the 1×1 pointwise GEMM (default on; `=0` restores the plain routing)",
         kind: EnvKind::BoolOr { default: true },
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -891,7 +785,6 @@
         summary: "The cooperative implicit-GEMM convolution — the direct entry's 32×32 f32 tile with B gathered through the conv's taps instead of an im2col panel (default on; `=0` restores the im2col/tiled/direct routing)",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -900,7 +793,6 @@
         summary: "Shortest output extent the cooperative implicit-GEMM conv is admitted at (default 4800, the measured crossover against im2col+GEMM)",
         kind: EnvKind::U64,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -909,7 +801,6 @@
         summary: "Disable f16 cooperative-matrix matmul on Vulkan",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -918,7 +809,6 @@
         summary: "Re-enable f16 cooperative-matrix matmul on Vulkan (at your risk)",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -927,7 +817,6 @@
         summary: "Force the wide cooperative-matrix tile",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -936,7 +825,6 @@
         summary: "Keep cooperative tensor cores at large N instead of falling back",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -945,7 +833,6 @@
         summary: "Use coopLoadT on B at N > 768 instead of coopLoad",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -954,7 +841,6 @@
         summary: "Disable automatic selection of the wide cooperative tile",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -963,7 +849,6 @@
         summary: "Accumulate cooperative f16 matmul in f16 instead of f32",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -972,7 +857,6 @@
         summary: "Oscillation threshold for cooperative tile selection (default 0.35)",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -981,7 +865,6 @@
         summary: "Refuse cooperative-matrix self-checks: all refuses every kernel, a kernel's shader name (or a comma-separated list) just those, so the fallback route a refusal names can be demonstrated",
         kind: EnvKind::String,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -990,7 +873,6 @@
         summary: "Print each cooperative-matrix self-check's zero count, max delta and verdict",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -999,7 +881,6 @@
         summary: "Extra wgpu diagnostics and validation",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1008,7 +889,6 @@
         summary: "Report when an attention output aliases its Q/K/V input",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1017,7 +897,6 @@
         summary: "Report the attention mask shape and kind chosen",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1026,7 +905,6 @@
         summary: "Print a histogram of op kinds after compilation",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1035,7 +913,6 @@
         summary: "Also print this flat element index when dumping node stats",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1044,7 +921,6 @@
         summary: "Comma-separated node ids to dump",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1053,7 +929,6 @@
         summary: "Dump graph inputs before running",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1062,7 +937,6 @@
         summary: "Dump per-node output buffers for cross-backend diffing",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1071,7 +945,6 @@
         summary: "Cap how many nodes the wgpu dump writes (default 40)",
         kind: EnvKind::U64,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1080,7 +953,6 @@
         summary: "Dump the tail of each buffer rather than the head",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1089,7 +961,6 @@
         summary: "Store wgpu weights in f16 to halve weight bandwidth",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1098,7 +969,6 @@
         summary: "Trace GPU-handle feed wiring and per-step input staging",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1107,7 +977,6 @@
         summary: "Force f32 cooperative matrices (unreliable on RTX, which lacks 8x8 f32)",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1116,7 +985,6 @@
         summary: "Re-upload graph inputs every run instead of reusing device copies",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1125,7 +993,6 @@
         summary: "Bisect lever: puts every multi-row packed (`Op::DequantMatMul`) multiply back on the row-grouped tile instead of the cooperative-matrix tile, which is the route those shapes had before that arm existed",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1134,7 +1001,6 @@
         summary: "Bisect lever: puts the cooperative-matrix tile's last row group back on the full 32 rows instead of the 16-row short form, which is the dispatch those shapes had before the tail existed",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1143,7 +1009,6 @@
         summary: "One-row packed GEMV output: store the row straight into the arena slot instead of a pooled slab plus a copy dispatch (0 restores the slab, which is how the saving is re-taken)",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1152,7 +1017,6 @@
         summary: "One-row packed GEMV: the subgroup arm's ILP entry (WIDE_ILP columns a subgroup, an independent accumulator each) instead of one column a subgroup; 0 re-takes that form's saving",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1161,7 +1025,6 @@
         summary: "Reuse a packed multiply's uniform buffer and bind group across frames instead of creating, writing and grouping them every dispatch; 0 rebuilds them each time",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1170,7 +1033,6 @@
         summary: "One-row packed GEMV reduction: 1/true/yes/on = subgroup arm (dequant_gemv_wide), 0/false/off/no/shared = workgroup-memory dequant_gemv_tiled; unset keeps the measured default (1). The subgroup arm is never taken on a Metal GPU that is not Apple silicon, where it produces wrong results",
         kind: EnvKind::Enum(&["1", "true", "yes", "on", "0", "shared", "false", "off", "no"]),
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1179,7 +1041,6 @@
         summary: "Force GatedDeltaNet host fallback on wgpu (skip WGSL)",
         kind: EnvKind::Bool,
         stability: EnvStability::Public,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1188,7 +1049,6 @@
         summary: "Force ND indexing (GatherND/GatherElements/Scatter*) to the CPU host route",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1197,7 +1057,6 @@
         summary: "Route buffer-to-buffer copies through the host",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1206,7 +1065,6 @@
         summary: "Minimum output channels before im2col is used (default 64)",
         kind: EnvKind::U64,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1215,7 +1073,6 @@
         summary: "Minimum K before im2col is used (default 256)",
         kind: EnvKind::U64,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1224,7 +1081,6 @@
         summary: "Most one chunk of an im2col col panel may reserve, in bytes; the panel is cut over the output's spatial axis into whole 32-column tiles to fit, so the reservation stops following the conv's extent (default 16 MiB, 0 lifts the cap and books the whole panel)",
         kind: EnvKind::U64,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1233,7 +1089,6 @@
         summary: "Minimum spatial extent before im2col is used (default 1, so every extent; the K, channel and group floors still gate, and the 1×1 pointwise route has its own bar)",
         kind: EnvKind::U64,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1242,7 +1097,6 @@
         summary: "Allow buffers past the conservative wgpu size limit",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1251,7 +1105,6 @@
         summary: "Restrict wgpu matmul to f32, disabling f16 paths",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1260,7 +1113,6 @@
         summary: "Legacy wgpu NaN trace (prefer RLX_DEBUG_NANS)",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1269,7 +1121,6 @@
         summary: "Disable f16 cooperative matrices in the wgpu Vulkan backend",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1278,7 +1129,6 @@
         summary: "Disable f32 cooperative matrices",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1287,7 +1137,6 @@
         summary: "Keep a dense square attention step off the cooperative f16/f32-accumulator form (the chunked three-pass square), leaving the band walk or the fused kernel",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1296,7 +1145,6 @@
         summary: "Skip the cooperative-matrix self-check and trust the kernels",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1305,7 +1153,6 @@
         summary: "Do not keep an f16 mirror of f32 weights",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1314,7 +1161,6 @@
         summary: "Do not allocate the f16 shadow buffer",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1323,7 +1169,6 @@
         summary: "Read every key's K dot in the attention decode entry instead of skipping a binary-masked one's (the switch prices the K dot only; a masked key's V read is the body's own)",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1332,7 +1177,6 @@
         summary: "Run the decode attention entry's one-pass body (a lane per key, lane partials transposed at the end) instead of the weighted one (a lane per value dim, key weights tiled in workgroup memory)",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1341,7 +1185,6 @@
         summary: "Expand FusedResidualRmsNorm into its add and norm, so each emits its own step",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1350,7 +1193,6 @@
         summary: "Expand FusedSwiGLU into narrow, silu and multiply, so each emits its own step",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1359,7 +1201,6 @@
         summary: "Disable folding a constant index offset into the gather",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1368,7 +1209,6 @@
         summary: "Disable the residual-and-norm tee, so the add and the norm emit their own steps",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1377,7 +1217,6 @@
         summary: "Disable the norm-plus-rotation fold, so both emit their own steps",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1386,7 +1225,6 @@
         summary: "Disable the packed BSHD attention kernel on wgpu",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1395,7 +1233,6 @@
         summary: "Disable the fused SnakeBeta (x + beta*sin^2(alpha*x)) step",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1404,7 +1241,6 @@
         summary: "Disable the tiled convolution kernel",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1413,7 +1249,6 @@
         summary: "Disable conv3d / group-norm kernels that bind input and output as separate windows on a striped arena (they host instead)",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1422,7 +1257,6 @@
         summary: "Emit one copy step per outer row for a whole-cache KV append (the pre-row-move lowering; a measurement baseline)",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1431,7 +1265,6 @@
         summary: "Print the adapter's reported limits at startup",
         kind: EnvKind::U64,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1440,7 +1273,6 @@
         summary: "Disable the Q1_0 GEMM kernel on wgpu",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1449,7 +1281,6 @@
         summary: "Disable the Q8_0 row-grouped GEMM on wgpu; its multi-row calls then use the dequant scratch slab",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1458,7 +1289,6 @@
         summary: "Q8_0 row-grouped GEMM block read: nine whole words per 34-byte block (default), or the per-word reassembly it replaced at 0",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1467,7 +1297,6 @@
         summary: "Stage the two-sided band attention kernel's K/V tiles in f32 instead of f16 (the f32 form is also the fallback without SHADER_F16)",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1476,7 +1305,6 @@
         summary: "Admit the many-row dense attention arrangement from one query row",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1485,7 +1313,6 @@
         summary: "Keep every attention step on its fused one-row-per-workgroup walk instead of the many-row matmul+softmax arrangement",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1494,7 +1321,6 @@
         summary: "Print the wgpu execution schedule",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1503,7 +1329,6 @@
         summary: "Lower the per-shard activation-arena cap below the adapter's max_buffer_size (clamps smaller only) so the striping path is testable without multi-GiB allocations",
         kind: EnvKind::U64,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1512,7 +1337,6 @@
         summary: "Log wgpu buffer sharding decisions",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1521,7 +1345,6 @@
         summary: "Reuse GPU weight buffers across compiles with matching named layouts (default on; set 0 to disable)",
         kind: EnvKind::Bool,
         stability: EnvStability::Public,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1530,7 +1353,6 @@
         summary: "Per-step GPU timestamps for wgpu (one op per pass; not production timing)",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1539,7 +1361,6 @@
         summary: "Print the RLX_WGPU_STEP_PROFILE table every N runs (default 32)",
         kind: EnvKind::U64,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1548,7 +1369,6 @@
         summary: "Print every op whose operands straddle an arena stripe boundary",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1557,7 +1377,6 @@
         summary: "Log residual-LN tee folds vetoed as arena-unsafe",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1566,7 +1385,6 @@
         summary: "Minimum spatial extent before the tiled conv path is used",
         kind: EnvKind::U64,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1575,7 +1393,6 @@
         summary: "Pin the scalar matmul_wide_nv kernel instead of the vec4 one",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1584,7 +1401,6 @@
         summary: "Pin the scalar matmul_wide kernel instead of the vec4 one",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1593,7 +1409,6 @@
         summary: "Opt in to the Winograd convolution path",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Tooling,
     },
     EnvVarEntry {
@@ -1602,7 +1417,6 @@
         summary: "Thread-pool size (0 = auto)",
         kind: EnvKind::U64,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("cpu"),
     },
 
@@ -1612,7 +1426,6 @@
         summary: "Verify CPU arena plan invariants when building from a plan",
         kind: EnvKind::String,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("cpu"),
     },
     EnvVarEntry {
@@ -1621,7 +1434,6 @@
         summary: "Pin host-visible structure across planner entry points",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Compile,
     },
     EnvVarEntry {
@@ -1630,7 +1442,6 @@
         summary: "Escape hatch naming the BLAS/LAPACK libraries to link",
         kind: EnvKind::String,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("cpu"),
     },
     EnvVarEntry {
@@ -1639,7 +1450,6 @@
         summary: "Extra directories searched for the RLX_BLAS_LINK libraries",
         kind: EnvKind::String,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("cpu"),
     },
     EnvVarEntry {
@@ -1648,7 +1458,6 @@
         summary: "Attribute the CPU arena's resident bytes to the nodes holding them",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("cpu"),
     },
     EnvVarEntry {
@@ -1657,7 +1466,6 @@
         summary: "Run head-major attention's inner loops one element at a time instead of a lane block (reference arm; default off)",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("cpu"),
     },
     EnvVarEntry {
@@ -1666,7 +1474,6 @@
         summary: "Run head-major attention on one thread instead of the pool (pricing arm; default off)",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("cpu"),
     },
     EnvVarEntry {
@@ -1675,7 +1482,6 @@
         summary: "Run each CPU schedule on a thread-pool worker, so parallel kernels join by spinning instead of parking the caller",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("cpu"),
     },
     EnvVarEntry {
@@ -1684,7 +1490,6 @@
         summary: "Total byte budget for the dequant cache",
         kind: EnvKind::String,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("cpu"),
     },
     EnvVarEntry {
@@ -1693,7 +1498,6 @@
         summary: "Dequantize GGUF blocks in parallel; set 0 to serialize",
         kind: EnvKind::String,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("cpu"),
     },
     EnvVarEntry {
@@ -1702,7 +1506,6 @@
         summary: "Disable common-subexpression elimination for an A/B",
         kind: EnvKind::String,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Runtime,
     },
     EnvVarEntry {
@@ -1711,7 +1514,6 @@
         summary: "Keep redundant transposes instead of eliding them (A/B + safety valve)",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Tooling,
     },
     EnvVarEntry {
@@ -1720,7 +1522,6 @@
         summary: "Accumulate nanoseconds spent in each host-delegate phase",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("gpu-host"),
     },
     EnvVarEntry {
@@ -1729,7 +1530,6 @@
         summary: "madvise policy for arena pages, trading footprint against refault cost",
         kind: EnvKind::String,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Runtime,
     },
     EnvVarEntry {
@@ -1738,7 +1538,6 @@
         summary: "Run the memory-planner invariant self-check",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Compile,
     },
     EnvVarEntry {
@@ -1747,7 +1546,6 @@
         summary: "Skip the fusions that concatenate weights into one buffer",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Compile,
     },
     EnvVarEntry {
@@ -1756,7 +1554,6 @@
         summary: "Run graphs in this number format: f32|f64|f64x2|f16|bf16|f8|f6|f4|fNeXmY|fXmYeZ[@none|@tensor|@b<N>]",
         kind: EnvKind::String,
         stability: EnvStability::Public,
-        aliases: &[],
         layer: EnvLayer::Compile,
     },
     EnvVarEntry {
@@ -1765,7 +1562,6 @@
         summary: "Comma list of op kinds (e.g. Softmax,RmsNorm) whose outputs stay unrounded under RLX_NUMBER_FORMAT; `!Kind` rounds ONLY that kind",
         kind: EnvKind::String,
         stability: EnvStability::Public,
-        aliases: &[],
         layer: EnvLayer::Compile,
     },
     EnvVarEntry {
@@ -1774,7 +1570,6 @@
         summary: "Comma list of param-name substrings whose weights stay f32 under RLX_NUMBER_FORMAT",
         kind: EnvKind::String,
         stability: EnvStability::Public,
-        aliases: &[],
         layer: EnvLayer::Compile,
     },
     EnvVarEntry {
@@ -1783,7 +1578,6 @@
         summary: "Weights are already rounded to RLX_NUMBER_FORMAT on the host; skip in-graph weight rounding",
         kind: EnvKind::Bool,
         stability: EnvStability::Public,
-        aliases: &[],
         layer: EnvLayer::Compile,
     },
     EnvVarEntry {
@@ -1792,7 +1586,6 @@
         summary: "1: round the residual stream (values read by norms) under RLX_NUMBER_FORMAT; 0: keep it f32. Default: rounded for formats wider than 8 bits",
         kind: EnvKind::String,
         stability: EnvStability::Public,
-        aliases: &[],
         layer: EnvLayer::Compile,
     },
     EnvVarEntry {
@@ -1801,7 +1594,6 @@
         summary: "Q4_K decode GEMV dequantizes to f32 per block instead of quantizing the activation to Q8_K (exact, slower)",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("cpu"),
     },
     EnvVarEntry {
@@ -1810,7 +1602,6 @@
         summary: "n above which the fused Q4_K kernel is used instead of dequant",
         kind: EnvKind::String,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("cpu"),
     },
     EnvVarEntry {
@@ -1819,7 +1610,6 @@
         summary: "Force the baseline path instead of the dotprod intrinsics, for the Q4_K, Q6_K and Q8_0 single-row integer dots",
         kind: EnvKind::String,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("cpu"),
     },
     EnvVarEntry {
@@ -1828,7 +1618,6 @@
         summary: "Q6_K decode GEMV dequantizes to f32 per block instead of quantizing the activation to Q8_K (exact, slower)",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("cpu"),
     },
     EnvVarEntry {
@@ -1837,7 +1626,6 @@
         summary: "Q8_0 decode GEMV keeps f32 activations instead of quantizing them to Q8_K (exact, slower)",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("cpu"),
     },
     EnvVarEntry {
@@ -1846,7 +1634,6 @@
         summary: "Park every parameter in the weight arena rather than splitting",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1855,7 +1642,6 @@
         summary: "Run convolution on the host instead of a wgpu kernel",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1864,7 +1650,6 @@
         summary: "Log each op routed to the host fallback",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1873,7 +1658,6 @@
         summary: "Log the host int8 dequant-matmul path",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1882,7 +1666,6 @@
         summary: "Force full host execution on discrete adapters",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1891,7 +1674,6 @@
         summary: "Run Expand on the host instead of a wgpu kernel",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1900,7 +1682,6 @@
         summary: "Host every op, reproducing discrete-adapter behaviour on any adapter",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1909,7 +1690,6 @@
         summary: "Split Gather into per-slice dispatches",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1918,7 +1698,6 @@
         summary: "Run each native group norm as one workgroup per group instead of splitting large groups over up to 256",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1927,7 +1706,6 @@
         summary: "Force norms onto the GPU (opposite of RLX_WGPU_HOST_NORM)",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1936,7 +1714,6 @@
         summary: "Flush deferred host-to-device copies eagerly rather than batching",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1945,7 +1722,6 @@
         summary: "Run matmul on the host instead of a wgpu kernel",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1954,7 +1730,6 @@
         summary: "Force norms onto the host",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1963,7 +1738,6 @@
         summary: "Cap the bind-group size in MiB to exercise the sharding path",
         kind: EnvKind::String,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1972,7 +1746,6 @@
         summary: "Disable folding an activation into the rank-5 conv it reads (applied in the conv3d store)",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1981,7 +1754,6 @@
         summary: "Disable fusing a 1x1x1 conv3d and the channel argmax reading it (the logits are never stored)",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1990,7 +1762,6 @@
         summary: "Disable folding matmul+bias+activation into one node",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -1999,7 +1770,6 @@
         summary: "Disable folding an activation into the group norm it reads (applied in the norm's write-back)",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -2008,7 +1778,6 @@
         summary: "Disable folding residual add into LayerNorm",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -2017,7 +1786,6 @@
         summary: "Steps one submission encodes before carrying on in a fresh encoder (0 = no chunking)",
         kind: EnvKind::U64,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -2026,7 +1794,6 @@
         summary: "Submit one op per compute pass (isolates sync bugs)",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -2035,7 +1802,6 @@
         summary: "Suppress the buffer-sharding log",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -2044,7 +1810,6 @@
         summary: "Keep sharded ops on the GPU instead of hosting them",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -2053,7 +1818,6 @@
         summary: "Staging-window size in MiB for sharded wgpu uploads",
         kind: EnvKind::String,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -2062,7 +1826,6 @@
         summary: "Run Transpose on the host instead of a wgpu kernel",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -2071,7 +1834,6 @@
         summary: "Directory for RLX_CPU_DUMP_NODE_DATA output",
         kind: EnvKind::Path,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("cpu"),
     },
     EnvVarEntry {
@@ -2080,7 +1842,6 @@
         summary: "Write listed nodes' raw f32 arena buffers to files",
         kind: EnvKind::String,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("cpu"),
     },
     EnvVarEntry {
@@ -2089,7 +1850,6 @@
         summary: "Print compiled thunks in a <lo>:<hi> index range",
         kind: EnvKind::String,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("cpu"),
     },
     EnvVarEntry {
@@ -2098,7 +1858,6 @@
         summary: "Per-row sum of |x| for one node id",
         kind: EnvKind::U64,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("cpu"),
     },
     EnvVarEntry {
@@ -2107,7 +1866,6 @@
         summary: "Report every thunk that changes <byte_offset>:<n_floats>",
         kind: EnvKind::String,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("cpu"),
     },
     EnvVarEntry {
@@ -2116,7 +1874,6 @@
         summary: "Keep gated residuals decomposed (fusion ablation)",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Compile,
     },
     EnvVarEntry {
@@ -2125,7 +1882,6 @@
         summary: "Disable matmul+bias+activation fusion (ablation)",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Compile,
     },
     EnvVarEntry {
@@ -2134,7 +1890,6 @@
         summary: "Disable residual+LayerNorm fusion (ablation)",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Compile,
     },
     EnvVarEntry {
@@ -2143,7 +1898,6 @@
         summary: "Pin every output ancestor live to the end (also on the CPU in-order planner, which otherwise does not)",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Compile,
     },
     EnvVarEntry {
@@ -2152,7 +1906,6 @@
         summary: "Print step/host/uniform/bind-group counters",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -2161,7 +1914,6 @@
         summary: "Trace transpose lowering decisions",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -2170,7 +1922,6 @@
         summary: "Report arena slot read/write hazards after planning",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -2179,7 +1930,6 @@
         summary: "Per-row sum of |x| for one snapshot step",
         kind: EnvKind::U64,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -2188,7 +1938,6 @@
         summary: "Replay the compiled schedule truncated at each step, reading every node as produced",
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -2197,7 +1946,6 @@
         summary: "Also report one chosen node id after every snapshot step",
         kind: EnvKind::U64,
         stability: EnvStability::Internal,
-        aliases: &[],
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
@@ -2206,7 +1954,6 @@
         summary: "widen (default): a Cast to f16/bf16 keeps the f32 value (half graphs run in f32); round: round it to the half format",
         kind: EnvKind::Enum(&["widen", "round"]),
         stability: EnvStability::Public,
-        aliases: &[],
         layer: EnvLayer::Compile,
     },
     EnvVarEntry {
@@ -2215,7 +1962,6 @@
         summary: "Warn once about set RLX_* variables nothing reads (did-you-mean); 0 disables",
         kind: EnvKind::BoolOr { default: true },
         stability: EnvStability::Public,
-        aliases: &[],
         layer: EnvLayer::Runtime,
     },
     EnvVarEntry {
@@ -2224,7 +1970,6 @@
         summary: "Comma list: each token T sets RLX_DISABLE_T (e.g. cse,sccp)",
         kind: EnvKind::String,
         stability: EnvStability::Public,
-        aliases: &[],
         layer: EnvLayer::Runtime,
     },
     EnvVarEntry {
@@ -2233,7 +1978,6 @@
         summary: "Comma list: each token T sets RLX_T_TRACE (e.g. gguf,rope)",
         kind: EnvKind::String,
         stability: EnvStability::Public,
-        aliases: &[],
         layer: EnvLayer::Runtime,
     },
     EnvVarEntry {
@@ -2242,7 +1986,6 @@
         summary: "Comma list: each token T sets RLX_T_DEBUG (e.g. rope,lstm)",
         kind: EnvKind::String,
         stability: EnvStability::Public,
-        aliases: &[],
         layer: EnvLayer::Runtime,
     },
     EnvVarEntry {
@@ -2251,7 +1994,6 @@
         summary: "Comma list of profiles (debug, nans, parity, deterministic, ci, or [profile.NAME] from RLX_CONFIG); later wins",
         kind: EnvKind::String,
         stability: EnvStability::Public,
-        aliases: &[],
         layer: EnvLayer::Runtime,
     },
     EnvVarEntry {
@@ -2260,7 +2002,6 @@
         summary: "Path to a settings file (KEY = value, [profile.NAME] sections); below explicit env vars",
         kind: EnvKind::Path,
         stability: EnvStability::Public,
-        aliases: &[],
         layer: EnvLayer::Runtime,
     },
 ]

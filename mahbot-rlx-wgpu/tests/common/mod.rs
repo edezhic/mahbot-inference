@@ -291,7 +291,7 @@ pub fn cleared_switches() -> Vec<&'static str> {
     mahbot_rlx_ir::env_registry::REGISTRY
         .iter()
         .filter(|entry| !inherited(entry))
-        .flat_map(|entry| std::iter::once(entry.name).chain(entry.aliases.iter().copied()))
+        .map(|entry| entry.name)
         .collect()
 }
 
@@ -328,7 +328,7 @@ pub fn guarded_switches(own: &[&str]) -> Vec<&'static str> {
     let derived = mahbot_rlx_ir::env_registry::REGISTRY
         .iter()
         .filter(|entry| entry.group == "wgpu")
-        .flat_map(|entry| std::iter::once(entry.name).chain(entry.aliases.iter().copied()))
+        .map(|entry| entry.name)
         .filter(|name| {
             !own.contains(name) && !REPORTING.contains(name) && !name.starts_with(DUMP_PREFIX)
         });

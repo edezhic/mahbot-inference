@@ -66,8 +66,8 @@ pub use dynamic::{
 };
 pub use env::{RuntimeOverrides, flag, is_unset, parse_or, set, unset, var, var_os};
 pub use env_registry::{
-    EnvKind, EnvLayer, EnvStability, EnvVarEntry, REGISTRY as ENV_REGISTRY, canonical_name,
-    is_registered, lookup as env_lookup,
+    EnvKind, EnvLayer, EnvStability, EnvVarEntry, REGISTRY as ENV_REGISTRY, is_registered,
+    lookup as env_lookup,
 };
 
 pub use equivalence::{

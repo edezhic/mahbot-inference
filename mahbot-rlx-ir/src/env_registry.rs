@@ -30,8 +30,6 @@ pub enum EnvStability {
     Bisect,
     /// Bench / tooling / example-only.
     Internal,
-    /// Still accepted; prefer `replace_with`.
-    Deprecated { replace_with: &'static str },
 }
 
 /// Which subsystem owns the option.
@@ -52,21 +50,18 @@ pub struct EnvVarEntry {
     pub summary: &'static str,
     pub kind: EnvKind,
     pub stability: EnvStability,
-    pub aliases: &'static [&'static str],
     pub layer: EnvLayer,
 }
 
-/// Full registry (Public + Bisect + Internal + Deprecated).
+/// Full registry (Public + Bisect + Internal).
 pub const REGISTRY: &[EnvVarEntry] = &include!("env_registry_data.inc.rs");
 
-/// Look up by canonical name or alias.
+/// Look up by canonical name.
 pub fn lookup(name: &str) -> Option<&'static EnvVarEntry> {
-    REGISTRY
-        .iter()
-        .find(|e| e.name == name || e.aliases.contains(&name))
+    REGISTRY.iter().find(|e| e.name == name)
 }
 
-/// True when `name` is a registered canonical name or alias.
+/// True when `name` is a registered canonical name.
 pub fn is_registered(name: &str) -> bool {
     lookup(name).is_some()
 }
@@ -75,7 +70,7 @@ pub fn suggest(name: &str) -> Option<&'static str> {
     let budget = (name.len() / 4).max(1);
     REGISTRY
         .iter()
-        .flat_map(|e| std::iter::once(e.name).chain(e.aliases.iter().copied()))
+        .map(|e| e.name)
         .map(|cand| (levenshtein(name, cand), cand))
         .filter(|(d, _)| *d <= budget)
         .min_by_key(|(d, c)| (*d, c.len()))
@@ -112,40 +107,6 @@ pub fn unknown_vars(vars: impl IntoIterator<Item = String>) -> Vec<(String, Opti
     out
 }
 
-/// Canonical name for `name` (identity if already canonical / unknown).
-pub fn canonical_name(name: &str) -> &str {
-    match lookup(name) {
-        Some(e) => e.name,
-        None => name,
-    }
-}
-
-fn maybe_warn_deprecated(used: &str, entry: &EnvVarEntry) {
-    if used == entry.name {
-        return;
-    }
-    if !matches!(entry.stability, EnvStability::Deprecated { .. }) && !entry.aliases.contains(&used)
-    {
-        return;
-    }
-    // Alias used, or deprecated entry itself.
-    if !env::flag("RLX_ENV_DEPRECATIONS") && !env::flag("RLX_VERBOSE") {
-        return;
-    }
-    static WARNED: OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = OnceLock::new();
-    let set = WARNED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
-    if let Ok(mut g) = set.lock() {
-        if !g.insert(used.to_string()) {
-            return;
-        }
-    }
-    let replace = match entry.stability {
-        EnvStability::Deprecated { replace_with } => replace_with,
-        _ => entry.name,
-    };
-    eprintln!("rlx: `{used}` is deprecated; use `{replace}`");
-}
-
 /// A process-environment lookup failed for `key`, naming the variable that actually held the bad
 /// value.
 pub(crate) struct ResolveError {
@@ -166,29 +127,13 @@ pub(crate) fn resolve_result(
         })
     };
     let fallback = |key: &str| layered_result(key, &read).map(|v| v.map(|(v, _)| v));
-    let Some(e) = lookup(name) else {
+    if lookup(name).is_none() {
         return read(name);
-    };
-    if let Some(v) = read(e.name)? {
-        if name != e.name {
-            maybe_warn_deprecated(name, e);
-        }
+    }
+    if let Some(v) = read(name)? {
         return Ok(Some(v));
     }
-    for a in e.aliases {
-        if let Some(v) = read(a)? {
-            maybe_warn_deprecated(a, e);
-            return Ok(Some(v));
-        }
-    }
-    if let EnvStability::Deprecated { replace_with } = e.stability {
-        maybe_warn_deprecated(name, e);
-        return Ok(match read(replace_with)? {
-            Some(v) => Some(v),
-            None => fallback(replace_with)?,
-        });
-    }
-    fallback(e.name)
+    fallback(name)
 }
 
 #[cfg(test)]
@@ -205,12 +150,11 @@ pub const FAMILIES: &[(&str, &str, &str)] = &[
 pub const PROFILES: &[(&str, &str, &[(&str, &str)])] = &[
     (
         "debug",
-        "runtime logging, the dispatch report, static NaN lint, deprecation notices",
+        "runtime logging, the dispatch report, static NaN lint",
         &[
             ("RLX_VERBOSE", "1"),
             ("RLX_DISPATCH_REPORT", "1"),
             ("RLX_LINT_NUMERICS", "1"),
-            ("RLX_ENV_DEPRECATIONS", "1"),
         ],
     ),
     (
@@ -366,7 +310,7 @@ pub fn parse_config(text: &str) -> ConfigFile {
             Some(s) => &mut cfg.profiles[s].1,
             None => &mut cfg.top,
         };
-        target.push((canonical_name(&key).to_string(), v.to_string()));
+        target.push((key, v.to_string()));
     }
     cfg
 }
@@ -409,7 +353,7 @@ fn load_config(path: &str) -> std::sync::Arc<ConfigFile> {
         .clone()
 }
 
-/// [`env::var`]: it resolves aliases and deprecations itself.
+/// [`env::var`].
 pub fn var(name: &str) -> Option<String> {
     env::var(name)
 }
