@@ -60,7 +60,7 @@ pub mod try_compile;
 
 pub use mahbot_rlx_ir::perfetto;
 
-pub use backend::{Backend, ExecutableGraph, compile_hir, compile_module};
+pub use backend::{Backend, ExecutableGraph};
 pub use binding_limit::{
     binding_arena_bytes, binding_largest_tensor_bytes, device_binding_limit, device_stripe_reserve,
     planned_graph_bytes,

@@ -4,12 +4,10 @@
 
 #![cfg(feature = "cpu")]
 
-use mahbot_rlx_ir::compose::{parallel, sequential};
 use mahbot_rlx_ir::infer::GraphExt as _;
 use mahbot_rlx_ir::op::{Activation, BinaryOp};
-use mahbot_rlx_ir::{DType, Graph, NodeId, Op, OpKind, Shape, Splice};
+use mahbot_rlx_ir::{DType, Graph, NodeId, Op, OpKind, Shape};
 use mahbot_rlx_runtime::{Device, Session};
-use std::collections::HashMap;
 
 mod common;
 
@@ -275,163 +273,6 @@ fn a_folded_transposes_input_lives_until_the_matmul() {
         }
     }
     assert!(worst < 1e-4, "off by {worst}");
-}
-
-const B: usize = 2;
-const D: usize = 8;
-
-fn f32s(dims: &[usize]) -> Shape {
-    Shape::new(dims, F)
-}
-
-fn dense() -> Graph {
-    let mut g = Graph::new("dense");
-    let x = g.input("x", f32s(&[B, D]));
-    let w = g.param("w", f32s(&[D, D]));
-    let b = g.param("b", f32s(&[D]));
-    let mm = g.matmul(x, w, f32s(&[B, D]));
-    let y = g.add(mm, b);
-    let y = g.tanh(y);
-    g.set_outputs(vec![y]);
-    g
-}
-
-fn model() -> Graph {
-    let mut g = Graph::new("model");
-    let mut h = None;
-    for l in 0..3 {
-        let mut splice = Splice::new().prefix(format!("l{l}."));
-        if let Some(h) = h {
-            splice = splice.bind("x", h);
-        }
-        h = Some(g.splice(&dense(), &splice).unwrap().outputs[0]);
-    }
-    let x = g.input_id("l0.x").unwrap();
-    let side = g.exp(x);
-    g.set_outputs(vec![h.unwrap(), side]);
-    g
-}
-
-fn compose_values(n: usize, seed: u32) -> Vec<f32> {
-    (0..n)
-        .map(|i| (((i as u32).wrapping_mul(2654435761) ^ seed) % 1000) as f32 / 1000.0 - 0.5)
-        .collect()
-}
-
-fn compose_feeds() -> HashMap<String, Vec<f32>> {
-    let mut f = HashMap::new();
-    for l in 0..3u32 {
-        f.insert(format!("l{l}.w"), compose_values(D * D, 11 + l));
-        f.insert(format!("l{l}.b"), compose_values(D, 23 + l));
-    }
-    f.insert("w".into(), compose_values(D * D, 11));
-    f.insert("b".into(), compose_values(D, 23));
-    f.insert("l0.x".into(), compose_values(B * D, 5));
-    f.insert("x".into(), compose_values(B * D, 5));
-    f
-}
-
-fn compose_run(g: &Graph, feeds: &HashMap<String, Vec<f32>>) -> Vec<Vec<f32>> {
-    let mut inputs = Vec::new();
-    let mut params = Vec::new();
-    for n in g.nodes() {
-        match &n.op {
-            Op::Input { name } => inputs.push(name.clone()),
-            Op::Param { name } => params.push(name.clone()),
-            _ => {}
-        }
-    }
-    let mut c = Session::new(Device::Cpu).compile(g.clone());
-    for p in &params {
-        c.set_param(p, &feeds[p]);
-    }
-    let named: Vec<(&str, &[f32])> = inputs
-        .iter()
-        .map(|n| (n.as_str(), feeds[n].as_slice()))
-        .collect();
-    c.run(&named)
-}
-
-fn compose_close(a: &[f32], b: &[f32]) {
-    assert_eq!(a.len(), b.len());
-    for (i, (x, y)) in a.iter().zip(b).enumerate() {
-        assert!((x - y).abs() <= 1e-5, "[{i}] {x} vs {y}");
-    }
-}
-
-#[test]
-fn composed_graphs_compute_what_the_originals_do() {
-    let _gpu = common::serialize_gpu();
-    let f = compose_feeds();
-
-    let chained = sequential("two", &[&dense(), &dense()]).unwrap();
-    let out = compose_run(&chained, &f);
-    let first = compose_run(&dense(), &f);
-    let mut f2 = f.clone();
-    f2.insert("x".into(), first[0].clone());
-    compose_close(&out[0], &compose_run(&dense(), &f2)[0]);
-
-    let mut ex = Graph::new("exp");
-    let x = ex.input("x", f32s(&[B, D]));
-    let y = ex.exp(x);
-    ex.set_outputs(vec![y]);
-    let both = parallel("both", &[&dense(), &ex]).unwrap();
-    let out = compose_run(&both, &f);
-    compose_close(&out[0], &compose_run(&dense(), &f)[0]);
-    compose_close(&out[1], &compose_run(&ex, &f)[0]);
-
-    let g = model();
-    let whole = compose_run(&g, &f);
-    let n = g.len();
-    let p = g.partition(3, |id| (id.0 as usize * 3 / n).min(2)).unwrap();
-    let mut env = f.clone();
-    let mut part_outs = Vec::new();
-    for part in &p.parts {
-        let outs = compose_run(&part.graph, &env);
-        for (name, v) in part.exports.iter().zip(&outs) {
-            env.insert(name.clone(), v.clone());
-        }
-        part_outs.push(outs);
-    }
-    for (k, &(pi, j)) in p.outputs.iter().enumerate() {
-        compose_close(&part_outs[pi][j], &whole[k]);
-    }
-    for (a, b) in compose_run(&p.merge().unwrap(), &f).iter().zip(&whole) {
-        compose_close(a, b);
-    }
-
-    let cut = g
-        .nodes()
-        .iter()
-        .filter(|n| matches!(n.op, Op::MatMul))
-        .nth(1)
-        .unwrap()
-        .inputs[0];
-    let sp = g.split_at(&[cut]).unwrap();
-    let head = compose_run(&sp.parts[0].graph, &f);
-    let mut env = f.clone();
-    for (name, v) in sp.parts[0].exports.iter().zip(&head) {
-        env.insert(name.clone(), v.clone());
-    }
-    let tail = compose_run(&sp.parts[1].graph, &env);
-    let parts = [head, tail];
-    for (k, &(pi, j)) in sp.outputs.iter().enumerate() {
-        compose_close(&parts[pi][j], &whole[k]);
-    }
-
-    let comps = g.components().unwrap();
-    assert_eq!(comps.parts.len(), 2);
-    let outs: Vec<_> = comps
-        .parts
-        .iter()
-        .map(|p| compose_run(&p.graph, &f))
-        .collect();
-    for (k, &(pi, j)) in comps.outputs.iter().enumerate() {
-        compose_close(&outs[pi][j], &whole[k]);
-    }
-    for (a, b) in compose_run(&comps.merge().unwrap(), &f).iter().zip(&whole) {
-        compose_close(a, b);
-    }
 }
 
 #[test]

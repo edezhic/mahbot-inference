@@ -17,7 +17,6 @@ pub mod fusion_benefit;
 pub mod fusion_pipeline;
 pub mod fusion_target;
 pub mod hardening;
-pub mod inline;
 pub mod inspect;
 pub mod io_output_gate;
 pub mod legalize;
@@ -54,7 +53,6 @@ pub use fusion_pipeline::{
     io_fusion_gate_for_target, run_fusion_pipeline, should_fuse_with_target, supports_op,
 };
 pub use fusion_target::{active_fusion_target, with_fusion_target};
-pub use inline::inline_into;
 pub use inspect::{
     PipelineInspect, inspect_compiled, inspect_fusion, inspect_pipeline, maybe_dump_pipeline,
 };

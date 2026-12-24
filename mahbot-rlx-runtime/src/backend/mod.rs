@@ -803,28 +803,6 @@ fn declared_output_dtypes(
         .collect()
 }
 
-// ── Convenience helpers preserved from older API ──────────────────────
-
-/// Compile HIR through the fusion-first pipeline.
-pub fn compile_hir(
-    backend: &dyn Backend,
-    hir: HirModule,
-    device: crate::Device,
-    options: &CompileOptions,
-) -> Result<Box<dyn ExecutableGraph>, mahbot_rlx_ir::hir::LowerError> {
-    backend.compile_hir(hir, device, options)
-}
-
-/// Compile a [`GraphModule`](mahbot_rlx_ir::GraphModule) through the fusion-first pipeline.
-pub fn compile_module(
-    backend: &dyn Backend,
-    module: mahbot_rlx_ir::GraphModule,
-    device: crate::Device,
-    options: &CompileOptions,
-) -> Result<Box<dyn ExecutableGraph>, mahbot_rlx_ir::hir::LowerError> {
-    backend.compile_module(module, device, options)
-}
-
 // ── Backends ────────────────────────────────────────────────────────────
 
 #[cfg(feature = "cpu")]

@@ -11,7 +11,6 @@ use crate::precision::Precision;
 use mahbot_rlx_compile::PrecisionPolicy;
 use mahbot_rlx_ir::Graph;
 use mahbot_rlx_ir::GraphModule;
-use mahbot_rlx_ir::hir::HirModule;
 
 /// A session manages graph compilation and execution on a device.
 pub struct Session {
@@ -135,11 +134,6 @@ impl Session {
         let mut compiled = CompiledGraph::new(inner, self.device);
         compiled.set_io_dtypes(io_dtypes);
         compiled
-    }
-
-    /// Explicit legacy alias — same as [`Self::compile`].
-    pub fn compile_graph(&self, graph: Graph) -> CompiledGraph {
-        self.compile(graph)
     }
 
     /// Compile with explicit options (full control over the pipeline).
@@ -281,31 +275,6 @@ impl Session {
         }
         self.compile_module_with(GraphModule::from_graph(graph), options)
             .expect("compile MIR graph through fusion pipeline")
-    }
-
-    /// Compile a fusion-first HIR module through HIR → MIR → LIR.
-    pub fn compile_hir(
-        &self,
-        hir: HirModule,
-    ) -> Result<CompiledGraph, mahbot_rlx_ir::hir::LowerError> {
-        self.compile_hir_with(hir, &self.default_options())
-    }
-
-    /// Compile HIR with explicit compile options.
-    pub fn compile_hir_with(
-        &self,
-        hir: HirModule,
-        options: &crate::CompileOptions,
-    ) -> Result<CompiledGraph, mahbot_rlx_ir::hir::LowerError> {
-        if options
-            .number_format
-            .is_some_and(|f| f != mahbot_rlx_ir::NumberFormat::F32)
-        {
-            return Ok(self.compile_with(hir.lower_to_mir()?.into_graph(), options));
-        }
-        let backend = self.create_backend();
-        let executable = backend.compile_hir(hir, self.device, options)?;
-        Ok(CompiledGraph::new(executable, self.device))
     }
 
     /// Compile a [`GraphModule`] (HIR or MIR stage) through the pipeline.

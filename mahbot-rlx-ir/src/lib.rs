@@ -9,7 +9,6 @@ pub mod attention_layout;
 pub mod audio;
 pub mod bytes;
 pub mod capability;
-pub mod compose;
 pub mod cpu_features;
 pub mod double_single;
 pub mod dtype;
@@ -59,7 +58,6 @@ pub use attention_layout::{
     strides_bhsd, strides_bshd, strides_for_shape,
 };
 pub use capability::{N_KINDS, OpCaps, fused_kinds};
-pub use compose::{ComposeError, Part, Partition, Splice, Spliced};
 pub use dtype::{DType, Element, ElementSubtype, scalar_constant_bytes};
 pub use dynamic::sym;
 pub use dynamic::{
