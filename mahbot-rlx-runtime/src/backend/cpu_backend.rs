@@ -207,9 +207,7 @@ fn build_cpu_executable(
     };
     let mut input_ids = HashMap::new();
     let mut param_ids = HashMap::new();
-    let mut node_dtypes: HashMap<NodeId, DType> = HashMap::new();
     for node in graph.nodes() {
-        node_dtypes.insert(node.id, node.shape.dtype());
         match &node.op {
             Op::Input { name } => {
                 input_ids.insert(name.clone(), node.id);
@@ -228,7 +226,12 @@ fn build_cpu_executable(
         if let Op::Input { name } = &node.op {
             let off = arena.byte_offset(node.id);
             let len = node.shape.num_elements().unwrap_or(0);
-            input_slots.push((name.clone(), off, len, node.shape.dtype()));
+            let storage = mahbot_rlx_ir::span::slot_storage_dtype(
+                node.shape.dtype(),
+                len,
+                arena.byte_size(node.id),
+            );
+            input_slots.push((name.clone(), off, len, storage));
         }
     }
 
@@ -285,7 +288,6 @@ fn build_cpu_executable(
         arena,
         input_ids,
         param_ids,
-        node_dtypes,
         io_manifest,
         schedule,
         input_slots,
@@ -298,7 +300,6 @@ fn build_cpu_executable(
         moe_resident: None,
         moe_resident_layers: None,
         moe_topk_capture: None,
-        baseline_written: false,
         keep_ranges: None,
         shared_present,
         shared_to_write,
@@ -432,12 +433,12 @@ struct CpuExecutable {
     arena: Arena,
     input_ids: HashMap<String, NodeId>,
     param_ids: HashMap<String, NodeId>,
-    node_dtypes: HashMap<NodeId, DType>,
     /// User-facing boundary dtypes (before f32 promotion for CPU exec).
     io_manifest: cpu_low_precision::IoDtypeManifest,
     schedule: thunk::ThunkSchedule,
+    /// Input (name, byte_offset, num_elements, storage dtype).
     input_slots: Vec<(String, usize, usize, DType)>,
-    /// Output (byte_offset, num_elements). dtype is in node_dtypes.
+    /// Output (byte_offset, num_elements).
     output_slots: Vec<(usize, usize)>,
     /// Persistent buffer handles the arena does not hold — the only copy of those.
     handles: HashMap<String, Vec<f32>>,
@@ -450,7 +451,6 @@ struct CpuExecutable {
     moe_resident: Option<std::sync::Arc<[bool]>>,
     moe_resident_layers: Option<std::sync::Arc<Vec<std::sync::Arc<[bool]>>>>,
     moe_topk_capture: Option<std::sync::Arc<mahbot_rlx_cpu::moe_topk_capture::MoeTopkCapture>>,
-    baseline_written: bool,
     keep_ranges: Option<Vec<(usize, usize)>>,
     shared_present: std::collections::HashSet<String>,
     shared_to_write: std::collections::HashMap<String, usize>,
@@ -475,12 +475,7 @@ impl CpuExecutable {
             if !self.arena.has_buffer(node.id) {
                 continue;
             }
-            let dt = self
-                .node_dtypes
-                .get(&node.id)
-                .copied()
-                .unwrap_or(DType::F32);
-            let bytes = node.shape.num_elements().unwrap_or(0) * dt.size_bytes();
+            let bytes = self.arena.byte_size(node.id);
             let persistent = matches!(
                 node.op,
                 Op::Param { .. } | Op::Input { .. } | Op::Constant { .. }
@@ -552,13 +547,7 @@ impl CpuExecutable {
                 skipped_op += 1;
                 continue;
             }
-            if self
-                .node_dtypes
-                .get(&node.id)
-                .copied()
-                .unwrap_or(DType::F32)
-                != DType::F32
-            {
+            if node.shape.dtype() != DType::F32 {
                 not_f32 += 1;
                 continue;
             }
@@ -620,13 +609,15 @@ impl CpuExecutable {
         );
     }
 
-    /// Write a f32 input slice into the arena, casting to the node's dtype.
+    /// The dtype a node's arena slot stores, widening half slots the planner widened to f32.
     fn storage_dtype(&self, id: NodeId) -> DType {
-        let declared = self.node_dtypes.get(&id).copied().unwrap_or(DType::F32);
-        let n_elems = self.graph.node(id).shape.num_elements().unwrap_or(0);
+        let node = self.graph.node(id);
+        let declared = node.shape.dtype();
+        let n_elems = node.shape.num_elements().unwrap_or(0);
         mahbot_rlx_ir::span::slot_storage_dtype(declared, n_elems, self.arena.byte_size(id))
     }
 
+    /// Write a f32 input slice into the arena, casting to the node's storage dtype.
     fn write_input(&mut self, id: NodeId, data: &[f32]) {
         let dtype = self.storage_dtype(id);
         let off = self.arena.byte_offset(id);
@@ -805,7 +796,7 @@ impl ExecutableGraph for CpuExecutable {
         if let Some(&id) = self.param_ids.get(name)
             && self.arena.has_buffer(id)
         {
-            let dtype = self.node_dtypes.get(&id).copied().unwrap_or(DType::F32);
+            let dtype = self.graph.node(id).shape.dtype();
             let off = self.arena.byte_offset(id);
             let buf = self.arena.raw_buf_mut();
             let elem_size = dtype.size_bytes();
@@ -824,10 +815,7 @@ impl ExecutableGraph for CpuExecutable {
         if !self.arena.has_buffer(id) {
             return false;
         }
-        if !matches!(
-            self.node_dtypes.get(&id).copied().unwrap_or(DType::F32),
-            DType::F32 | DType::U8
-        ) {
+        if !matches!(self.graph.node(id).shape.dtype(), DType::F32 | DType::U8) {
             return false;
         }
         let size = self.arena.byte_size(id);
@@ -1520,8 +1508,8 @@ impl CpuExecutable {
         s
     }
 
-    /// Sorted, merged persistent (param + constant) byte ranges in the arena.
-    #[cfg(unix)]
+    /// Sorted persistent byte ranges (params, constants and arena-resident handle inputs) in the
+    /// arena.
     fn persistent_keep_ranges(&self) -> Vec<(usize, usize)> {
         let persistent = self.persistent_ids();
         let mut keep: Vec<(usize, usize)> = self
@@ -1533,10 +1521,8 @@ impl CpuExecutable {
                 if !persistent.contains(&id) || !self.arena.has_buffer(id) {
                     return None;
                 }
-                let dtype = self.node_dtypes.get(&id).copied().unwrap_or(DType::F32);
-                let nbytes = node.shape.num_elements().unwrap_or(0) * dtype.size_bytes();
                 let off = self.arena.byte_offset(id);
-                Some((off, off + nbytes))
+                Some((off, off + self.arena.byte_size(id)))
             })
             .collect();
         keep.sort_unstable();
@@ -1581,47 +1567,8 @@ impl CpuExecutable {
     }
 
     fn restore_arena_baseline(&mut self) {
-        if !self.baseline_written {
-            let constants: Vec<(NodeId, DType, Vec<u8>)> = self
-                .graph
-                .nodes()
-                .iter()
-                .filter_map(|node| {
-                    if let Op::Constant { data } = &node.op
-                        && self.arena.has_buffer(node.id)
-                        && !data.is_empty()
-                    {
-                        Some((node.id, node.shape.dtype(), data.clone()))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            for (id, dtype, data) in constants {
-                self.write_constant_to_arena(id, dtype, &data);
-            }
-            self.baseline_written = true;
-        }
-
         if self.keep_ranges.is_none() {
-            let persistent = self.persistent_ids();
-            let mut keep: Vec<(usize, usize)> = self
-                .graph
-                .nodes()
-                .iter()
-                .filter_map(|node| {
-                    let id = node.id;
-                    if !persistent.contains(&id) || !self.arena.has_buffer(id) {
-                        return None;
-                    }
-                    let dtype = self.node_dtypes.get(&id).copied().unwrap_or(DType::F32);
-                    let nbytes = node.shape.num_elements().unwrap_or(0) * dtype.size_bytes();
-                    let off = self.arena.byte_offset(id);
-                    Some((off, off + nbytes))
-                })
-                .collect();
-            keep.sort_unstable();
-            self.keep_ranges = Some(keep);
+            self.keep_ranges = Some(self.persistent_keep_ranges());
         }
         let keep = self.keep_ranges.as_deref().unwrap_or_default();
 
@@ -1642,39 +1589,6 @@ impl CpuExecutable {
         }
         if cursor < len {
             buf[cursor..len].fill(fill);
-        }
-    }
-
-    fn write_constant_to_arena(&mut self, id: NodeId, dtype: DType, data: &[u8]) {
-        match dtype {
-            DType::F64
-            | DType::F16
-            | DType::BF16
-            | DType::U8
-            | DType::I8
-            | DType::Bool
-            | DType::I64
-            | DType::I32
-            | DType::U32 => {
-                let off = self.arena.byte_offset(id);
-                let buf = self.arena.raw_buf_mut();
-                let n = buf.len().saturating_sub(off).min(data.len());
-                buf[off..off + n].copy_from_slice(&data[..n]);
-            }
-            _ => {
-                let buf = self.arena.slice_mut(id);
-                let n_floats = data.len() / 4;
-                let n = buf.len().min(n_floats);
-                for i in 0..n {
-                    let bytes = [
-                        data[i * 4],
-                        data[i * 4 + 1],
-                        data[i * 4 + 2],
-                        data[i * 4 + 3],
-                    ];
-                    buf[i] = f32::from_le_bytes(bytes);
-                }
-            }
         }
     }
 
@@ -2051,6 +1965,25 @@ mod tests {
             Some(want),
             "a resident one-element half input reads the widened f32 slot"
         );
+        assert_eq!(
+            exe.run(&[]).pop().unwrap(),
+            vec![1.5],
+            "a run keeps the whole widened slot of a resident half input"
+        );
+    }
+
+    #[test]
+    fn run_slots_writes_a_widened_half_input_as_f32() {
+        let mut g = Graph::new("half_slots");
+        let kv = g.input("kv", Shape::new(&[2], DType::F16));
+        g.set_outputs(vec![kv]);
+        let mut exe = Session::new(Device::Cpu).compile(g);
+        let values = [1.5f32, 2.5];
+        let (off, len) = exe.run_slots(&[&values])[0];
+        assert_eq!(len, values.len());
+        let got =
+            unsafe { std::slice::from_raw_parts(exe.arena_ptr().add(off) as *const f32, len) };
+        assert_eq!(got, values, "run_slots writes a widened half input as f32");
     }
 
     #[test]
