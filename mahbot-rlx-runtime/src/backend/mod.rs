@@ -35,36 +35,8 @@ pub fn widen_bytes_to_f32(data: &[u8], dtype: mahbot_rlx_ir::DType) -> Vec<f32> 
             .iter()
             .map(|&x| x as f32)
             .collect(),
-        DType::F16 => {
-            let bits = mahbot_rlx_ir::bytes::decode_le::<u16>(data);
-            let bits = bits.as_ref();
-            if bits.len() >= 1 << 20 {
-                claim_cpu_pool();
-                use rayon::prelude::*;
-                bits.par_iter()
-                    .map(|&b| half::f16::from_bits(b).to_f32())
-                    .collect()
-            } else {
-                bits.iter()
-                    .map(|&b| half::f16::from_bits(b).to_f32())
-                    .collect()
-            }
-        }
-        DType::BF16 => {
-            let bits = mahbot_rlx_ir::bytes::decode_le::<u16>(data);
-            let bits = bits.as_ref();
-            if bits.len() >= 1 << 20 {
-                claim_cpu_pool();
-                use rayon::prelude::*;
-                bits.par_iter()
-                    .map(|&b| half::bf16::from_bits(b).to_f32())
-                    .collect()
-            } else {
-                bits.iter()
-                    .map(|&b| half::bf16::from_bits(b).to_f32())
-                    .collect()
-            }
-        }
+        DType::F16 => widen_half(data, |b| half::f16::from_bits(b).to_f32()),
+        DType::BF16 => widen_half(data, |b| half::bf16::from_bits(b).to_f32()),
         DType::I64 => mahbot_rlx_ir::bytes::decode_le::<i64>(data)
             .iter()
             .map(|&x| x as f32)
@@ -107,6 +79,18 @@ pub fn widen_bytes_to_f32(data: &[u8], dtype: mahbot_rlx_ir::DType) -> Vec<f32> 
     }
 }
 
+fn widen_half(data: &[u8], to_f32: impl Fn(u16) -> f32 + Send + Sync) -> Vec<f32> {
+    let bits = mahbot_rlx_ir::bytes::decode_le::<u16>(data);
+    let bits = bits.as_ref();
+    if bits.len() >= 1 << 20 {
+        claim_cpu_pool();
+        use rayon::prelude::*;
+        bits.par_iter().map(|&b| to_f32(b)).collect()
+    } else {
+        bits.iter().map(|&b| to_f32(b)).collect()
+    }
+}
+
 fn narrow_half(v: &[f32], f: impl Fn(f32) -> u16 + Sync) -> Vec<u8> {
     let mut bytes = vec![0u8; v.len() * 2];
     let fill = |(dst, src): (&mut [u8], &[f32])| {
@@ -126,6 +110,14 @@ fn narrow_half(v: &[f32], f: impl Fn(f32) -> u16 + Sync) -> Vec<u8> {
     bytes
 }
 
+fn cast_le<T: mahbot_rlx_ir::bytes::LeBytes>(v: &[f32], cast: impl Fn(f32) -> T) -> Vec<u8> {
+    let mut out = vec![0u8; v.len() * T::SIZE];
+    for (&x, dst) in v.iter().zip(out.chunks_exact_mut(T::SIZE)) {
+        cast(x).write_le(dst);
+    }
+    out
+}
+
 pub fn narrow_f32_to_bytes(v: &[f32], dt: mahbot_rlx_ir::DType) -> Vec<u8> {
     use mahbot_rlx_ir::DType;
     match dt {
@@ -133,53 +125,17 @@ pub fn narrow_f32_to_bytes(v: &[f32], dt: mahbot_rlx_ir::DType) -> Vec<u8> {
             mahbot_rlx_ir::span::narrow_span_bytes(v, dt).expect("a span-contract dtype")
         }
         DType::BF16 => narrow_half(v, |x| half::bf16::from_f32(x).to_bits()),
-        DType::F64 => {
-            let mut bytes = Vec::with_capacity(v.len() * 8);
-            for &x in v {
-                bytes.extend_from_slice(&(x as f64).to_le_bytes());
-            }
-            bytes
-        }
+        DType::F64 => cast_le(v, |x| x as f64),
         DType::I8 => v.iter().map(|&x| x as i8 as u8).collect(),
-        DType::I16 => {
-            let mut bytes = Vec::with_capacity(v.len() * 2);
-            for &x in v {
-                bytes.extend_from_slice(&(x as i16).to_le_bytes());
-            }
-            bytes
-        }
-        DType::I32 => {
-            let mut bytes = Vec::with_capacity(v.len() * 4);
-            for &x in v {
-                bytes.extend_from_slice(&(x as i32).to_le_bytes());
-            }
-            bytes
-        }
-        DType::U32 => {
-            let mut bytes = Vec::with_capacity(v.len() * 4);
-            for &x in v {
-                bytes.extend_from_slice(&(x as u32).to_le_bytes());
-            }
-            bytes
-        }
-        DType::I64 => {
-            let mut bytes = Vec::with_capacity(v.len() * 8);
-            for &x in v {
-                bytes.extend_from_slice(&(x as i64).to_le_bytes());
-            }
-            bytes
-        }
+        DType::I16 => cast_le(v, |x| x as i16),
+        DType::I32 => cast_le(v, |x| x as i32),
+        DType::U32 => cast_le(v, |x| x as u32),
+        DType::I64 => cast_le(v, |x| x as i64),
         DType::Bool => v
             .iter()
             .map(|&x| if x != 0.0 { 1u8 } else { 0u8 })
             .collect(),
-        DType::C64 => {
-            let mut bytes = Vec::with_capacity(v.len() * 4);
-            for &x in v {
-                bytes.extend_from_slice(&x.to_le_bytes());
-            }
-            bytes
-        }
+        DType::C64 => mahbot_rlx_ir::bytes::encode_le_vec(v),
         DType::C128 => {
             let mut bytes = Vec::with_capacity((v.len() / 4) * 16);
             for lanes in v.as_chunks::<4>().0 {
