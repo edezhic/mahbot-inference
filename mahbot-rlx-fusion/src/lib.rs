@@ -81,4 +81,6 @@ pub use pass::{
     Pass, register_ir_pass, registered_ir_passes, run_passes, run_registered_ir_passes,
 };
 pub use region_kernel::with_region_kernel_activation_subs;
-pub use unfuse::{unfuse_dit_modulation, unfuse_fused_ops, unfuse_gated_delta_net_always};
+pub use unfuse::{
+    inline_unfused_op, unfuse_dit_modulation, unfuse_fused_ops, unfuse_gated_delta_net_always,
+};

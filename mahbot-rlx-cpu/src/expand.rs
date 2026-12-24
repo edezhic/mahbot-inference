@@ -48,7 +48,7 @@ pub fn expand_cpu_nop_fused(g: Graph) -> Graph {
             if let Some(id) = fold_conv3d_bias(&mut out, &node.op, &new_inputs, &node.shape) {
                 id
             } else if INLINED_HERE.contains(&node.op.kind()) {
-                inline_unfused(&mut out, &node.op, &new_inputs, &node.shape)
+                mahbot_rlx_fusion::inline_unfused_op(&mut out, &node.op, &new_inputs, &node.shape)
             } else {
                 out.add_node(node.op.clone(), new_inputs, node.shape.clone())
             };
@@ -96,45 +96,6 @@ fn fold_conv3d_bias(
         Some(a) => out.add_node(Op::Activation(*a), vec![conv], shape.clone()),
         None => conv,
     })
-}
-
-fn inline_unfused(
-    out: &mut Graph,
-    op: &Op,
-    inputs: &[NodeId],
-    shape: &mahbot_rlx_ir::Shape,
-) -> NodeId {
-    let mut mini = Graph::new("cpu_unfuse");
-    let mut mini_ins = Vec::with_capacity(inputs.len());
-    for (i, &src) in inputs.iter().enumerate() {
-        let sh = out.node(src).shape.clone();
-        mini_ins.push(mini.append_node(
-            Op::Input {
-                name: format!("in{i}"),
-            },
-            vec![],
-            sh,
-            None,
-        ));
-    }
-    let out_id = mini.append_node(op.clone(), mini_ins, shape.clone(), None);
-    mini.set_outputs(vec![out_id]);
-    let expanded = mahbot_rlx_fusion::unfuse_fused_ops(mini);
-    let mut map: HashMap<NodeId, NodeId> = HashMap::new();
-    for n in expanded.nodes() {
-        if let Op::Input { name } = &n.op {
-            if let Some(rest) = name.strip_prefix("in") {
-                if let Ok(i) = rest.parse::<usize>() {
-                    map.insert(n.id, inputs[i]);
-                    continue;
-                }
-            }
-        }
-        let mapped: Vec<NodeId> = n.inputs.iter().map(|id| map[id]).collect();
-        let nid = out.add_node(n.op.clone(), mapped, n.shape.clone());
-        map.insert(n.id, nid);
-    }
-    map[&expanded.outputs[0]]
 }
 
 #[cfg(test)]

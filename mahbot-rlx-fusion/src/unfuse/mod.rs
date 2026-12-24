@@ -112,6 +112,30 @@ pub fn unfuse_fused_ops(g: Graph) -> Graph {
     out
 }
 
+/// Unfuse `op` in isolation and inline the result into `out`, returning its output node.
+///
+/// `inputs` are `out` nodes standing in for `op`'s operands, in operand order. The expanded
+/// graph's `Op::Input` nodes are mapped onto them positionally.
+pub fn inline_unfused_op(out: &mut Graph, op: &Op, inputs: &[NodeId], shape: &IrShape) -> NodeId {
+    let mut mini = Graph::new("unfuse_op");
+    let mut mini_ins = Vec::with_capacity(inputs.len());
+    for (i, &src) in inputs.iter().enumerate() {
+        let sh = out.node(src).shape.clone();
+        mini_ins.push(mini.append_node(
+            Op::Input {
+                name: format!("arg{i}"),
+            },
+            vec![],
+            sh,
+            None,
+        ));
+    }
+    let out_id = mini.append_node(op.clone(), mini_ins, shape.clone(), None);
+    mini.set_outputs(vec![out_id]);
+    let expanded = unfuse_fused_ops(mini);
+    crate::control_flow::inline_subgraph_into(&expanded, inputs, out)
+}
+
 pub fn expand_attention_block(
     out: &mut Graph,
     new_inputs: &[NodeId],

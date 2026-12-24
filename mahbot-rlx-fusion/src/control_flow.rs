@@ -492,7 +492,7 @@ pub fn inline_subgraph_into_outputs(
     assert_eq!(
         input_idx,
         captures.len(),
-        "Op::While/If sub-graph: {} Op::Input nodes but {} captures",
+        "inline_subgraph_into: {} Op::Input nodes but {} captures",
         input_idx,
         captures.len()
     );

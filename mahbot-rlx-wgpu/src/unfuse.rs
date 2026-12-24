@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use mahbot_rlx_ir::{Graph, NodeId, Op, Shape};
+use mahbot_rlx_ir::{Graph, NodeId, Op};
 use mahbot_rlx_unfuse::DecomposePolicy;
 
 /// wgpu's decompose policy: fold biased matmuls into `FusedMatMulBiasAct`, fold residual+norm pairs
@@ -937,7 +937,7 @@ fn expand_unsupported_fusions(g: Graph, folds: bool) -> Graph {
     for node in g.nodes() {
         let new_inputs: Vec<NodeId> = node.inputs.iter().map(|i| id_map[i]).collect();
         let new_id = if unsupported(node) {
-            inline_unfused(&mut out, &node.op, &new_inputs, &node.shape)
+            mahbot_rlx_fusion::inline_unfused_op(&mut out, &node.op, &new_inputs, &node.shape)
         } else {
             out.add_node(node.op.clone(), new_inputs, node.shape.clone())
         };
@@ -945,39 +945,6 @@ fn expand_unsupported_fusions(g: Graph, folds: bool) -> Graph {
     }
     out.set_outputs(g.outputs.iter().map(|i| id_map[i]).collect());
     out
-}
-
-fn inline_unfused(out: &mut Graph, op: &Op, inputs: &[NodeId], shape: &Shape) -> NodeId {
-    let mut mini = Graph::new("wgpu_unfuse_fcba");
-    let mut mini_ins = Vec::with_capacity(inputs.len());
-    for (i, &src) in inputs.iter().enumerate() {
-        let sh = out.node(src).shape.clone();
-        mini_ins.push(mini.append_node(
-            Op::Input {
-                name: format!("in{i}"),
-            },
-            vec![],
-            sh,
-            None,
-        ));
-    }
-    let out_id = mini.append_node(op.clone(), mini_ins, shape.clone(), None);
-    mini.set_outputs(vec![out_id]);
-    let expanded = mahbot_rlx_fusion::unfuse_fused_ops(mini);
-    let mut map: HashMap<NodeId, NodeId> = HashMap::new();
-    for n in expanded.nodes() {
-        if let Op::Input { name } = &n.op
-            && let Some(rest) = name.strip_prefix("in")
-            && let Ok(i) = rest.parse::<usize>()
-        {
-            map.insert(n.id, inputs[i]);
-            continue;
-        }
-        let mapped: Vec<NodeId> = n.inputs.iter().map(|id| map[id]).collect();
-        let nid = out.add_node(n.op.clone(), mapped, n.shape.clone());
-        map.insert(n.id, nid);
-    }
-    map[&expanded.outputs[0]]
 }
 
 pub fn collapse_reshapes(graph: Graph) -> Graph {
@@ -1416,7 +1383,7 @@ pub fn fold_strided_bmm(graph: Graph) -> Graph {
 mod tests {
     use super::*;
     use mahbot_rlx_ir::op::{Activation, BinaryOp, ChainOperand, ChainStep, RegionPrologue};
-    use mahbot_rlx_ir::{DType, OpKind};
+    use mahbot_rlx_ir::{DType, OpKind, Shape};
 
     fn nchw(n: usize, c: usize, h: usize, w: usize) -> Shape {
         Shape::new(&[n, c, h, w], DType::F32)
