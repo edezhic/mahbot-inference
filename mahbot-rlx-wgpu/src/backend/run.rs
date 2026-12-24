@@ -388,11 +388,6 @@ impl WgpuExecutable {
         (self.static_once_steps.len(), self.static_once_done)
     }
 
-    /// Arm the static-weight-pack skip: the schedule has run, so every pack has been materialised and
-    /// later runs may skip re-computing it. Two of the five did this inline and three did not, so
-    /// whether the optimisation engaged depended on which readback path the graph happened to take — a
-    /// graph with small outputs returns via the "tiny" path and never armed, silently rebuilding its
-    /// constant weight packs on every run.
     fn next_live_step(&self, mut i: usize) -> usize {
         while i < self.schedule.len()
             && self.static_once_done
@@ -404,6 +399,8 @@ impl WgpuExecutable {
         i
     }
 
+    /// Arm the static-weight-pack skip: the schedule has run, so every pack has been materialised and
+    /// later runs may skip re-computing it.
     fn arm_static_once(&mut self) {
         crate::step_profile::end_run();
         if !mahbot_rlx_compile::memory::static_weight_pack_skip_enabled() {
@@ -795,47 +792,31 @@ impl WgpuExecutable {
                         write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::Binary { params } | Step::Compare { params } => {
-                        let mut p = *params;
-                        p.n = scale(p.n);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.n = scale(p.n));
                     }
                     Step::SnakeBeta { params } => {
-                        let mut p = *params;
-                        p.outer = scale(p.outer);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.outer = scale(p.outer));
                     }
                     Step::Unary { params, .. } => {
-                        let mut p = *params;
-                        p.n = scale(p.n);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.n = scale(p.n));
                     }
                     Step::Where { params } => {
-                        let mut p = *params;
-                        p.n = scale(p.n);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.n = scale(p.n));
                     }
                     Step::Fma { params } => {
-                        let mut p = *params;
-                        p.n = scale(p.n);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.n = scale(p.n));
                     }
                     Step::Reduce { params } => {
-                        let mut p = *params;
-                        p.outer = scale(p.outer);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.outer = scale(p.outer));
                     }
                     Step::Softmax { params } => {
-                        let mut p = *params;
-                        p.outer = scale(p.outer);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.outer = scale(p.outer));
                     }
                     Step::AttentionMask { params } => {
                         write_uniform(&dev.queue, &self.uniforms[gpu_ui], params);
                     }
                     Step::LayerNorm { params } => {
-                        let mut p = *params;
-                        p.outer = scale(p.outer);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.outer = scale(p.outer));
                     }
                     Step::GroupNorm { params } => {
                         write_uniform(&dev.queue, &self.uniforms[gpu_ui], params);
@@ -846,50 +827,32 @@ impl WgpuExecutable {
                         write_uniform(&dev.queue, &self.uniforms[gpu_ui], params);
                     }
                     Step::FusedSwiGLU { params } => {
-                        let mut p = *params;
-                        p.outer = scale(p.outer);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.outer = scale(p.outer));
                     }
                     Step::Cumsum { params } => {
-                        let mut p = *params;
-                        p.outer = scale(p.outer);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.outer = scale(p.outer));
                     }
                     Step::CumScan { params } => {
-                        let mut p = *params;
-                        p.outer = scale(p.outer);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.outer = scale(p.outer));
                     }
                     Step::Cast { params } => {
-                        let mut p = *params;
-                        p.n = scale(p.n);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.n = scale(p.n));
                     }
                     Step::ComplexCast { params } => {
-                        let mut p = *params;
-                        p.n = scale(p.n);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.n = scale(p.n));
                     }
                     Step::BinaryC64 { params } => {
-                        let mut p = *params;
-                        p.n = scale(p.n);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.n = scale(p.n));
                     }
                     Step::ComplexNormSq { params } | Step::ConjugateC64 { params } => {
-                        let mut p = *params;
-                        p.n = scale(p.n);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.n = scale(p.n));
                     }
                     Step::FftButterflyStage { params } => {
-                        let mut p = *params;
-                        p.batch = scale(p.batch);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.batch = scale(p.batch));
                     }
                     Step::BufferCopy { .. } | Step::BufferCopyRows { .. } => {}
                     Step::ElementwiseRegion { params } => {
-                        let mut p = *params;
-                        p.len = scale(p.len);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.len = scale(p.len));
                     }
                     Step::BatchElementwiseRegion { params } => {
                         let mut p = *params;
@@ -907,22 +870,16 @@ impl WgpuExecutable {
                         write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::Narrow { params } => {
-                        let mut p = *params;
-                        p.total = scale(p.total);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.total = scale(p.total));
                     }
                     Step::Concat { params } => {
-                        let mut p = *params;
-                        p.total = scale(p.total);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.total = scale(p.total));
                     }
                     Step::ConcatMany { params } => {
                         write_uniform(&dev.queue, &self.uniforms[gpu_ui], params);
                     }
                     Step::Gather { params } => {
-                        let mut p = *params;
-                        p.n_out = scale(p.n_out);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.n_out = scale(p.n_out));
                     }
                     Step::GatherAxis { params } => {
                         let mut p = *params;
@@ -930,9 +887,7 @@ impl WgpuExecutable {
                         write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::GatherPacked { params } => {
-                        let mut p = *params;
-                        p.n_idx = scale(p.n_idx);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.n_idx = scale(p.n_idx));
                     }
                     Step::Attention { params, .. } => {
                         // PLAN L1: scale seq_q + seq_k. Stride fields (seq_q_stride / seq_k_stride) stay at the
@@ -964,9 +919,7 @@ impl WgpuExecutable {
                         write_uniform(&dev.queue, &self.uniforms[gpu_ui], params);
                     }
                     Step::NormRope { params } => {
-                        let mut p = *params;
-                        p.seq = scale(p.seq);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.seq = scale(p.seq));
                     }
                     Step::Expand { params, .. } => {
                         let mut p = *params;
@@ -987,14 +940,10 @@ impl WgpuExecutable {
                         write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::Argmax { params } => {
-                        let mut p = *params;
-                        p.outer = scale(p.outer);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.outer = scale(p.outer));
                     }
                     Step::Pool2d { params } => {
-                        let mut p = *params;
-                        p.n = scale(p.n);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.n = scale(p.n));
                     }
                     Step::ResizeNearest2x { params } => {
                         let mut p = *params;
@@ -1009,52 +958,34 @@ impl WgpuExecutable {
                         write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::RoundToFormat { params } => {
-                        let mut p = *params;
-                        p.n = scale(p.n);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.n = scale(p.n));
                     }
                     Step::DoubleSingle { params } => {
                         write_uniform(&dev.queue, &self.uniforms[gpu_ui], params);
                     }
                     Step::Conv2d { params } | Step::Conv2dTiled { params } => {
-                        let mut p = *params;
-                        p.n = scale(p.n);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.n = scale(p.n));
                     }
                     Step::FusedConvBiasAct { params } => {
-                        let mut p = *params;
-                        p.n = scale(p.n);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.n = scale(p.n));
                     }
                     Step::Pool1d { params } => {
-                        let mut p = *params;
-                        p.n = scale(p.n);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.n = scale(p.n));
                     }
                     Step::Pool3d { params } => {
-                        let mut p = *params;
-                        p.n = scale(p.n);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.n = scale(p.n));
                     }
                     Step::Conv1d { params } => {
-                        let mut p = *params;
-                        p.n = scale(p.n);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.n = scale(p.n));
                     }
                     Step::Conv3d { params } => {
-                        let mut p = *params;
-                        p.n = scale(p.n);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.n = scale(p.n));
                     }
                     Step::ConvTranspose2d { params } | Step::ConvTranspose2dTiled { params } => {
-                        let mut p = *params;
-                        p.n = scale(p.n);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.n = scale(p.n));
                     }
                     Step::ConvTranspose3d { params } => {
-                        let mut p = *params;
-                        p.n = scale(p.n);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.n = scale(p.n));
                     }
                     Step::ScatterAdd { params } => {
                         let mut p = *params;
@@ -1064,73 +995,49 @@ impl WgpuExecutable {
                         write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::TopK { params } => {
-                        let mut p = *params;
-                        p.outer = scale(p.outer);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.outer = scale(p.outer));
                     }
                     Step::WelchPeaksGpu { params } => {
-                        let mut p = *params;
-                        p.welch_batch = scale(p.welch_batch);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| {
+                            p.welch_batch = scale(p.welch_batch)
+                        });
                     }
                     Step::Frames { params } => {
-                        let mut p = *params;
-                        p.total = scale(p.total);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.total = scale(p.total));
                     }
                     Step::GroupedMatmul { params } => {
-                        let mut p = *params;
-                        p.m = scale(p.m);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.m = scale(p.m));
                     }
                     Step::Sample { params } => {
-                        let mut p = *params;
-                        p.outer = scale(p.outer);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.outer = scale(p.outer));
                     }
                     Step::SelectiveScan { params } => {
-                        let mut p = *params;
-                        p.seq = scale(p.seq);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.seq = scale(p.seq));
                     }
                     Step::Mamba2 { params } => {
-                        let mut p = *params;
-                        p.seq = scale(p.seq);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.seq = scale(p.seq));
                     }
                     Step::Gru { params } => {
-                        let mut p = *params;
-                        p.seq = scale(p.seq);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.seq = scale(p.seq));
                     }
                     Step::Rnn { params } => {
-                        let mut p = *params;
-                        p.seq = scale(p.seq);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.seq = scale(p.seq));
                     }
                     Step::LstmGpu { params } => {
-                        let mut p = *params;
-                        p.seq = scale(p.seq);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.seq = scale(p.seq));
                     }
                     Step::GatedDeltaNet {
                         params,
                         use_gpu: true,
                         ..
                     } => {
-                        let mut p = *params;
-                        p.seq = scale(p.seq);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.seq = scale(p.seq));
                     }
                     Step::DequantMatmul { params } => {
-                        let mut p = *params;
-                        p.m = scale(p.m);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.m = scale(p.m));
                     }
                     Step::DequantMatmulMlx { params } => {
-                        let mut p = *params;
-                        p.m = scale(p.m);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.m = scale(p.m));
                     }
                     Step::Im2ColGpu { .. }
                     | Step::Conv1dImplicit { .. }
@@ -1170,34 +1077,22 @@ impl WgpuExecutable {
                     | Step::WelchPeaksHost { .. }
                     | Step::LogMelHost { .. } => {}
                     Step::FusedResidualLn { params } => {
-                        let mut p = *params;
-                        p.outer = scale(p.outer);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.outer = scale(p.outer));
                     }
                     Step::FusedResidualLnTee { params } => {
-                        let mut p = *params;
-                        p.outer = scale(p.outer);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.outer = scale(p.outer));
                     }
                     Step::FusedResidualRmsNorm { params } => {
-                        let mut p = *params;
-                        p.outer = scale(p.outer);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.outer = scale(p.outer));
                     }
                     Step::AdaLayerNorm { params } => {
-                        let mut p = *params;
-                        p.outer = scale(p.outer);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.outer = scale(p.outer));
                     }
                     Step::GatedResidual { params } => {
-                        let mut p = *params;
-                        p.outer = scale(p.outer);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.outer = scale(p.outer));
                     }
                     Step::MatmulQkv { params, kind: _ } => {
-                        let mut p = *params;
-                        p.m = scale(p.m);
-                        write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
+                        self.write_scaled(dev, gpu_ui, params, |p| p.m = scale(p.m));
                     }
                     Step::MatmulStrided { params } => {
                         write_uniform(&dev.queue, &self.uniforms[gpu_ui], params);
@@ -1357,31 +1252,23 @@ impl WgpuExecutable {
                                     crate::kernels::cast_arena_half_kernel(&dev.device)
                                 };
                                 if let Some(cast_k) = kernel {
-                                    pass.set_pipeline(&cast_k.pipeline);
-                                    pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
                                     let n = if params.mode == 1 {
                                         params.len / 2
                                     } else {
                                         params.len
                                     };
-                                    let (gx, gy, gz) = dispatch_dims(n, 64);
-                                    pass.dispatch_workgroups(gx, gy, gz);
+                                    self.launch_1d(&mut pass, cast_k, gpu_bi, n, 64);
                                 }
                             }
                             Step::KvPack { params, pack } => {
                                 let kernel = crate::kernels::kv_pack_kernel(&dev.device, *pack);
-                                pass.set_pipeline(&kernel.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) =
+                                let grid =
                                     dispatch_dims(params.total.saturating_mul(params.rows), 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch(&mut pass, kernel, gpu_bi, grid);
                             }
                             Step::KvUnpack { params, pack } => {
                                 let kernel = crate::kernels::kv_unpack_kernel(&dev.device, *pack);
-                                pass.set_pipeline(&kernel.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = dispatch_dims(params.total, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, kernel, gpu_bi, params.total, 64);
                             }
                             Step::Matmul {
                                 m,
@@ -1396,10 +1283,9 @@ impl WgpuExecutable {
                                 compute_precision,
                                 ..
                             } =>
-                            // The dispatch branches below use a chain of `is_some() && …unwrap()` to pick a pipeline because
-                            // each variant cares about a different Option<Pipeline>.
+                            // The dispatch branches below select a pipeline with let-chains, because each variant
+                            // cares about a different Option<Pipeline>.
                             {
-                                #[allow(clippy::unnecessary_unwrap)]
                                 // Safe at any batch (see safe_for_active_extent comment); scale m, output rows past m_s per batch
                                 // retain prior values via c_batch_stride. A schedule carrying the 1×1 pointwise-conv GEMM never
                                 // gets an active extent, so `scale` is the identity there.
@@ -1433,10 +1319,11 @@ impl WgpuExecutable {
                                     coop_f16_vk_bind_group(self, step_i, gpu_bi, coop_f16_wide),
                                     &[],
                                 );
-                                // Kernel selection priority: 1. compute_precision == F16 + b_is_param + SHADER_F16 →
-                                // matmul_f16_compute (f16 multiply, f32 acc — 2× ALU on Apple) 2. legacy RLX_WGPU_F16_WEIGHTS
-                                // opt-in → matmul_f16w (storage-only f16; experimental, currently regresses on Apple) 3. wide-N
-                                // (m≥32, n≥64) → matmul_wide 4. otherwise → matmul (small/skinny)
+                                // Kernel selection: specialized arms first (Bf16Packed, cooperative f16/f32), then f16 compute
+                                // (compute_precision == F16 + b_is_param + SHADER_F16 → matmul_f16_compute: f16 multiply, f32 acc
+                                // — 2× ALU on Apple), legacy RLX_WGPU_F16_WEIGHTS opt-in → matmul_f16w (storage-only f16;
+                                // experimental, currently regresses on Apple), gemv (m ≤ 4), wide-N (m ≥ 32, n ≥ 64) →
+                                // matmul_wide, otherwise → matmul (small/skinny).
                                 let f16w_opt_in = mahbot_rlx_ir::env::flag("RLX_WGPU_F16_WEIGHTS");
                                 if *b_is_param && *compute_precision == MatmulCompute::Bf16Packed {
                                     crate::backend::bf16_packed_dispatch_inc();
@@ -1580,13 +1467,9 @@ impl WgpuExecutable {
                                 let sk =
                                     crate::kernels::matmul_coop_f32_strided_kernel(&dev.device)
                                         .expect("matmul_coop_f32_strided needs cooperative matrix");
-                                pass.set_pipeline(&sk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                pass.dispatch_workgroups(
-                                    params.n.div_ceil(32),
-                                    params.m.div_ceil(32),
-                                    params.batch,
-                                );
+                                let grid =
+                                    (params.n.div_ceil(32), params.m.div_ceil(32), params.batch);
+                                self.launch(&mut pass, sk, gpu_bi, grid);
                             }
                             Step::Binary { params } => {
                                 let n_s = scale(params.n);
@@ -1594,10 +1477,7 @@ impl WgpuExecutable {
                                     advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
-                                pass.set_pipeline(&bk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = dispatch_dims(n_s, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, bk, gpu_bi, n_s, 64);
                             }
                             Step::SnakeBeta { params } => {
                                 let outer_s = scale(params.outer);
@@ -1605,13 +1485,12 @@ impl WgpuExecutable {
                                     advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
-                                pass.set_pipeline(&sbk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                pass.dispatch_workgroups(
+                                let grid = (
                                     params.inner.div_ceil(crate::kernels::SNAKE_BETA_WG),
                                     outer_s,
                                     1,
                                 );
+                                self.launch(&mut pass, sbk, gpu_bi, grid);
                             }
                             Step::Compare { params } => {
                                 let n_s = scale(params.n);
@@ -1619,10 +1498,7 @@ impl WgpuExecutable {
                                     advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
-                                pass.set_pipeline(&ck.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = dispatch_dims(n_s, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, ck, gpu_bi, n_s, 64);
                             }
                             Step::Unary { params, f16_mirror } => {
                                 let n_s = scale(params.n);
@@ -1649,10 +1525,7 @@ impl WgpuExecutable {
                                     advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
-                                pass.set_pipeline(&wk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = dispatch_dims(n_s, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, wk, gpu_bi, n_s, 64);
                             }
                             Step::Fma { params } => {
                                 let n_s = scale(params.n);
@@ -1660,10 +1533,7 @@ impl WgpuExecutable {
                                     advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
-                                pass.set_pipeline(&fk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = dispatch_dims(n_s, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, fk, gpu_bi, n_s, 64);
                             }
                             Step::Reduce { params } => {
                                 let outer_s = scale(params.outer);
@@ -1690,21 +1560,16 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let sk = softmax_kernel(&dev.device);
-                                pass.set_pipeline(&sk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = dispatch_dims(outer_s.saturating_mul(64), 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                let grid = dispatch_dims(outer_s.saturating_mul(64), 64);
+                                self.launch(&mut pass, sk, gpu_bi, grid);
                             }
                             Step::AttentionMask { params } => {
                                 // Not active-extent scaled (the step vetoes that mode for the whole graph), so the rows are the
                                 // planned ones — and a step reaching here is one the route took, which its own floor keeps
                                 // non-empty.
                                 let ak = attention_mask_kernel(&dev.device);
-                                pass.set_pipeline(&ak.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) =
-                                    dispatch_dims(params.rows.saturating_mul(64), 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                let grid = dispatch_dims(params.rows.saturating_mul(64), 64);
+                                self.launch(&mut pass, ak, gpu_bi, grid);
                                 note_attention_decomposed_route();
                             }
                             Step::LayerNorm { params } => {
@@ -1723,11 +1588,8 @@ impl WgpuExecutable {
                                 } else {
                                     layernorm_kernel(&dev.device)
                                 };
-                                pass.set_pipeline(&lk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) =
-                                    dispatch_dims(outer_s.saturating_mul(lanes), lanes);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                let grid = dispatch_dims(outer_s.saturating_mul(lanes), lanes);
+                                self.launch(&mut pass, lk, gpu_bi, grid);
                             }
                             Step::GroupNorm { params } => {
                                 if params.groups_total == 0 || params.group_elems == 0 {
@@ -1796,10 +1658,8 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let lk = layer_norm2d_kernel(&dev.device);
-                                pass.set_pipeline(&lk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = workgroup_grid(params.positions);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                let grid = workgroup_grid(params.positions);
+                                self.launch(&mut pass, lk, gpu_bi, grid);
                             }
                             Step::FusedSwiGLU { params } => {
                                 let outer_s = scale(params.outer);
@@ -1808,11 +1668,8 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let k = fused_swiglu_kernel(&dev.device);
-                                pass.set_pipeline(&k.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) =
-                                    dispatch_dims(outer_s.saturating_mul(params.n_half), 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                let grid = dispatch_dims(outer_s.saturating_mul(params.n_half), 64);
+                                self.launch(&mut pass, k, gpu_bi, grid);
                             }
                             Step::Cumsum { params } => {
                                 let outer_s = scale(params.outer);
@@ -1821,10 +1678,7 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let ck2 = cumsum_kernel(&dev.device);
-                                pass.set_pipeline(&ck2.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = dispatch_dims(outer_s, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, ck2, gpu_bi, outer_s, 64);
                             }
                             Step::CumScan { params } => {
                                 let outer_s = scale(params.outer);
@@ -1833,10 +1687,7 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let ck2 = cum_scan_kernel(&dev.device);
-                                pass.set_pipeline(&ck2.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = dispatch_dims(outer_s, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, ck2, gpu_bi, outer_s, 64);
                             }
                             Step::Cast { params } => {
                                 let n_s = scale(params.n);
@@ -1845,10 +1696,7 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let cast_k = cast_kernel(&dev.device);
-                                pass.set_pipeline(&cast_k.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = dispatch_dims(n_s, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, cast_k, gpu_bi, n_s, 64);
                             }
                             Step::ComplexCast { params } => {
                                 let n_s = scale(params.n);
@@ -1857,10 +1705,7 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let k = complex_cast_kernel(&dev.device);
-                                pass.set_pipeline(&k.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = dispatch_dims(n_s, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, k, gpu_bi, n_s, 64);
                             }
                             Step::BinaryC64 { params } => {
                                 let n_s = scale(params.n);
@@ -1869,10 +1714,7 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let k = binary_c64_kernel(&dev.device);
-                                pass.set_pipeline(&k.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = dispatch_dims(n_s, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, k, gpu_bi, n_s, 64);
                             }
                             Step::ComplexNormSq { params } => {
                                 let n_s = scale(params.n);
@@ -1881,10 +1723,7 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let k = complex_norm_sq_kernel(&dev.device);
-                                pass.set_pipeline(&k.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = dispatch_dims(n_s, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, k, gpu_bi, n_s, 64);
                             }
                             Step::ConjugateC64 { params } => {
                                 let n_s = scale(params.n);
@@ -1893,10 +1732,7 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let k = conjugate_c64_kernel(&dev.device);
-                                pass.set_pipeline(&k.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = dispatch_dims(n_s, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, k, gpu_bi, n_s, 64);
                             }
                             Step::FftButterflyStage { params } => {
                                 let batch_s = scale(params.batch);
@@ -1906,10 +1742,7 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let k = fft_butterfly_stage_kernel(&dev.device);
-                                pass.set_pipeline(&k.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = dispatch_dims(n, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, k, gpu_bi, n, 64);
                             }
                             Step::DequantMatmulGguf {
                                 m,
@@ -2014,10 +1847,8 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let ek = batch_elementwise_region_kernel(&dev.device);
-                                pass.set_pipeline(&ek.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
                                 let (gx, gy, _) = dispatch_dims(slice_len_s, 64);
-                                pass.dispatch_workgroups(gx, gy, num_batch_s);
+                                self.launch(&mut pass, ek, gpu_bi, (gx, gy, num_batch_s));
                             }
                             Step::Transpose { params, .. } => {
                                 let total_s =
@@ -2041,11 +1872,8 @@ impl WgpuExecutable {
                                     pass.dispatch_workgroups(gx, params.grid_y, params.grid_z);
                                 } else {
                                     let tk = transpose_kernel(&dev.device);
-                                    pass.set_pipeline(&tk.pipeline);
-                                    pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                    let (gx, gy, gz) =
-                                        dispatch_dims(total_s, super::MOVE_WORKGROUP);
-                                    pass.dispatch_workgroups(gx, gy, gz);
+                                    let grid = dispatch_dims(total_s, super::MOVE_WORKGROUP);
+                                    self.launch(&mut pass, tk, gpu_bi, grid);
                                 }
                             }
                             Step::Narrow { params } => {
@@ -2067,11 +1895,8 @@ impl WgpuExecutable {
                                     pass.dispatch_workgroups(gx, gy, params.outer);
                                 } else {
                                     let nk = narrow_kernel(&dev.device);
-                                    pass.set_pipeline(&nk.pipeline);
-                                    pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                    let (gx, gy, gz) =
-                                        dispatch_dims(total_s, super::MOVE_WORKGROUP);
-                                    pass.dispatch_workgroups(gx, gy, gz);
+                                    let grid = dispatch_dims(total_s, super::MOVE_WORKGROUP);
+                                    self.launch(&mut pass, nk, gpu_bi, grid);
                                 }
                             }
                             Step::Concat { params } => {
@@ -2089,11 +1914,8 @@ impl WgpuExecutable {
                                     pass.dispatch_workgroups(gx, params.axis_in_size, params.outer);
                                 } else {
                                     let cck = concat_kernel(&dev.device);
-                                    pass.set_pipeline(&cck.pipeline);
-                                    pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                    let (gx, gy, gz) =
-                                        dispatch_dims(total_s, super::MOVE_WORKGROUP);
-                                    pass.dispatch_workgroups(gx, gy, gz);
+                                    let grid = dispatch_dims(total_s, super::MOVE_WORKGROUP);
+                                    self.launch(&mut pass, cck, gpu_bi, grid);
                                 }
                             }
                             Step::ConcatMany { params } => {
@@ -2103,10 +1925,7 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let cmk = concat_many_kernel(&dev.device);
-                                pass.set_pipeline(&cmk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = workgroup_grid(groups);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch(&mut pass, cmk, gpu_bi, workgroup_grid(groups));
                             }
                             Step::Gather { params } => {
                                 let n_out_s = scale(params.n_out);
@@ -2115,10 +1934,7 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let gk = gather_kernel(&dev.device);
-                                pass.set_pipeline(&gk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = dispatch_dims(n_out_s, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, gk, gpu_bi, n_out_s, 64);
                             }
                             Step::GatherAxis { params } => {
                                 let total_s =
@@ -2128,10 +1944,7 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let gk = gather_axis_kernel(&dev.device);
-                                pass.set_pipeline(&gk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = dispatch_dims(total_s, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, gk, gpu_bi, total_s, 64);
                             }
                             Step::GatherPacked { params } => {
                                 let total = scale(params.n_idx) * params.blocks_per_row;
@@ -2140,10 +1953,7 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let gk = gather_packed_kernel(&dev.device);
-                                pass.set_pipeline(&gk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = dispatch_dims(total, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, gk, gpu_bi, total, 64);
                             }
                             Step::Attention {
                                 params, band, kv, ..
@@ -2213,10 +2023,8 @@ impl WgpuExecutable {
                                 pass.dispatch_workgroups(gx, gy, gz);
                                 if splits > 1 {
                                     let mk = attention_decode_merge_kernel(&dev.device);
-                                    pass.set_pipeline(&mk.pipeline);
-                                    pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                    let (mx, my, mz) = workgroup_grid(params.batch * params.heads);
-                                    pass.dispatch_workgroups(mx, my, mz);
+                                    let grid = workgroup_grid(params.batch * params.heads);
+                                    self.launch(&mut pass, mk, gpu_bi, grid);
                                 }
                                 if band {
                                     note_attention_band_route();
@@ -2233,17 +2041,11 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let rk = rope_kernel(&dev.device);
-                                pass.set_pipeline(&rk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = dispatch_dims(total_s, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, rk, gpu_bi, total_s, 64);
                             }
                             Step::NarrowSplit { params } => {
                                 let nk = narrow_split_kernel(&dev.device);
-                                pass.set_pipeline(&nk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = dispatch_dims(params.total, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, nk, gpu_bi, params.total, 64);
                             }
                             Step::NormRope { params } => {
                                 let seq_s = scale(params.seq);
@@ -2254,10 +2056,7 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let nrk = norm_rope_kernel(&dev.device);
-                                pass.set_pipeline(&nrk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = workgroup_grid(rows);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch(&mut pass, nrk, gpu_bi, workgroup_grid(rows));
                             }
                             Step::QuantI8 {
                                 kernel, threads, ..
@@ -2270,10 +2069,7 @@ impl WgpuExecutable {
                                     QuantI8Kernel::Quantize => quantize_i8_kernel(&dev.device),
                                     QuantI8Kernel::Dequantize => dequantize_i8_kernel(&dev.device),
                                 };
-                                pass.set_pipeline(&k.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = dispatch_dims(*threads, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, k, gpu_bi, *threads, 64);
                             }
                             Step::BatchNormInference { threads, .. } => {
                                 if *threads == 0 {
@@ -2281,10 +2077,7 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let k = batch_norm_inference_kernel(&dev.device);
-                                pass.set_pipeline(&k.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = dispatch_dims(*threads, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, k, gpu_bi, *threads, 64);
                             }
                             Step::ScaledLowp {
                                 params,
@@ -2298,13 +2091,9 @@ impl WgpuExecutable {
                                             continue;
                                         }
                                         let k = scaled_matmul_decode_kernel(&dev.device);
-                                        pass.set_pipeline(&k.pipeline);
-                                        pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                        pass.dispatch_workgroups(
-                                            params.n.div_ceil(16),
-                                            params.m.div_ceil(16),
-                                            1,
-                                        );
+                                        let grid =
+                                            (params.n.div_ceil(16), params.m.div_ceil(16), 1);
+                                        self.launch(&mut pass, k, gpu_bi, grid);
                                         continue;
                                     }
                                     ScaledLowpKernel::QuantScale => {
@@ -2318,10 +2107,7 @@ impl WgpuExecutable {
                                     advance_skipped(step, &mut gpu_bi, &mut step_i);
                                     continue;
                                 }
-                                pass.set_pipeline(&k.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = dispatch_dims(*threads, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, k, gpu_bi, *threads, 64);
                             }
                             Step::IndexingNd { params, kernel, .. } => {
                                 if params.n == 0 {
@@ -2343,10 +2129,7 @@ impl WgpuExecutable {
                                         copy_sanitize_kernel(&dev.device)
                                     }
                                 };
-                                pass.set_pipeline(&k.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = dispatch_dims(params.n, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, k, gpu_bi, params.n, 64);
                             }
                             Step::Expand { params, .. } => {
                                 let total_s =
@@ -2362,10 +2145,7 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let ek = expand_kernel(&dev.device);
-                                pass.set_pipeline(&ek.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = dispatch_dims(total_s, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, ek, gpu_bi, total_s, 64);
                             }
                             Step::Reverse { params, .. } => {
                                 let total_s = if params.scale_leading == 1 && params.dim_0 > 0 {
@@ -2380,10 +2160,7 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let rk = reverse_kernel(&dev.device);
-                                pass.set_pipeline(&rk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = dispatch_dims(total_s, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, rk, gpu_bi, total_s, 64);
                             }
                             Step::ResizeNearest2x { params } => {
                                 let total = scale(params.planes) * 4 * params.h * params.w;
@@ -2392,10 +2169,7 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let pk = resize_nearest2x_kernel(&dev.device);
-                                pass.set_pipeline(&pk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = dispatch_dims(total, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, pk, gpu_bi, total, 64);
                             }
                             Step::RoundToFormat { params } => {
                                 let n_s = scale(params.n);
@@ -2404,10 +2178,7 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let pk = round_to_format_kernel(&dev.device);
-                                pass.set_pipeline(&pk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = dispatch_dims(params.threads(n_s), 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, pk, gpu_bi, params.threads(n_s), 64);
                             }
                             Step::DoubleSingle { params } => {
                                 if params.len == 0 {
@@ -2415,10 +2186,7 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let pk = crate::kernels::double_single_kernel(&dev.device);
-                                pass.set_pipeline(&pk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = dispatch_dims(params.len, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, pk, gpu_bi, params.len, 64);
                             }
                             Step::Argmax { params } => {
                                 let outer_s = scale(params.outer);
@@ -2427,10 +2195,8 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let amk = argmax_kernel(&dev.device);
-                                pass.set_pipeline(&amk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = dispatch_dims(outer_s.saturating_mul(64), 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                let grid = dispatch_dims(outer_s.saturating_mul(64), 64);
+                                self.launch(&mut pass, amk, gpu_bi, grid);
                             }
                             Step::Pool2d { params } => {
                                 let n_s = scale(params.n);
@@ -2439,11 +2205,8 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let pk = pool2d_kernel(&dev.device);
-                                pass.set_pipeline(&pk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
                                 let total = n_s * params.c * params.h_out * params.w_out;
-                                let (gx, gy, gz) = dispatch_dims(total, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, pk, gpu_bi, total, 64);
                             }
                             Step::AxialRope2d { params } => {
                                 let batch_s = scale(params.batch);
@@ -2453,10 +2216,7 @@ impl WgpuExecutable {
                                 }
                                 let total = batch_s * params.seq * params.hidden;
                                 let pk = axial_rope2d_kernel(&dev.device);
-                                pass.set_pipeline(&pk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = dispatch_dims(total, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, pk, gpu_bi, total, 64);
                             }
                             Step::Conv2d { params } => {
                                 let n_s = scale(params.n);
@@ -2465,15 +2225,12 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let ck2 = conv2d_kernel(&dev.device);
-                                pass.set_pipeline(&ck2.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
                                 // conv2d.wgsl tiles `CONV2D_TILE` output spatial positions per thread (const must match the
                                 // kernel).
                                 let spatial = params.h_out * params.w_out;
                                 let sp_tiles = spatial.div_ceil(CONV2D_TILE);
                                 let total = n_s * params.c_out * sp_tiles;
-                                let (gx, gy, gz) = dispatch_dims(total, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, ck2, gpu_bi, total, 64);
                             }
                             Step::Conv2dTiled { params } => {
                                 let n_s = scale(params.n);
@@ -2482,11 +2239,8 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let ck = conv1d_tiled_kernel(&dev.device);
-                                pass.set_pipeline(&ck.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
                                 let total = n_s * params.c_out * params.h_out;
-                                let (gx, gy, gz) = dispatch_dims(total, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, ck, gpu_bi, total, 64);
                             }
                             Step::FusedConvBiasAct { params } => {
                                 let n_s = scale(params.n);
@@ -2495,21 +2249,16 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let ck = fused_conv_bias_act_kernel(&dev.device);
-                                pass.set_pipeline(&ck.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
                                 let spatial = params.h_out * params.w_out;
                                 let sp_tiles = spatial.div_ceil(CONV2D_TILE);
                                 let total = n_s * params.c_out * sp_tiles;
-                                let (gx, gy, gz) = dispatch_dims(total, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, ck, gpu_bi, total, 64);
                             }
                             Step::Im2ColGpu { params, images } => {
                                 let imk = im2col2d_kernel(&dev.device);
-                                pass.set_pipeline(&imk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
                                 let total = params.k_total.saturating_mul(params.cols);
                                 let (gx, gy, _) = dispatch_dims(total, 64);
-                                pass.dispatch_workgroups(gx, gy, (*images).max(1));
+                                self.launch(&mut pass, imk, gpu_bi, (gx, gy, (*images).max(1)));
                             }
                             Step::Pool1d { params } => {
                                 let n_s = scale(params.n);
@@ -2518,11 +2267,8 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let pk = pool1d_kernel(&dev.device);
-                                pass.set_pipeline(&pk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
                                 let total = n_s * params.c * params.l_out;
-                                let (gx, gy, gz) = dispatch_dims(total, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, pk, gpu_bi, total, 64);
                             }
                             Step::Pool3d { params } => {
                                 let n_s = scale(params.n);
@@ -2531,12 +2277,9 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let pk = pool3d_kernel(&dev.device);
-                                pass.set_pipeline(&pk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
                                 let total =
                                     n_s * params.c * params.d_out * params.h_out * params.w_out;
-                                let (gx, gy, gz) = dispatch_dims(total, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, pk, gpu_bi, total, 64);
                             }
                             Step::Conv1d { params } => {
                                 let n_s = scale(params.n);
@@ -2545,22 +2288,18 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let ck = conv1d_kernel(&dev.device);
-                                pass.set_pipeline(&ck.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
                                 let total = n_s * params.c_out * params.l_out;
-                                let (gx, gy, gz) = dispatch_dims(total, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, ck, gpu_bi, total, 64);
                             }
                             Step::Conv1dImplicit { params } => {
                                 let ck = conv1d_implicit_kernel(&dev.device)
                                     .expect("conv1d_implicit admission");
-                                pass.set_pipeline(&ck.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                pass.dispatch_workgroups(
+                                let grid = (
                                     params.out_len.div_ceil(32),
                                     params.c_out.div_ceil(CONV_IMPLICIT_ROW_ROWS as u32),
                                     1,
                                 );
+                                self.launch(&mut pass, ck, gpu_bi, grid);
                             }
                             Step::Conv3d { params } => {
                                 let n_s = scale(params.n);
@@ -2683,10 +2422,7 @@ impl WgpuExecutable {
                                 } else {
                                     (conv3d_kernel(&dev.device), n_s * params.c_out * spatial)
                                 };
-                                pass.set_pipeline(&ck.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = dispatch_dims(total, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, ck, gpu_bi, total, 64);
                             }
                             Step::ConvTranspose2d { params } => {
                                 let n_s = scale(params.n);
@@ -2695,12 +2431,9 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let ck = conv_transpose2d_kernel(&dev.device);
-                                pass.set_pipeline(&ck.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
                                 let total =
                                     n_s * params.c_out * params.d_out * params.h_out * params.w_out;
-                                let (gx, gy, gz) = dispatch_dims(total, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, ck, gpu_bi, total, 64);
                             }
                             Step::ConvTranspose2dTiled { params } => {
                                 let n_s = scale(params.n);
@@ -2709,14 +2442,12 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let ck = crate::kernels::conv_transpose2d_tiled_kernel(&dev.device);
-                                pass.set_pipeline(&ck.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
                                 let [gx, gy, gz] = crate::kernels::conv_transpose2d_tiled_grid(
                                     params.w_out,
                                     params.sw,
                                     params.c_out,
                                 );
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch(&mut pass, ck, gpu_bi, (gx, gy, gz));
                             }
                             Step::ConvTranspose3d { params } => {
                                 let n_s = scale(params.n);
@@ -2725,25 +2456,19 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let ck = conv_transpose3d_kernel(&dev.device);
-                                pass.set_pipeline(&ck.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
                                 let total =
                                     n_s * params.c_out * params.d_out * params.h_out * params.w_out;
-                                let (gx, gy, gz) = dispatch_dims(total, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, ck, gpu_bi, total, 64);
                             }
                             Step::ScatterAdd { params } => {
                                 let sk = scatter_add_kernel(&dev.device);
-                                pass.set_pipeline(&sk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
                                 // Phase 0 zeros the FULL output (preserves accumulator semantics). Phase 1 scatters first
-                                // num_updates_active updates only; serial single workgroup either way (atomic CAS unsupported in
-                                // naga's MSL emitter — see scatter_add.wgsl).
+                                // num_updates_active updates only; the serial single-workgroup kernel is kept for unmeasured
+                                // performance reasons — see scatter_add.wgsl.
                                 if params.op == 0 {
-                                    let (gx, gy, gz) = dispatch_dims(params.out_total, 64);
-                                    pass.dispatch_workgroups(gx, gy, gz);
+                                    self.launch_1d(&mut pass, sk, gpu_bi, params.out_total, 64);
                                 } else {
-                                    pass.dispatch_workgroups(1, 1, 1);
+                                    self.launch(&mut pass, sk, gpu_bi, (1, 1, 1));
                                 }
                             }
                             Step::TopK { params } => {
@@ -2753,10 +2478,7 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let tk = topk_kernel(&dev.device);
-                                pass.set_pipeline(&tk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = dispatch_dims(outer_s, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, tk, gpu_bi, outer_s, 64);
                             }
                             Step::WelchPeaksGpu { params } => {
                                 let batch_s = scale(params.welch_batch);
@@ -2765,10 +2487,7 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let wk = welch_peaks_gpu_kernel(&dev.device);
-                                pass.set_pipeline(&wk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = dispatch_dims(batch_s, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, wk, gpu_bi, batch_s, 64);
                             }
                             Step::Frames { params } => {
                                 let total = scale(params.total);
@@ -2777,10 +2496,7 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let fk = frames_kernel(&dev.device);
-                                pass.set_pipeline(&fk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = dispatch_dims(total, FRAMES_WORKGROUP);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, fk, gpu_bi, total, FRAMES_WORKGROUP);
                             }
                             Step::WgpuGpuKernel { name, workgroups } => {
                                 let gk = crate::wgpu_gpu_custom::lookup(name).expect(
@@ -2790,10 +2506,7 @@ impl WgpuExecutable {
                                     &dev.device,
                                     &*gk,
                                 );
-                                pass.set_pipeline(&kernel.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = *workgroups;
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch(&mut pass, &kernel, gpu_bi, *workgroups);
                             }
                             Step::GroupedMatmul { params } => {
                                 let m_s = scale(params.m);
@@ -2802,9 +2515,8 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let gk = grouped_matmul_kernel(&dev.device);
-                                pass.set_pipeline(&gk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                pass.dispatch_workgroups(params.n.div_ceil(8), m_s.div_ceil(8), 1);
+                                let grid = (params.n.div_ceil(8), m_s.div_ceil(8), 1);
+                                self.launch(&mut pass, gk, gpu_bi, grid);
                             }
                             Step::Sample { params } => {
                                 let outer_s = scale(params.outer);
@@ -2813,19 +2525,13 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let sk = sample_kernel(&dev.device);
-                                pass.set_pipeline(&sk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) =
-                                    dispatch_dims(outer_s, crate::kernels::SAMPLE_LANES);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                let grid = dispatch_dims(outer_s, crate::kernels::SAMPLE_LANES);
+                                self.launch(&mut pass, sk, gpu_bi, grid);
                             }
                             Step::SelectiveScan { params } => {
                                 let ssk = selective_scan_kernel(&dev.device);
-                                pass.set_pipeline(&ssk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
                                 let total = params.batch * params.hidden;
-                                let (gx, gy, gz) = dispatch_dims(total, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, ssk, gpu_bi, total, 64);
                             }
                             Step::GatedDeltaNet {
                                 params,
@@ -2833,35 +2539,25 @@ impl WgpuExecutable {
                                 ..
                             } => {
                                 let gk = gated_delta_net_kernel(&dev.device);
-                                pass.set_pipeline(&gk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                pass.dispatch_workgroups(params.batch * params.heads, 1, 1);
+                                let grid = (params.batch * params.heads, 1, 1);
+                                self.launch(&mut pass, gk, gpu_bi, grid);
                             }
                             Step::Mamba2 { params } => {
                                 let mk = mamba2_kernel(&dev.device);
-                                pass.set_pipeline(&mk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
                                 let total = params.batch * params.heads * params.head_dim;
-                                let (gx, gy, gz) = dispatch_dims(total, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, mk, gpu_bi, total, 64);
                             }
                             Step::Gru { params } => {
                                 let gk = gru_kernel(&dev.device);
-                                pass.set_pipeline(&gk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                pass.dispatch_workgroups(params.batch, 1, 1);
+                                self.launch(&mut pass, gk, gpu_bi, (params.batch, 1, 1));
                             }
                             Step::Rnn { params } => {
                                 let rk = rnn_kernel(&dev.device);
-                                pass.set_pipeline(&rk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                pass.dispatch_workgroups(params.batch, 1, 1);
+                                self.launch(&mut pass, rk, gpu_bi, (params.batch, 1, 1));
                             }
                             Step::LstmGpu { params } => {
                                 let lk = lstm_kernel(&dev.device);
-                                pass.set_pipeline(&lk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                pass.dispatch_workgroups(params.batch, 1, 1);
+                                self.launch(&mut pass, lk, gpu_bi, (params.batch, 1, 1));
                             }
                             Step::DequantMatmul { params } => {
                                 let m_s = scale(params.m);
@@ -2870,9 +2566,8 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let dk = dequant_matmul_kernel(&dev.device);
-                                pass.set_pipeline(&dk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                pass.dispatch_workgroups(params.n.div_ceil(8), m_s.div_ceil(8), 1);
+                                let grid = (params.n.div_ceil(8), m_s.div_ceil(8), 1);
+                                self.launch(&mut pass, dk, gpu_bi, grid);
                             }
                             Step::DequantMatmulMlx { params } => {
                                 let m_s = scale(params.m);
@@ -2881,10 +2576,8 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let dk = dequant_matmul_mlx_kernel(&dev.device);
-                                pass.set_pipeline(&dk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
                                 let n_row_tiles = m_s.div_ceil(8);
-                                pass.dispatch_workgroups(params.n * n_row_tiles, 1, 1);
+                                self.launch(&mut pass, dk, gpu_bi, (params.n * n_row_tiles, 1, 1));
                             }
                             Step::FusedResidualLn { params } => {
                                 let outer_s = scale(params.outer);
@@ -2893,10 +2586,8 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let frk = fused_residual_ln_kernel(&dev.device);
-                                pass.set_pipeline(&frk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = dispatch_dims(outer_s.saturating_mul(64), 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                let grid = dispatch_dims(outer_s.saturating_mul(64), 64);
+                                self.launch(&mut pass, frk, gpu_bi, grid);
                             }
                             Step::FusedResidualLnTee { params } => {
                                 let outer_s = scale(params.outer);
@@ -2914,11 +2605,8 @@ impl WgpuExecutable {
                                 } else {
                                     fused_residual_ln_tee_kernel(&dev.device)
                                 };
-                                pass.set_pipeline(&frtk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) =
-                                    dispatch_dims(outer_s.saturating_mul(lanes), lanes);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                let grid = dispatch_dims(outer_s.saturating_mul(lanes), lanes);
+                                self.launch(&mut pass, frtk, gpu_bi, grid);
                             }
                             Step::FusedResidualRmsNorm { params } => {
                                 let outer_s = scale(params.outer);
@@ -2927,10 +2615,8 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let frk = fused_residual_rms_norm_kernel(&dev.device);
-                                pass.set_pipeline(&frk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = dispatch_dims(outer_s.saturating_mul(64), 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                let grid = dispatch_dims(outer_s.saturating_mul(64), 64);
+                                self.launch(&mut pass, frk, gpu_bi, grid);
                             }
                             Step::AdaLayerNorm { params } => {
                                 let outer_s = scale(params.outer);
@@ -2939,10 +2625,8 @@ impl WgpuExecutable {
                                     continue;
                                 }
                                 let ak = ada_layer_norm_kernel(&dev.device);
-                                pass.set_pipeline(&ak.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = dispatch_dims(outer_s.saturating_mul(64), 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                let grid = dispatch_dims(outer_s.saturating_mul(64), 64);
+                                self.launch(&mut pass, ak, gpu_bi, grid);
                             }
                             Step::GatedResidual { params } => {
                                 let outer_s = scale(params.outer);
@@ -2952,10 +2636,7 @@ impl WgpuExecutable {
                                 }
                                 let total = outer_s.saturating_mul(params.inner);
                                 let gk = gated_residual_kernel(&dev.device);
-                                pass.set_pipeline(&gk.pipeline);
-                                pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
-                                let (gx, gy, gz) = dispatch_dims(total, 64);
-                                pass.dispatch_workgroups(gx, gy, gz);
+                                self.launch_1d(&mut pass, gk, gpu_bi, total, 64);
                             }
                             Step::MatmulQkv { params, kind } => {
                                 let m_s = scale(params.m);
@@ -4607,6 +4288,45 @@ impl WgpuExecutable {
             read_f32_many_pooled(&self.arena, &dev.device, &dev.queue, &out_ids, &mut staging)
         };
         self.pack_readback_outputs(&plan, partial)
+    }
+
+    /// Writes `params` to the step's uniform with `edit` applied.
+    fn write_scaled<T: bytemuck::Pod>(
+        &self,
+        dev: &crate::device::WgpuDevice,
+        ui: usize,
+        params: &T,
+        edit: impl FnOnce(&mut T),
+    ) {
+        let mut p = *params;
+        edit(&mut p);
+        write_uniform(&dev.queue, &self.uniforms[ui], &p);
+    }
+
+    /// Sets the step's pipeline and bind group, then dispatches `grid` workgroups.
+    fn launch(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        kernel: &crate::kernels::Kernel,
+        gpu_bi: usize,
+        grid: (u32, u32, u32),
+    ) {
+        pass.set_pipeline(&kernel.pipeline);
+        pass.set_bind_group(0, &self.bind_groups[gpu_bi], &[]);
+        pass.dispatch_workgroups(grid.0, grid.1, grid.2);
+    }
+
+    /// Like `launch`, with the grid derived from `dispatch_dims(total, workgroup)`.
+    fn launch_1d(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        kernel: &crate::kernels::Kernel,
+        gpu_bi: usize,
+        total: u32,
+        workgroup: u32,
+    ) {
+        let (gx, gy, gz) = dispatch_dims(total, workgroup);
+        self.launch(pass, kernel, gpu_bi, (gx, gy, gz));
     }
 }
 

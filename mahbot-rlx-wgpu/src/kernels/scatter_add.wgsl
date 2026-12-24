@@ -2,12 +2,12 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// Two-phase scatter-add. wgpu's MSL backend in naga 22 does not yet
-// emit atomicCompareExchangeWeak, so the float-CAS atomic-add we use
-// in the Metal backend is unavailable here. We instead serialize the
-// accumulate phase to a single thread (workgroup_size = 1, dispatch =
-// 1). Correct, but bandwidth-bound; worth revisiting once naga's MSL
-// emitter catches up.
+// Two-phase scatter-add. naga 30's MSL emitter supports
+// atomicCompareExchangeWeak, so the float-CAS atomic-add used in the
+// Metal backend is now available; the accumulate phase still runs
+// serialized to a single thread (workgroup_size = 1, dispatch = 1) for
+// unmeasured performance reasons. Correct, but bandwidth-bound; worth
+// revisiting with a measurement.
 
 struct Params {
     op: u32,            // 0 = zero, 1 = accumulate
