@@ -24,6 +24,31 @@ fn hidden_out(id: HirNodeId, shape: Shape) -> Result<FlowValue> {
     Ok(FlowValue::new(id, shape))
 }
 
+/// SwiGLU FFN as explicit gate/up/silu/mul/down matmuls over `h: [m, d]`.
+fn swiglu_ffn_projection(
+    ctx: &mut FlowCtx<'_>,
+    h: HirNodeId,
+    p: &str,
+    m: usize,
+    d: usize,
+    ffn: usize,
+    fused: bool,
+) -> Result<HirNodeId> {
+    let input = FlowValue::new(h, Shape::new(&[m, d], DType::F32));
+    let (gate, up) = if fused {
+        let [g, u] = emit::linear_fused(ctx, &input, &format!("{p}.gate_up.fused"), [ffn, ffn])?;
+        (g, u)
+    } else {
+        (
+            emit::linear(ctx, &input, &format!("{p}.ffn_gate.weight"))?.hir_id(),
+            emit::linear(ctx, &input, &format!("{p}.ffn_up.weight"))?.hir_id(),
+        )
+    };
+    let act = emit::silu(ctx, gate, &[m, ffn]);
+    let act = emit::mul(ctx, act, up);
+    Ok(emit::linear_2d(ctx, act, [m, ffn], &format!("{p}.ffn_down.weight"))?.hir_id())
+}
+
 /// One encoder transformer block: LayerNorm, MHA without RoPE, output bias, LayerNorm + GELU FFN.
 fn encoder_block(
     ctx: &mut FlowCtx<'_>,
@@ -547,27 +572,8 @@ impl LayerStage for BodyStateStage {
 
             let gamma = emit::f32_param(ctx, model, &format!("{p}.ffn_norm.weight"), &[d])?;
             let h = emit::rms_norm(ctx, x, gamma, eps, &[m, d]);
-            let (gate, up) = if self.fused_gate_up {
-                let [g, u] = emit::linear_fused(
-                    ctx,
-                    &lc(h),
-                    &format!("{p}.gate_up.fused"),
-                    [cfg.ffn, cfg.ffn],
-                )?;
-                (
-                    FlowValue::new(g, Shape::new(&[m, cfg.ffn], DType::F32)),
-                    FlowValue::new(u, Shape::new(&[m, cfg.ffn], DType::F32)),
-                )
-            } else {
-                (
-                    emit::linear(ctx, &lc(h), &format!("{p}.ffn_gate.weight"))?,
-                    emit::linear(ctx, &lc(h), &format!("{p}.ffn_up.weight"))?,
-                )
-            };
-            let act = emit::silu(ctx, gate.hir_id(), &[m, cfg.ffn]);
-            let act = emit::mul(ctx, act, up.hir_id());
-            let down = emit::linear_2d(ctx, act, [m, cfg.ffn], &format!("{p}.ffn_down.weight"))?;
-            x = emit::add(ctx, x, down.hir_id());
+            let down = swiglu_ffn_projection(ctx, h, &p, m, d, cfg.ffn, self.fused_gate_up)?;
+            x = emit::add(ctx, x, down);
 
             if let Some((k_row, v_row)) = rows {
                 k_next.push(k_row);
@@ -1778,13 +1784,9 @@ impl LayerStage for Lfm3Stage {
 
             let gamma = emit::f32_param(ctx, model, &format!("{p}.ffn_norm.weight"), &[d])?;
             let h = emit::rms_norm(ctx, x, gamma, eps, &[rows, d]);
-            let up = emit::linear(ctx, &row(h), &format!("{p}.ffn_up.weight"))?;
-            let gate = emit::linear(ctx, &row(h), &format!("{p}.ffn_gate.weight"))?;
-            let act = emit::silu(ctx, gate.hir_id(), &[rows, ffn]);
-            let act = emit::mul(ctx, act, up.hir_id());
-            let down = emit::linear_2d(ctx, act, [rows, ffn], &format!("{p}.ffn_down.weight"))?;
+            let down = swiglu_ffn_projection(ctx, h, &p, rows, d, ffn, false)?;
             let gamma = emit::f32_param(ctx, model, &format!("{p}.post_ffw_norm.weight"), &[d])?;
-            let down = emit::rms_norm(ctx, down.hir_id(), gamma, eps, &[rows, d]);
+            let down = emit::rms_norm(ctx, down, gamma, eps, &[rows, d]);
             x = emit::add(ctx, x, down);
         }
         // The decode step's head is the embedding table, and only the last row's logits are read.
@@ -2380,23 +2382,8 @@ fn emit_predictor_blocks(
 
         let gamma = emit::f32_param(ctx, model, &format!("{p}.ln2.weight"), &[d_pred])?;
         let h = emit::rms_norm(ctx, x, gamma, eps, &[m, d_pred]);
-        let (gate, up) = if fused_gate_up {
-            let [g, u] =
-                emit::linear_fused(ctx, &lc(h), &format!("{p}.gate_up.fused"), [ffn, ffn])?;
-            (
-                FlowValue::new(g, Shape::new(&[m, ffn], DType::F32)),
-                FlowValue::new(u, Shape::new(&[m, ffn], DType::F32)),
-            )
-        } else {
-            (
-                emit::linear(ctx, &lc(h), &format!("{p}.ffn_gate.weight"))?,
-                emit::linear(ctx, &lc(h), &format!("{p}.ffn_up.weight"))?,
-            )
-        };
-        let act = emit::silu(ctx, gate.hir_id(), &[m, ffn]);
-        let act = emit::mul(ctx, act, up.hir_id());
-        let down = emit::linear_2d(ctx, act, [m, ffn], &format!("{p}.ffn_down.weight"))?;
-        x = emit::add(ctx, x, down.hir_id());
+        let down = swiglu_ffn_projection(ctx, h, &p, m, d_pred, ffn, fused_gate_up)?;
+        x = emit::add(ctx, x, down);
     }
     Ok(x)
 }
@@ -2725,13 +2712,9 @@ fn wave_block(
 
     let gamma = emit::f32_param(ctx, model, &format!("{p}.ln2.weight"), &[d])?;
     let h = emit::rms_norm(ctx, x, gamma, eps, &[m, d]);
-    let gate = emit::linear_2d(ctx, h, [m, d], &format!("{p}.ffn_gate.weight"))?;
-    let up = emit::linear_2d(ctx, h, [m, d], &format!("{p}.ffn_up.weight"))?;
-    let act = emit::silu(ctx, gate.hir_id(), &[m, ffn]);
-    let act = emit::mul(ctx, act, up.hir_id());
-    let down = emit::linear_2d(ctx, act, [m, ffn], &format!("{p}.ffn_down.weight"))?;
+    let down = swiglu_ffn_projection(ctx, h, p, m, d, ffn, false)?;
     let ls = emit::f32_param(ctx, model, &format!("{p}.ls2.weight"), &[1, d])?;
-    let down = emit::mul(ctx, down.hir_id(), ls);
+    let down = emit::mul(ctx, down, ls);
     let out = emit::add(ctx, x, down);
 
     let kt = emit::h(ctx).transpose_(k4, vec![0, 2, 1, 3]);
