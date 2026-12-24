@@ -24,7 +24,6 @@ pub(crate) fn claim_cpu_pool() {
 
 // ── Typed I/O helpers (shared across f32-arena backends) ────────────────
 
-#[allow(dead_code)]
 pub fn widen_bytes_to_f32(data: &[u8], dtype: mahbot_rlx_ir::DType) -> Vec<f32> {
     use mahbot_rlx_ir::DType;
     if data.is_empty() {
@@ -108,7 +107,6 @@ pub fn widen_bytes_to_f32(data: &[u8], dtype: mahbot_rlx_ir::DType) -> Vec<f32> 
     }
 }
 
-#[allow(dead_code)]
 fn narrow_half(v: &[f32], f: impl Fn(f32) -> u16 + Sync) -> Vec<u8> {
     let mut bytes = vec![0u8; v.len() * 2];
     let fill = |(dst, src): (&mut [u8], &[f32])| {

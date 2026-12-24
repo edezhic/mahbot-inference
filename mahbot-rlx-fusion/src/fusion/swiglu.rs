@@ -4,12 +4,8 @@
 
 //! `swiglu` — extracted from the `fusion` module for navigability (see `mod.rs`).
 
-#![allow(unused_imports)]
-
 use crate::analysis::{AnalysisManager, LazyUseCounts, UseCounts};
 use crate::pass::{Pass, PassResult};
-use mahbot_rlx_ir::op::*;
-use mahbot_rlx_ir::*;
 use std::collections::HashMap;
 
 use crate::graph_rewrite::Rewriter;
@@ -25,12 +21,8 @@ impl FuseSwiGLU {
     fn fuse_with(&self, graph: Graph, shared: Option<&UseCounts>) -> PassResult {
         let uses = LazyUseCounts::from_shared(shared, &graph);
 
-        #[allow(dead_code)]
         struct Match {
             mul_id: NodeId,
-            up_narrow_id: NodeId,
-            silu_id: NodeId,
-            gate_narrow_id: NodeId,
             cat_id: NodeId,
             out_n: usize,
             gate_first: bool,
@@ -99,9 +91,6 @@ impl FuseSwiGLU {
 
             matches.push(Match {
                 mul_id: node.id,
-                up_narrow_id: up_narrow.id,
-                silu_id,
-                gate_narrow_id,
                 cat_id: up_narrow.inputs[0],
                 out_n: n,
                 gate_first,

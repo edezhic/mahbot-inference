@@ -4,12 +4,8 @@
 
 //! `rnn` — extracted from the `unfuse` module for navigability (see `mod.rs`).
 
-#![allow(unused_imports)]
-
-use mahbot_rlx_ir::op::*;
 use mahbot_rlx_ir::shape::Shape as IrShape;
 use mahbot_rlx_ir::{Dim, Graph, NodeId, Op};
-use std::collections::HashMap;
 
 use super::*;
 

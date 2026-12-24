@@ -4,12 +4,8 @@
 
 //! `attention_block` — extracted from the `fusion` module for navigability (see `mod.rs`).
 
-#![allow(unused_imports)]
-
 use crate::analysis::{AnalysisManager, LazyUseCounts, UseCounts};
 use crate::pass::{Pass, PassResult};
-use mahbot_rlx_ir::op::*;
-use mahbot_rlx_ir::*;
 use std::collections::HashMap;
 
 use crate::graph_rewrite::Rewriter;

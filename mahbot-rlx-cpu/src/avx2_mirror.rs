@@ -4,8 +4,6 @@
 
 //! Mirrors of the x86-64 AVX2+FMA kernels, lane for lane.
 
-#![allow(dead_code)]
-
 use crate::kernels::scalar_gelu;
 
 /// The vector operations the AVX2 kernels use, lane for lane.

@@ -2,13 +2,9 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-#![allow(unused_imports)]
-
 use crate::analysis::{AnalysisManager, LazyUseCounts, UseCounts};
 use crate::graph_rewrite::Rewriter;
 use crate::pass::{Pass, PassResult};
-use mahbot_rlx_ir::op::*;
-use mahbot_rlx_ir::*;
 use std::collections::HashMap;
 
 use super::*;

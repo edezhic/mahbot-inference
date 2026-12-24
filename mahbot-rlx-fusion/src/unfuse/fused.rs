@@ -4,12 +4,8 @@
 
 //! `fused` — extracted from the `unfuse` module for navigability (see `mod.rs`).
 
-#![allow(unused_imports)]
-
-use mahbot_rlx_ir::op::*;
 use mahbot_rlx_ir::shape::Shape as IrShape;
 use mahbot_rlx_ir::{Dim, Graph, NodeId, Op};
-use std::collections::HashMap;
 
 use super::*;
 
@@ -55,7 +51,6 @@ pub(super) fn unfuse_fused_conv_bias_act(
     new_inputs: Vec<NodeId>,
     out: &mut Graph,
 ) -> NodeId {
-    use mahbot_rlx_ir::infer::GraphExt;
     let Op::FusedConvBiasAct {
         kernel_size,
         stride,

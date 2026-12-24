@@ -61,9 +61,6 @@ pub fn vvexpf_inplace(y: &mut [f32]) {
 /// function.
 #[inline(always)]
 #[allow(clippy::excessive_precision)]
-// see `avx2_exp8`: literals are deliberate Dead on aarch64 by design: NEON is baseline there, so
-// `vvexpf_fast` always takes `vvexpf_neon` and never reaches this.
-#[cfg_attr(rlx_cpu_neon, allow(dead_code))]
 pub(crate) fn exp_poly(x: f32) -> f32 {
     // Clamp first: the exponent-bias trick below has no overflow handling.
     let x = x.clamp(-87.3, 88.7);
@@ -85,7 +82,6 @@ pub(crate) fn exp_poly(x: f32) -> f32 {
 }
 
 /// Portable `ln(1 + u)` for `u >= 0`, accurate across the whole range.
-#[cfg_attr(rlx_cpu_neon, allow(dead_code))]
 #[inline(always)]
 pub(crate) fn ln_1p_poly(u: f32) -> f32 {
     let s = 1.0 + u;
@@ -94,7 +90,6 @@ pub(crate) fn ln_1p_poly(u: f32) -> f32 {
 }
 
 /// Portable `softplus(x) = ln(1 + e^x)`, in the numerically stable form `max(x, 0) + ln(1 + e^-|x|)`.
-#[cfg_attr(rlx_cpu_neon, allow(dead_code))]
 #[inline(always)]
 pub(crate) fn softplus_poly(x: f32) -> f32 {
     x.max(0.0) + ln_1p_poly(exp_poly(-x.abs()))
@@ -152,7 +147,6 @@ pub(crate) fn log_poly(x: f32) -> f32 {
 
 /// Portable fast `tanh`, as `(e^2x − 1) / (e^2x + 1)` over [`exp_poly`] — the same formulation as
 /// [`vvtanhf_avx2`] and the NEON arm, so all three agree.
-#[cfg_attr(rlx_cpu_neon, allow(dead_code))]
 #[inline(always)]
 pub(crate) fn tanh_poly(x: f32) -> f32 {
     let e = exp_poly(2.0 * x);

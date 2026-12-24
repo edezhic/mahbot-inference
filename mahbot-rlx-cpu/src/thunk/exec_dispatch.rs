@@ -205,13 +205,6 @@ unsafe fn binary_contig_sse41(
     }
 }
 
-#[cfg(not(rlx_cpu_x86))]
-#[inline]
-#[allow(dead_code)]
-fn binary_contig_f32(_l: &[f32], _r: &[f32], _o: &mut [f32], _op: BinaryOp) -> bool {
-    false
-}
-
 /// Row-tiled rhs broadcast: `o[i] = op(l[i], r[i % rl])` with optional AVX2.
 #[inline]
 fn binary_row_bcast_f32(l: &[f32], r: &[f32], o: &mut [f32], op: BinaryOp, rl: usize) -> bool {

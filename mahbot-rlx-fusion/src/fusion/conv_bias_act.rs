@@ -4,13 +4,9 @@
 
 //! `conv_bias_act` — fuse `Conv → bias-add → activation` into one op.
 
-#![allow(unused_imports)]
-
 use crate::analysis::{AnalysisManager, LazyUseCounts, UseCounts};
 use crate::graph_rewrite::Rewriter;
 use crate::pass::{Pass, PassResult};
-use mahbot_rlx_ir::op::*;
-use mahbot_rlx_ir::*;
 use std::collections::HashMap;
 
 use super::*;

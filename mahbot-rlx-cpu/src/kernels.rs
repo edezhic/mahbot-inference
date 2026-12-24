@@ -1529,9 +1529,6 @@ fn reduce_sum4(row: &[f32]) -> f32 {
 
 /// Row softmax over the portable [`crate::vmath::exp_poly`] — the fast arm for hosts without AVX2
 /// (every Atom through Tremont, plus wasm/riscv).
-// Dead on aarch64 by design (NEON arm always wins); kept compiled so the guard test runs on an Apple
-// dev machine.
-#[cfg_attr(rlx_cpu_neon, allow(dead_code))]
 fn softmax_row_poly(row: &mut [f32]) {
     let max_v = reduce_max4(row);
     if !max_v.is_finite() {

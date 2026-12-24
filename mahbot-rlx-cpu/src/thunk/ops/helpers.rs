@@ -51,12 +51,7 @@ macro_rules! arena_slice_accessors {
 arena_slice_accessors!(sl, sl_mut, f32);
 arena_slice_accessors!(sl_f64, sl_mut_f64, f64);
 // i32 / i64 typed accessors — siblings for integer-tensor thunks (Sample / Gather index buffers).
-arena_slice_accessors!(
-    #[allow(dead_code)]
-    sl_i32,
-    sl_mut_i32,
-    i32
-);
+arena_slice_accessors!(sl_i32, sl_mut_i32, i32);
 arena_slice_accessors!(sl_i64, sl_mut_i64, i64);
 // Exotic-width typed accessors used by the generic scalar-cast kernel (`exec_cast_generic`).
 arena_slice_accessors!(sl_i8, sl_mut_i8, i8);
