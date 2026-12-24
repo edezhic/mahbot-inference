@@ -43,7 +43,6 @@ pub(crate) fn conv_ncdhw_dims(shape: &Shape) -> (u32, u32, u32, u32, u32) {
     )
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_conv_transpose2d(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::ConvTranspose2d {
@@ -86,7 +85,6 @@ pub(crate) fn compile_conv_transpose2d(node: &mahbot_rlx_ir::Node, cx: &CompileC
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_resize_nearest2x(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::ResizeNearest2x = &node.op else {
@@ -106,7 +104,6 @@ pub(crate) fn compile_resize_nearest2x(node: &mahbot_rlx_ir::Node, cx: &CompileC
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_conv(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::Conv {
@@ -214,7 +211,6 @@ pub(crate) fn compile_conv(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> T
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_conv3d(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::Conv3d {
@@ -271,7 +267,6 @@ pub(crate) fn compile_conv3d(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) ->
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_conv_transpose3d(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::ConvTranspose3d {
@@ -328,7 +323,6 @@ pub(crate) fn compile_conv_transpose3d(node: &mahbot_rlx_ir::Node, cx: &CompileC
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_pool(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::Pool {
@@ -391,7 +385,6 @@ pub(crate) fn compile_pool(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> T
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_im2_col(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::Im2Col {

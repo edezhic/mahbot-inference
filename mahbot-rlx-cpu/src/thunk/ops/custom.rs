@@ -4,7 +4,6 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::thunk::*;
 
-#[allow(unused_variables)]
 pub(crate) fn compile_custom(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::Custom { name, attrs, .. } = &node.op else {
@@ -69,7 +68,6 @@ pub(crate) fn compile_f64_custom(
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_custom_fn(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx {
         graph, arena, rng, ..

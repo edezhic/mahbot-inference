@@ -72,7 +72,6 @@ pub unsafe fn execute_scan_host(
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_selective_scan(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::SelectiveScan { state_size } = &node.op else {
@@ -100,7 +99,6 @@ pub(crate) fn compile_selective_scan(node: &mahbot_rlx_ir::Node, cx: &CompileCtx
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_gated_delta_net(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::GatedDeltaNet {
@@ -141,7 +139,6 @@ pub(crate) fn compile_gated_delta_net(node: &mahbot_rlx_ir::Node, cx: &CompileCt
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_lstm(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::Lstm {
@@ -206,7 +203,6 @@ pub(crate) fn compile_lstm(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> T
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_gru(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::Gru {
@@ -270,7 +266,6 @@ pub(crate) fn compile_gru(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Th
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_rnn(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::Rnn {
@@ -334,7 +329,6 @@ pub(crate) fn compile_rnn(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Th
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_mamba2(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::Mamba2 {
@@ -363,7 +357,6 @@ pub(crate) fn compile_mamba2(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) ->
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_scan(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx {
         graph, arena, rng, ..

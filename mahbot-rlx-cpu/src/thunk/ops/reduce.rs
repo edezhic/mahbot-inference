@@ -91,7 +91,6 @@ pub(crate) fn sample_row(
     v - 1 // floating-point edge case fallback
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_sample(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::Sample {
@@ -140,7 +139,6 @@ pub(crate) fn compile_sample(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) ->
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_rng_normal(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { arena, .. } = *cx;
     let Op::RngNormal {
@@ -162,7 +160,6 @@ pub(crate) fn compile_rng_normal(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_rng_uniform(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { arena, .. } = *cx;
     let Op::RngUniform {
@@ -184,7 +181,6 @@ pub(crate) fn compile_rng_uniform(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_cumsum(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { arena, .. } = *cx;
     let Op::Cumsum { axis, exclusive } = &node.op else {
@@ -281,7 +277,6 @@ pub(crate) fn exec_cum_scan(t: &Thunk, base: *mut u8) {
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_top_k(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::TopK { k } = &node.op else {
@@ -304,7 +299,6 @@ pub(crate) fn compile_top_k(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> 
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_reduce(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::Reduce {

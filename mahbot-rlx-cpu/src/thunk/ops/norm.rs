@@ -46,7 +46,6 @@ pub(crate) fn broadcast_row_offsets(x_dims: &[usize], mod_dims_in: &[usize], h: 
     offs
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_ada_layer_norm(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::AdaLayerNorm { norm, eps } = &node.op else {
@@ -80,7 +79,6 @@ pub(crate) fn compile_ada_layer_norm(node: &mahbot_rlx_ir::Node, cx: &CompileCtx
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_gated_residual(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     debug_assert!(matches!(node.op, Op::GatedResidual));
@@ -102,7 +100,6 @@ pub(crate) fn compile_gated_residual(node: &mahbot_rlx_ir::Node, cx: &CompileCtx
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_fused_residual_l_n(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { arena, .. } = *cx;
     let Op::FusedResidualLN { has_bias, eps } = &node.op else {
@@ -132,7 +129,6 @@ pub(crate) fn compile_fused_residual_l_n(node: &mahbot_rlx_ir::Node, cx: &Compil
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_fused_residual_rms_norm(
     node: &mahbot_rlx_ir::Node,
     cx: &CompileCtx<'_>,
@@ -165,7 +161,6 @@ pub(crate) fn compile_fused_residual_rms_norm(
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_rms_norm(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { arena, .. } = *cx;
     let Op::RmsNorm { eps, .. } = &node.op else {
@@ -186,7 +181,6 @@ pub(crate) fn compile_rms_norm(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) 
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_layer_norm(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { arena, .. } = *cx;
     let Op::LayerNorm { eps, .. } = &node.op else {
@@ -207,7 +201,6 @@ pub(crate) fn compile_layer_norm(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_group_norm(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::GroupNorm { num_groups, eps } = &node.op else {
@@ -231,7 +224,6 @@ pub(crate) fn compile_group_norm(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_batch_norm_inference(
     node: &mahbot_rlx_ir::Node,
     cx: &CompileCtx<'_>,
@@ -260,7 +252,6 @@ pub(crate) fn compile_batch_norm_inference(
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_layer_norm2d(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::LayerNorm2d { eps } = &node.op else {

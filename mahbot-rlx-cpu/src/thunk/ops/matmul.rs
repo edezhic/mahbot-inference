@@ -4,7 +4,6 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::thunk::*;
 
-#[allow(unused_variables)]
 pub(crate) fn compile_fused_mat_mul_bias_act(
     node: &mahbot_rlx_ir::Node,
     cx: &CompileCtx<'_>,
@@ -39,7 +38,6 @@ pub(crate) fn compile_fused_mat_mul_bias_act(
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_mat_mul(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx {
         graph,
@@ -225,7 +223,6 @@ pub(crate) fn compile_mat_mul(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_grouped_mat_mul(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx {
         graph,

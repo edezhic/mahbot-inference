@@ -4,7 +4,6 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::thunk::*;
 
-#[allow(unused_variables)]
 pub(crate) fn compile_gather(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::Gather { axis } = &node.op else {
@@ -41,7 +40,6 @@ pub(crate) fn compile_gather(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) ->
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_narrow(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::Narrow { axis, start, len } = &node.op else {
@@ -74,7 +72,6 @@ pub(crate) fn compile_narrow(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) ->
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_reverse(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::Reverse { axes } = &node.op else {
@@ -102,7 +99,6 @@ pub(crate) fn compile_reverse(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_cast(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::Cast { to } = &node.op else {
@@ -563,7 +559,6 @@ pub fn exec_cast_generic(
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_expand(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::Expand { .. } = &node.op else {
@@ -629,7 +624,6 @@ pub(crate) fn compile_expand(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) ->
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_transpose(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::Transpose { perm } = &node.op else {
@@ -678,7 +672,6 @@ pub(crate) fn compile_transpose(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>)
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_scatter_add(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::ScatterAdd { axis } = &node.op else {
@@ -710,7 +703,6 @@ pub(crate) fn compile_scatter_add(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_scatter_nd(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::ScatterNd { reduction } = &node.op else {
@@ -748,7 +740,6 @@ fn shape_u32s(shape: &mahbot_rlx_ir::Shape) -> Vec<u32> {
         .collect()
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_scatter_elements(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::ScatterElements { axis, reduction } = &node.op else {
@@ -773,7 +764,6 @@ pub(crate) fn compile_scatter_elements(node: &mahbot_rlx_ir::Node, cx: &CompileC
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_gather_nd(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::GatherNd { batch_dims } = &node.op else {
@@ -795,7 +785,6 @@ pub(crate) fn compile_gather_nd(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>)
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_gather_elements(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::GatherElements { axis } = &node.op else {
@@ -818,7 +807,6 @@ pub(crate) fn compile_gather_elements(node: &mahbot_rlx_ir::Node, cx: &CompileCt
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_compare(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::Compare(cmp) = &node.op else {
@@ -883,7 +871,6 @@ pub(crate) fn compile_compare(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_where(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::Where = &node.op else { unreachable!() };
@@ -912,7 +899,6 @@ pub(crate) fn compile_where(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> 
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_fma(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { arena, .. } = *cx;
     let Op::Fma = &node.op else { unreachable!() };
@@ -929,7 +915,6 @@ pub(crate) fn compile_fma(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Th
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_concat(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::Concat { axis } = &node.op else {
@@ -1019,7 +1004,6 @@ pub(crate) fn compile_concat(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) ->
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_elementwise_region(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::ElementwiseRegion {

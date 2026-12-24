@@ -4,7 +4,6 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::thunk::*;
 
-#[allow(unused_variables)]
 pub(crate) fn compile_fft_q(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { arena, .. } = *cx;
     let Op::FftQ {
@@ -32,7 +31,6 @@ pub(crate) fn compile_fft_q(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> 
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_fft(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { arena, .. } = *cx;
     let Op::Fft {
@@ -67,7 +65,6 @@ pub(crate) fn compile_fft(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Th
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_fft_butterfly_stage(
     node: &mahbot_rlx_ir::Node,
     cx: &CompileCtx<'_>,
@@ -98,7 +95,6 @@ pub(crate) fn compile_fft_butterfly_stage(
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_log_mel(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::LogMel = &node.op else { unreachable!() };
@@ -119,7 +115,6 @@ pub(crate) fn compile_log_mel(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_welch_peaks(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::WelchPeaks { k, n_segments } = &node.op else {

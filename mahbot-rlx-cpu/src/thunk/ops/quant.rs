@@ -484,7 +484,6 @@ pub(crate) unsafe fn lowp_read_scales(
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_quantize(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { arena, .. } = *cx;
     let Op::Quantize {
@@ -510,7 +509,6 @@ pub(crate) fn compile_quantize(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) 
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_dequantize(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { arena, .. } = *cx;
     let Op::Dequantize {
@@ -536,7 +534,6 @@ pub(crate) fn compile_dequantize(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_dequant_mat_mul(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::DequantMatMul { scheme } = &node.op else {
@@ -658,7 +655,6 @@ pub(crate) fn compile_dequant_mat_mul(node: &mahbot_rlx_ir::Node, cx: &CompileCt
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_scaled_mat_mul(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::ScaledMatMul {
@@ -692,7 +688,6 @@ pub(crate) fn compile_scaled_mat_mul(node: &mahbot_rlx_ir::Node, cx: &CompileCtx
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_scaled_quantize(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::ScaledQuantize {
@@ -718,7 +713,6 @@ pub(crate) fn compile_scaled_quantize(node: &mahbot_rlx_ir::Node, cx: &CompileCt
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_scaled_quant_scale(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::ScaledQuantScale {
@@ -743,7 +737,6 @@ pub(crate) fn compile_scaled_quant_scale(node: &mahbot_rlx_ir::Node, cx: &Compil
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_dequant_grouped_mat_mul(
     node: &mahbot_rlx_ir::Node,
     cx: &CompileCtx<'_>,
@@ -778,7 +771,6 @@ pub(crate) fn compile_dequant_grouped_mat_mul(
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_dequant_grouped_mat_mul_mlx(
     node: &mahbot_rlx_ir::Node,
     cx: &CompileCtx<'_>,
@@ -1074,7 +1066,6 @@ pub unsafe fn execute_dequant_grouped_matmul_mlx_f32(
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_dequant_mo_e_weights(
     node: &mahbot_rlx_ir::Node,
     cx: &CompileCtx<'_>,

@@ -4,7 +4,6 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::thunk::*;
 
-#[allow(unused_variables)]
 pub(crate) fn compile_complex_norm_sq(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { arena, .. } = *cx;
     let Op::ComplexNormSq = &node.op else {
@@ -24,7 +23,6 @@ pub(crate) fn compile_complex_norm_sq(node: &mahbot_rlx_ir::Node, cx: &CompileCt
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_conjugate(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { arena, .. } = *cx;
     let Op::Conjugate = &node.op else {

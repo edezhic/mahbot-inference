@@ -125,7 +125,6 @@ pub(crate) fn apply_synthetic_mask_row(
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_axial_rope2d(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::AxialRope2d {
@@ -160,7 +159,6 @@ pub(crate) fn compile_axial_rope2d(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_attention(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::Attention {
@@ -363,7 +361,6 @@ pub(crate) fn compile_attention(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>)
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_fused_attention_block(
     node: &mahbot_rlx_ir::Node,
     cx: &CompileCtx<'_>,
@@ -440,7 +437,6 @@ pub(crate) fn compile_fused_attention_block(
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_rope(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
     let Op::Rope {
@@ -496,7 +492,6 @@ pub(crate) fn compile_rope(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> T
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) fn compile_fused_swi_g_l_u(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { arena, .. } = *cx;
     let Op::FusedSwiGLU {
