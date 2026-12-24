@@ -33,6 +33,20 @@ fn logits_data(b: usize, v: usize) -> Vec<f32> {
         .collect()
 }
 
+fn sample_logits(
+    device: Device,
+    logits: &[f32],
+    b: usize,
+    v: usize,
+    top_k: usize,
+    top_p: f32,
+    temp: f32,
+    seed: u64,
+) -> Vec<f32> {
+    let mut exe = Session::new(device).compile(build_sample_graph(b, v, top_k, top_p, temp, seed));
+    exe.run(&[("logits", logits)]).pop().unwrap()
+}
+
 #[cfg(feature = "gpu")]
 fn run_on(
     device: Device,
@@ -43,9 +57,7 @@ fn run_on(
     temp: f32,
     seed: u64,
 ) -> Vec<f32> {
-    let logits = logits_data(b, v);
-    let mut exe = Session::new(device).compile(build_sample_graph(b, v, top_k, top_p, temp, seed));
-    exe.run(&[("logits", logits.as_slice())]).pop().unwrap()
+    sample_logits(device, &logits_data(b, v), b, v, top_k, top_p, temp, seed)
 }
 
 #[cfg(feature = "gpu")]
@@ -217,7 +229,6 @@ fn sample_batch1_coop_draw_matches_the_serial_row_wgpu() {
     }
 }
 
-#[cfg(feature = "gpu")]
 fn host_argmax(row: &[f32]) -> usize {
     let mut best = 0;
     for (i, &v) in row.iter().enumerate() {
@@ -265,4 +276,44 @@ fn greedy_sample_matches_host_argmax() {
             );
         }
     }
+}
+
+/// `top_p <= 0` keeps exactly the single most probable token. The shapes cover the wgpu kernel's
+/// serial row path (`rows > 1`), staged one-row path (`vocab <= SAMPLE_STAGE`) and cooperative
+/// one-row path (`vocab > SAMPLE_STAGE`).
+fn assert_top_p_nonpositive_is_argmax(device: Device) {
+    let _gpu = common::serialize_gpu();
+    for (rows, vocab) in [(3usize, 64usize), (1, 64), (1, 4096)] {
+        // A flat row with one modest peak: a full draw would land on it only rarely.
+        let mut logits = vec![0.0f32; rows * vocab];
+        for r in 0..rows {
+            logits[r * vocab + (r * 17 + 5) % vocab] = 0.5;
+        }
+        for top_p in [0.0f32, -1.0] {
+            for seed in [7u64, 0xDEAD_BEEF] {
+                let got = sample_logits(device, &logits, rows, vocab, 0, top_p, 1.0, seed);
+                for r in 0..rows {
+                    let want = host_argmax(&logits[r * vocab..(r + 1) * vocab]);
+                    assert_eq!(
+                        got[r] as usize, want,
+                        "{device:?}: top_p={top_p} seed={seed} rows={rows} vocab={vocab} row {r}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn sample_top_p_nonpositive_keeps_the_argmax_cpu() {
+    assert_top_p_nonpositive_is_argmax(Device::Cpu);
+}
+
+#[test]
+#[cfg(feature = "gpu")]
+fn sample_top_p_nonpositive_keeps_the_argmax_wgpu() {
+    if common::skip_unless_available(Device::Gpu, "wgpu") {
+        return;
+    }
+    assert_top_p_nonpositive_is_argmax(Device::Gpu);
 }

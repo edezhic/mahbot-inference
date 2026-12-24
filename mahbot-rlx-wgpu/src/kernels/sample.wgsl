@@ -25,8 +25,8 @@
 //      still sees the original values.
 //   3. If top_k > 0 OR top_p < 1: do a serial selection-sort of the
 //      probabilities; for each pick mark as "selected" by storing the
-//      probability as a negative value. Stop when we've collected k
-//      tokens *and* cumulative ≥ top_p.
+//      probability as a negative value. Stop at k tokens, or once the
+//      cumulative reaches top_p (top_p <= 0 keeps one).
 //   4. Renormalize the selected set; zero the rest.
 //   5. Sample by Gumbel-max over Threefry-2×32-20 noise (see below).
 
@@ -300,7 +300,7 @@ fn sample_one_coop(lane: u32) {
     // 3. Top-K / Top-P: each pick is a workgroup-wide max scan; the pick
     //    order and the running sum stay serial (all lanes hold the same
     //    value, so the loop is uniform).
-    let need_filter = (params.top_k > 0u) || (top_p < 1.0 && top_p > 0.0);
+    let need_filter = (params.top_k > 0u) || (top_p < 1.0);
     if (need_filter) {
         let k_limit = select(inner, params.top_k, params.top_k > 0u);
         var cum: f32 = 0.0;
@@ -422,7 +422,7 @@ fn sample_one_staged(lane: u32) {
     let temp = bitcast<f32>(params.temp_bits);
     let top_p = bitcast<f32>(params.top_p_bits);
     let inv_temp = rlx_div_rn(1.0, max(temp, 1e-6));
-    let need_filter = (params.top_k > 0u) || (top_p < 1.0 && top_p > 0.0);
+    let need_filter = (params.top_k > 0u) || (top_p < 1.0);
     let k_limit = select(inner, params.top_k, params.top_k > 0u);
     // A picked set that fits `PICK_MAX` is recorded, and the restore sum and the
     // discharge visit it instead of walking the row. `picks` is filled only inside
@@ -638,7 +638,7 @@ fn sample(
     }
 
     // 3. Top-K / Top-P filter via selection.
-    let need_filter = (params.top_k > 0u) || (top_p < 1.0 && top_p > 0.0);
+    let need_filter = (params.top_k > 0u) || (top_p < 1.0);
     if (need_filter) {
         var cum: f32 = 0.0;
         var picked_count: u32 = 0u;

@@ -1058,7 +1058,7 @@ pub enum Thunk {
         batch: u32,
         vocab: u32,
         top_k: u32,       // 0 = disabled
-        top_p: f32,       // 1.0 = disabled
+        top_p: f32,       // 1.0 = disabled; <= 0 keeps one
         temperature: f32, // 1.0 = neutral
         seed: u64,
     },

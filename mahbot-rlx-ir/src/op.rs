@@ -708,7 +708,7 @@ pub enum Op {
     /// Fused sampling: logits → top-k → top-p → softmax → multinomial.
     Sample {
         top_k: usize,     // 0 = disabled
-        top_p: f32,       // 1.0 = disabled
+        top_p: f32,       // 1.0 = disabled; <= 0 keeps the single most probable token
         temperature: f32, // 1.0 = neutral (draws)
         seed: u64,        // 0 = backend's constant default seed
     },

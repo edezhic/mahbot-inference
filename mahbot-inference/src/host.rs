@@ -179,7 +179,7 @@ pub fn draw_margin(
     for v in p.iter_mut() {
         *v *= inv;
     }
-    if top_k > 0 || (top_p < 1.0 && top_p > 0.0) {
+    if top_k > 0 || top_p < 1.0 {
         let k_limit = if top_k > 0 {
             top_k.min(p.len())
         } else {
@@ -905,5 +905,21 @@ mod tests {
             sin[4] != 0.0 && sin[5] != 0.0,
             "the lanes whose divisor is one still rotate"
         );
+    }
+
+    #[test]
+    fn top_p_at_or_below_zero_keeps_the_single_most_probable_token() {
+        // A flat row with one modest peak: a full draw would land on it only ~2.5% of the time.
+        let mut logits = vec![0.0f32; 64];
+        logits[41] = 0.5;
+        for top_p in [0.0f32, -1.0] {
+            for seed in 0..8u64 {
+                assert_eq!(
+                    super::draw(&logits, 0, top_p, 1.0, seed),
+                    41,
+                    "top_p={top_p} seed={seed}"
+                );
+            }
+        }
     }
 }
