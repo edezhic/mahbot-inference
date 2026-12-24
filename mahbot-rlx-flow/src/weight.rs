@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Weight loading trait — implemented by model-builder `WeightLoader` adapters.
+//! Weight loading trait — implemented by model-builder weight adapters.
 
 use anyhow::Result;
 

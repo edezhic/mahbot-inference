@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Layer stage contract — the extension seam for model-specific graph blocks.
+//! Layer stage contract — the extension seam for model-specific stages.
 
 use std::sync::Arc;
 
@@ -11,7 +11,7 @@ use anyhow::Result;
 use crate::context::FlowCtx;
 use crate::value::FlowValue;
 
-/// Layer block that transforms the primary hidden tensor.
+/// Layer stage that transforms the primary hidden tensor.
 pub trait LayerStage: Send + Sync {
     fn emit_layer(&self, ctx: &mut FlowCtx<'_>, input: FlowValue) -> Result<FlowValue>;
 }

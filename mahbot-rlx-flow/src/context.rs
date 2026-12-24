@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Flow context — internal HIR emission surface (not for model authors).
+//! Flow context — the emission surface a [`crate::LayerStage`] receives.
 
 use std::collections::HashMap;
 
@@ -21,7 +21,7 @@ pub struct FlowState {
     /// Reuse param nodes when several stages in one layer load the same key.
     pub loaded_params: HashMap<String, HirNodeId>,
     /// Auxiliary graph outputs, appended after the primary output by [`crate::ModelFlow::build`].
-    pub side_outputs: Vec<(String, HirNodeId)>,
+    pub side_outputs: Vec<HirNodeId>,
     /// Packed U8 quant blobs, drained into [`crate::BuiltModel::typed_params`].
     pub typed_params: Vec<(String, Vec<u8>, DType)>,
     /// Trap: a second `take_packed` on a consuming loader sees `None` and would wrongly fall back to F32, so a shared projection reuses this entry.
@@ -54,31 +54,12 @@ impl FlowCtx<'_> {
     }
 
     /// Load a matmul weight matrix as an f32 param; use for the `B` of a matmul only.
-    pub fn load_matrix(&mut self, key: &str, transpose: bool) -> Result<HirNodeId> {
+    pub(crate) fn load_matrix(&mut self, key: &str, transpose: bool) -> Result<HirNodeId> {
         let hir = self
             .module
             .as_hir_mut()
             .ok_or_else(|| anyhow::anyhow!("flow context requires HIR stage"))?;
         load_matrix_into(hir, self.params, self.weights, self.state, key, transpose)
-    }
-
-    /// Load a param with an explicit graph dtype; `F16`/`BF16` are narrowed from the f32 `params` map at bind time.
-    pub fn load_param_typed(
-        &mut self,
-        key: &str,
-        transpose: bool,
-        dtype: DType,
-    ) -> Result<HirNodeId> {
-        let cache_key = param_cache_key(key, transpose);
-        if let Some(&id) = self.state.loaded_params.get(&cache_key) {
-            return Ok(id);
-        }
-        let (data, shape) = self.weights.take(key, transpose)?;
-        let ir_shape = Shape::new(&shape, dtype);
-        let id = self.hir().param(key, ir_shape);
-        self.params.insert(key.to_string(), data);
-        self.state.loaded_params.insert(cache_key, id);
-        Ok(id)
     }
 
     pub fn synth_param(&mut self, name: &str, data: Vec<f32>, shape: Shape) -> HirNodeId {
@@ -97,11 +78,11 @@ impl FlowCtx<'_> {
         id
     }
 
-    pub fn input(&mut self, name: &str, shape: Shape) -> HirNodeId {
+    pub(crate) fn input(&mut self, name: &str, shape: Shape) -> HirNodeId {
         self.hir().input(name, shape)
     }
 
-    pub fn wrap(&self, id: HirNodeId, shape: Shape) -> FlowValue {
+    pub(crate) fn wrap(&self, id: HirNodeId, shape: Shape) -> FlowValue {
         FlowValue::new(id, shape)
     }
 }
@@ -174,8 +155,8 @@ impl FlowCtx<'_> {
     }
 
     /// Publish an auxiliary graph output (KV cache tap, aux head).
-    pub fn publish_side_output(&mut self, name: impl Into<String>, value: &FlowValue) {
-        self.state.side_outputs.push((name.into(), value.id));
+    pub fn publish_side_output(&mut self, id: HirNodeId) {
+        self.state.side_outputs.push(id);
     }
 
     /// Emit a node via `build` and wrap it with its inferred shape.

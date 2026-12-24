@@ -17,7 +17,7 @@ use crate::weight::WeightSource;
 /// Layer-stage builder for model authors.
 pub struct ModelFlow {
     name: String,
-    /// Graph inputs declared before block stages (do not participate in tensor flow).
+    /// Graph inputs declared before layer stages (do not participate in tensor flow).
     inputs: Vec<(String, Shape)>,
     pub(crate) stages: Vec<DynStage>,
 }
@@ -37,7 +37,7 @@ impl ModelFlow {
         self
     }
 
-    /// Append a downstream-defined [`LayerStage`] block.
+    /// Append a downstream-defined [`LayerStage`].
     pub fn layer_stage(mut self, stage: impl LayerStage + 'static) -> Self {
         self.stages.push(DynStage::new(stage));
         self
@@ -70,7 +70,7 @@ impl ModelFlow {
         let primary = value.ok_or_else(|| anyhow::anyhow!("ModelFlow produced no output"))?;
         let mut outputs = vec![primary.id];
         // Side outputs are appended after the primary so existing output indices are preserved.
-        outputs.extend(ctx.state.side_outputs.iter().map(|(_, id)| *id));
+        outputs.extend_from_slice(&ctx.state.side_outputs);
 
         // Packed U8 quant blobs, uploaded at session time.
         let typed_params = std::mem::take(&mut ctx.state.typed_params);

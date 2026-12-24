@@ -11,9 +11,9 @@ mod value;
 mod weight;
 
 // `FlowCtx` is the emission surface a downstream `LayerStage` receives, so it must be nameable outside the crate for the extension seam to be usable.
-pub use context::{FlowCtx, FlowState};
+pub use context::FlowCtx;
 pub use flow::{BuiltModel, ModelFlow};
-pub use stage_contract::{DynStage, LayerStage};
+pub use stage_contract::LayerStage;
 pub use value::FlowValue;
 pub use weight::WeightSource;
 

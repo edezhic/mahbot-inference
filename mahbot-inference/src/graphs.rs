@@ -587,34 +587,26 @@ impl LayerStage for BodyStateStage {
             }
         }
         if plane_cache {
-            for (gi, id) in k_next.iter().enumerate() {
-                ctx.publish_side_output(
-                    format!("knew{gi}"),
-                    &FlowValue::new(*id, Shape::new(&[m, hkv], DType::F32)),
-                );
+            for &id in &k_next {
+                ctx.publish_side_output(id);
             }
-            for (gi, id) in v_next.iter().enumerate() {
-                ctx.publish_side_output(
-                    format!("vnew{gi}"),
-                    &FlowValue::new(*id, Shape::new(&[m, hkv], DType::F32)),
-                );
+            for &id in &v_next {
+                ctx.publish_side_output(id);
             }
         } else if pieces > 1 {
             // A piece's keys are one contiguous block of rows: `[pieces, layers, seq, hkv]`.
             let k = emit::h(ctx).concat_(k_next, 1);
             let v = emit::h(ctx).concat_(v_next, 1);
             let dims = [pieces as i64, layers as i64, seq as i64, hkv as i64];
-            let shape = Shape::new(&[pieces, layers, seq, hkv], DType::F32);
             let k = emit::reshape(ctx, k, &dims);
             let v = emit::reshape(ctx, v, &dims);
-            ctx.publish_side_output("kpre", &FlowValue::new(k, shape.clone()));
-            ctx.publish_side_output("vpre", &FlowValue::new(v, shape));
+            ctx.publish_side_output(k);
+            ctx.publish_side_output(v);
         } else {
-            let shape = Shape::new(&[layers, out_rows, hkv], DType::F32);
             let k_out = emit::h(ctx).concat_(k_next, 0);
             let v_out = emit::h(ctx).concat_(v_next, 0);
-            ctx.publish_side_output("kpre", &FlowValue::new(k_out, shape.clone()));
-            ctx.publish_side_output("vpre", &FlowValue::new(v_out, shape));
+            ctx.publish_side_output(k_out);
+            ctx.publish_side_output(v_out);
         }
 
         let x = if self.layers.end == cfg.layers {
@@ -625,11 +617,10 @@ impl LayerStage for BodyStateStage {
         };
         let sh = Shape::new(&[m, d], DType::F32);
         if self.head {
-            let (name, vocab) = match cfg.head {
-                Head::Separate { name, vocab } => (name, vocab),
-                Head::Tied { table, vocab } => (table, vocab),
+            let name = match cfg.head {
+                Head::Separate { name, .. } | Head::Tied { table: name, .. } => name,
             };
-            let (out, out_rows) = if pieces > 1 {
+            let out = if pieces > 1 {
                 // One row of logits per piece, each through a multiply of its own: the head is the
                 // one place a greedy choice could flip, so no two pieces share a multiply here.
                 let mut rows: Vec<HirNodeId> = Vec::with_capacity(pieces);
@@ -638,7 +629,7 @@ impl LayerStage for BodyStateStage {
                     let one = emit::linear_2d(ctx, row, [1, d], name)?;
                     rows.push(one.hir_id());
                 }
-                (emit::h(ctx).concat_(rows, 0), pieces)
+                emit::h(ctx).concat_(rows, 0)
             } else {
                 let last_only = m > 1 && !plane_cache;
                 let (xh, hs) = if last_only {
@@ -649,13 +640,9 @@ impl LayerStage for BodyStateStage {
                 } else {
                     (x, Shape::new(&[m, d], DType::F32))
                 };
-                let out = emit::linear(ctx, &FlowValue::new(xh, hs), name)?;
-                (out.hir_id(), if last_only { 1 } else { m })
+                emit::linear(ctx, &FlowValue::new(xh, hs), name)?.hir_id()
             };
-            ctx.publish_side_output(
-                "logits",
-                &FlowValue::new(out, Shape::new(&[out_rows, vocab], DType::F32)),
-            );
+            ctx.publish_side_output(out);
         }
         hidden_out(x, sh)
     }
@@ -1575,9 +1562,9 @@ impl LayerStage for Lfm3Stage {
         );
 
         let mut x = input.hir_id();
-        // One value per side output, in the plan's order; the plan names them when they are
-        // published, so the emitter and the feeds cannot disagree about which is which.
-        let mut sides: Vec<(HirNodeId, Shape)> = Vec::new();
+        // One value per side output, in the plan's order; the count check below catches a plan
+        // and an emitter that disagree.
+        let mut sides: Vec<HirNodeId> = Vec::new();
         let mut mixes: Vec<(usize, HirNodeId)> = Vec::new();
         // A captured half-cache step publishes its pre-narrowing key and value rows, so a later
         // prefix restored into a wide prompt graph keeps f32 precision instead of the f16 copy.
@@ -1739,10 +1726,9 @@ impl LayerStage for Lfm3Stage {
                     let a = emit::reshape(ctx, a, &[rows as i64, nh as i64, hd as i64]);
                     let a = emit::mul(ctx, a, g);
                     let a = emit::reshape(ctx, a, &[rows as i64, (nh * hd) as i64]);
-                    let row_shape = Shape::new(&[rows, form.row_elems], form.dtype);
                     let flat = [rows as i64, form.row_elems as i64];
-                    sides.push((emit::reshape(ctx, published.0, &flat), row_shape.clone()));
-                    sides.push((emit::reshape(ctx, published.1, &flat), row_shape));
+                    sides.push(emit::reshape(ctx, published.0, &flat));
+                    sides.push(emit::reshape(ctx, published.1, &flat));
                     emit::linear_2d(ctx, a, [rows, nh * hd], &format!("{p}.attn_output.weight"))?
                         .hir_id()
                 }
@@ -1769,10 +1755,7 @@ impl LayerStage for Lfm3Stage {
                     )?;
                     let y = short_conv(ctx, kept, kernel, w, rows, d)?;
                     let y = emit::mul(ctx, y, scale);
-                    sides.push((
-                        emit::narrow(ctx, kept, 0, rows, w - 1),
-                        Shape::new(&[w - 1, d], DType::F32),
-                    ));
+                    sides.push(emit::narrow(ctx, kept, 0, rows, w - 1));
                     emit::linear(ctx, &row(y), &format!("{p}.shortconv.out_proj.weight"))?.hir_id()
                 }
             };
@@ -1795,10 +1778,7 @@ impl LayerStage for Lfm3Stage {
         if step {
             let last = emit::narrow(ctx, x, 0, rows - 1, 1);
             let logits = lfm3_logits(ctx, model, last)?;
-            ctx.publish_side_output(
-                "logits",
-                &FlowValue::new(logits, Shape::new(&[1, cfg.head.vocab()], DType::F32)),
-            );
+            ctx.publish_side_output(logits);
         }
         if self.plan.side_outputs.len() != sides.len() {
             bail!(
@@ -1807,35 +1787,28 @@ impl LayerStage for Lfm3Stage {
                 sides.len()
             );
         }
-        for (name, (id, shape)) in self.plan.side_outputs.iter().zip(sides) {
-            ctx.publish_side_output(name.clone(), &FlowValue::new(id, shape));
+        for id in sides {
+            ctx.publish_side_output(id);
         }
         if chunk {
             let last = emit::narrow(ctx, x, 0, rows - 1, 1);
             let last = emit::reshape(ctx, last, &[1, d as i64]);
-            ctx.publish_side_output(
-                "last",
-                &FlowValue::new(last, Shape::new(&[1, d], DType::F32)),
-            );
+            ctx.publish_side_output(last);
         }
         if self.capture {
             mixes.sort_unstable_by_key(|&(block, _)| block);
-            for (block, mixed) in mixes {
-                ctx.publish_side_output(
-                    format!("mix{block}"),
-                    &FlowValue::new(mixed, Shape::new(&[rows, d], DType::F32)),
-                );
+            for (_, mixed) in mixes {
+                ctx.publish_side_output(mixed);
             }
         }
         if !raws.is_empty() {
             raws.sort_unstable_by_key(|&(plane, _, _)| plane);
             let hkv = self.plan.hkv;
-            let shape = Shape::new(&[1, hkv], DType::F32);
-            for (plane, k, v) in raws {
+            for (_, k, v) in raws {
                 let k = emit::reshape(ctx, k, &[1, hkv as i64]);
                 let v = emit::reshape(ctx, v, &[1, hkv as i64]);
-                ctx.publish_side_output(format!("kraw{plane}"), &FlowValue::new(k, shape.clone()));
-                ctx.publish_side_output(format!("vraw{plane}"), &FlowValue::new(v, shape.clone()));
+                ctx.publish_side_output(k);
+                ctx.publish_side_output(v);
             }
         }
         hidden_out(x, hidden)
@@ -2514,10 +2487,7 @@ impl LayerStage for CodePredictorFrameStage {
         }
         let codes = emit::h(ctx).concat_(ids, 0);
         if let Some(logits1) = logits1 {
-            ctx.publish_side_output(
-                "logits1",
-                &FlowValue::new(logits1, Shape::new(&[1, head_out], DType::F32)),
-            );
+            ctx.publish_side_output(logits1);
         }
         let sh = Shape::new(&[self.steps], DType::F32);
         hidden_out(codes, sh)
@@ -2598,10 +2568,7 @@ impl LayerStage for WaveTfmStage {
         let t = emit::to_lc(ctx, y, d_in, l);
 
         let left_tail = emit::narrow(ctx, x, 3, l, k - 1);
-        ctx.publish_side_output(
-            "left",
-            &FlowValue::new(left_tail, Shape::new(&[1, d_tfm, 1, k - 1], DType::F32)),
-        );
+        ctx.publish_side_output(left_tail);
 
         let proj = emit::linear_2d(ctx, t, [l, d_in], "a.gen.wav.tfm.in_proj.weight")?;
         let b = emit::f32_param(ctx, model, "a.gen.wav.tfm.in_proj.bias", &[1, d_tfm])?;
@@ -2632,9 +2599,8 @@ impl LayerStage for WaveTfmStage {
         }
         let knew = emit::h(ctx).concat_(k_all, 0);
         let vnew = emit::h(ctx).concat_(v_all, 0);
-        let kv_shape = Shape::new(&[layers, l, hkv], DType::F32);
-        ctx.publish_side_output("knew", &FlowValue::new(knew, kv_shape.clone()));
-        ctx.publish_side_output("vnew", &FlowValue::new(vnew, kv_shape));
+        ctx.publish_side_output(knew);
+        ctx.publish_side_output(vnew);
 
         let gamma = emit::f32_param(ctx, model, "a.gen.wav.tfm.output_norm.weight", &[d_tfm])?;
         let cur = emit::rms_norm(ctx, cur, gamma, eps, &[l, d_tfm]);
