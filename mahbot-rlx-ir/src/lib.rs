@@ -43,7 +43,6 @@ pub mod quant;
 pub mod region_encode;
 pub mod reproducible;
 pub mod residual;
-pub mod retarget;
 pub mod rng;
 pub mod stateful;
 pub use nvfp4::{FP4_E2M1_LUT, NVFP4_GROUP_SIZE, fp4_e2m1_to_f32, fp8_e4m3_scale_to_f32};

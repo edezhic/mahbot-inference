@@ -205,12 +205,18 @@ fn half_weights_compute_the_f32_product_of_their_values() {
     let gather = |dt: DType, idx_dtype: DType, table: &[f32], ids: &[f32]| -> Vec<f32> {
         let mut g = Graph::new("embed");
         let ii = g.input("ids", Shape::new(&[ids.len()], idx_dtype));
-        let t = g.param("table", Shape::new(&[10, 6], F));
-        let rows = g.gather(t, ii, 0, Shape::new(&[ids.len(), 6], F));
-        g.set_outputs(vec![rows]);
-        if dt != DType::F32 {
-            assert_eq!(mahbot_rlx_ir::retarget::embedding_tables_as(&mut g, dt), 1);
-        }
+        let t = g.param("table", Shape::new(&[10, 6], dt));
+        let rows = g.gather(t, ii, 0, Shape::new(&[ids.len(), 6], dt));
+        let out = if dt == F {
+            rows
+        } else {
+            g.add_node(
+                Op::Cast { to: F },
+                vec![rows],
+                Shape::new(&[ids.len(), 6], F),
+            )
+        };
+        g.set_outputs(vec![out]);
         let mut c = Session::new(Device::Cpu).compile(g);
         c.set_param_typed(
             "table",

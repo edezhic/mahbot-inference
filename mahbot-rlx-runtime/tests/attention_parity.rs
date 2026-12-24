@@ -209,13 +209,17 @@ fn attention_on_shared_heads_matches_the_broadcast() {
     const SEQ: usize = 3;
     const KV_SEQ: usize = 7;
     let group = HEADS / KV_HEADS;
-    let build = || {
+    let build = |native: bool| {
         let f = |d: &[usize]| Shape::new(d, F);
         let mut g = Graph::new("gqa");
         let q = g.input("q", f(&[1, SEQ, HEADS * HEAD_DIM]));
         let mut kv = Vec::new();
         for name in ["k", "v"] {
             let x = g.input(name, f(&[1, KV_SEQ, KV_HEADS * HEAD_DIM]));
+            if native {
+                kv.push(x);
+                continue;
+            }
             let split = g.reshape(
                 x,
                 vec![1, KV_SEQ as i64, KV_HEADS as i64, 1, HEAD_DIM as i64],
@@ -255,8 +259,7 @@ fn attention_on_shared_heads_matches_the_broadcast() {
             })
             .collect()
     };
-    let (native, n) = mahbot_rlx_ir::retarget::gqa_native_attention(&build()).unwrap();
-    assert_eq!(n, 1);
+    let native = build(true);
     let q = data(SEQ * HEADS * HEAD_DIM, 1);
     let k = data(KV_SEQ * KV_HEADS * HEAD_DIM, 2);
     let v = data(KV_SEQ * KV_HEADS * HEAD_DIM, 3);
@@ -266,7 +269,7 @@ fn attention_on_shared_heads_matches_the_broadcast() {
         ("v", v.as_slice()),
     ];
     let want = Session::new(Device::Cpu)
-        .compile(build())
+        .compile(build(false))
         .run(&feeds)
         .remove(0);
     for (name, dev) in DEVICES {
