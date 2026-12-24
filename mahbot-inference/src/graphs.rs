@@ -108,11 +108,7 @@ fn encoder_block(
         emit::reshape(ctx, a, &[m as i64, qkv as i64])
     };
 
-    let w = emit::linear(
-        ctx,
-        &FlowValue::new(a, Shape::new(&[m, qkv], DType::F32)),
-        &format!("{p}.attn_out.weight"),
-    )?;
+    let w = emit::linear_2d(ctx, a, [m, qkv], &format!("{p}.attn_out.weight"))?;
     let bb = emit::f32_param(ctx, model, &format!("{p}.attn_out.bias"), &[1, d])?;
     let o = emit::add(ctx, w.hir_id(), bb);
     let x = emit::add(ctx, x, o);
@@ -120,19 +116,11 @@ fn encoder_block(
     let gamma = emit::f32_param(ctx, model, &format!("{p}.ln2.weight"), &[d])?;
     let beta = emit::f32_param(ctx, model, &format!("{p}.ln2.bias"), &[d])?;
     let h = emit::ln(ctx, x, gamma, beta, c.eps);
-    let w = emit::linear(
-        ctx,
-        &FlowValue::new(h, Shape::new(&[m, d], DType::F32)),
-        &format!("{p}.ffn_up.weight"),
-    )?;
+    let w = emit::linear_2d(ctx, h, [m, d], &format!("{p}.ffn_up.weight"))?;
     let bb = emit::f32_param(ctx, model, &format!("{p}.ffn_up.bias"), &[1, ffn])?;
     let up = emit::add(ctx, w.hir_id(), bb);
     let act = emit::gelu(ctx, up, &[m, ffn]);
-    let w = emit::linear(
-        ctx,
-        &FlowValue::new(act, Shape::new(&[m, ffn], DType::F32)),
-        &format!("{p}.ffn_down.weight"),
-    )?;
+    let w = emit::linear_2d(ctx, act, [m, ffn], &format!("{p}.ffn_down.weight"))?;
     let bb = emit::f32_param(ctx, model, &format!("{p}.ffn_down.bias"), &[1, d])?;
     let f = emit::add(ctx, w.hir_id(), bb);
     Ok(emit::add(ctx, x, f))
@@ -204,11 +192,7 @@ impl LayerStage for EncoderTail {
         let m = batch * tokens;
         let flat = flat_width(c.mel_bins);
 
-        let proj = emit::linear(
-            ctx,
-            &FlowValue::new(input.hir_id(), Shape::new(&[m, flat], DType::F32)),
-            "a.conv_out.weight",
-        )?;
+        let proj = emit::linear_2d(ctx, input.hir_id(), [m, flat], "a.conv_out.weight")?;
         let h = proj.hir_id();
         let pos = emit::prefix_param(
             ctx,
@@ -313,19 +297,11 @@ impl LayerStage for ProjectorStage {
         let out_dim = model.clip().projection_dim;
         let m = self.tokens;
 
-        let h = emit::linear(
-            ctx,
-            &FlowValue::new(input.hir_id(), Shape::new(&[m, dim], DType::F32)),
-            "mm.a.mlp.1.weight",
-        )?;
+        let h = emit::linear_2d(ctx, input.hir_id(), [m, dim], "mm.a.mlp.1.weight")?;
         let b = emit::f32_param(ctx, model, "mm.a.mlp.1.bias", &[1, dim])?;
         let h = emit::add(ctx, h.hir_id(), b);
         let h = emit::gelu(ctx, h, &[m, dim]);
-        let out = emit::linear(
-            ctx,
-            &FlowValue::new(h, Shape::new(&[m, dim], DType::F32)),
-            "mm.a.mlp.2.weight",
-        )?;
+        let out = emit::linear_2d(ctx, h, [m, dim], "mm.a.mlp.2.weight")?;
         let b = emit::f32_param(ctx, model, "mm.a.mlp.2.bias", &[1, out_dim])?;
         let out = emit::add(ctx, out.hir_id(), b);
         let sh = Shape::new(&[m, out_dim], DType::F32);
@@ -603,11 +579,7 @@ impl LayerStage for BodyStateStage {
                 let a = emit::h(ctx).transpose_(a, vec![0, 2, 1, 3]);
                 emit::reshape(ctx, a, &[m as i64, (nh * hd) as i64])
             };
-            let o = emit::linear(
-                ctx,
-                &FlowValue::new(a, Shape::new(&[m, nh * hd], DType::F32)),
-                &format!("{p}.attn_output.weight"),
-            )?;
+            let o = emit::linear_2d(ctx, a, [m, nh * hd], &format!("{p}.attn_output.weight"))?;
             x = emit::add(ctx, x, o.hir_id());
 
             let gamma = emit::f32_param(ctx, model, &format!("{p}.ffn_norm.weight"), &[d])?;
@@ -631,11 +603,7 @@ impl LayerStage for BodyStateStage {
             };
             let act = emit::silu(ctx, gate.hir_id(), &[m, cfg.ffn]);
             let act = emit::mul(ctx, act, up.hir_id());
-            let down = emit::linear(
-                ctx,
-                &FlowValue::new(act, Shape::new(&[m, cfg.ffn], DType::F32)),
-                &format!("{p}.ffn_down.weight"),
-            )?;
+            let down = emit::linear_2d(ctx, act, [m, cfg.ffn], &format!("{p}.ffn_down.weight"))?;
             x = emit::add(ctx, x, down.hir_id());
 
             if let Some((k_row, v_row)) = rows {
@@ -712,11 +680,7 @@ impl LayerStage for BodyStateStage {
                 let mut rows: Vec<HirNodeId> = Vec::with_capacity(pieces);
                 for piece in 0..pieces {
                     let row = emit::narrow(ctx, x, 0, piece * seq + seq - 1, 1);
-                    let one = emit::linear(
-                        ctx,
-                        &FlowValue::new(row, Shape::new(&[1, d], DType::F32)),
-                        name,
-                    )?;
+                    let one = emit::linear_2d(ctx, row, [1, d], name)?;
                     rows.push(one.hir_id());
                 }
                 (emit::h(ctx).concat_(rows, 0), pieces)
@@ -1829,12 +1793,8 @@ impl LayerStage for Lfm3Stage {
                     let flat = [rows as i64, form.row_elems as i64];
                     sides.push((emit::reshape(ctx, published.0, &flat), row_shape.clone()));
                     sides.push((emit::reshape(ctx, published.1, &flat), row_shape));
-                    emit::linear(
-                        ctx,
-                        &FlowValue::new(a, Shape::new(&[rows, nh * hd], DType::F32)),
-                        &format!("{p}.attn_output.weight"),
-                    )?
-                    .hir_id()
+                    emit::linear_2d(ctx, a, [rows, nh * hd], &format!("{p}.attn_output.weight"))?
+                        .hir_id()
                 }
                 Lfm3Sides::ShortConv { block, .. } => {
                     let proj =
@@ -1878,11 +1838,7 @@ impl LayerStage for Lfm3Stage {
             let gate = emit::linear(ctx, &row(h), &format!("{p}.ffn_gate.weight"))?;
             let act = emit::silu(ctx, gate.hir_id(), &[rows, ffn]);
             let act = emit::mul(ctx, act, up.hir_id());
-            let down = emit::linear(
-                ctx,
-                &FlowValue::new(act, Shape::new(&[rows, ffn], DType::F32)),
-                &format!("{p}.ffn_down.weight"),
-            )?;
+            let down = emit::linear_2d(ctx, act, [rows, ffn], &format!("{p}.ffn_down.weight"))?;
             let gamma = emit::f32_param(ctx, model, &format!("{p}.post_ffw_norm.weight"), &[d])?;
             let down = emit::rms_norm(ctx, down.hir_id(), gamma, eps, &[rows, d]);
             x = emit::add(ctx, x, down);
@@ -1948,12 +1904,7 @@ fn lfm3_logits(ctx: &mut FlowCtx<'_>, model: &Arc<Model>, row: HirNodeId) -> Res
     let table = match cfg.head {
         Head::Tied { table, .. } | Head::Separate { name: table, .. } => table,
     };
-    Ok(emit::linear(
-        ctx,
-        &FlowValue::new(last, Shape::new(&[1, cfg.d], DType::F32)),
-        table,
-    )?
-    .hir_id())
+    Ok(emit::linear_2d(ctx, last, [1, cfg.d], table)?.hir_id())
 }
 
 /// The generation head: the output norm and the tied vocabulary table on one row.
@@ -2236,20 +2187,12 @@ impl LayerStage for DacStage {
             let nb = emit::f32_param(ctx, model, &format!("{p}.norm.bias"), &[1024])?;
             let d = emit::h(ctx).layer_norm2d(d, nw, nb, 1e-6);
             let lc = emit::to_lc(ctx, d, 1024, l);
-            let w = emit::linear(
-                ctx,
-                &FlowValue::new(lc, Shape::new(&[l, 1024], DType::F32)),
-                &format!("{p}.pw1.weight"),
-            )?;
+            let w = emit::linear_2d(ctx, lc, [l, 1024], &format!("{p}.pw1.weight"))?;
             let h1 = w.hir_id();
             let b1 = emit::f32_param(ctx, model, &format!("{p}.pw1.bias"), &[1, 4096])?;
             let h1 = emit::add(ctx, h1, b1);
             let h1 = emit::gelu(ctx, h1, &[l, 4096]);
-            let w = emit::linear(
-                ctx,
-                &FlowValue::new(h1, Shape::new(&[l, 4096], DType::F32)),
-                &format!("{p}.pw2.weight"),
-            )?;
+            let w = emit::linear_2d(ctx, h1, [l, 4096], &format!("{p}.pw2.weight"))?;
             let h2 = w.hir_id();
             let b2 = emit::f32_param(ctx, model, &format!("{p}.pw2.bias"), &[1, 1024])?;
             let h2 = emit::add(ctx, h2, b2);
@@ -2350,11 +2293,7 @@ fn code_proj_in_node(
     if !model.has_code_proj_in() {
         return Ok(seq);
     }
-    let proj = emit::linear(
-        ctx,
-        &FlowValue::new(seq, Shape::new(&[rows, d_talker], DType::F32)),
-        "a.gen.code.proj_in.weight",
-    )?;
+    let proj = emit::linear_2d(ctx, seq, [rows, d_talker], "a.gen.code.proj_in.weight")?;
     let b = emit::f32_param(ctx, model, "a.gen.code.proj_in.bias", &[1, d_pred])?;
     Ok(emit::add(ctx, proj.hir_id(), b))
 }
@@ -2492,11 +2431,7 @@ fn emit_predictor_blocks(
         let sh = Shape::new(&[1, m, nh, head_dim], DType::F32);
         let a = emit::h(ctx).attention(q4, k_all, v_all, mask, nh, head_dim, sh);
         let a = emit::reshape(ctx, a, &[m as i64, (nh * head_dim) as i64]);
-        let o = emit::linear(
-            ctx,
-            &FlowValue::new(a, Shape::new(&[m, nh * head_dim], DType::F32)),
-            &format!("{p}.attn_out.weight"),
-        )?;
+        let o = emit::linear_2d(ctx, a, [m, nh * head_dim], &format!("{p}.attn_out.weight"))?;
         x = emit::add(ctx, x, o.hir_id());
 
         let gamma = emit::f32_param(ctx, model, &format!("{p}.ln2.weight"), &[d_pred])?;
@@ -2516,11 +2451,7 @@ fn emit_predictor_blocks(
         };
         let act = emit::silu(ctx, gate.hir_id(), &[m, ffn]);
         let act = emit::mul(ctx, act, up.hir_id());
-        let down = emit::linear(
-            ctx,
-            &FlowValue::new(act, Shape::new(&[m, ffn], DType::F32)),
-            &format!("{p}.ffn_down.weight"),
-        )?;
+        let down = emit::linear_2d(ctx, act, [m, ffn], &format!("{p}.ffn_down.weight"))?;
         x = emit::add(ctx, x, down.hir_id());
     }
     Ok(x)
@@ -2633,11 +2564,7 @@ impl LayerStage for CodePredictorFrameStage {
                     emit::f32_param(ctx, model, "a.gen.code.output_norm.weight", &[d_pred])?;
                 let x = emit::rms_norm(ctx, x, gamma, eps, &[m, d_pred]);
                 let key = format!("{PREDICTOR_HEAD_WEIGHT}#{}", s - 1);
-                let logits = emit::linear(
-                    ctx,
-                    &FlowValue::new(x, Shape::new(&[1, d_pred], DType::F32)),
-                    &key,
-                )?;
+                let logits = emit::linear_2d(ctx, x, [1, d_pred], &key)?;
                 if s == 1 {
                     logits1 = Some(logits.hir_id());
                 }
@@ -2745,11 +2672,7 @@ impl LayerStage for WaveTfmStage {
             &FlowValue::new(left_tail, Shape::new(&[1, d_tfm, 1, k - 1], DType::F32)),
         );
 
-        let proj = emit::linear(
-            ctx,
-            &FlowValue::new(t, Shape::new(&[l, d_in], DType::F32)),
-            "a.gen.wav.tfm.in_proj.weight",
-        )?;
+        let proj = emit::linear_2d(ctx, t, [l, d_in], "a.gen.wav.tfm.in_proj.weight")?;
         let b = emit::f32_param(ctx, model, "a.gen.wav.tfm.in_proj.bias", &[1, d_tfm])?;
         let mut cur = emit::add(ctx, proj.hir_id(), b);
 
@@ -2784,11 +2707,7 @@ impl LayerStage for WaveTfmStage {
 
         let gamma = emit::f32_param(ctx, model, "a.gen.wav.tfm.output_norm.weight", &[d_tfm])?;
         let cur = emit::rms_norm(ctx, cur, gamma, eps, &[l, d_tfm]);
-        let out = emit::linear(
-            ctx,
-            &FlowValue::new(cur, Shape::new(&[l, d_tfm], DType::F32)),
-            "a.gen.wav.tfm.out_proj.weight",
-        )?;
+        let out = emit::linear_2d(ctx, cur, [l, d_tfm], "a.gen.wav.tfm.out_proj.weight")?;
         let b = emit::f32_param(ctx, model, "a.gen.wav.tfm.out_proj.bias", &[1, d_in])?;
         let out = emit::add(ctx, out.hir_id(), b);
         let sh = Shape::new(&[l, d_in], DType::F32);
@@ -2850,9 +2769,10 @@ fn wave_block(
     let a = emit::h(ctx).attention_kind(q4, k_all, v_all, heads, head_dim, MaskKind::Causal, sh);
     let a = emit::h(ctx).transpose_(a, vec![0, 2, 1, 3]);
     let a = emit::reshape(ctx, a, &[m as i64, (heads * head_dim) as i64]);
-    let o = emit::linear(
+    let o = emit::linear_2d(
         ctx,
-        &FlowValue::new(a, Shape::new(&[m, heads * head_dim], DType::F32)),
+        a,
+        [m, heads * head_dim],
         &format!("{p}.attn_out.weight"),
     )?;
     let ls = emit::f32_param(ctx, model, &format!("{p}.ls1.weight"), &[1, d])?;
@@ -2861,23 +2781,11 @@ fn wave_block(
 
     let gamma = emit::f32_param(ctx, model, &format!("{p}.ln2.weight"), &[d])?;
     let h = emit::rms_norm(ctx, x, gamma, eps, &[m, d]);
-    let gate = emit::linear(
-        ctx,
-        &FlowValue::new(h, Shape::new(&[m, d], DType::F32)),
-        &format!("{p}.ffn_gate.weight"),
-    )?;
-    let up = emit::linear(
-        ctx,
-        &FlowValue::new(h, Shape::new(&[m, d], DType::F32)),
-        &format!("{p}.ffn_up.weight"),
-    )?;
+    let gate = emit::linear_2d(ctx, h, [m, d], &format!("{p}.ffn_gate.weight"))?;
+    let up = emit::linear_2d(ctx, h, [m, d], &format!("{p}.ffn_up.weight"))?;
     let act = emit::silu(ctx, gate.hir_id(), &[m, ffn]);
     let act = emit::mul(ctx, act, up.hir_id());
-    let down = emit::linear(
-        ctx,
-        &FlowValue::new(act, Shape::new(&[m, ffn], DType::F32)),
-        &format!("{p}.ffn_down.weight"),
-    )?;
+    let down = emit::linear_2d(ctx, act, [m, ffn], &format!("{p}.ffn_down.weight"))?;
     let ls = emit::f32_param(ctx, model, &format!("{p}.ls2.weight"), &[1, d])?;
     let down = emit::mul(ctx, down.hir_id(), ls);
     let out = emit::add(ctx, x, down);
@@ -2970,9 +2878,10 @@ impl LayerStage for QuantDecodeStage {
         let first = emit::row_table(ctx, model, "a.gen.wav.quant.first.codebook.weight")?;
         let ids = emit::narrow(ctx, input.hir_id(), 0, 0, frames);
         let sem = emit::gather_rows(ctx, &first, ids, 0);
-        let sem = emit::linear(
+        let sem = emit::linear_2d(
             ctx,
-            &FlowValue::new(sem, Shape::new(&[frames, d], DType::F32)),
+            sem,
+            [frames, d],
             "a.gen.wav.quant.first.out_proj.weight",
         )?;
 
@@ -2990,9 +2899,10 @@ impl LayerStage for QuantDecodeStage {
             });
         }
         let acc = acc.ok_or_else(|| anyhow!("the acoustic codebook has no levels"))?;
-        let ac = emit::linear(
+        let ac = emit::linear_2d(
             ctx,
-            &FlowValue::new(acc, Shape::new(&[frames, d], DType::F32)),
+            acc,
+            [frames, d],
             "a.gen.wav.quant.rest.out_proj.weight",
         )?;
         let hidden = emit::add(ctx, sem.hir_id(), ac.hir_id());

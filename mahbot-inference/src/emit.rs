@@ -703,6 +703,20 @@ pub fn linear(
     ctx.linear(x, key, false)
 }
 
+/// `dims` is the declared output-shape hint, not necessarily the input's actual shape.
+pub fn linear_2d(
+    ctx: &mut FlowCtx<'_>,
+    x: HirNodeId,
+    dims: [usize; 2],
+    key: &str,
+) -> Result<mahbot_rlx_flow::FlowValue> {
+    linear(
+        ctx,
+        &mahbot_rlx_flow::FlowValue::new(x, Shape::new(&dims, DType::F32)),
+        key,
+    )
+}
+
 pub fn linear_fused<const N: usize>(
     ctx: &mut FlowCtx<'_>,
     x: &mahbot_rlx_flow::FlowValue,
