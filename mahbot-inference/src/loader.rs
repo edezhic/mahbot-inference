@@ -444,61 +444,49 @@ fn meta_str<'a>(file: &'a GgufFile, key: &str) -> Option<&'a str> {
 // is what an optional setting wants. A declaration a graph is sized from wants the opposite:
 // a missing key, or one of the wrong type, is a refusal that names the key.
 
-fn need_u32(file: &GgufFile, key: &str) -> Result<usize> {
+/// The declaration at `key`: missing or not `what` is a refusal naming the key.
+fn need_as<'a, T>(
+    file: &'a GgufFile,
+    key: &str,
+    what: &str,
+    read: impl FnOnce(&'a MetaValue) -> Option<T>,
+) -> Result<T> {
     let value = file
         .metadata
         .get(key)
         .ok_or_else(|| anyhow!("metadata key `{key}` is missing"))?;
-    value
-        .as_u32()
-        .map(|v| v as usize)
-        .ok_or_else(|| anyhow!("metadata key `{key}` is {}, not a u32", meta_type(value)))
+    read(value).ok_or_else(|| anyhow!("metadata key `{key}` is {}, not {what}", meta_type(value)))
+}
+
+fn need_u32(file: &GgufFile, key: &str) -> Result<usize> {
+    need_as(file, key, "a u32", |v| v.as_u32().map(|v| v as usize))
 }
 
 fn need_f32(file: &GgufFile, key: &str) -> Result<f32> {
-    match file.metadata.get(key) {
-        Some(MetaValue::F32(v)) => Ok(*v),
-        Some(MetaValue::F64(v)) => Ok(*v as f32),
-        Some(other) => bail!("metadata key `{key}` is {}, not a float", meta_type(other)),
-        None => bail!("metadata key `{key}` is missing"),
-    }
+    need_as(file, key, "a float", |v| match v {
+        MetaValue::F32(x) => Some(*x),
+        MetaValue::F64(x) => Some(*x as f32),
+        _ => None,
+    })
 }
 
 fn need_bool(file: &GgufFile, key: &str) -> Result<bool> {
-    let value = file
-        .metadata
-        .get(key)
-        .ok_or_else(|| anyhow!("metadata key `{key}` is missing"))?;
-    value
-        .as_bool()
-        .ok_or_else(|| anyhow!("metadata key `{key}` is {}, not a bool", meta_type(value)))
+    need_as(file, key, "a bool", MetaValue::as_bool)
 }
 
 fn need_str<'a>(file: &'a GgufFile, key: &str) -> Result<&'a str> {
-    let value = file
-        .metadata
-        .get(key)
-        .ok_or_else(|| anyhow!("metadata key `{key}` is missing"))?;
-    value
-        .as_str()
-        .ok_or_else(|| anyhow!("metadata key `{key}` is {}, not a string", meta_type(value)))
+    need_as(file, key, "a string", MetaValue::as_str)
 }
 
 /// An array a file declares: the generation family's per-layer keys, the tagger's labels. A
 /// scalar where an array belongs is a refusal, not one value repeated for every entry.
 fn need_array<'a>(file: &'a GgufFile, key: &str) -> Result<&'a [MetaValue]> {
-    let value = file
-        .metadata
-        .get(key)
-        .ok_or_else(|| anyhow!("metadata key `{key}` is missing"))?;
-    value
-        .as_array()
-        .ok_or_else(|| anyhow!("metadata key `{key}` is {}, not an array", meta_type(value)))
+    need_as(file, key, "an array", MetaValue::as_array)
 }
 
-/// Every entry of a per-layer array, typed: an entry of the wrong type is a refusal even on a
+/// Every entry of a metadata array, typed: an entry of the wrong type is a refusal even on a
 /// layer whose kind would not read it.
-fn typed_entries<T>(
+fn typed_array<T>(
     file: &GgufFile,
     key: &str,
     what: &str,
@@ -1172,19 +1160,9 @@ fn merge_ced(file: &GgufFile, arch: &str) -> Result<CedConfig> {
     let f = |suffix: &str| need_f32(file, &format!("{arch}.{suffix}"));
     let b = |suffix: &str| need_bool(file, &format!("{arch}.{suffix}"));
     let s = |suffix: &str| need_str(file, &format!("{arch}.{suffix}")).map(str::to_string);
-    let labels = {
-        let key = format!("{arch}.labels");
-        need_array(file, &key)?
-            .iter()
-            .map(|v| match v {
-                MetaValue::String(s) => Ok(s.clone()),
-                other => Err(anyhow!(
-                    "metadata key `{key}` holds a {}, not a string",
-                    meta_type(other)
-                )),
-            })
-            .collect::<Result<Vec<String>>>()?
-    };
+    let labels = typed_array(file, &format!("{arch}.labels"), "a string", |v| {
+        v.as_str().map(str::to_string)
+    })?;
     let config = CedConfig {
         embed_dim: u("embed_dim")?,
         depth: u("depth")?,
@@ -1344,13 +1322,13 @@ fn check_ced_tensors(file: &GgufFile, c: &CedConfig) -> Result<()> {
 /// by layer, and a scalar where an array belongs is refused rather than applied to every block.
 fn merge_lfm3(file: &GgufFile) -> Result<Lfm3Config> {
     let layers = need_u32(file, "lfm3.block_count")?;
-    let head_counts = typed_entries(
+    let head_counts = typed_array(
         file,
         "lfm3.attention.head_count_kv",
         "a head count",
         MetaValue::as_u32,
     )?;
-    let windowed = typed_entries(
+    let windowed = typed_array(
         file,
         "lfm3.attention.sliding_window_pattern",
         "a bool",
