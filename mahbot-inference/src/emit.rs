@@ -17,19 +17,17 @@ use mahbot_rlx_ir::{DType, Dim, HirNodeId, HirOp, Op, Shape};
 use crate::host_width::Layout;
 use crate::loader::{self, Model, Store};
 
+type MapCell<T> = std::cell::RefCell<Option<HashMap<String, T>>>;
+
 // The build record is per thread: a build and the compile that binds its parameters must not be
 // split across threads, and two builds at once must not hand one model's weights another's scope.
 thread_local! {
-    static ORIGINS: std::cell::RefCell<Option<std::collections::HashMap<String, Arc<str>>>> =
-        const { std::cell::RefCell::new(None) };
+    static ORIGINS: MapCell<Arc<str>> = const { std::cell::RefCell::new(None) };
     static PLACEHOLDERS: std::cell::RefCell<Option<HashSet<String>>> =
         const { std::cell::RefCell::new(None) };
-    static FUSED: std::cell::RefCell<Option<std::collections::HashMap<String, Fused>>> =
-        const { std::cell::RefCell::new(None) };
-    static BOUND: std::cell::RefCell<Option<std::collections::HashMap<String, Arc<Model>>>> =
-        const { std::cell::RefCell::new(None) };
-    static HOST_WIDTH: std::cell::RefCell<Option<HashMap<String, HostWidth>>> =
-        const { std::cell::RefCell::new(None) };
+    static FUSED: MapCell<Fused> = const { std::cell::RefCell::new(None) };
+    static BOUND: MapCell<Arc<Model>> = const { std::cell::RefCell::new(None) };
+    static HOST_WIDTH: MapCell<HostWidth> = const { std::cell::RefCell::new(None) };
 }
 
 pub(crate) struct HostWidth {
@@ -45,46 +43,34 @@ pub struct Fused {
     pub parts: Vec<String>,
 }
 
-fn note_placeholder(key: &str) {
-    let name = bare_name(key);
-    PLACEHOLDERS.with(|cell| {
-        cell.borrow_mut()
-            .get_or_insert_with(HashSet::new)
-            .insert(name.to_string());
+fn note<T>(cell: &'static std::thread::LocalKey<MapCell<T>>, key: &str, value: T) {
+    cell.with_borrow_mut(|map| {
+        map.get_or_insert_default()
+            .insert(bare_name(key).to_string(), value);
     });
 }
 
-fn note_fused(key: &str, fused: Fused) {
-    let name = bare_name(key);
-    FUSED.with(|cell| {
-        cell.borrow_mut()
-            .get_or_insert_with(Default::default)
-            .insert(name.to_string(), fused);
+fn note_placeholder(key: &str) {
+    PLACEHOLDERS.with_borrow_mut(|names| {
+        names
+            .get_or_insert_default()
+            .insert(bare_name(key).to_string());
     });
 }
 
 pub fn fused_of(key: &str) -> Option<Fused> {
-    FUSED.with(|cell| cell.borrow().as_ref()?.get(bare_name(key)).cloned())
-}
-
-fn note_bound(key: &str, model: &Arc<Model>) {
-    BOUND.with(|cell| {
-        cell.borrow_mut()
-            .get_or_insert_with(Default::default)
-            .insert(bare_name(key).to_string(), Arc::clone(model));
-    });
+    FUSED.with_borrow(|cell| cell.as_ref()?.get(bare_name(key)).cloned())
 }
 
 pub fn bound_weight(name: &str) -> Option<(Arc<Model>, String)> {
     let key = name.strip_suffix("\0q")?;
-    let model = BOUND.with(|cell| cell.borrow().as_ref()?.get(bare_name(name)).cloned())?;
+    let model = BOUND.with_borrow(|cell| cell.as_ref()?.get(bare_name(name)).cloned())?;
     model.has(key).then(|| (model, key.to_string()))
 }
 
 pub fn is_placeholder(key: &str) -> bool {
-    PLACEHOLDERS.with(|cell| {
-        cell.borrow()
-            .as_ref()
+    PLACEHOLDERS.with_borrow(|cell| {
+        cell.as_ref()
             .is_some_and(|names| names.contains(bare_name(key)))
     })
 }
@@ -112,25 +98,13 @@ pub(crate) fn built_weights_bytes(graph: &mahbot_rlx_ir::Graph) -> u64 {
         .sum()
 }
 
-fn note_host_width(key: &str, width: HostWidth) {
-    let name = bare_name(key);
-    HOST_WIDTH.with(|cell| {
-        cell.borrow_mut()
-            .get_or_insert_with(HashMap::new)
-            .insert(name.to_string(), width);
-    });
-}
-
 pub(crate) fn take_host_width() -> HashMap<String, HostWidth> {
-    HOST_WIDTH
-        .with(|cell| cell.borrow_mut().take())
-        .unwrap_or_default()
+    HOST_WIDTH.with_borrow_mut(Option::take).unwrap_or_default()
 }
 
 pub fn host_width_reads() -> Vec<(String, Arc<Model>, String)> {
-    let mut reads: Vec<(String, Arc<Model>, String)> = HOST_WIDTH.with(|cell| {
-        cell.borrow()
-            .as_ref()
+    let mut reads: Vec<(String, Arc<Model>, String)> = HOST_WIDTH.with_borrow(|cell| {
+        cell.as_ref()
             .map(|widths| {
                 widths
                     .iter()
@@ -146,9 +120,8 @@ pub fn host_width_reads() -> Vec<(String, Arc<Model>, String)> {
 }
 
 pub fn placeholders() -> Vec<String> {
-    let mut names: Vec<String> = PLACEHOLDERS.with(|cell| {
-        cell.borrow()
-            .as_ref()
+    let mut names: Vec<String> = PLACEHOLDERS.with_borrow(|cell| {
+        cell.as_ref()
             .map(|names| names.iter().cloned().collect())
             .unwrap_or_default()
     });
@@ -166,16 +139,7 @@ fn bare_name(key: &str) -> &str {
 }
 
 fn note_origin(key: &str, model: &Model) {
-    note_origin_label(key, &origin_label(model));
-}
-
-fn note_origin_label(key: &str, label: &Arc<str>) {
-    let name = bare_name(key);
-    ORIGINS.with(|cell| {
-        cell.borrow_mut()
-            .get_or_insert_with(Default::default)
-            .insert(name.to_string(), Arc::clone(label));
-    });
+    note(&ORIGINS, key, origin_label(model));
 }
 
 /// The one file every weight this build declared came from, or `None` when there is not one.
@@ -194,33 +158,28 @@ pub fn scope_of<'a>(names: impl Iterator<Item = &'a str>) -> Option<Arc<str>> {
 }
 
 fn peek_origins() -> Option<HashMap<String, Arc<str>>> {
-    ORIGINS.with(|cell| cell.borrow().clone())
+    ORIGINS.with_borrow(Clone::clone)
 }
 
 pub fn take_origins() -> HashMap<String, Arc<str>> {
-    ORIGINS
-        .with(|cell| cell.borrow_mut().take())
-        .unwrap_or_default()
+    ORIGINS.with_borrow_mut(Option::take).unwrap_or_default()
 }
 
 pub fn clear_weight_caches() {
     cached().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    FUSED.with(|cell| *cell.borrow_mut() = None);
-    BOUND.with(|cell| *cell.borrow_mut() = None);
-    HOST_WIDTH.with(|cell| *cell.borrow_mut() = None);
-    SEEN.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
-    ORIGINS.with(|cell| *cell.borrow_mut() = None);
+    FUSED.with_borrow_mut(|cell| *cell = None);
+    BOUND.with_borrow_mut(|cell| *cell = None);
+    HOST_WIDTH.with_borrow_mut(|cell| *cell = None);
+    seen().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    ORIGINS.with_borrow_mut(|cell| *cell = None);
 }
 
 pub fn clear_origins() {
-    ORIGINS.with(|cell| *cell.borrow_mut() = None);
-    FUSED.with(|cell| *cell.borrow_mut() = None);
-    BOUND.with(|cell| *cell.borrow_mut() = None);
-    HOST_WIDTH.with(|cell| *cell.borrow_mut() = None);
-    PLACEHOLDERS.with(|cell| *cell.borrow_mut() = None);
+    ORIGINS.with_borrow_mut(|cell| *cell = None);
+    FUSED.with_borrow_mut(|cell| *cell = None);
+    BOUND.with_borrow_mut(|cell| *cell = None);
+    HOST_WIDTH.with_borrow_mut(|cell| *cell = None);
+    PLACEHOLDERS.with_borrow_mut(|cell| *cell = None);
     crate::host_width::forget();
 }
 
@@ -310,19 +269,17 @@ const CACHED_F32_MIN_BYTES: usize = 1 << 20;
 static SEEN: std::sync::OnceLock<std::sync::Mutex<HashSet<(String, String)>>> =
     std::sync::OnceLock::new();
 
+fn seen() -> &'static std::sync::Mutex<HashSet<(String, String)>> {
+    SEEN.get_or_init(Default::default)
+}
+
 fn worth_keeping(model: &Model, key: &str) -> bool {
     let entry = (model.path.display().to_string(), key.to_string());
-    match SEEN
-        .get_or_init(|| std::sync::Mutex::new(HashSet::new()))
-        .lock()
-    {
-        Ok(mut guard) => !guard.insert(entry),
-        Err(_) => false,
-    }
+    seen().lock().is_ok_and(|mut guard| !guard.insert(entry))
 }
 
 fn cached() -> &'static std::sync::Mutex<HashMap<(String, String), Kept>> {
-    CACHED.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+    CACHED.get_or_init(Default::default)
 }
 
 pub fn host_weight(origins: &HashMap<String, Arc<str>>, name: &str) -> Option<Arc<Vec<f32>>> {
@@ -333,7 +290,7 @@ pub fn host_weight(origins: &HashMap<String, Arc<str>>, name: &str) -> Option<Ar
 }
 
 fn serve_packed(key: &str, model: &Arc<Model>, len: usize) -> PackedBlob {
-    note_bound(key, model);
+    note(&BOUND, key, Arc::clone(model));
     note_placeholder(key);
     PackedBlob::declared(len)
 }
@@ -380,7 +337,7 @@ impl WeightSource for LoaderWeights {
     fn take(&mut self, key: &str, transpose: bool) -> Result<(Vec<f32>, Vec<usize>)> {
         note_origin(key, &self.model);
         if let Some((dims, widened)) = self.at_file_width(key, transpose)? {
-            note_host_width(key, widened);
+            note(&HOST_WIDTH, key, widened);
             return Ok((Vec::new(), dims));
         }
         let cached_key = if transpose {
@@ -399,7 +356,8 @@ impl WeightSource for LoaderWeights {
     fn take_packed(&mut self, key: &str) -> Result<Option<GgufPackedLinear>> {
         note_origin(key, &self.model);
         if let Some(plan) = self.fused.get(key) {
-            note_fused(
+            note(
+                &FUSED,
                 key,
                 Fused {
                     model: Arc::clone(&self.model),
@@ -581,7 +539,7 @@ pub fn f32_param(
     }
     let want: usize = dims.iter().product();
     if let Some(widened) = file_width(model, name, model.plan(name)?, Layout::FileOrder)? {
-        note_host_width(name, widened);
+        note(&HOST_WIDTH, name, widened);
         return Ok(ctx.synth_param(name, Vec::new(), shape));
     }
     let (vals, file_dims) = model.f32_file_order(name)?;
@@ -1094,8 +1052,8 @@ mod tests {
     fn a_build_declares_its_own_model_and_only_once() {
         let one: Arc<str> = Arc::from("/models/one.gguf");
         let two: Arc<str> = Arc::from("/models/two.gguf");
-        super::note_origin_label("blk.0.attn_q.weight", &one);
-        super::note_origin_label("blk.0.attn_k.weight#3", &one);
+        super::note(&super::ORIGINS, "blk.0.attn_q.weight", Arc::clone(&one));
+        super::note(&super::ORIGINS, "blk.0.attn_k.weight#3", Arc::clone(&one));
         let packed = "blk.0.attn_k.weight#3\0q";
         assert!(
             super::is_model_weight(
@@ -1121,10 +1079,10 @@ mod tests {
             None,
             "the compile emptied the record, so nothing is left to answer with"
         );
-        super::note_origin_label("a", &one);
-        super::note_origin_label("b", &two);
+        super::note(&super::ORIGINS, "a", Arc::clone(&one));
+        super::note(&super::ORIGINS, "b", Arc::clone(&two));
         assert_eq!(super::scope_of(["a", "b"].into_iter()), None);
-        super::note_origin_label("a", &one);
+        super::note(&super::ORIGINS, "a", Arc::clone(&one));
         assert_eq!(
             super::scope_of(["a", "noted-by-nobody"].into_iter()),
             None,
