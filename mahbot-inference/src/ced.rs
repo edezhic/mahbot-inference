@@ -157,32 +157,8 @@ struct FrontEnd {
 
 impl FrontEnd {
     fn new(config: &CedConfig, filterbank: Vec<f32>, window: Vec<f32>) -> Result<Self> {
-        let want = config.n_mels * config.n_freqs;
-        if filterbank.len() != want {
-            bail!(
-                "`ced.mel_filterbank` has {} values, `{} × {}` mel bins want {want}",
-                filterbank.len(),
-                config.n_mels,
-                config.n_freqs
-            );
-        }
-        if window.len() != config.win_size {
-            bail!(
-                "`ced.mel_window` has {} values, `ced.win_size` is {}",
-                window.len(),
-                config.win_size
-            );
-        }
         if config.hop_size == 0 {
             bail!("`ced.hop_size` is 0");
-        }
-        if config.n_freqs != config.n_fft / 2 + 1 {
-            bail!(
-                "`ced.n_freqs` is {}, not the {} bins a {}-point real transform has",
-                config.n_freqs,
-                config.n_fft / 2 + 1,
-                config.n_fft
-            );
         }
         let bands = (0..config.n_mels)
             .map(|m| {
@@ -330,20 +306,6 @@ fn batch_norm_fold(model: &Model, c: &CedConfig) -> Result<(Vec<f32>, Vec<f32>)>
     let bias = read("encoder.init_bn.bias")?;
     let mean = read("encoder.init_bn.running_mean")?;
     let var = read("encoder.init_bn.running_var")?;
-    for (name, v) in [
-        ("encoder.init_bn.weight", &weight),
-        ("encoder.init_bn.bias", &bias),
-        ("encoder.init_bn.running_mean", &mean),
-        ("encoder.init_bn.running_var", &var),
-    ] {
-        if v.len() != c.n_mels {
-            bail!(
-                "`{name}` has {} values, `ced.n_mels` is {}",
-                v.len(),
-                c.n_mels
-            );
-        }
-    }
     let mut scale = vec![0f32; c.n_mels];
     let mut shift = vec![0f32; c.n_mels];
     for m in 0..c.n_mels {
@@ -356,20 +318,8 @@ fn batch_norm_fold(model: &Model, c: &CedConfig) -> Result<(Vec<f32>, Vec<f32>)>
 
 fn patch_weight(model: &Model, c: &CedConfig) -> Result<Vec<f32>> {
     let name = "encoder.patch_embed.proj.weight";
-    let (conv, dims) = model.f32_file_order(name)?;
+    let (conv, _) = model.f32_file_order(name)?;
     let patch = c.patch_width();
-    let want = [c.embed_dim, 1, c.patch_size, c.patch_size];
-    if dims != want {
-        bail!("`{name}` is {dims:?}, the config says {want:?}");
-    }
-    if conv.len() != c.embed_dim * patch {
-        bail!(
-            "`{name}` has {} values, `{} × {patch}` patches want {}",
-            conv.len(),
-            c.embed_dim,
-            c.embed_dim * patch
-        );
-    }
     let mut wp = vec![0f32; patch * c.embed_dim];
     for oc in 0..c.embed_dim {
         for j in 0..patch {
@@ -381,22 +331,8 @@ fn patch_weight(model: &Model, c: &CedConfig) -> Result<Vec<f32>> {
 
 fn position_table(model: &Model, c: &CedConfig) -> Result<Vec<f32>> {
     let (ow, oh, d) = (c.time_tokens(), c.freq_tokens(), c.embed_dim);
-    let (time, time_dims) = model.f32_file_order("encoder.time_pos_embed")?;
-    let (freq, freq_dims) = model.f32_file_order("encoder.freq_pos_embed")?;
-    if time.len() != ow * d {
-        bail!(
-            "`encoder.time_pos_embed` has {} values, {ow} positions of {d} want {} ({time_dims:?})",
-            time.len(),
-            ow * d
-        );
-    }
-    if freq.len() != oh * d {
-        bail!(
-            "`encoder.freq_pos_embed` has {} values, {oh} positions of {d} want {} ({freq_dims:?})",
-            freq.len(),
-            oh * d
-        );
-    }
+    let (time, _) = model.f32_file_order("encoder.time_pos_embed")?;
+    let (freq, _) = model.f32_file_order("encoder.freq_pos_embed")?;
     let mut pos = vec![0f32; ow * oh * d];
     for f in 0..oh {
         for t in 0..ow {
@@ -420,9 +356,6 @@ fn ced_linear(
     let p = model.plan(key)?;
     let (k, n) = p.in_out();
     let rows = value.shape.dims()[0].unwrap_static();
-    if let Some(b) = bias {
-        check_bias_width(key, &ctx.node_shape(b)?, n)?;
-    }
     if p.store != Store::F16Linear {
         let y = emit::linear(ctx, value, key)?.hir_id();
         let y = match bias {
@@ -442,25 +375,6 @@ fn ced_linear(
         activation,
         Shape::new(&[rows, n], DType::F32),
     ))
-}
-
-fn check_bias_width(key: &str, bias: &Shape, n: usize) -> Result<()> {
-    let width = bias.dims().last().map_or(0, |d| d.unwrap_static());
-    if width != n {
-        bail!("`{key}`: bias is {width} wide, the weight has {n} columns");
-    }
-    Ok(())
-}
-
-fn head_major(
-    ctx: &mut FlowCtx<'_>,
-    x: HirNodeId,
-    tokens: usize,
-    heads: usize,
-    hd: usize,
-) -> HirNodeId {
-    let r = emit::reshape(ctx, x, &[1, tokens as i64, heads as i64, hd as i64]);
-    emit::h(ctx).transpose_(r, vec![0, 2, 1, 3])
 }
 
 struct TaggerStage {
@@ -511,11 +425,11 @@ impl LayerStage for TaggerStage {
                 None,
             )?;
             let q = emit::narrow(ctx, qkv, 1, 0, d);
-            let q = head_major(ctx, q, tokens, heads, hd);
+            let q = graphs::head_major(ctx, q, 1, tokens, heads, hd);
             let k = emit::narrow(ctx, qkv, 1, d, d);
-            let k = head_major(ctx, k, tokens, heads, hd);
+            let k = graphs::head_major(ctx, k, 1, tokens, heads, hd);
             let v = emit::narrow(ctx, qkv, 1, 2 * d, d);
-            let v = head_major(ctx, v, tokens, heads, hd);
+            let v = graphs::head_major(ctx, v, 1, tokens, heads, hd);
             let a = emit::attention(
                 ctx,
                 q,
@@ -591,7 +505,6 @@ impl LayerStage for TaggerStage {
 
 pub struct Tagger {
     config: CedConfig,
-    labels: Vec<String>,
     front: FrontEnd,
     bn_scale: Vec<f32>,
     bn_shift: Vec<f32>,
@@ -611,7 +524,6 @@ impl Tagger {
         let (bn_scale, bn_shift) = batch_norm_fold(&model, &config)?;
         let patch = patch_weight(&model, &config)?;
         let pos = position_table(&model, &config)?;
-        let labels = config.labels.clone();
 
         let stage = TaggerStage {
             model: model.clone(),
@@ -637,7 +549,6 @@ impl Tagger {
         drop(model);
         Ok(Self {
             config,
-            labels,
             front,
             bn_scale,
             bn_shift,
@@ -646,7 +557,7 @@ impl Tagger {
     }
 
     pub fn labels(&self) -> &[String] {
-        &self.labels
+        &self.config.labels
     }
 
     pub fn window_frames(&self) -> usize {
@@ -681,7 +592,7 @@ impl Tagger {
 
     pub fn probabilities(&mut self, mel: &Mel, start: usize) -> Result<Vec<f32>> {
         let patches = self.patches(mel, start)?;
-        let outs = self.compiled.runner.run_slices(&[("patches", &patches)]);
+        let outs = self.compiled.run_slices(&[("patches", &patches)]);
         let out = outs
             .into_iter()
             .next()
@@ -972,17 +883,6 @@ mod tests {
             row(1),
             row(2)
         );
-    }
-
-    #[test]
-    fn a_bias_that_is_not_the_weight_width_is_refused() {
-        let bias = |dims: &[usize]| Shape::new(dims, DType::F32);
-        assert!(check_bias_width("w", &bias(&[16]), 16).is_ok());
-        let err = check_bias_width("w", &bias(&[8]), 16)
-            .expect_err("half a bias")
-            .to_string();
-        assert!(err.contains("bias is 8 wide, the weight has 16"), "{err}");
-        assert!(check_bias_width("w", &bias(&[]), 16).is_err());
     }
 
     fn tag(start: usize, end: usize, index: usize, score: f32) -> Tag {

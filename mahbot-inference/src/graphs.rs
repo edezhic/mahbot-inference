@@ -2693,7 +2693,7 @@ fn wave_block(
 /// `[pieces, rows, heads * hd]` → `[pieces, heads, rows, hd]`, the layout the attention op reads: one
 /// piece is `[1, heads, rows, hd]`, several are a batch of them, so a piece's keys are only ever its
 /// own.
-fn head_major(
+pub(crate) fn head_major(
     ctx: &mut FlowCtx<'_>,
     x: HirNodeId,
     pieces: usize,
