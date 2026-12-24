@@ -10,8 +10,6 @@ pub use crate::blocks::{
     SwiGluStage, llama_prefill_layer_composed,
 };
 pub use crate::context::FlowState;
-pub use crate::{
-    BuiltModel, FlowStage, FlowValue, LayerStack, ModelFlow, WeightSource, WeightSourceExt,
-};
+pub use crate::{BuiltModel, FlowStage, FlowValue, LayerStack, ModelFlow, WeightSource};
 // Downstream extension seam: implement `LayerStage` for a custom block and drop it into any flow via `ModelFlow::layer_stage` — no core `FlowStage` variant needed.
 pub use crate::{FlowCtx, LayerStage, StageArtifacts};

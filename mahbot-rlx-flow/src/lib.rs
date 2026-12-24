@@ -34,10 +34,7 @@ pub use stage::FlowStage;
 pub use stage_contract::{DynStage, LayerStage, StageArtifacts};
 pub use storage::{WEIGHT_STORAGE_ENV, WeightStorage};
 pub use value::FlowValue;
-pub use weight::{
-    Aliased, CloningSource, Fallback, MapWeights, Mapped, Prefixed, Renamed, TensorLookup, Tracked,
-    WeightReport, WeightSource, WeightSourceExt, missing_weight, transpose_2d,
-};
+pub use weight::{MapWeights, WeightSource, transpose_2d};
 
 /// One packed linear weight: quantized bytes + bias.
 #[derive(Debug, Clone)]
