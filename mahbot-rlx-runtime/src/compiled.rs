@@ -394,23 +394,6 @@ impl CompiledGraph {
         self.inner.wgpu_arena_bytes()
     }
 
-    pub fn try_set_param(
-        &mut self,
-        name: &str,
-        data: &[f32],
-    ) -> Result<(), crate::io_check::IoError> {
-        if let Some(io) = self.io.as_ref() {
-            let elems = if self.df_param(name) {
-                data.len() * 2
-            } else {
-                data.len()
-            };
-            io.check_param_len(name, elems)?;
-        }
-        self.set_param(name, data);
-        Ok(())
-    }
-
     /// Set a named parameter (model weight).
     /// Call once per parameter after compilation.
     pub fn set_param(&mut self, name: &str, data: &[f32]) {
@@ -575,17 +558,6 @@ impl CompiledGraph {
             return Some(Err(e.to_string()));
         }
         self.inner.try_submit(&inputs)
-    }
-
-    #[allow(clippy::type_complexity)]
-    pub fn submit_half(
-        &mut self,
-        inputs: Vec<(String, Vec<u16>)>,
-    ) -> Option<Result<Vec<(String, Vec<u16>)>, String>> {
-        if self.df.is_some() || self.staging.is_some() {
-            return None;
-        }
-        self.inner.try_submit_half(inputs)
     }
 
     /// The outputs of the oldest [`Self::submit`]ted run.

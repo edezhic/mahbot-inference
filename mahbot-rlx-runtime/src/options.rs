@@ -8,7 +8,7 @@ use crate::Precision;
 use mahbot_rlx_compile::scaled_quant_insert::ScaledQuantConfig;
 use mahbot_rlx_compile::{FusionOptions, FusionTarget, PrecisionPolicy};
 use mahbot_rlx_ir::OpKind;
-use mahbot_rlx_ir::logical_kernel::{KernelDispatchConfig, KernelDispatchPolicy};
+use mahbot_rlx_ir::logical_kernel::KernelDispatchConfig;
 use std::collections::HashMap;
 
 /// All knobs the compile pipeline understands.
@@ -28,8 +28,6 @@ pub struct CompileOptions {
     pub dce: bool,
     /// Run constant folding. Default: true (cheap, only helps).
     pub constant_folding: bool,
-    /// [`mahbot_rlx_ir::env::set("RLX_VERBOSE", "1")`].
-    pub verbose: bool,
     /// Override fusion pipeline target (default: inferred from device).
     pub fusion_target: Option<FusionTarget>,
     /// Per-target fusion toggles (skip fusion, elementwise regions, …).
@@ -99,7 +97,6 @@ impl CompileOptions {
             rng: mahbot_rlx_ir::RngOptions::default(),
             dce: true,
             constant_folding: true,
-            verbose: false,
             fusion_target: None,
             fusion_opts: FusionOptions::default(),
             arena_alignment: 64,
@@ -130,9 +127,6 @@ impl CompileOptions {
     /// Overlay compile-layer env keys (idempotent). Uses [`mahbot_rlx_ir::env_registry`]
     pub fn apply_env(&mut self) {
         use mahbot_rlx_ir::env_registry;
-        if env_registry::flag("RLX_VERBOSE") {
-            self.verbose = true;
-        }
         if env_registry::flag("RLX_CACHE_PARAM_INVARIANT") {
             self.cache_param_invariant = true;
         }
@@ -198,134 +192,17 @@ impl CompileOptions {
         self.precision = p;
         self
     }
-    pub fn policy(mut self, p: PrecisionPolicy) -> Self {
-        self.policy = Some(p);
-        self
-    }
-    pub fn scaled_quant(mut self, cfg: ScaledQuantConfig) -> Self {
-        self.scaled_quant = Some(cfg);
-        self
-    }
-    pub fn round_weights_on_upload(mut self, format: mahbot_rlx_ir::NumberFormat) -> Self {
-        self.number_format = Some(format);
-        self.number_format_options.keep_ops = OpKind::ALL.to_vec();
-        self
-    }
     /// Run the graph in `format` (see [`Self::number_format`]).
     pub fn number_format(mut self, format: mahbot_rlx_ir::NumberFormat) -> Self {
         self.number_format = Some(format);
-        self
-    }
-    pub fn rng(mut self, rng: mahbot_rlx_ir::RngOptions) -> Self {
-        self.rng = rng;
         self
     }
     pub fn wgpu_gemm_coop(mut self, on: bool) -> Self {
         self.wgpu_gemm_coop = on;
         self
     }
-    pub fn rng_backend(mut self, backend: mahbot_rlx_ir::RngBackend) -> Self {
-        self.rng.backend = backend;
-        self
-    }
-    pub fn rng_seed(mut self, seed: u64) -> Self {
-        self.rng.seed = seed;
-        self
-    }
-    pub fn no_policy(mut self) -> Self {
-        self.policy = None;
-        self
-    }
-    pub fn with_dce(mut self, on: bool) -> Self {
-        self.dce = on;
-        self
-    }
-    pub fn with_constant_folding(mut self, on: bool) -> Self {
-        self.constant_folding = on;
-        self
-    }
-    pub fn with_verbose(mut self, on: bool) -> Self {
-        self.verbose = on;
-        self
-    }
-    pub fn fusion_target(mut self, target: FusionTarget) -> Self {
-        self.fusion_target = Some(target);
-        self
-    }
     pub fn fusion_opts(mut self, opts: FusionOptions) -> Self {
         self.fusion_opts = opts;
-        self
-    }
-    pub fn arena_alignment(mut self, bytes: usize) -> Self {
-        self.arena_alignment = bytes;
-        self
-    }
-    pub fn supported_ops(mut self, ops: &'static [OpKind]) -> Self {
-        self.supported_ops = Some(ops);
-        self
-    }
-    pub fn assert_fusion_clean(mut self, on: bool) -> Self {
-        self.assert_fusion_clean = on;
-        self
-    }
-    pub fn dim_binding(mut self, binding: mahbot_rlx_ir::DimBinding) -> Self {
-        self.dim_binding = Some(binding);
-        self
-    }
-    pub fn param_bindings(mut self, bindings: HashMap<String, Vec<f32>>) -> Self {
-        self.param_bindings = Some(bindings);
-        self
-    }
-    pub fn kernel_dispatch(mut self, policy: KernelDispatchPolicy) -> Self {
-        self.kernel_dispatch.policy = policy;
-        self
-    }
-
-    pub fn kernel_dispatch_config(mut self, config: KernelDispatchConfig) -> Self {
-        self.kernel_dispatch = config;
-        self
-    }
-
-    /// Prefer IR-unrolling Scans with `length <= max` on Scan-claiming backends.
-    pub fn scan_unroll_max_length(mut self, max: u32) -> Self {
-        self.scan_unroll_max_length = max;
-        self
-    }
-
-    /// Force listed logical kernels to use common IR even when native is in `supported_ops`.
-    pub fn force_common_kinds(mut self, kinds: &'static [OpKind]) -> Self {
-        self.kernel_dispatch.force_common_kinds = kinds;
-        self
-    }
-
-    /// Keep listed logical kernels native even under `ForceCommon` / missing from `supported_ops`.
-    pub fn force_native_kinds(mut self, kinds: &'static [OpKind]) -> Self {
-        self.kernel_dispatch.force_native_kinds = kinds;
-        self
-    }
-
-    pub fn with_lint_numerics(mut self, on: bool) -> Self {
-        self.lint_numerics = on;
-        self
-    }
-
-    pub fn with_fusion_report(mut self, on: bool) -> Self {
-        self.fusion_report = on;
-        self
-    }
-
-    pub fn with_cache_param_invariant(mut self, on: bool) -> Self {
-        self.cache_param_invariant = on;
-        self
-    }
-
-    pub fn with_no_io_peaks_output(mut self, on: bool) -> Self {
-        self.no_io_peaks_output = on;
-        self
-    }
-
-    pub fn with_disable_conv_bias_act_fusion(mut self, on: bool) -> Self {
-        self.disable_conv_bias_act_fusion = on;
         self
     }
 }

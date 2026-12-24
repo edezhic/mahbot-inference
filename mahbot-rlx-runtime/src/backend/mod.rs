@@ -266,15 +266,6 @@ pub trait ExecutableGraph: Send {
         None
     }
 
-    /// `None`: not supported here.
-    #[allow(clippy::type_complexity)]
-    fn try_submit_half(
-        &mut self,
-        _inputs: Vec<(String, Vec<u16>)>,
-    ) -> Option<Result<Vec<(String, Vec<u16>)>, String>> {
-        None
-    }
-
     /// The outputs of the oldest [`Self::try_submit`]ted run.
     fn try_collect(&mut self) -> Result<Vec<Vec<f32>>, String> {
         Err("nothing submitted".into())

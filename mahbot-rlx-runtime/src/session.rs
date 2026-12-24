@@ -8,7 +8,6 @@ use crate::Device;
 use crate::backend::Backend;
 use crate::compiled::CompiledGraph;
 use crate::precision::Precision;
-use mahbot_rlx_compile::PrecisionPolicy;
 use mahbot_rlx_ir::Graph;
 use mahbot_rlx_ir::GraphModule;
 
@@ -16,7 +15,6 @@ use mahbot_rlx_ir::GraphModule;
 pub struct Session {
     device: Device,
     precision: Precision,
-    policy: Option<PrecisionPolicy>,
 }
 
 impl Session {
@@ -41,16 +39,7 @@ impl Session {
                 format!("enable the `{}` Cargo feature", device.as_arg())
             }
         );
-        Self {
-            device,
-            precision,
-            policy: None,
-        }
-    }
-
-    pub fn with_policy(mut self, policy: PrecisionPolicy) -> Self {
-        self.policy = Some(policy);
-        self
+        Self { device, precision }
     }
 
     pub fn device(&self) -> Device {
@@ -58,9 +47,6 @@ impl Session {
     }
     pub fn precision(&self) -> Precision {
         self.precision
-    }
-    pub fn policy(&self) -> Option<&PrecisionPolicy> {
-        self.policy.as_ref()
     }
 
     /// Compile a MIR graph through the fusion-first pipeline (`GraphModule` → LIR).
@@ -310,11 +296,7 @@ impl Session {
     }
 
     fn default_options(&self) -> crate::CompileOptions {
-        let opts = crate::CompileOptions::new().precision(self.precision);
-        match &self.policy {
-            Some(p) => opts.policy(p.clone()),
-            None => opts,
-        }
+        crate::CompileOptions::new().precision(self.precision)
     }
 
     fn create_backend(&self) -> Box<dyn Backend> {
