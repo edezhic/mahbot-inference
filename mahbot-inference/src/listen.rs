@@ -708,7 +708,7 @@ pub(crate) struct Clip<'a> {
 
 fn prefill_graph(pair: &Arc<Pair>, prompt_rows: usize, pieces: usize) -> Result<Compiled> {
     crate::report::compiled("prefill", || {
-        graphs::body_new_rows_head_chain(pair.body.clone(), prompt_rows, pieces, 0, true)
+        graphs::body_new_rows_head_chain(pair.body.clone(), prompt_rows, pieces, true)
     })
     .context("prompt build")
 }

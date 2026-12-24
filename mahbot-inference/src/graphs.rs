@@ -327,15 +327,21 @@ pub struct BodyStateStage {
     /// once — one dequantised image of the weight for the whole group. One is a single piece, and
     /// that path is the graph it always was.
     pub group: usize,
-    pub prefix: usize,
     pub layers: std::ops::Range<usize>,
-    pub masked: bool,
-    pub row_first: bool,
+    pub cache: BodyCache,
     pub head: bool,
-    pub plane_cache: bool,
-    pub lane_cache: bool,
     pub fuse: AttentionFuse,
     pub fused_gate_up: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyCache {
+    /// A prompt pass: no resident planes, causal attention over the rows.
+    None,
+    /// One resident plane per layer, a whole-row append per step.
+    Plane { capacity: usize },
+    /// The lane form of the plane cache: `m` lanes, one row appended each.
+    Lanes { capacity: usize },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -359,30 +365,22 @@ impl LayerStage for BodyStateStage {
     fn emit_layer(&self, ctx: &mut FlowCtx<'_>, input: FlowValue) -> Result<FlowValue> {
         let model = &self.model;
         let cfg = model.config().clone();
-        let (m, pre) = (self.m, self.prefix);
+        let m = self.m;
         let pieces = self.group;
+        let (plane_cache, lane_cache, pre) = match self.cache {
+            BodyCache::None => (false, false, 0),
+            BodyCache::Plane { capacity } => (true, false, capacity),
+            BodyCache::Lanes { capacity } => (true, true, capacity),
+        };
         assert!(
-            pieces > 0 && m % pieces == 0,
+            pieces > 0 && m.is_multiple_of(pieces),
             "{m} rows do not divide into {pieces} pieces"
         );
         assert!(
-            pieces == 1 || !(self.masked || self.plane_cache || self.row_first),
-            "a group of pieces is a prompt pass, not a masked, cached or row-first one"
+            pieces == 1 || !plane_cache,
+            "a group of pieces is a prompt pass, not a cached one"
         );
         let seq = m / pieces;
-        assert!(
-            !self.plane_cache || (self.masked && self.row_first),
-            "a plane cache needs a mask and the row-first layout \
-             (plane_cache = true, masked = {}, row_first = {})",
-            self.masked,
-            self.row_first
-        );
-        assert!(
-            !self.lane_cache || (self.plane_cache && self.masked),
-            "a lane cache is a masked plane cache (plane_cache = {}, masked = {})",
-            self.plane_cache,
-            self.masked
-        );
         let (d, nh, nkv, hd) = (cfg.d, cfg.heads, cfg.kv_heads, cfg.head_dim);
         let hkv = nkv * hd;
         let layers = self.layers.len();
@@ -393,16 +391,16 @@ impl LayerStage for BodyStateStage {
             emit::h(ctx).input("cos", Shape::new(&[seq, hd / 2], DType::F32)),
             emit::h(ctx).input("sin", Shape::new(&[seq, hd / 2], DType::F32)),
         );
-        let mask = self.masked.then(|| {
-            let dims: [usize; 2] = if self.lane_cache {
+        let mask = plane_cache.then(|| {
+            let dims: [usize; 2] = if lane_cache {
                 [m, pre + 1]
             } else {
                 [1, pre + m]
             };
             emit::h(ctx).input("mask", Shape::new(&dims, DType::F32))
         });
-        let plane_in: Option<Vec<(HirNodeId, HirNodeId)>> = self.plane_cache.then(|| {
-            let shape = if self.lane_cache {
+        let plane_in: Option<Vec<(HirNodeId, HirNodeId)>> = plane_cache.then(|| {
+            let shape = if lane_cache {
                 Shape::new(&[m, pre + 1, hkv], DType::F32)
             } else {
                 Shape::new(&[plane_rows(pre, m), hkv], DType::F32)
@@ -415,31 +413,6 @@ impl LayerStage for BodyStateStage {
                     )
                 })
                 .collect()
-        });
-        let kv_in = if plane_in.is_some() {
-            None
-        } else if pre > 0 {
-            let shape = if self.row_first {
-                Shape::new(&[pre, layers, hkv], DType::F32)
-            } else {
-                Shape::new(&[layers, pre, hkv], DType::F32)
-            };
-            Some((
-                emit::h(ctx).input("kpre", shape.clone()),
-                emit::h(ctx).input("vpre", shape),
-            ))
-        } else {
-            None
-        };
-        let kv_in = kv_in.map(|(kp, vp)| {
-            if self.row_first {
-                (
-                    emit::h(ctx).transpose_(kp, vec![1, 0, 2]),
-                    emit::h(ctx).transpose_(vp, vec![1, 0, 2]),
-                )
-            } else {
-                (kp, vp)
-            }
         });
 
         let mut x = input.hir_id();
@@ -489,13 +462,13 @@ impl LayerStage for BodyStateStage {
             let k = emit::h(ctx).rope(k, cos, sin, hd);
             let v = emit::reshape(ctx, v.hir_id(), &kv3);
 
-            let (q4, k4, v4) = if self.lane_cache {
+            let (q4, k4, v4) = if lane_cache {
                 (
                     emit::reshape(ctx, q, &[m as i64, 1, nh as i64, hd as i64]),
                     emit::reshape(ctx, k, &[m as i64, 1, nkv as i64, hd as i64]),
                     emit::reshape(ctx, v, &[m as i64, 1, nkv as i64, hd as i64]),
                 )
-            } else if plane_in.is_some() {
+            } else if plane_cache {
                 (
                     emit::reshape(ctx, q, &[1, m as i64, nh as i64, hd as i64]),
                     emit::reshape(ctx, k, &[1, m as i64, nkv as i64, hd as i64]),
@@ -508,7 +481,7 @@ impl LayerStage for BodyStateStage {
                     head_major(ctx, v, pieces, seq, nkv, hd),
                 )
             };
-            let rows = plane_in.as_ref().map(|_| {
+            let rows = plane_cache.then(|| {
                 (
                     emit::reshape(ctx, k4, &[m as i64, hkv as i64]),
                     emit::reshape(ctx, v4, &[m as i64, hkv as i64]),
@@ -516,7 +489,7 @@ impl LayerStage for BodyStateStage {
             });
             let (k_all, v_all) = if let (Some(planes), Some((k_row, v_row))) = (&plane_in, rows) {
                 let (kp, vp) = planes[gi];
-                if self.lane_cache {
+                if lane_cache {
                     let k = emit::reshape(ctx, k_row, &[m as i64, 1, hkv as i64]);
                     let v = emit::reshape(ctx, v_row, &[m as i64, 1, hkv as i64]);
                     let k_app = emit::h(ctx).kv_append(kp, k, 1, pre);
@@ -549,21 +522,11 @@ impl LayerStage for BodyStateStage {
                     )
                 }
             } else {
-                match kv_in {
-                    Some((kp, vp)) => {
-                        let kpq = kv_prefix(ctx, kp, gi, pre, nkv, hd);
-                        let vpq = kv_prefix(ctx, vp, gi, pre, nkv, hd);
-                        (
-                            emit::h(ctx).concat_(vec![kpq, k4], 2),
-                            emit::h(ctx).concat_(vec![vpq, v4], 2),
-                        )
-                    }
-                    None => (k4, v4),
-                }
+                (k4, v4)
             };
-            let sh = if self.lane_cache {
+            let sh = if lane_cache {
                 Shape::new(&[m, 1, nh, hd], DType::F32)
-            } else if plane_in.is_some() {
+            } else if plane_cache {
                 Shape::new(&[1, m, nh, hd], DType::F32)
             } else {
                 Shape::new(&[pieces, nh, seq, hd], DType::F32)
@@ -573,7 +536,7 @@ impl LayerStage for BodyStateStage {
             } else {
                 emit::h(ctx).attention_kind(q4, k_all, v_all, nh, hd, MaskKind::Causal, sh)
             };
-            let a = if plane_in.is_some() {
+            let a = if plane_cache {
                 emit::reshape(ctx, a, &[m as i64, (nh * hd) as i64])
             } else {
                 let a = emit::h(ctx).transpose_(a, vec![0, 2, 1, 3]);
@@ -617,7 +580,7 @@ impl LayerStage for BodyStateStage {
                 v_next.push(kv_tail(ctx, v4, 0, out_rows, nkv, hd));
             }
         }
-        if plane_in.is_some() {
+        if plane_cache {
             for (gi, id) in k_next.iter().enumerate() {
                 ctx.publish_side_output(
                     format!("knew{gi}"),
@@ -641,25 +604,11 @@ impl LayerStage for BodyStateStage {
             ctx.publish_side_output("kpre", &FlowValue::new(k, shape.clone()));
             ctx.publish_side_output("vpre", &FlowValue::new(v, shape));
         } else {
-            let kv_shape = if self.row_first && out_rows > 1 {
-                Shape::new(&[out_rows, layers, hkv], DType::F32)
-            } else {
-                Shape::new(&[layers, out_rows, hkv], DType::F32)
-            };
+            let shape = Shape::new(&[layers, out_rows, hkv], DType::F32);
             let k_out = emit::h(ctx).concat_(k_next, 0);
             let v_out = emit::h(ctx).concat_(v_next, 0);
-            let (k_out, v_out) = if self.row_first && out_rows > 1 {
-                let k = emit::h(ctx).transpose_(k_out, vec![2, 0, 1, 3]);
-                let v = emit::h(ctx).transpose_(v_out, vec![2, 0, 1, 3]);
-                (
-                    emit::reshape(ctx, k, &[out_rows as i64, layers as i64, hkv as i64]),
-                    emit::reshape(ctx, v, &[out_rows as i64, layers as i64, hkv as i64]),
-                )
-            } else {
-                (k_out, v_out)
-            };
-            ctx.publish_side_output("kpre", &FlowValue::new(k_out, kv_shape.clone()));
-            ctx.publish_side_output("vpre", &FlowValue::new(v_out, kv_shape));
+            ctx.publish_side_output("kpre", &FlowValue::new(k_out, shape.clone()));
+            ctx.publish_side_output("vpre", &FlowValue::new(v_out, shape));
         }
 
         let x = if self.layers.end == cfg.layers {
@@ -685,7 +634,7 @@ impl LayerStage for BodyStateStage {
                 }
                 (emit::h(ctx).concat_(rows, 0), pieces)
             } else {
-                let last_only = m > 1 && !self.plane_cache;
+                let last_only = m > 1 && !plane_cache;
                 let (xh, hs) = if last_only {
                     (
                         emit::narrow(ctx, x, 0, m - 1, 1),
@@ -760,26 +709,21 @@ pub fn body_new_rows_head_chain(
     model: Arc<Model>,
     rows: usize,
     pieces: usize,
-    prefix: usize,
     head: bool,
 ) -> Result<BuiltModel> {
     let cfg = model.config().clone();
     let m = rows * pieces;
     let mut weights = LoaderWeights::new(model.clone());
     let (fuse, fused_gate_up) = fuse_layer_projections(&mut weights, cfg.layers)?;
-    let flow = ModelFlow::new(format!("body_rows_{rows}x{pieces}_p{prefix}_h{head}"))
+    let flow = ModelFlow::new(format!("body_rows_{rows}x{pieces}_p0_h{head}"))
         .input("x", Shape::new(&[m, cfg.d], DType::F32))
         .layer_stage(BodyStateStage {
             model,
             m,
             group: pieces,
-            prefix,
             layers: 0..cfg.layers,
-            masked: false,
-            row_first: false,
+            cache: BodyCache::None,
             head,
-            plane_cache: false,
-            lane_cache: false,
             fuse,
             fused_gate_up,
         });
@@ -825,13 +769,13 @@ fn body_planes_graph(
             model,
             m: rows,
             group: 1,
-            prefix: capacity,
             layers: 0..cfg.layers,
-            masked: true,
-            row_first: true,
+            cache: if lane_cache {
+                BodyCache::Lanes { capacity }
+            } else {
+                BodyCache::Plane { capacity }
+            },
             head: true,
-            plane_cache: true,
-            lane_cache,
             fuse,
             fused_gate_up,
         });

@@ -32,8 +32,8 @@ fn an_unresolvable_weight_fails_and_a_failed_build_leaves_nothing_behind() {
     let pair = Arc::new(Pair::open(dir.join(body), dir.join(sound)).expect("the ASR pair opens"));
     // A body graph, not the sound encoder: the body's packed weights are the placeholders the
     // compile binds from the file the build's record names — the case this test is about.
-    let built = graphs::body_new_rows_head_chain(pair.body.clone(), 8, 1, 0, false)
-        .expect("the body builds");
+    let built =
+        graphs::body_new_rows_head_chain(pair.body.clone(), 8, 1, false).expect("the body builds");
     // Released between the build and its compile, exactly as a caller that dropped the model
     // would leave them.
     emit::clear_weight_caches();
@@ -67,7 +67,7 @@ fn an_unresolvable_weight_fails_and_a_failed_build_leaves_nothing_behind() {
         );
     }
     // Nothing of the failed build survives it: the same graph, built again, compiles.
-    let again = graphs::body_new_rows_head_chain(pair.body.clone(), 8, 1, 0, false)
+    let again = graphs::body_new_rows_head_chain(pair.body.clone(), 8, 1, false)
         .expect("the body builds again");
     let compiled = graphs::Compiled::new(again).expect("a build after a failed build compiles");
     assert!(

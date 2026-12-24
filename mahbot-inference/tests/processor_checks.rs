@@ -280,7 +280,7 @@ fn a_prompt_pass_carries_several_pieces_without_moving_a_row() {
         ]
     };
 
-    let alone = graphs::body_new_rows_head_chain(pair.body.clone(), GROUP_ROWS, 1, 0, true)
+    let alone = graphs::body_new_rows_head_chain(pair.body.clone(), GROUP_ROWS, 1, true)
         .expect("the one-piece prompt graph builds");
     let mut alone = graphs::Compiled::new(alone).expect("the one-piece prompt graph compiles");
     let singles: Vec<Vec<Vec<f32>>> = blocks
@@ -321,9 +321,8 @@ fn a_prompt_pass_carries_several_pieces_without_moving_a_row() {
     // Every size a call can carry, a shrunk group included: the reading may not depend on it.
     for pieces in 2..=GROUP {
         let several: Vec<f32> = blocks[..pieces].concat();
-        let shared =
-            graphs::body_new_rows_head_chain(pair.body.clone(), GROUP_ROWS, pieces, 0, true)
-                .expect("the grouped prompt graph builds");
+        let shared = graphs::body_new_rows_head_chain(pair.body.clone(), GROUP_ROWS, pieces, true)
+            .expect("the grouped prompt graph builds");
         let mut shared = graphs::Compiled::new(shared).expect("the grouped prompt graph compiles");
         let group = shared.run(&inputs(several));
 

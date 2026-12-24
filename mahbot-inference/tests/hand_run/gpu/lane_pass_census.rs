@@ -141,7 +141,7 @@ fn a_lane_pass_census_names_every_step_it_pays_for() {
     .expect("compile the one-row decode body");
     print("one-row", &one);
     let mut rows6 = graphs::Compiled::new(
-        graphs::body_new_rows_head_chain(pair.body.clone(), width, 1, 0, true)
+        graphs::body_new_rows_head_chain(pair.body.clone(), width, 1, true)
             .expect("build the six-row prompt body"),
     )
     .expect("compile the six-row prompt body");
