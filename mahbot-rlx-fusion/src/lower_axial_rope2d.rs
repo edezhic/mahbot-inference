@@ -10,16 +10,6 @@ use mahbot_rlx_ir::infer::GraphExt;
 use mahbot_rlx_ir::op::BinaryOp;
 use mahbot_rlx_ir::*;
 
-fn static_dims(s: &Shape) -> Vec<usize> {
-    s.dims()
-        .iter()
-        .map(|d| match d {
-            Dim::Static(n) => *n,
-            _ => panic!("AxialRope2d lowering requires static dims"),
-        })
-        .collect()
-}
-
 fn axial_tables(
     n_tokens: usize,
     num_heads: usize,
@@ -84,7 +74,7 @@ pub fn lower_axial_rope2d(
     repeat_factor: usize,
 ) -> NodeId {
     let out_shape = g.shape(x).clone();
-    let dims = static_dims(&out_shape);
+    let dims = out_shape.static_dims();
     let numel: usize = dims.iter().product();
     let repeat = repeat_factor.max(1);
     let n_tokens = end_x * end_y * repeat;

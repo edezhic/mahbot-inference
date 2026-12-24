@@ -156,11 +156,7 @@ impl IoSpec {
         let mut s = Self::default();
         let tensor = |shape: &mahbot_rlx_ir::Shape| Tensor {
             dtype: shape.dtype(),
-            shape: shape
-                .dims()
-                .iter()
-                .map(|d| d.is_static().then(|| d.unwrap_static()))
-                .collect(),
+            shape: shape.try_static_dims(),
             row: None,
         };
         let mut rows: HashMap<mahbot_rlx_ir::NodeId, usize> = HashMap::new();

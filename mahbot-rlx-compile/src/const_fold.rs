@@ -11,7 +11,7 @@
 use mahbot_rlx_fusion::pass::Pass;
 use mahbot_rlx_ir::bytes::{decode_le_vec, encode_le_vec};
 use mahbot_rlx_ir::op::{Activation, BinaryOp, CmpOp};
-use mahbot_rlx_ir::{DType, Dim, Graph, NodeId, Op, Shape};
+use mahbot_rlx_ir::{DType, Graph, NodeId, Op};
 use std::collections::{HashMap, HashSet};
 
 pub struct ConstantFolding;
@@ -31,17 +31,6 @@ fn is_foldable(node_id: NodeId, graph: &Graph, folded: &HashSet<NodeId>) -> bool
         return false;
     }
     node.inputs.iter().all(|i| folded.contains(i))
-}
-
-pub(crate) fn static_dims(shape: &Shape) -> Option<Vec<usize>> {
-    shape
-        .dims()
-        .iter()
-        .map(|d| match d {
-            Dim::Static(n) => Some(*n),
-            _ => None,
-        })
-        .collect()
 }
 
 fn broadcast_to(src: &[f32], src_dims: &[usize], out_dims: &[usize]) -> Option<Vec<f32>> {
@@ -143,7 +132,7 @@ pub(crate) fn evaluate(
             Some(out)
         }
         Op::Binary(op) => {
-            let out_dims = static_dims(&node.shape)?;
+            let out_dims = node.shape.try_static_dims()?;
             let lhs = broadcast_to(inputs[0], &in_dims[0], &out_dims)?;
             let rhs = broadcast_to(inputs[1], &in_dims[1], &out_dims)?;
             for i in 0..total {
@@ -167,7 +156,7 @@ pub(crate) fn evaluate(
             Some(out)
         }
         Op::Compare(op) => {
-            let out_dims = static_dims(&node.shape)?;
+            let out_dims = node.shape.try_static_dims()?;
             let lhs = broadcast_to(inputs[0], &in_dims[0], &out_dims)?;
             let rhs = broadcast_to(inputs[1], &in_dims[1], &out_dims)?;
             for i in 0..total {
@@ -194,7 +183,7 @@ pub(crate) fn evaluate(
                 None
             }
         }
-        Op::Expand { .. } => broadcast_to(inputs[0], &in_dims[0], &static_dims(&node.shape)?),
+        Op::Expand { .. } => broadcast_to(inputs[0], &in_dims[0], &node.shape.try_static_dims()?),
         Op::Cast { to } if *to == DType::F32 => {
             let src = inputs[0];
             if src.len() == total {
@@ -248,7 +237,7 @@ impl Pass for ConstantFolding {
                 let in_dims: Option<Vec<Vec<usize>>> = node
                     .inputs
                     .iter()
-                    .map(|i| static_dims(&graph.node(*i).shape))
+                    .map(|i| graph.node(*i).shape.try_static_dims())
                     .collect();
                 if let Some(in_dims) = in_dims
                     && let Some(result) = evaluate(node, &inputs, &in_dims)

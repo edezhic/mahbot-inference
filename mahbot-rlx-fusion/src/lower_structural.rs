@@ -7,14 +7,6 @@ use mahbot_rlx_ir::infer::GraphExt;
 use mahbot_rlx_ir::op::BinaryOp;
 use mahbot_rlx_ir::*;
 
-fn static_dims(g: &Graph, x: NodeId) -> Vec<usize> {
-    g.shape(x)
-        .dims()
-        .iter()
-        .map(|d| d.unwrap_static())
-        .collect()
-}
-
 pub fn lower_clamp(g: &mut Graph, x: NodeId, min: f32, max: f32) -> NodeId {
     let dtype = g.shape(x).dtype();
     let shape = g.shape(x).clone();
@@ -36,7 +28,7 @@ pub fn lower_tile(g: &mut Graph, mut cur: NodeId, reps: &[usize]) -> NodeId {
 }
 
 pub fn lower_trilu(g: &mut Graph, x: NodeId, upper: bool, diagonal: i64) -> NodeId {
-    let dims = static_dims(g, x);
+    let dims = g.shape(x).static_dims();
     let rank = dims.len();
     let dtype = g.shape(x).dtype();
     let (rows, cols) = (dims[rank - 2], dims[rank - 1]);

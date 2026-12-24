@@ -257,7 +257,7 @@ pub fn elide_layout_preserving_transposes(mut graph: Graph) -> Graph {
         if !in_shape.is_static() || perm.len() != in_shape.rank() {
             continue;
         }
-        let in_dims: Vec<usize> = in_shape.dims().iter().map(|d| d.unwrap_static()).collect();
+        let in_dims: Vec<usize> = in_shape.static_dims();
         // Layout-preserving ⇔ the axes of size > 1 keep ascending original order.
         let non_unit: Vec<usize> = (0..in_dims.len()).filter(|&i| in_dims[i] != 1).collect();
         let permuted: Vec<usize> = perm.iter().copied().filter(|&i| in_dims[i] != 1).collect();
@@ -338,8 +338,8 @@ pub fn collapse_reshapes(graph: Graph) -> Graph {
 /// Trap: this is not the plain `i % n` some kernels use — for a `[1,C,1]` bias
 /// against `[1,C,T]`, `i % C` walks the channel with time and corrupts it.
 pub fn simple_broadcast(target: &Shape, src: &Shape) -> Option<(u32, u32)> {
-    let t: Vec<usize> = target.dims().iter().map(|d| d.unwrap_static()).collect();
-    let s0: Vec<usize> = src.dims().iter().map(|d| d.unwrap_static()).collect();
+    let t: Vec<usize> = target.static_dims();
+    let s0: Vec<usize> = src.static_dims();
     if s0.len() > t.len() || t.is_empty() {
         return None;
     }
@@ -428,7 +428,7 @@ fn expand_swiglu(
     let last = src_dims[last_idx].unwrap_static();
     let half = last / 2;
 
-    let mut half_dims: Vec<usize> = src_dims.iter().map(|d| d.unwrap_static()).collect();
+    let mut half_dims: Vec<usize> = src_graph.node(orig_src_id).shape.static_dims();
     half_dims[last_idx] = half;
     let half_shape = Shape::new(&half_dims, src_graph.node(orig_src_id).shape.dtype());
 
@@ -828,9 +828,8 @@ fn broadcast_inputs(out: &mut Graph, inputs: &[NodeId], target: &Shape) -> Vec<N
 
 /// Broadcast `src` to `target_shape` by left-padding with 1s, then `Expand`.
 fn broadcast_to(out: &mut Graph, src: NodeId, target: &Shape) -> NodeId {
-    let src_dims_dim = out.node(src).shape.dims().to_vec();
-    let target_dims: Vec<usize> = target.dims().iter().map(|d| d.unwrap_static()).collect();
-    let src_dims: Vec<usize> = src_dims_dim.iter().map(|d| d.unwrap_static()).collect();
+    let target_dims: Vec<usize> = target.static_dims();
+    let src_dims: Vec<usize> = out.node(src).shape.static_dims();
     if src_dims == target_dims {
         return src;
     }
@@ -884,20 +883,8 @@ fn expand_dot_general(
     rhs_batch: &[usize],
 ) -> NodeId {
     let dtype = out_shape.dtype();
-    let lhs_dims: Vec<usize> = src
-        .node(orig_lhs)
-        .shape
-        .dims()
-        .iter()
-        .map(|d| d.unwrap_static())
-        .collect();
-    let rhs_dims: Vec<usize> = src
-        .node(orig_rhs)
-        .shape
-        .dims()
-        .iter()
-        .map(|d| d.unwrap_static())
-        .collect();
+    let lhs_dims: Vec<usize> = src.node(orig_lhs).shape.static_dims();
+    let rhs_dims: Vec<usize> = src.node(orig_rhs).shape.static_dims();
 
     assert_eq!(
         lhs_batch.len(),
@@ -1002,7 +989,7 @@ fn expand_dot_general(
         .iter()
         .map(|d| d.unwrap_static() as i64)
         .collect();
-    let out_dims_usize: Vec<usize> = out_shape.dims().iter().map(|d| d.unwrap_static()).collect();
+    let out_dims_usize: Vec<usize> = out_shape.static_dims();
     let canonical_dims: Vec<usize> = if lhs_batch.is_empty() {
         vec![m, n]
     } else {
@@ -1035,20 +1022,8 @@ fn expand_attention_rank3(
     policy: &dyn DecomposePolicy,
 ) -> NodeId {
     let dtype = out_shape.dtype();
-    let q_dims: Vec<usize> = src
-        .node(orig_inputs[0])
-        .shape
-        .dims()
-        .iter()
-        .map(|d| d.unwrap_static())
-        .collect();
-    let k_dims: Vec<usize> = src
-        .node(orig_inputs[1])
-        .shape
-        .dims()
-        .iter()
-        .map(|d| d.unwrap_static())
-        .collect();
+    let q_dims: Vec<usize> = src.node(orig_inputs[0]).shape.static_dims();
+    let k_dims: Vec<usize> = src.node(orig_inputs[1]).shape.static_dims();
     let batch = q_dims[0];
     let seq_q = q_dims[1];
     let seq_k = k_dims[1];
@@ -1060,13 +1035,7 @@ fn expand_attention_rank3(
         let mut attn_inputs = vec![new_inputs[0], new_inputs[1], new_inputs[2]];
         if matches!(mask_kind, MaskKind::Custom | MaskKind::Bias) {
             let mask_id = new_inputs[3];
-            let mask_dims: Vec<usize> = src
-                .node(orig_inputs[3])
-                .shape
-                .dims()
-                .iter()
-                .map(|d| d.unwrap_static())
-                .collect();
+            let mask_dims: Vec<usize> = src.node(orig_inputs[3]).shape.static_dims();
             let mask_b = match mask_dims.len() {
                 // [B, S]: stride math (S, 0, 0, 1) handles broadcast.
                 2 => mask_id,
@@ -1117,13 +1086,7 @@ fn expand_attention_rank3(
             // BERT passes [B, S], the kernel reads [B, H, S_q, S_k]: expand
             // across heads and queries (an additive padding mask gates per (q, k)).
             let mask_id = new_inputs[3];
-            let mask_dims: Vec<usize> = src
-                .node(orig_inputs[3])
-                .shape
-                .dims()
-                .iter()
-                .map(|d| d.unwrap_static())
-                .collect();
+            let mask_dims: Vec<usize> = src.node(orig_inputs[3]).shape.static_dims();
             let target = Shape::new(&[batch, num_heads, seq_q, seq_k], dtype);
             let target_dims = vec![batch, num_heads, seq_q, seq_k];
             let mask_b = if mask_dims == target_dims {
@@ -1330,12 +1293,8 @@ fn expand_while(
     // output shape differs.
     let final_id = carried[0];
     let final_shape = out.node(final_id).shape.clone();
-    let want_dims: Vec<usize> = out_shape.dims().iter().map(|d| d.unwrap_static()).collect();
-    let have_dims: Vec<usize> = final_shape
-        .dims()
-        .iter()
-        .map(|d| d.unwrap_static())
-        .collect();
+    let want_dims: Vec<usize> = out_shape.static_dims();
+    let have_dims: Vec<usize> = final_shape.static_dims();
     if want_dims == have_dims {
         final_id
     } else {

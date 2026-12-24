@@ -468,14 +468,7 @@ impl WgpuExecutable {
             // token — TinyMyo's shape — shows up as this ratio departing from the rest of the tensor, which
             // needs no reference run and no cross-backend node-id alignment (node ids do not correspond across
             // backends, since each fuses differently).
-            let dims: Vec<usize> = self
-                .graph
-                .node(node)
-                .shape
-                .dims()
-                .iter()
-                .map(|d| d.unwrap_static())
-                .collect();
+            let dims: Vec<usize> = self.graph.node(node).shape.static_dims();
             let row = dims.last().copied().unwrap_or(data.len()).max(1);
             let sum: f64 = data.iter().map(|&v| v as f64).sum();
             let tail_row = data

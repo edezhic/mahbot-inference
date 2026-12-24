@@ -6,19 +6,9 @@
 //! native kernel.
 
 use mahbot_rlx_ir::op::ScatterNdReduction;
-use mahbot_rlx_ir::{DType, Dim, Graph, Node, NodeId, Op, OpKind, Shape};
+use mahbot_rlx_ir::{DType, Graph, Node, NodeId, Op, OpKind, Shape};
 
 use crate::rewriter::{MatchRewrite, RewriteCtx};
-
-fn static_dims(s: &Shape) -> Option<Vec<usize>> {
-    s.dims()
-        .iter()
-        .map(|d| match d {
-            Dim::Static(n) => Some(*n),
-            Dim::Dynamic(_) => None,
-        })
-        .collect()
-}
 
 fn update_geometry(
     g: &Graph,
@@ -26,8 +16,8 @@ fn update_geometry(
     update: NodeId,
     axis: usize,
 ) -> Option<(Vec<usize>, Vec<usize>)> {
-    let op_dims = static_dims(g.shape(operand))?;
-    let up_dims = static_dims(g.shape(update))?;
+    let op_dims = g.shape(operand).try_static_dims()?;
+    let up_dims = g.shape(update).try_static_dims()?;
     if axis >= op_dims.len() || axis >= up_dims.len() || op_dims[..axis] != up_dims[..axis] {
         return None;
     }

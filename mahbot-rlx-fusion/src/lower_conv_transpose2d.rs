@@ -12,12 +12,7 @@ fn dilate(g: &mut Graph, x: NodeId, axis: usize, s: usize) -> NodeId {
     if s <= 1 {
         return x;
     }
-    let dims: Vec<usize> = g
-        .shape(x)
-        .dims()
-        .iter()
-        .map(|d| d.unwrap_static())
-        .collect();
+    let dims: Vec<usize> = g.shape(x).static_dims();
     let n = dims[axis];
     if n == 0 {
         return x;
@@ -78,12 +73,7 @@ pub fn lower_conv_transpose2d(
         mahbot_rlx_ir::op::PadMode::Constant(0.0),
     );
 
-    let wdims: Vec<usize> = g
-        .shape(w)
-        .dims()
-        .iter()
-        .map(|d| d.unwrap_static())
-        .collect();
+    let wdims: Vec<usize> = g.shape(w).static_dims();
     let (cin, cout_g) = (wdims[0], wdims[1]);
     let wf = if groups == 1 {
         let wt = g.transpose_(w, vec![1, 0, 2, 3]);

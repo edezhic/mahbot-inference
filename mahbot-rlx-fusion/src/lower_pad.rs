@@ -8,14 +8,6 @@ use crate::rewriter::{MatchRewrite, RewriteCtx};
 use mahbot_rlx_ir::infer::GraphExt;
 use mahbot_rlx_ir::*;
 
-fn static_dims(g: &Graph, x: NodeId) -> Vec<usize> {
-    g.shape(x)
-        .dims()
-        .iter()
-        .map(|d| d.unwrap_static())
-        .collect()
-}
-
 fn reverse_axis(g: &mut Graph, x: NodeId, axis: usize) -> NodeId {
     let shape = g.shape(x).clone();
     g.add_node(Op::Reverse { axes: vec![axis] }, vec![x], shape)
@@ -23,7 +15,7 @@ fn reverse_axis(g: &mut Graph, x: NodeId, axis: usize) -> NodeId {
 
 /// Broadcast a size-1 `axis` up to `size` (the other dims must already match).
 fn expand_axis(g: &mut Graph, x: NodeId, axis: usize, size: usize) -> NodeId {
-    let mut dims = static_dims(g, x);
+    let mut dims = g.shape(x).static_dims();
     dims[axis] = size;
     let target: Vec<i64> = dims.iter().map(|&d| d as i64).collect();
     let shape = Shape::new(&dims, g.shape(x).dtype());
@@ -44,7 +36,7 @@ fn pad_axis(
     after: usize,
     mode: PadMode,
 ) -> NodeId {
-    let dims = static_dims(g, cur);
+    let dims = g.shape(cur).static_dims();
     let n = dims[axis];
     let dtype = g.shape(cur).dtype();
 

@@ -1098,9 +1098,9 @@ fn output_fold(
             _ => None,
         }
     };
-    let od = static_dims(&graph.node(mm).shape)?;
+    let od = graph.node(mm).shape.try_static_dims()?;
     let r1 = only(mm)?;
-    let d4 = static_dims(&graph.node(r1).shape)?;
+    let d4 = graph.node(r1).shape.try_static_dims()?;
     if !matches!(graph.node(r1).op, Op::Reshape { .. })
         || d4.len() != 4
         || d4[1] != b2
@@ -1143,13 +1143,6 @@ struct View {
     strides: Vec<usize>,
 }
 
-fn static_dims(s: &Shape) -> Option<Vec<usize>> {
-    s.dims()
-        .iter()
-        .map(|d| d.is_static().then(|| d.unwrap_static()))
-        .collect()
-}
-
 fn contiguous(base: NodeId, dims: Vec<usize>) -> View {
     let mut strides = vec![1usize; dims.len()];
     for i in (0..dims.len().saturating_sub(1)).rev() {
@@ -1165,7 +1158,7 @@ fn contiguous(base: NodeId, dims: Vec<usize>) -> View {
 
 fn resolve_view(graph: &Graph, id: NodeId) -> Option<View> {
     let node = graph.node(id);
-    let dims = static_dims(&node.shape)?;
+    let dims = node.shape.try_static_dims()?;
     if node.shape.dtype() != mahbot_rlx_ir::DType::F32 {
         return None;
     }
@@ -1298,9 +1291,9 @@ pub fn fold_strided_bmm(graph: Graph) -> Graph {
         }
         let (a, b) = (node.inputs[0], node.inputs[1]);
         let (Some(od), Some(ad), Some(bd)) = (
-            static_dims(&node.shape),
-            static_dims(&graph.node(a).shape),
-            static_dims(&graph.node(b).shape),
+            node.shape.try_static_dims(),
+            graph.node(a).shape.try_static_dims(),
+            graph.node(b).shape.try_static_dims(),
         ) else {
             continue;
         };

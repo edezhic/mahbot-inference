@@ -101,12 +101,7 @@ mod tests {
         for pos in [0usize, 1, 3, 7] {
             let g = LowerKvAppend::ALL.run(kv_graph(8, pos));
             let out = g.outputs[0];
-            let dims: Vec<usize> = g
-                .shape(out)
-                .dims()
-                .iter()
-                .map(|d| d.unwrap_static())
-                .collect();
+            let dims: Vec<usize> = g.shape(out).static_dims();
             assert_eq!(
                 dims,
                 vec![1, 2, pos + 1, 4],

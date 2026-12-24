@@ -211,7 +211,7 @@ fn require_df(ins: &[(NodeId, bool)], op: &Op) -> Result<(), String> {
 }
 
 fn f32_to_df(g: &mut Graph, x: NodeId, pairs: &Shape) -> Result<NodeId, String> {
-    let dims: Vec<usize> = pairs.dims().iter().map(|d| d.unwrap_static()).collect();
+    let dims: Vec<usize> = pairs.static_dims();
     let mut col = dims.clone();
     *col.last_mut().unwrap() = 1;
     let col_shape = Shape::new(&col, DType::F32);
@@ -240,7 +240,7 @@ fn f32_to_df(g: &mut Graph, x: NodeId, pairs: &Shape) -> Result<NodeId, String> 
 }
 
 fn df_to_f32(g: &mut Graph, x: NodeId, out: &Shape) -> Result<NodeId, String> {
-    let dims: Vec<usize> = out.dims().iter().map(|d| d.unwrap_static()).collect();
+    let dims: Vec<usize> = out.static_dims();
     let mut col = dims.clone();
     col.push(1);
     let col_shape = Shape::new(&col, DType::F32);

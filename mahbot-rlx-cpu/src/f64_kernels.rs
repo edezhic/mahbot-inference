@@ -10,10 +10,6 @@ use crate::op_registry::{CpuKernel, CpuTensorMut, CpuTensorRef};
 use mahbot_rlx_ir::op::{MaskKind, ReduceOp};
 use mahbot_rlx_ir::{Op, Shape};
 
-fn dims(s: &Shape) -> Vec<usize> {
-    s.dims().iter().map(|d| d.unwrap_static()).collect()
-}
-
 /// Can the CPU run `op` with F64 values (inputs and output)?
 pub fn native_f64(op: &Op) -> bool {
     matches!(
@@ -124,7 +120,7 @@ impl CpuKernel for NormF64 {
         let x = inputs[0].expect_f64("norm x")?;
         let g = inputs[1].expect_f64("norm gamma")?;
         let b = inputs[2].expect_f64("norm beta")?;
-        let h = *dims(inputs[0].shape()).last().unwrap_or(&1);
+        let h = *inputs[0].shape().static_dims().last().unwrap_or(&1);
         let out = output.expect_f64_mut("norm out")?;
         for (xr, or) in x.chunks_exact(h).zip(out.chunks_exact_mut(h)) {
             let mean = xr.iter().sum::<f64>() / h as f64;
@@ -157,7 +153,7 @@ impl CpuKernel for SoftmaxF64 {
         _attrs: &[u8],
     ) -> Result<(), String> {
         let x = inputs[0].expect_f64("softmax x")?;
-        let d = dims(inputs[0].shape());
+        let d = inputs[0].shape().static_dims();
         let ax = if self.axis < 0 {
             (d.len() as i32 + self.axis) as usize
         } else {
@@ -209,7 +205,7 @@ impl CpuKernel for RopeF64 {
         let x = inputs[0].expect_f64("rope x")?;
         let cos = inputs[1].expect_f64("rope cos")?;
         let sin = inputs[2].expect_f64("rope sin")?;
-        let d = dims(inputs[0].shape());
+        let d = inputs[0].shape().static_dims();
         let (batch, seq, hidden) = if d.len() >= 3 {
             let r = d.len();
             (d[..r - 2].iter().product(), d[r - 2], d[r - 1])
@@ -266,7 +262,10 @@ impl CpuKernel for AttentionF64 {
         let q = inputs[0].expect_f64("attention q")?;
         let k = inputs[1].expect_f64("attention k")?;
         let v = inputs[2].expect_f64("attention v")?;
-        let (qd, kd) = (dims(inputs[0].shape()), dims(inputs[1].shape()));
+        let (qd, kd) = (
+            inputs[0].shape().static_dims(),
+            inputs[1].shape().static_dims(),
+        );
         let (nh, dh, dv) = (self.heads, self.head_dim, self.v_head_dim);
         let (b, qs, ks, bhsd) = match qd.len() {
             4 if qd[1] == nh => (qd[0], qd[2], kd[2], true),

@@ -264,7 +264,7 @@ impl B {
                     .iter()
                     .map(|&a| self.axis(x, a as i32).map(|a| d[a]))
                     .product::<Result<usize, String>>()?;
-                let out: Vec<usize> = shape.dims().iter().map(|d| d.unwrap_static()).collect();
+                let out: Vec<usize> = shape.static_dims();
                 let sum = self.g.add_node(
                     Op::Reduce {
                         op: ReduceOp::Sum,
@@ -451,7 +451,7 @@ impl B {
         } else {
             rotated
         };
-        let out: Vec<usize> = shape.dims().iter().map(|d| d.unwrap_static()).collect();
+        let out: Vec<usize> = shape.static_dims();
         Ok(self.reshape(full, &out))
     }
 
@@ -583,7 +583,7 @@ impl B {
         } else {
             self.transpose(o, &[0, 2, 1, 3])?
         };
-        let out: Vec<usize> = shape.dims().iter().map(|d| d.unwrap_static()).collect();
+        let out: Vec<usize> = shape.static_dims();
         Ok(self.reshape(o, &out))
     }
 }

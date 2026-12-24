@@ -116,12 +116,7 @@ impl MatchRewrite for LowerPocketFft {
         };
         let opt = options(algo)?;
         let dt = node.shape.dtype();
-        let dims: Vec<usize> = node
-            .shape
-            .dims()
-            .iter()
-            .map(|d| d.unwrap_static())
-            .collect();
+        let dims: Vec<usize> = node.shape.static_dims();
         let n2x = *dims.last()?;
         let n = n2x / 2;
         let rows: usize = dims[..dims.len() - 1].iter().product();
@@ -178,16 +173,6 @@ struct Builder<'a, 'b> {
 }
 
 impl Builder<'_, '_> {
-    fn dims(&self, x: NodeId) -> Vec<usize> {
-        self.ctx
-            .out
-            .node(x)
-            .shape
-            .dims()
-            .iter()
-            .map(|d| d.unwrap_static())
-            .collect()
-    }
     fn shape(&self, d: &[usize]) -> Shape {
         Shape::new(d, self.dt)
     }
@@ -228,7 +213,7 @@ impl Builder<'_, '_> {
         )
     }
     fn narrow(&mut self, x: NodeId, axis: usize, start: usize, len: usize) -> NodeId {
-        let mut d = self.dims(x);
+        let mut d = self.ctx.out.node(x).shape.static_dims();
         d[axis] = len;
         let s = self.shape(&d);
         self.ctx.emit(Op::Narrow { axis, start, len }, vec![x], s)
@@ -237,8 +222,11 @@ impl Builder<'_, '_> {
         if xs.len() == 1 {
             return xs[0];
         }
-        let mut d = self.dims(xs[0]);
-        d[axis] = xs.iter().map(|&x| self.dims(x)[axis]).sum();
+        let mut d = self.ctx.out.node(xs[0]).shape.static_dims();
+        d[axis] = xs
+            .iter()
+            .map(|&x| self.ctx.out.node(x).shape.static_dims()[axis])
+            .sum();
         let s = self.shape(&d);
         self.ctx.emit(Op::Concat { axis }, xs.to_vec(), s)
     }
@@ -276,7 +264,7 @@ impl Builder<'_, '_> {
         id
     }
     fn scalar(&mut self, v: f64, like: NodeId) -> NodeId {
-        let t = self.dims(like);
+        let t = self.ctx.out.node(like).shape.static_dims();
         let ones = vec![1; t.len()];
         self.konst(&[v], &ones, &t)
     }

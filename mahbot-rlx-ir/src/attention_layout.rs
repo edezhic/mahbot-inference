@@ -113,14 +113,6 @@ pub enum Rank4Undecided {
     Undeclared,
 }
 
-fn static_dim(d: Dim) -> Option<usize> {
-    d.is_static().then(|| d.unwrap_static())
-}
-
-fn static_dims(shape: &Shape) -> Option<Vec<usize>> {
-    shape.dims().iter().map(|d| static_dim(*d)).collect()
-}
-
 /// The layout the graph declares for a rank-4 operand, or `None` where nothing on the operand's own
 /// path says which one it is; `Err(())` where a dim the walk reads is dynamic. A producer the graph
 /// does not hold and a producer loop declare nothing: the walk answers rather than indexing.
@@ -156,8 +148,8 @@ fn declared_rank4_layout_walk(
             if (src_id.0 as usize) >= graph.len() {
                 return Ok(None);
             }
-            let src = static_dims(&graph.node(src_id).shape).ok_or(())?;
-            let dims = static_dims(&node.shape).ok_or(())?;
+            let src = graph.node(src_id).shape.try_static_dims().ok_or(())?;
+            let dims = node.shape.try_static_dims().ok_or(())?;
             let unrolled = match src.len() {
                 n if (1..4).contains(&n) => {
                     src[n - 1] == heads * head_dim
@@ -220,7 +212,7 @@ pub fn rank4_layout(
     if q.rank() != 4 {
         return Err(Rank4Undecided::Undeclared);
     }
-    let (Some(axis1), Some(axis2)) = (static_dim(q.dim(1)), static_dim(q.dim(2))) else {
+    let (Some(axis1), Some(axis2)) = (q.dim(1).static_value(), q.dim(2).static_value()) else {
         return Err(Rank4Undecided::NonStatic);
     };
     if axis1 != heads {

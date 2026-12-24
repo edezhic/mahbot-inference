@@ -46,10 +46,6 @@ pub(crate) fn broadcast_row_offsets(x_dims: &[usize], mod_dims_in: &[usize], h: 
     offs
 }
 
-fn static_dims(shape: &mahbot_rlx_ir::shape::Shape) -> Vec<usize> {
-    shape.dims().iter().map(|d| d.unwrap_static()).collect()
-}
-
 #[allow(unused_variables)]
 pub(crate) fn compile_ada_layer_norm(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> Thunk {
     let CompileCtx { graph, arena, .. } = *cx;
@@ -59,14 +55,14 @@ pub(crate) fn compile_ada_layer_norm(node: &mahbot_rlx_ir::Node, cx: &CompileCtx
     {
         let h = node.shape.dim(node.shape.rank() - 1).unwrap_static();
         let total = node.shape.num_elements().unwrap();
-        let x_dims = static_dims(&graph.node(node.inputs[0]).shape);
+        let x_dims = graph.node(node.inputs[0]).shape.static_dims();
         let scale_shape = &graph.node(node.inputs[1]).shape;
         debug_assert_eq!(
             scale_shape.dims(),
             graph.node(node.inputs[2]).shape.dims(),
             "AdaLayerNorm: scale and shift must share a shape"
         );
-        let mod_dims = static_dims(scale_shape);
+        let mod_dims = scale_shape.static_dims();
         let mod_len = mod_dims.iter().product::<usize>();
         let mod_off = broadcast_row_offsets(&x_dims, &mod_dims, h);
         Thunk::AdaLayerNorm {
@@ -90,8 +86,8 @@ pub(crate) fn compile_gated_residual(node: &mahbot_rlx_ir::Node, cx: &CompileCtx
     debug_assert!(matches!(node.op, Op::GatedResidual));
     let h = node.shape.dim(node.shape.rank() - 1).unwrap_static();
     let total = node.shape.num_elements().unwrap();
-    let x_dims = static_dims(&graph.node(node.inputs[0]).shape);
-    let gate_dims = static_dims(&graph.node(node.inputs[2]).shape);
+    let x_dims = graph.node(node.inputs[0]).shape.static_dims();
+    let gate_dims = graph.node(node.inputs[2]).shape.static_dims();
     let gate_len = gate_dims.iter().product::<usize>();
     let gate_off = broadcast_row_offsets(&x_dims, &gate_dims, h);
     Thunk::GatedResidual {

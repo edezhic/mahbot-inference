@@ -222,11 +222,7 @@ fn unroll_one_scan(
     }
 
     if save_trajectory {
-        let cdims: Vec<usize> = carry_shape
-            .dims()
-            .iter()
-            .map(|d| d.unwrap_static())
-            .collect();
+        let cdims: Vec<usize> = carry_shape.static_dims();
         let mut rdims = vec![1usize];
         rdims.extend(cdims.iter().copied());
         let ri64: Vec<i64> = rdims.iter().map(|&d| d as i64).collect();

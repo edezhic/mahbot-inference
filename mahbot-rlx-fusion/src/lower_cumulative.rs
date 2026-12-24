@@ -9,14 +9,6 @@ use mahbot_rlx_ir::*;
 
 const NEG_SENTINEL: f32 = -3.0e38;
 
-fn static_dims(g: &Graph, x: NodeId) -> Vec<usize> {
-    g.shape(x)
-        .dims()
-        .iter()
-        .map(|d| d.unwrap_static())
-        .collect()
-}
-
 fn prefix_mask(g: &mut Graph, rank: usize, axis: usize, len: usize, exclusive: bool) -> NodeId {
     let mut mask = vec![0f32; len * len];
     for i in 0..len {
@@ -49,7 +41,7 @@ fn reduce_key(
 }
 
 pub fn lower_cumprod(g: &mut Graph, x: NodeId, axis: i32, exclusive: bool) -> NodeId {
-    let dims = static_dims(g, x);
+    let dims = g.shape(x).static_dims();
     let rank = dims.len();
     let axis = if axis < 0 {
         (axis + rank as i32).max(0) as usize
@@ -74,7 +66,7 @@ pub fn lower_cumprod(g: &mut Graph, x: NodeId, axis: i32, exclusive: bool) -> No
 }
 
 pub fn lower_cummax(g: &mut Graph, x: NodeId, axis: i32, exclusive: bool) -> NodeId {
-    let dims = static_dims(g, x);
+    let dims = g.shape(x).static_dims();
     let rank = dims.len();
     let axis = if axis < 0 {
         (axis + rank as i32).max(0) as usize

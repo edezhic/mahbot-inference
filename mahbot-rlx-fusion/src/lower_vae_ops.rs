@@ -43,12 +43,7 @@ fn broadcast_scalar_like(g: &mut Graph, scalar: NodeId, like: NodeId) -> NodeId 
 }
 
 fn broadcast_channel_param(g: &mut Graph, param: NodeId, like: NodeId) -> NodeId {
-    let like_dims: Vec<usize> = g
-        .shape(like)
-        .dims()
-        .iter()
-        .map(|d| d.unwrap_static())
-        .collect();
+    let like_dims: Vec<usize> = g.shape(like).static_dims();
     let rank = like_dims.len();
     let channels = like_dims[rank - 1];
     let mut pad_dims = vec![1i64; rank.saturating_sub(1)];
@@ -158,7 +153,7 @@ fn lower_group_norm(
     eps: f32,
 ) -> NodeId {
     let dtype = out_shape.dtype();
-    let dims: Vec<usize> = out_shape.dims().iter().map(|d| d.unwrap_static()).collect();
+    let dims: Vec<usize> = out_shape.static_dims();
     let (n, c, h, w) = (dims[0], dims[1], dims[2], dims[3]);
     let cpg = c / num_groups;
 

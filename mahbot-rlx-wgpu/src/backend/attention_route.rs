@@ -634,13 +634,6 @@ impl std::fmt::Display for AttentionRefusal {
     }
 }
 
-/// A dim the walk or the derivation has to read, or `None` where the graph has not pinned it.
-/// Producer dims are read too, so a dynamic one is answered with [`AttentionRefusal::NonStatic`]
-/// rather than panicking out of `unwrap_static`.
-fn static_dim(d: mahbot_rlx_ir::shape::Dim) -> Option<u32> {
-    d.is_static().then(|| d.unwrap_static() as u32)
-}
-
 /// The layout of a rank-4 attention operand: what its own extents settle, and — where they leave
 /// both readings possible — what the graph declares, resolved by the shared
 /// [`mahbot_rlx_ir::rank4_layout`] every backend reads.
@@ -670,7 +663,13 @@ pub(crate) fn rank4_geometry(
     head_dim: u32,
 ) -> Result<(u32, u32, u32, bool), AttentionRefusal> {
     let dim = |id: mahbot_rlx_ir::NodeId, i: usize| -> Result<u32, AttentionRefusal> {
-        static_dim(graph.node(id).shape.dim(i)).ok_or(AttentionRefusal::NonStatic)
+        graph
+            .node(id)
+            .shape
+            .dim(i)
+            .static_value()
+            .map(|v| v as u32)
+            .ok_or(AttentionRefusal::NonStatic)
     };
     Ok(match rank4_layout(graph, q_id, heads, head_dim)? {
         mahbot_rlx_ir::Rank4Layout::HeadsFirst => {
@@ -690,7 +689,13 @@ pub(crate) fn rank3_geometry(
     head_dim: u32,
 ) -> Result<(u32, u32, u32), AttentionRefusal> {
     let dim = |id: mahbot_rlx_ir::NodeId, i: usize| -> Result<u32, AttentionRefusal> {
-        static_dim(graph.node(id).shape.dim(i)).ok_or(AttentionRefusal::NonStatic)
+        graph
+            .node(id)
+            .shape
+            .dim(i)
+            .static_value()
+            .map(|v| v as u32)
+            .ok_or(AttentionRefusal::NonStatic)
     };
     let (leading, seq_q, seq_k) = (dim(q_id, 0)?, dim(q_id, 1)?, dim(k_id, 1)?);
     let last = dim(q_id, 2)?;

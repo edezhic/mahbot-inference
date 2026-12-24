@@ -67,7 +67,7 @@ pub fn lint_numerics(graph: &Graph) -> Vec<NumericLint> {
                 let in_dims: Option<Vec<Vec<usize>>> = node
                     .inputs
                     .iter()
-                    .map(|i| crate::const_fold::static_dims(&graph.node(*i).shape))
+                    .map(|i| graph.node(*i).shape.try_static_dims())
                     .collect();
                 if let Some(in_dims) = in_dims
                     && let Some(result) = evaluate(node, &inputs, &in_dims)

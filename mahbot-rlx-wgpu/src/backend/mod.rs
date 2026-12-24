@@ -3735,7 +3735,7 @@ impl<'a> FoldGraph<'a> {
         if n.shape.dtype() != mahbot_rlx_ir::DType::F32 {
             return None;
         }
-        let d = all_static_dims(&n.shape)?;
+        let d = n.shape.try_static_dims()?;
         match d.as_slice() {
             [c] | [1, c, 1, 1] if *c > 0 => Some(*c),
             _ => None,
@@ -3771,7 +3771,7 @@ fn detect_snake_beta_pattern(
         if node.shape.dtype() != mahbot_rlx_ir::DType::F32 {
             continue;
         }
-        let Some(out_dims) = all_static_dims(&node.shape) else {
+        let Some(out_dims) = node.shape.try_static_dims() else {
             continue;
         };
         if out_dims.len() != 4 || out_dims[0] != 1 || out_dims[2] != 1 {
@@ -3903,7 +3903,11 @@ fn detect_gather_index_bias(
 
     let graph = fold.graph;
     let one_element = |id: NodeId| -> bool {
-        all_static_dims(&graph.node(id).shape).is_some_and(|d| d.iter().product::<usize>() == 1)
+        graph
+            .node(id)
+            .shape
+            .try_static_dims()
+            .is_some_and(|d| d.iter().product::<usize>() == 1)
     };
 
     let mut plans: HashMap<NodeId, GatherIndexBias> = HashMap::new();
@@ -4088,14 +4092,6 @@ pub(crate) struct NormRopeSplit {
     pub copy: Option<(NodeId, u32, u32)>,
 }
 
-fn all_static_dims(shape: &mahbot_rlx_ir::Shape) -> Option<Vec<usize>> {
-    shape
-        .dims()
-        .iter()
-        .map(|d| d.is_static().then(|| d.unwrap_static()))
-        .collect()
-}
-
 /// `RmsNorm → RoPE` as one `Step::NormRope`, keyed by the node the step is emitted at (the last
 /// member's rope), plus the nodes whose own steps the fold replaces. The admission is
 /// `bias_fold_is_sound`'s rule, for the same reason: the step reads each norm's operand and writes
@@ -4188,8 +4184,8 @@ pub(crate) fn detect_norm_rope_pattern(
             norm_node.inputs[2],
         );
         let (Some(in_dims), Some(x_dims)) = (
-            all_static_dims(&graph.node(input).shape),
-            all_static_dims(&node.shape),
+            graph.node(input).shape.try_static_dims(),
+            node.shape.try_static_dims(),
         ) else {
             continue;
         };
@@ -4213,7 +4209,7 @@ pub(crate) fn detect_norm_rope_pattern(
             continue;
         }
         let (cos, sin) = (node.inputs[1], node.inputs[2]);
-        let Some(cos_dims) = all_static_dims(&graph.node(cos).shape) else {
+        let Some(cos_dims) = graph.node(cos).shape.try_static_dims() else {
             continue;
         };
         let cos_row_stride = mahbot_rlx_ir::shape::rope_table_stride(&graph.node(cos).shape, n_rot);
@@ -4590,7 +4586,7 @@ pub(crate) fn detect_narrow_split_pattern(
         if cs.len() < 2 || cs.len() > 3 || node.shape.dtype().is_complex() {
             continue;
         }
-        let Some(dims) = all_static_dims(&node.shape) else {
+        let Some(dims) = node.shape.try_static_dims() else {
             continue;
         };
         if dims.is_empty() {

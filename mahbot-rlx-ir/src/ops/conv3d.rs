@@ -51,20 +51,12 @@ mod tests {
     use super::*;
     use crate::{DType, Shape};
 
-    fn dims(g: &Graph, id: NodeId) -> Vec<usize> {
-        g.shape(id)
-            .dims()
-            .iter()
-            .map(|d| d.unwrap_static())
-            .collect()
-    }
-
     #[test]
     fn conv3d_output_shape_matches_formula() {
         let mut g = Graph::new("conv3d");
         let x = g.input("x", Shape::new(&[1, 2, 8, 8, 8], DType::F32));
         let w = g.param("w", Shape::new(&[4, 2, 3, 3, 3], DType::F32));
         let y = g.conv3d(x, w, [1, 1, 1], [1, 1, 1], [1, 1, 1], 1);
-        assert_eq!(dims(&g, y), vec![1, 4, 8, 8, 8]);
+        assert_eq!(g.shape(y).static_dims(), vec![1, 4, 8, 8, 8]);
     }
 }

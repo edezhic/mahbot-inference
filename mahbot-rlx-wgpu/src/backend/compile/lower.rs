@@ -1170,11 +1170,7 @@ fn detect_frames_pattern(
             }
             if let Some(r) = reshaped {
                 let reshaped_shape = &graph.node(r).shape;
-                let last = reshaped_shape
-                    .dims()
-                    .last()
-                    .filter(|d| d.is_static())
-                    .map(|d| d.unwrap_static());
+                let last = reshaped_shape.dims().last().and_then(|d| d.static_value());
                 if last != Some(*len)
                     || reshaped_shape.num_elements() != graph.node(narrow).shape.num_elements()
                 {
@@ -9437,8 +9433,7 @@ fn compile_static_with(
                 zero_points,
             } => {
                 let is_quant = matches!(node.op, Op::Quantize { .. });
-                let xd = node.shape.dims();
-                let dims_usize: Vec<usize> = xd.iter().map(|d| d.unwrap_static()).collect();
+                let dims_usize = node.shape.static_dims();
                 let n = dims_usize.iter().product::<usize>();
                 let (chan_dim, inner) = match axis {
                     None => (1usize, n.max(1)),
@@ -9771,21 +9766,16 @@ fn compile_static_with(
                 bind_groups.push(bg);
             }
             Op::DoubleSingle(op) => {
-                let dims = |id: NodeId| -> Vec<usize> {
-                    graph
-                        .node(id)
-                        .shape
-                        .dims()
-                        .iter()
-                        .map(|d| d.unwrap_static())
-                        .collect()
-                };
-                let ins: Vec<Vec<usize>> = node.inputs.iter().map(|&i| dims(i)).collect();
+                let ins: Vec<Vec<usize>> = node
+                    .inputs
+                    .iter()
+                    .map(|&i| graph.node(i).shape.static_dims())
+                    .collect();
                 let refs: Vec<&[usize]> = ins.iter().map(|v| v.as_slice()).collect();
                 let plan = mahbot_rlx_ir::double_single::DfPlan::from_pair_shapes(
                     op,
                     &refs,
-                    &dims(node.id),
+                    &graph.node(node.id).shape.static_dims(),
                 )
                 .unwrap_or_else(|e| panic!("mahbot-rlx-wgpu: {e}"));
                 let mut win = vec![node.id];
@@ -10608,14 +10598,8 @@ fn compile_static_with(
                 let inner = in_dims[in_dims.len() - 1].unwrap_static() as u32;
                 let total: u32 = in_dims.iter().map(|d| d.unwrap_static() as u32).product();
                 let outer = total / inner.max(1);
-                let x_dims: Vec<usize> = in_dims.iter().map(|d| d.unwrap_static()).collect();
-                let mod_dims: Vec<usize> = graph
-                    .node(scale_id)
-                    .shape
-                    .dims()
-                    .iter()
-                    .map(|d| d.unwrap_static())
-                    .collect();
+                let x_dims: Vec<usize> = node.shape.static_dims();
+                let mod_dims: Vec<usize> = graph.node(scale_id).shape.static_dims();
                 let lead_pack = ada_modulation_lead_pack(&x_dims, &mod_dims);
                 let (base, size, offs) = window_offsets(
                     &dev.device,
@@ -10656,14 +10640,8 @@ fn compile_static_with(
                 let inner = in_dims[in_dims.len() - 1].unwrap_static() as u32;
                 let total: u32 = in_dims.iter().map(|d| d.unwrap_static() as u32).product();
                 let outer = total / inner.max(1);
-                let x_dims: Vec<usize> = in_dims.iter().map(|d| d.unwrap_static()).collect();
-                let gate_dims: Vec<usize> = graph
-                    .node(gate_id)
-                    .shape
-                    .dims()
-                    .iter()
-                    .map(|d| d.unwrap_static())
-                    .collect();
+                let x_dims: Vec<usize> = node.shape.static_dims();
+                let gate_dims: Vec<usize> = graph.node(gate_id).shape.static_dims();
                 let lead_pack = ada_modulation_lead_pack(&x_dims, &gate_dims);
                 let (base, size, offs) = window_offsets(
                     &dev.device,

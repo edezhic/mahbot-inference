@@ -78,14 +78,6 @@ enum Layout {
     Bshd,
 }
 
-fn dims(g: &Graph, x: NodeId) -> Vec<usize> {
-    g.shape(x)
-        .dims()
-        .iter()
-        .map(|d| d.unwrap_static())
-        .collect()
-}
-
 fn layout_of(d: &[usize], heads: usize) -> Layout {
     match d.len() {
         2 => Layout::Rank2,
@@ -149,7 +141,7 @@ fn repeat_heads(
 }
 
 fn expand(g: &mut Graph, x: NodeId, target: &[usize]) -> NodeId {
-    if dims(g, x) == target {
+    if g.shape(x).static_dims() == target {
         return x;
     }
     let shape = Shape::new(target, g.shape(x).dtype());
@@ -170,13 +162,13 @@ fn scalar(g: &mut Graph, v: f32, like: NodeId) -> NodeId {
         vec![],
         Shape::new(&[1], DType::F32),
     );
-    let target = dims(g, like);
+    let target = g.shape(like).static_dims();
     let c = g.reshape_(c, vec![1; target.len()]);
     expand(g, c, &target)
 }
 
 fn replace_masked(g: &mut Graph, s: NodeId, drop: NodeId) -> NodeId {
-    let target = dims(g, s);
+    let target = g.shape(s).static_dims();
     let drop = expand(g, drop, &target);
     let one = scalar(g, 1.0, s);
     let keep = g.sub(one, drop);
@@ -211,7 +203,7 @@ fn positional_drop(g: &mut Graph, q_seq: usize, k_seq: usize, mask: MaskKind) ->
 
 fn lower_one(g: &mut Graph, inputs: &[NodeId], out_shape: &Shape, spec: Spec) -> NodeId {
     let (q, k, v) = (inputs[0], inputs[1], inputs[2]);
-    let (qd, kd) = (dims(g, q), dims(g, k));
+    let (qd, kd) = (g.shape(q).static_dims(), g.shape(k).static_dims());
     let layout = layout_of(&qd, spec.heads);
     let (b, q_seq) = batch_seq(&qd, layout);
     let (_, k_seq) = batch_seq(&kd, layout_of(&kd, spec.heads));

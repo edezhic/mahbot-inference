@@ -28,6 +28,13 @@ impl Dim {
     pub fn is_static(self) -> bool {
         matches!(self, Self::Static(_))
     }
+
+    pub fn static_value(self) -> Option<usize> {
+        match self {
+            Self::Static(n) => Some(n),
+            Self::Dynamic(_) => None,
+        }
+    }
 }
 
 impl From<usize> for Dim {
@@ -87,12 +94,27 @@ impl Shape {
     }
     pub fn dim(&self, i: usize) -> Dim {
         self.dims.get(i).copied().unwrap_or_else(|| {
-            let dims: Vec<_> = self.dims.iter().map(|d| d.unwrap_static()).collect();
             panic!(
-                "Shape::dim({i}) out of bounds for rank {} dims={dims:?}",
-                self.rank()
+                "Shape::dim({i}) out of bounds for rank {} dims={:?}",
+                self.rank(),
+                self.dims
             );
         })
+    }
+
+    /// Static dimensions as `usize`, panicking if any dim is dynamic.
+    ///
+    /// # Panics
+    ///
+    /// Panics on a dynamic dim; use [`Shape::try_static_dims`] when a dynamic
+    /// dim should yield `None` instead.
+    pub fn static_dims(&self) -> Vec<usize> {
+        self.dims.iter().map(|d| d.unwrap_static()).collect()
+    }
+
+    /// Static dimensions as `usize`, or `None` if any dim is dynamic.
+    pub fn try_static_dims(&self) -> Option<Vec<usize>> {
+        self.dims.iter().map(|d| d.static_value()).collect()
     }
 
     /// Set of dynamic dim symbols this shape references. Useful for

@@ -1072,19 +1072,7 @@ pub(crate) fn get_len(graph: &Graph, id: NodeId) -> usize {
 
 /// Static `usize` dims of a node's shape, or empty if any dim is dynamic.
 pub(crate) fn get_static_dims(graph: &Graph, id: NodeId) -> Vec<usize> {
-    let dims = graph.node(id).shape.dims();
-    let mut out = Vec::with_capacity(dims.len());
-    for d in dims {
-        if let Some(s) = match d {
-            mahbot_rlx_ir::Dim::Static(s) => Some(*s),
-            _ => None,
-        } {
-            out.push(s);
-        } else {
-            return Vec::new();
-        }
-    }
-    out
+    graph.node(id).shape.try_static_dims().unwrap_or_default()
 }
 
 /// Extent along `axis` for a concat input, treating leading implicit 1s when `input.rank() <

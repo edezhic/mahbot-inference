@@ -24,12 +24,7 @@ impl Graph {
             return self.push(Op::Reduce { op, axes, keep_dim }, vec![input], shape, None);
         }
         let mut cur = input;
-        let mut dims: Vec<usize> = self
-            .shape(input)
-            .dims()
-            .iter()
-            .map(|d| d.unwrap_static())
-            .collect();
+        let mut dims: Vec<usize> = self.shape(input).static_dims();
         for &axis in sorted.iter().rev() {
             if keep_dim {
                 dims[axis] = 1;
@@ -50,11 +45,7 @@ impl Graph {
         }
         debug_assert_eq!(
             dims,
-            shape
-                .dims()
-                .iter()
-                .map(|d| d.unwrap_static())
-                .collect::<Vec<_>>(),
+            shape.static_dims(),
             "reduce: split over non-adjacent axes {sorted:?} did not land on the \
              declared output shape"
         );

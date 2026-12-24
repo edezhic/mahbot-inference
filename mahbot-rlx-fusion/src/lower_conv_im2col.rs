@@ -6,14 +6,6 @@ use crate::rewriter::{MatchRewrite, RewriteCtx};
 use mahbot_rlx_ir::infer::GraphExt;
 use mahbot_rlx_ir::*;
 
-fn dims(g: &Graph, x: NodeId) -> Vec<usize> {
-    g.shape(x)
-        .dims()
-        .iter()
-        .map(|d| d.unwrap_static())
-        .collect()
-}
-
 fn i64s(v: &[usize]) -> Vec<i64> {
     v.iter().map(|&d| d as i64).collect()
 }
@@ -59,8 +51,8 @@ fn conv_im2col_geometry(
     {
         return None;
     }
-    let xd = dims(g, x);
-    let wd = dims(g, w);
+    let xd = g.shape(x).static_dims();
+    let wd = g.shape(w).static_dims();
     let (n, c, h, wi) = (xd[0], xd[1], xd[2], xd[3]);
     let (o, cg, kh, kw) = (wd[0], wd[1], wd[2], wd[3]);
     let groups = groups.max(1);

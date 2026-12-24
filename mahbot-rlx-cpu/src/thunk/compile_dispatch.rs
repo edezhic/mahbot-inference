@@ -629,22 +629,13 @@ pub fn compile_thunks_with_rng(
             } => compile_quantize(node, &cx),
             Op::DoubleSingle(op) => {
                 use mahbot_rlx_ir::double_single::{DfPlan, logical_dims};
-                let dims = |id: NodeId| -> Vec<usize> {
-                    graph
-                        .node(id)
-                        .shape
-                        .dims()
-                        .iter()
-                        .map(|d| d.unwrap_static())
-                        .collect()
-                };
                 let ins: Vec<Vec<usize>> = node
                     .inputs
                     .iter()
-                    .map(|&i| logical_dims(&dims(i)).to_vec())
+                    .map(|&i| logical_dims(&graph.node(i).shape.static_dims()).to_vec())
                     .collect();
                 let refs: Vec<&[usize]> = ins.iter().map(|v| v.as_slice()).collect();
-                let out_dims = dims(node.id);
+                let out_dims = graph.node(node.id).shape.static_dims();
                 let out_logical = logical_dims(&out_dims);
                 let plan = DfPlan::new(op, &refs, out_logical)
                     .unwrap_or_else(|e| panic!("mahbot-rlx-cpu: {e}"));

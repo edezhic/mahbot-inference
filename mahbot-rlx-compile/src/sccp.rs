@@ -17,7 +17,7 @@ use mahbot_rlx_fusion::pass::{IRStatus, Pass, PassResult};
 use mahbot_rlx_ir::bytes::{decode_le, decode_le_vec, encode_le_vec};
 use mahbot_rlx_ir::{DType, Graph, NodeId, Op, OpKind};
 
-use crate::const_fold::{evaluate, is_pure, static_dims};
+use crate::const_fold::{evaluate, is_pure};
 
 pub struct SCCPPass;
 
@@ -187,7 +187,7 @@ impl SCCPPass {
         let Some(dims): Option<Vec<Vec<usize>>> = node
             .inputs
             .iter()
-            .map(|&i| static_dims(&graph.node(resolve(lattice, i)).shape))
+            .map(|&i| graph.node(resolve(lattice, i)).shape.try_static_dims())
             .collect()
         else {
             return Lat::Bottom;
