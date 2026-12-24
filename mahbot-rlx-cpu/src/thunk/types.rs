@@ -1839,6 +1839,7 @@ pub(crate) fn thunk_read_offsets(t: &Thunk) -> Vec<usize> {
         Thunk::Cumsum { src, .. } => vec![*src],
         Thunk::CumScan { src, .. } => vec![*src],
         Thunk::Sample { logits, .. } => vec![*logits],
+        Thunk::ArgReduce { src, .. } => vec![*src],
         Thunk::RngNormal { .. } | Thunk::RngUniform { .. } => vec![],
         Thunk::DequantMatMul {
             x, w_q, scale, zp, ..

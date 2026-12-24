@@ -11,7 +11,7 @@ use anyhow::{Result, anyhow, bail};
 use mahbot_rlx_flow::{BuiltModel, FlowCtx, FlowValue, LayerStage, ModelFlow, StageArtifacts};
 use mahbot_rlx_ir::hir::HirGraphExt;
 use mahbot_rlx_ir::op::{Activation, KvPack, MaskKind, PadMode};
-use mahbot_rlx_ir::{DType, HirNodeId, Op, Shape};
+use mahbot_rlx_ir::{DType, HirNodeId, Op, Shape, sample_is_greedy};
 
 use crate::device::Cache;
 use crate::emit::{self, LoaderWeights, PairWeights};
@@ -2737,6 +2737,7 @@ pub fn code_predictor_steps(model: &Model) -> Result<usize> {
     Ok(model.plan("a.gen.code.head.weight")?.ggml_shape[2])
 }
 
+/// One seed per predictor step; empty when the draw is greedy and the graph lowers to argmax.
 pub fn predictor_draw_seeds(
     seed: u64,
     draw_index: u64,
@@ -2744,7 +2745,7 @@ pub fn predictor_draw_seeds(
     top_k: usize,
     temperature: f32,
 ) -> Vec<u64> {
-    if top_k == 1 || temperature <= 0.0 {
+    if sample_is_greedy(top_k, temperature) {
         return Vec::new();
     }
     (0..steps as u64).map(|k| seed + draw_index + k).collect()
@@ -3779,6 +3780,8 @@ impl Runner {
         })
     }
 
+    /// Rewrites the draw seeds of the graph's seedable `Sample` steps/thunks; a greedy graph has
+    /// none and takes an empty slice.
     pub fn set_sample_seeds(&mut self, seeds: &[u64]) -> bool {
         self.session.set_sample_seeds(seeds)
     }

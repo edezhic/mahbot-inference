@@ -1107,13 +1107,15 @@ impl WgpuExecutable {
     /// order — the one per-run knob a sampling graph needs, since `Op::Sample`'s
     /// seed is a uniform word and not a pipeline constant.
     ///
-    /// Answers `false` (writing nothing) when the schedule's `Sample` count is
-    /// not `seeds.len()` or the device is gone, so a graph whose sampler lowered
-    /// to `Argmax` — greedy draws, `temperature <= 0` or `top_k == 1` — is asked
-    /// with an empty slice rather than silently keeping a stale seed. The seeds
-    /// reach the device here — the two words of each `Sample`'s uniform, not the
-    /// whole struct — because `run` skips its whole uniform loop when the active
-    /// extent is unchanged, so a seed change would otherwise never arrive.
+    /// Answers `false` (writing nothing) when the schedule's seedable `Sample`
+    /// count is not `seeds.len()` or the device is gone. Greedy draws
+    /// (`mahbot_rlx_ir::sample_is_greedy`: `temperature <= 0` or `top_k == 1`)
+    /// lower to `Step::Argmax` — or to a `Step::HostOp` at the ceiling — so the
+    /// graph has no seedable `Sample` step and is asked with an empty slice rather
+    /// than silently keeping a stale seed. The seeds reach the device here — the
+    /// two words of each `Sample`'s uniform, not the whole struct — because `run`
+    /// skips its whole uniform loop when the active extent is unchanged, so a
+    /// seed change would otherwise never arrive.
     pub fn set_sample_seeds(&mut self, seeds: &[u64]) -> bool {
         let count = self
             .schedule

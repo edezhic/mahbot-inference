@@ -123,6 +123,16 @@ pub(crate) fn compile_sample(
         } else {
             (1, in_shape.num_elements().unwrap_or(0))
         };
+        if mahbot_rlx_ir::sample_is_greedy(*top_k, *temperature) {
+            return Thunk::ArgReduce {
+                src: node_offset(arena, node.inputs[0]),
+                dst: node_offset(arena, node.id),
+                outer: batch as u32,
+                reduced: vocab as u32,
+                inner: 1,
+                is_max: true,
+            };
+        }
         Thunk::Sample {
             logits: node_offset(arena, node.inputs[0]),
             dst: node_offset(arena, node.id),
@@ -838,8 +848,8 @@ pub unsafe fn execute_argreduce_f32(
     }
 }
 
-/// Token-sampling reference. Shared by the CPU `Thunk::Sample` arm and the wgpu unified-memory host
-/// fallback.
+/// Token-sampling reference for the CPU `Thunk::Sample` arm and the wgpu unified-memory host
+/// fallback; greedy draws are lowered to `Thunk::ArgReduce` and do not reach it.
 pub unsafe fn execute_sample_f32(
     logits: usize,
     dst: usize,

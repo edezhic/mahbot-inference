@@ -307,6 +307,11 @@ pub trait ExecutableGraph: Send {
         read_indices.iter().map(|_| None).collect()
     }
 
+    /// Rewrite the draw seeds of this executable's `Sample` steps/thunks, in order. Returns
+    /// `false` (writing nothing) when the executable's seedable `Sample` count is not
+    /// `seeds.len()`. Greedy `Sample` draws (`mahbot_rlx_ir::sample_is_greedy`) lower to argmax on
+    /// every backend, so a greedy graph has no seedable `Sample` step/thunk and is asked with an
+    /// empty slice. The default implementation has no seedable draws and answers `false`.
     fn set_sample_seeds(&mut self, _seeds: &[u64]) -> bool {
         false
     }

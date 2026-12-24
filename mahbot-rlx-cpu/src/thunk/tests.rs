@@ -540,7 +540,7 @@ fn dequant_matmul_int8_sym_matches_reference() {
 
 /// Plan #42: fused sampling kernel determinism + greedy fallback.
 #[test]
-fn sample_temperature_zero_is_argmax() {
+fn sample_low_temperature_picks_argmax() {
     // Very low temperature → distribution collapses on argmax.
     let f = DType::F32;
     let mut g = Graph::new("samp");
@@ -599,6 +599,43 @@ fn sample_top_k_one_is_deterministic() {
         *p as usize
     };
     assert_eq!(token, 1);
+}
+
+#[test]
+fn sample_temperature_zero_ties_pick_first() {
+    // Greedy draws lower to argmax: first of any tie, one f32-encoded index per row.
+    let f = DType::F32;
+    let mut g = Graph::new("samp_ties");
+    let logits = g.input("logits", Shape::new(&[2, 4], f));
+    let s = g.sample(logits, 0, 1.0, 0.0, 42, Shape::new(&[2], f));
+    g.set_outputs(vec![s]);
+    let plan = mahbot_rlx_compile::memory::plan_memory(&g);
+    let mut arena = crate::arena::Arena::from_plan(plan);
+    let sched = compile_thunks(&g, &arena);
+    assert!(
+        sched
+            .thunks
+            .iter()
+            .any(|t| matches!(t, Thunk::ArgReduce { is_max: true, .. })),
+        "a greedy sample should lower to ArgReduce"
+    );
+
+    let logits_off = arena.byte_offset(logits);
+    let s_off = arena.byte_offset(s);
+    let buf = arena.raw_buf_mut();
+    unsafe {
+        let p = buf.as_mut_ptr().add(logits_off) as *mut f32;
+        let inputs = [1.0f32, 5.0, 5.0, 2.0, 3.0, 3.0, 3.0, 3.0];
+        for (i, &v) in inputs.iter().enumerate() {
+            *p.add(i) = v;
+        }
+    }
+    execute_thunks(&sched, arena.raw_buf_mut());
+    let tokens: Vec<f32> = unsafe {
+        let p = arena.raw_buf().as_ptr().add(s_off) as *const f32;
+        (0..2).map(|i| *p.add(i)).collect()
+    };
+    assert_eq!(tokens, vec![1.0, 0.0], "greedy ties pick the first index");
 }
 
 /// Plan #44: cumsum primitive parity vs. naive scan.

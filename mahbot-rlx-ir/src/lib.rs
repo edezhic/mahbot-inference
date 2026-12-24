@@ -112,7 +112,7 @@ pub use number_format::{FloatFormat, FormatScaling, NumberFormat};
 pub use numeric_check::{BadValue, DebugMode, DebugScanner, NanReport, check_node, first_bad};
 pub use op::{
     AdaNormKind, ChainOperand, ChainStep, Op, OpKind, PadMode, RegionPrologue, RopeStyle,
-    ScatterNdReduction, TransformStep,
+    ScatterNdReduction, TransformStep, sample_is_greedy,
 };
 pub use op_registry::{CustomOpError, LowerContext, OpExtension, is_op_registered, lookup_op};
 pub use op_registry::{OpRegistry, global_registry, register_op, register_op_strict};

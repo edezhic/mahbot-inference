@@ -722,6 +722,8 @@ impl CompiledGraph {
             .write_gpu_handle_bytes(name, row, row_bytes, bytes)
     }
 
+    /// Rewrite the draw seeds of the graph's seedable `Sample` steps/thunks, in order; a greedy
+    /// graph has none and takes an empty slice.
     pub fn set_sample_seeds(&mut self, seeds: &[u64]) -> bool {
         self.inner.set_sample_seeds(seeds)
     }

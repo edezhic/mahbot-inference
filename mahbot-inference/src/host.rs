@@ -128,13 +128,13 @@ fn threefry2x32_20(c: (u32, u32), k: (u32, u32)) -> (u32, u32) {
     (x0, x1)
 }
 
-/// The index of the largest value, the first of any tie and never a NaN — the one rule the product's
-/// greedy decoders pick a token by — and the gap between it and the next largest (how much room the
-/// choice had), both taken in one pass over the values.
+/// The index of the largest value — the first of any tie, with a NaN at index 0 winning because
+/// no comparison with NaN is true, the same rule as the graph argmax on CPU and wgpu — and the gap
+/// between it and the next largest (how much room the choice had), both taken in one pass.
 pub fn argmax_margin(values: &[f32]) -> (usize, f32) {
     let (mut best, mut next, mut at) = (f32::NEG_INFINITY, f32::NEG_INFINITY, 0usize);
     for (i, &value) in values.iter().enumerate() {
-        if value > best {
+        if i == 0 || value > best {
             (best, next, at) = (value, best, i);
         } else if value > next {
             next = value;
@@ -143,13 +143,14 @@ pub fn argmax_margin(values: &[f32]) -> (usize, f32) {
     (at, best - next)
 }
 
-/// The index of the largest value, the first of any tie and never a NaN.
+/// The index of the largest value, the first of any tie.
 pub fn argmax(values: &[f32]) -> usize {
     argmax_margin(values).0
 }
 
 /// Draws a token from the logits, with the gap between the largest logit and the next largest —
-/// taken in the pass that builds the distribution, so it costs no extra walk.
+/// taken in the pass that builds the distribution, so it costs no extra walk. A greedy draw
+/// (`mahbot_rlx_ir::sample_is_greedy`) returns the argmax without building a distribution.
 pub fn draw_margin(
     logits: &[f32],
     top_k: usize,
@@ -157,6 +158,9 @@ pub fn draw_margin(
     temperature: f32,
     seed: u64,
 ) -> (usize, f32) {
+    if mahbot_rlx_ir::sample_is_greedy(top_k, temperature) {
+        return argmax_margin(logits);
+    }
     let inv_temp = 1.0 / temperature.max(1e-6);
     let (mut best, mut next) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
     let mut p: Vec<f32> = Vec::with_capacity(logits.len());
@@ -921,5 +925,19 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_greedy_draw_picks_the_first_argmax() {
+        let ties = [1.0f32, 5.0, 5.0, 2.0];
+        assert_eq!(super::draw_margin(&ties, 0, 1.0, 0.0, 42).0, 1);
+        assert_eq!(super::draw(&ties, 1, 1.0, 1.0, 42), 1);
+        assert_eq!(super::argmax(&[f32::NEG_INFINITY, 5.0, 5.0]), 1);
+        let nan_first = [f32::NAN, 5.0, 2.0];
+        assert_eq!(
+            super::draw(&nan_first, 0, 1.0, 0.0, 42),
+            0,
+            "the graph argmax keeps a NaN at index 0"
+        );
     }
 }

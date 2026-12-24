@@ -1305,6 +1305,10 @@ impl ExecutableGraph for CpuExecutable {
         *self.schedule.rng.read().unwrap()
     }
 
+    /// Rewrite the draw seeds of this executable's `Sample` thunks, in order. Answers `false`
+    /// (writing nothing) when the thunk `Sample` count is not `seeds.len()`. Greedy draws
+    /// (`mahbot_rlx_ir::sample_is_greedy`) lower to `Thunk::ArgReduce`, so a greedy graph has no
+    /// seedable `Sample` thunk and is asked with an empty slice.
     fn set_sample_seeds(&mut self, seeds: &[u64]) -> bool {
         let count = self
             .schedule
@@ -1788,6 +1792,23 @@ mod tests {
             second, third,
             "a refused rewrite changed what the step draws"
         );
+    }
+
+    #[test]
+    fn a_greedy_sample_lowers_to_argmax_and_takes_no_seeds() {
+        let mut g = Graph::new("greedy_sample");
+        let logits = g.input("logits", Shape::new(&[2, 4], DType::F32));
+        let y = g.sample(logits, 0, 1.0, 0.0, 7, Shape::new(&[2], DType::F32));
+        g.set_outputs(vec![y]);
+        let mut exe = Session::new(Device::Cpu).compile(g);
+        assert!(
+            exe.set_sample_seeds(&[]),
+            "a greedy Sample has no seedable thunk"
+        );
+        assert!(!exe.set_sample_seeds(&[1]), "a greedy Sample takes no seed");
+        let values = [1.0f32, 5.0, 5.0, 2.0, 3.0, 3.0, 3.0, 3.0];
+        let got = exe.run(&[("logits", &values)]).pop().unwrap();
+        assert_eq!(got, vec![1.0, 0.0], "greedy ties pick the first index");
     }
 
     fn resident(rows: usize, width: usize) -> crate::CompiledGraph {

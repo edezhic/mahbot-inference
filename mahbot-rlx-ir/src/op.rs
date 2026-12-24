@@ -706,6 +706,9 @@ pub enum Op {
     },
 
     /// Fused sampling: logits → top-k → top-p → softmax → multinomial.
+    ///
+    /// A greedy draw — [`sample_is_greedy`] — lowers to argmax with a first-hit tie break on
+    /// every backend and has no seedable step.
     Sample {
         top_k: usize,     // 0 = disabled
         top_p: f32,       // 1.0 = disabled; <= 0 keeps the single most probable token
@@ -1002,6 +1005,12 @@ pub enum Op {
     DynamicUpdateSlice {
         axis: usize,
     },
+}
+
+/// Whether an [`Op::Sample`] draw is greedy (`top_k == 1` or `temperature <= 0`), in which case
+/// every backend lowers it to argmax with a first-hit tie break instead of drawing.
+pub fn sample_is_greedy(top_k: usize, temperature: f32) -> bool {
+    top_k == 1 || temperature <= 0.0
 }
 
 impl Op {

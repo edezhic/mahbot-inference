@@ -6971,7 +6971,7 @@ fn compile_static_with(
                 let inner = in_shape[in_shape.len() - 1].unwrap_static() as u32;
                 let total: u32 = in_shape.iter().map(|d| d.unwrap_static() as u32).product();
                 let outer = total / inner.max(1);
-                let is_greedy = *temperature <= 0.0 || *top_k == 1;
+                let is_greedy = mahbot_rlx_ir::sample_is_greedy(*top_k, *temperature);
                 // Reached only when the whole arena binds at base zero: this arm indexes the arena with absolute
                 // offsets (logits, scratch, output) but binds only its output window, so `should_host_at_ceiling`
                 // has already routed the op to the host route otherwise.

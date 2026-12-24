@@ -97,7 +97,8 @@ impl Graph {
         self.push(Op::ArgMin { axis, keep_dim }, vec![input], shape, None)
     }
 
-    /// Fused sample: logits → token id (one f32-encoded id per row).
+    /// Fused sample: logits → token id (one f32-encoded id per row). A greedy draw
+    /// ([`sample_is_greedy`](crate::sample_is_greedy)) picks the first argmax on every backend.
     pub fn sample(
         &mut self,
         logits: NodeId,
