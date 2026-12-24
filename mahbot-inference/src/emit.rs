@@ -85,17 +85,21 @@ pub fn is_model_weight(origins: &HashMap<String, Arc<str>>, name: &str) -> bool 
 /// is the same test the compile applies inline in `graphs::Runner::compile_with`; generated
 /// parameters stay with graph work on both the planned and compiled sides.
 pub(crate) fn built_weights_bytes(graph: &mahbot_rlx_ir::Graph) -> u64 {
-    let origins = peek_origins().unwrap_or_default();
-    graph
-        .nodes()
-        .iter()
-        .filter_map(|node| match &node.op {
-            Op::Param { name } if is_model_weight(&origins, name) => {
-                Some(node.shape.size_bytes().unwrap_or(0) as u64)
-            }
-            _ => None,
-        })
-        .sum()
+    ORIGINS.with_borrow(|cell| {
+        let Some(origins) = cell.as_ref() else {
+            return 0;
+        };
+        graph
+            .nodes()
+            .iter()
+            .filter_map(|node| match &node.op {
+                Op::Param { name } if is_model_weight(origins, name) => {
+                    Some(node.shape.size_bytes().unwrap_or(0) as u64)
+                }
+                _ => None,
+            })
+            .sum()
+    })
 }
 
 pub(crate) fn take_host_width() -> HashMap<String, HostWidth> {
@@ -144,21 +148,16 @@ fn note_origin(key: &str, model: &Model) {
 
 /// The one file every weight this build declared came from, or `None` when there is not one.
 pub fn scope_of<'a>(names: impl Iterator<Item = &'a str>) -> Option<Arc<str>> {
-    let origins = peek_origins()?;
-    let mut scope: Option<&Arc<str>> = None;
+    let mut scope: Option<Arc<str>> = None;
     for name in names {
-        let this = origins.get(bare_name(name))?;
-        match scope {
+        let this = ORIGINS.with_borrow(|cell| cell.as_ref()?.get(bare_name(name)).cloned())?;
+        match &scope {
             Some(known) if known.as_ref() != this.as_ref() => return None,
             Some(_) => {}
             None => scope = Some(this),
         }
     }
-    scope.cloned()
-}
-
-fn peek_origins() -> Option<HashMap<String, Arc<str>>> {
-    ORIGINS.with_borrow(Clone::clone)
+    scope
 }
 
 pub fn take_origins() -> HashMap<String, Arc<str>> {
@@ -256,7 +255,14 @@ struct FusePlan {
     parts: Vec<String>,
 }
 
-static CACHED: std::sync::OnceLock<std::sync::Mutex<HashMap<(String, String), Kept>>> =
+/// The cache and seen-set key: the model's origin label and the weight key.
+type CacheKey = (Arc<str>, String);
+
+fn cache_key(label: &Arc<str>, key: &str) -> CacheKey {
+    (Arc::clone(label), key.to_string())
+}
+
+static CACHED: std::sync::OnceLock<std::sync::Mutex<HashMap<CacheKey, Kept>>> =
     std::sync::OnceLock::new();
 
 struct Kept {
@@ -266,26 +272,25 @@ struct Kept {
 
 const CACHED_F32_MIN_BYTES: usize = 1 << 20;
 
-static SEEN: std::sync::OnceLock<std::sync::Mutex<HashSet<(String, String)>>> =
-    std::sync::OnceLock::new();
+static SEEN: std::sync::OnceLock<std::sync::Mutex<HashSet<CacheKey>>> = std::sync::OnceLock::new();
 
-fn seen() -> &'static std::sync::Mutex<HashSet<(String, String)>> {
+fn seen() -> &'static std::sync::Mutex<HashSet<CacheKey>> {
     SEEN.get_or_init(Default::default)
 }
 
 fn worth_keeping(model: &Model, key: &str) -> bool {
-    let entry = (model.path.display().to_string(), key.to_string());
+    let entry = cache_key(&origin_label(model), key);
     seen().lock().is_ok_and(|mut guard| !guard.insert(entry))
 }
 
-fn cached() -> &'static std::sync::Mutex<HashMap<(String, String), Kept>> {
+fn cached() -> &'static std::sync::Mutex<HashMap<CacheKey, Kept>> {
     CACHED.get_or_init(Default::default)
 }
 
 pub fn host_weight(origins: &HashMap<String, Arc<str>>, name: &str) -> Option<Arc<Vec<f32>>> {
     let label = origins.get(bare_name(name))?;
     let guard = cached().lock().ok()?;
-    let kept = guard.get(&(label.to_string(), name.to_string()))?;
+    let kept = guard.get(&cache_key(label, name))?;
     Some(Arc::clone(&kept.values))
 }
 
@@ -296,7 +301,7 @@ fn serve_packed(key: &str, model: &Arc<Model>, len: usize) -> PackedBlob {
 }
 
 fn cached_dims(model: &Model, key: &str) -> Option<Vec<usize>> {
-    let key = (model.path.display().to_string(), key.to_string());
+    let key = cache_key(&origin_label(model), key);
     let guard = cached().lock().ok()?;
     Some(guard.get(&key)?.dims.clone())
 }
@@ -312,7 +317,7 @@ fn serve_f32(
     }
     let shared = Arc::new(values);
     if let Ok(mut guard) = cached().lock() {
-        let entry = (model.path.display().to_string(), key.to_string());
+        let entry = cache_key(&origin_label(model), key);
         guard.insert(
             entry,
             Kept {
@@ -1056,10 +1061,9 @@ mod tests {
         super::note(&super::ORIGINS, "blk.0.attn_k.weight#3", Arc::clone(&one));
         let packed = "blk.0.attn_k.weight#3\0q";
         assert!(
-            super::is_model_weight(
-                &super::peek_origins().expect("the origins are recorded"),
-                packed
-            ),
+            super::ORIGINS.with_borrow(|cell| {
+                super::is_model_weight(cell.as_ref().expect("the origins are recorded"), packed)
+            }),
             "a packed stacked key resolves to the model weight it came from"
         );
         let names = ["blk.0.attn_q.weight", "blk.0.attn_k.weight#3", packed];
