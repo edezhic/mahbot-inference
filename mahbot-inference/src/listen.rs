@@ -818,17 +818,7 @@ impl<'a> Clip<'a> {
     /// One front pass and one prompt pass over `chunks`, at most `PROMPT_GROUP` of them: the prompt
     /// pass carries no more in one call.
     pub(crate) fn run_group(&mut self, chunks: Vec<(Vec<f32>, usize)>) -> Result<Vec<Walk>> {
-        let (windows, budgets): (Vec<Vec<f32>>, Vec<usize>) = chunks.into_iter().unzip();
-        let (projected, front_ms) = self.front_pass(windows)?;
-        let pieces: Vec<Piece> = projected
-            .into_iter()
-            .zip(budgets)
-            .map(|(projected, budget)| Piece {
-                projected,
-                budget,
-                front_ms,
-            })
-            .collect();
+        let pieces = self.front_pieces(chunks)?;
         self.read(pieces)
     }
 
@@ -847,7 +837,23 @@ impl<'a> Clip<'a> {
         Ok(walks)
     }
 
-    pub(crate) fn front_pass(&mut self, windows: Vec<Vec<f32>>) -> Result<(Vec<Vec<f32>>, f64)> {
+    /// Projects each `(window, budget)` pair through one front pass, giving every piece the pass's
+    /// per-window front time.
+    pub(crate) fn front_pieces(&mut self, chunks: Vec<(Vec<f32>, usize)>) -> Result<Vec<Piece>> {
+        let (windows, budgets): (Vec<Vec<f32>>, Vec<usize>) = chunks.into_iter().unzip();
+        let (projected, front_ms) = self.front_pass(windows)?;
+        Ok(projected
+            .into_iter()
+            .zip(budgets)
+            .map(|(projected, budget)| Piece {
+                projected,
+                budget,
+                front_ms,
+            })
+            .collect())
+    }
+
+    fn front_pass(&mut self, windows: Vec<Vec<f32>>) -> Result<(Vec<Vec<f32>>, f64)> {
         let frames = self.frames;
         if let Some(Rung {
             front: RungFront::Grouped(group),

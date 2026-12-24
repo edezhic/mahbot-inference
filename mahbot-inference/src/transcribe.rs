@@ -1371,6 +1371,24 @@ fn hold_language(readings: &mut [(usize, Reading)], again: Vec<(usize, Reading)>
     }
 }
 
+fn chunk_entries(
+    slice: &[usize],
+    audio: &[f32],
+    chunks: &[Span],
+    frames: usize,
+) -> Vec<(Vec<f32>, usize)> {
+    slice
+        .iter()
+        .map(|&index| {
+            let chunk = chunks[index];
+            (
+                chunk_audio(audio, chunk, frames),
+                chunk_budget(span_seconds(chunk)),
+            )
+        })
+        .collect()
+}
+
 fn read_in_lanes(
     clip: &mut listen::Clip<'_>,
     pair: &Arc<Pair>,
@@ -1382,19 +1400,7 @@ fn read_in_lanes(
     let shared = listen::shared_lanes(pair, listen::RUNG_CAPACITY)?;
     let mut pieces = Vec::with_capacity(groups.iter().map(|slice| slice.len()).sum());
     for slice in groups {
-        let windows: Vec<Vec<f32>> = slice
-            .iter()
-            .map(|&index| chunk_audio(audio, chunks[index], frames))
-            .collect();
-        let (rows, front_ms) = clip.front_pass(windows)?;
-        for (projected, &index) in rows.into_iter().zip(slice.iter()) {
-            let chunk = chunks[index];
-            pieces.push(listen::Piece {
-                projected,
-                budget: chunk_budget(span_seconds(chunk)),
-                front_ms,
-            });
-        }
+        pieces.extend(clip.front_pieces(chunk_entries(slice, audio, chunks, frames))?);
     }
     shared.run(clip, pieces)
 }
@@ -1414,16 +1420,9 @@ fn read_groups(
 ) -> Result<()> {
     let mut pending: Vec<(usize, listen::Piece)> = Vec::with_capacity(listen::PROMPT_GROUP);
     for slice in groups {
-        let windows: Vec<Vec<f32>> = slice
-            .iter()
-            .map(|&index| chunk_audio(audio, chunks[index], frames))
-            .collect();
-        let budgets: Vec<usize> = slice
-            .iter()
-            .map(|&index| chunk_budget(span_seconds(chunks[index])))
-            .collect();
+        let entries = chunk_entries(slice, audio, chunks, frames);
         let first = chunks[slice[0]];
-        let (projected, front_ms) = clip.front_pass(windows).with_context(|| {
+        let pieces = clip.front_pieces(entries).with_context(|| {
             format!(
                 "transcribing a group of {} chunks of the {frames}-frame rung, the first at \
                  samples {}..{}",
@@ -1432,15 +1431,8 @@ fn read_groups(
                 first.end
             )
         })?;
-        for ((projected, budget), &index) in projected.into_iter().zip(budgets).zip(*slice) {
-            pending.push((
-                index,
-                listen::Piece {
-                    projected,
-                    budget,
-                    front_ms,
-                },
-            ));
+        for (piece, &index) in pieces.into_iter().zip(*slice) {
+            pending.push((index, piece));
         }
         while pending.len() >= listen::PROMPT_GROUP {
             read_pending(clip, &mut pending, chunks, frames, readings, cut)?;
