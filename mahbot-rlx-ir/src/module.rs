@@ -6,7 +6,7 @@
 
 use std::ops::{Deref, DerefMut};
 
-use crate::hir::{FusionPolicy, HirModule, HirNodeId, LowerError};
+use crate::hir::{HirModule, HirNodeId, LowerError};
 use crate::inspect::{inspect_hir, inspect_lir, inspect_mir};
 use crate::lir::LirModule;
 use crate::mir::MirModule;
@@ -111,19 +111,6 @@ impl GraphModule {
                 _ => None,
             })
             .collect()
-    }
-
-    pub fn fusion_policy(&self) -> Option<FusionPolicy> {
-        self.as_hir().map(|h| h.fusion_policy)
-    }
-
-    pub fn with_fusion_policy(mut self, policy: FusionPolicy) -> Self {
-        if let Stage::Hir(h) = &mut self.stage {
-            h.fusion_policy = policy;
-        } else {
-            panic!("GraphModule::with_fusion_policy requires HIR stage");
-        }
-        self
     }
 
     pub fn set_outputs(&mut self, outputs: Vec<HirNodeId>) {

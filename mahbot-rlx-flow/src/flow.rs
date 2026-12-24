@@ -8,28 +8,20 @@ use std::collections::HashMap;
 
 use anyhow::Result;
 use mahbot_rlx_ir::hir::HirModule;
-use mahbot_rlx_ir::{Graph, GraphModule, GraphStage, HirNodeId, Shape, hir_to_graph};
+use mahbot_rlx_ir::{Graph, GraphModule, GraphStage, Shape, hir_to_graph};
 
 use crate::context::{FlowCtx, FlowState};
-use crate::execution::ModelExecutionConfig;
-use crate::extension::FlowExtensionPlan;
-use crate::profile::CompileProfile;
 use crate::stage::FlowStage;
 use crate::value::FlowValue;
 use crate::weight::WeightSource;
 
-/// Block assembly-line builder — tier-0 model author surface.
+/// Block assembly-line builder for model authors.
 #[derive(Debug)]
 pub struct ModelFlow {
     name: String,
-    pub(crate) profile: CompileProfile,
     /// Graph inputs declared before block stages (do not participate in tensor flow).
     inputs: Vec<(String, Shape)>,
     pub(crate) stages: Vec<FlowStage>,
-    output_names: Vec<String>,
-    extra_outputs: Vec<HirNodeId>,
-    extension_plan: FlowExtensionPlan,
-    weight_storage: Option<crate::WeightStorage>,
     share_past_generated: bool,
 }
 
@@ -37,13 +29,8 @@ impl ModelFlow {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
-            profile: CompileProfile::default(),
             inputs: Vec::new(),
             stages: Vec::new(),
-            output_names: vec!["output".into()],
-            extra_outputs: Vec::new(),
-            extension_plan: FlowExtensionPlan::default(),
-            weight_storage: None,
             share_past_generated: false,
         }
     }
@@ -59,35 +46,9 @@ impl ModelFlow {
         self
     }
 
-    /// Overrides `RLX_WEIGHT_STORAGE`; without it a flow keeps f32 unless the environment opts in.
-    pub fn with_weight_storage(mut self, storage: crate::WeightStorage) -> Self {
-        self.weight_storage = Some(storage);
-        self
-    }
-
-    /// HIR extensions applied after assemble, before compile.
-    pub fn with_extensions(mut self, plan: FlowExtensionPlan) -> Self {
-        self.extension_plan = plan;
-        self
-    }
-
     /// Declare a graph input; only the first starts the tensor flow.
     pub fn input(mut self, name: impl Into<String>, shape: Shape) -> Self {
         self.inputs.push((name.into(), shape));
-        self
-    }
-
-    pub fn with_profile(mut self, profile: CompileProfile) -> Self {
-        self.profile = profile;
-        self
-    }
-
-    pub fn profile(&self) -> &CompileProfile {
-        &self.profile
-    }
-
-    pub fn stage(mut self, stage: FlowStage) -> Self {
-        self.stages.push(stage);
         self
     }
 
@@ -97,30 +58,10 @@ impl ModelFlow {
         self
     }
 
-    pub fn output(mut self, name: impl Into<String>) -> Self {
-        self.output_names = vec![name.into()];
-        self
-    }
-
-    pub fn outputs(mut self, names: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        self.output_names = names.into_iter().map(Into::into).collect();
-        self
-    }
-
-    /// Append side outputs after the primary output.
-    pub fn with_extra_outputs(mut self, ids: Vec<HirNodeId>) -> Self {
-        self.extra_outputs = ids;
-        self
-    }
-
     pub fn build(self, weights: &mut dyn WeightSource) -> Result<BuiltModel> {
-        let mut module =
-            GraphModule::hir(&self.name).with_fusion_policy(self.profile.fusion_policy());
+        let mut module = GraphModule::hir(&self.name);
         let mut params = HashMap::new();
-        let mut state = FlowState {
-            weight_storage: self.weight_storage,
-            ..FlowState::default()
-        };
+        let mut state = FlowState::default();
         let mut ctx = FlowCtx {
             module,
             params: &mut params,
@@ -142,14 +83,7 @@ impl ModelFlow {
 
         let primary = value.ok_or_else(|| anyhow::anyhow!("ModelFlow produced no output"))?;
         let mut outputs = vec![primary.id];
-        outputs.extend(self.extra_outputs);
-        // Appended after the primary + explicit extras so existing output indices are preserved.
-        let side_names: Vec<String> = ctx
-            .state
-            .side_outputs
-            .iter()
-            .map(|(n, _)| n.clone())
-            .collect();
+        // Side outputs are appended after the primary so existing output indices are preserved.
         outputs.extend(ctx.state.side_outputs.iter().map(|(_, id)| *id));
 
         // Packed U8 quant blobs, uploaded at session time.
@@ -157,31 +91,14 @@ impl ModelFlow {
 
         ctx.module.set_outputs(outputs);
         module = ctx.module;
-        if let Some(hir) = module.as_hir_mut() {
-            self.extension_plan.apply(hir);
-        }
-
-        let mut output_names = self.output_names;
-        output_names.extend(side_names);
 
         Ok(BuiltModel {
             module,
             params,
             typed_params,
-            profile: self.profile,
-            output_names,
             primary_shape: primary.shape,
             share_past_generated: self.share_past_generated,
         })
-    }
-
-    /// Compatibility shim: the GGUF packed params argument is ignored — a [`WeightSource`] implementing [`WeightSource::take_packed`] gets fused `DequantMatMul` projections automatically.
-    pub fn build_with(
-        self,
-        weights: &mut dyn WeightSource,
-        _gguf_packed: Option<&crate::GgufPackedParams>,
-    ) -> Result<BuiltModel> {
-        self.build(weights)
     }
 }
 
@@ -195,81 +112,12 @@ pub struct BuiltModel {
     pub params: HashMap<String, Vec<f32>>,
     /// Packed U8 params attached after compile via `set_param_typed`.
     pub typed_params: Vec<(String, Vec<u8>, mahbot_rlx_ir::DType)>,
-    pub profile: CompileProfile,
-    output_names: Vec<String>,
     primary_shape: Shape,
 }
 
 impl BuiltModel {
-    /// Attach variant + execution preset.
-    pub fn with_execution_config(mut self, config: &ModelExecutionConfig) -> Self {
-        self.profile = config.compile_profile();
-        self
-    }
-
-    /// Wrap a legacy HIR builder product as tier-0 flow output.
-    pub fn from_hir(hir: HirModule, params: HashMap<String, Vec<f32>>) -> anyhow::Result<Self> {
-        let primary = hir
-            .outputs
-            .first()
-            .copied()
-            .ok_or_else(|| anyhow::anyhow!("from_hir: module has no outputs"))?;
-        let primary_shape = hir.node(primary).shape.clone();
-        Ok(Self {
-            module: GraphModule::from_hir(hir),
-            params,
-            typed_params: Vec::new(),
-            profile: CompileProfile::default(),
-            output_names: vec!["output".into()],
-            primary_shape,
-            share_past_generated: false,
-        })
-    }
-
-    /// Wrap a legacy MIR graph builder product as tier-0 flow output.
-    pub fn from_graph(graph: Graph, params: HashMap<String, Vec<f32>>) -> anyhow::Result<Self> {
-        let primary = graph
-            .outputs
-            .first()
-            .copied()
-            .ok_or_else(|| anyhow::anyhow!("from_graph: graph has no outputs"))?;
-        let primary_shape = graph.node(primary).shape.clone();
-        Ok(Self {
-            module: GraphModule::from_graph(graph),
-            params,
-            typed_params: Vec::new(),
-            profile: CompileProfile::default(),
-            output_names: vec!["output".into()],
-            primary_shape,
-            share_past_generated: false,
-        })
-    }
-
-    pub fn profile(&self) -> &CompileProfile {
-        &self.profile
-    }
-
-    pub fn params(&self) -> &HashMap<String, Vec<f32>> {
-        &self.params
-    }
-
     pub fn primary_shape(&self) -> &Shape {
         &self.primary_shape
-    }
-
-    pub fn output_names(&self) -> &[String] {
-        &self.output_names
-    }
-
-    /// `(Graph, params)` for legacy compile paths; moves `params`.
-    pub fn into_graph_parts(mut self) -> Result<(Graph, HashMap<String, Vec<f32>>)> {
-        let params = std::mem::take(&mut self.params);
-        let graph = self.into_graph()?;
-        Ok((graph, params))
-    }
-
-    pub fn into_graph_module(self) -> GraphModule {
-        self.module
     }
 
     pub fn into_hir(self) -> Option<HirModule> {
@@ -286,29 +134,6 @@ impl BuiltModel {
         } else {
             self.module.into_graph().map_err(Into::into)
         }
-    }
-
-    pub fn lower(self) -> Result<GraphModule> {
-        self.module.lower().map_err(Into::into)
-    }
-
-    /// Append side outputs after the primary output node.
-    pub fn with_extra_hir_outputs(mut self, extra: impl IntoIterator<Item = HirNodeId>) -> Self {
-        let primary = self.module.as_hir().expect("HIR stage").outputs[0];
-        let mut outputs = vec![primary];
-        outputs.extend(extra);
-        self.module.set_outputs(outputs);
-        self
-    }
-
-    /// Split into HIR module + param map.
-    pub fn into_parts(mut self) -> Result<(HirModule, HashMap<String, Vec<f32>>)> {
-        // Moved out rather than cloned: `into_hir` only reads `self.module`, and the weight map can be multi-GB.
-        let params = std::mem::take(&mut self.params);
-        let hir = self
-            .into_hir()
-            .ok_or_else(|| anyhow::anyhow!("expected HIR stage"))?;
-        Ok((hir, params))
     }
 }
 

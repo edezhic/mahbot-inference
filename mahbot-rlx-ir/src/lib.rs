@@ -50,15 +50,12 @@ pub mod rng;
 pub mod stateful;
 pub use nvfp4::{FP4_E2M1_LUT, NVFP4_GROUP_SIZE, fp4_e2m1_to_f32, fp8_e4m3_scale_to_f32};
 pub mod binding_manifest;
-pub mod component;
-pub mod hir_extension;
 #[cfg(feature = "serialize")]
 pub mod serialize;
 pub mod shape;
 pub mod span;
 #[cfg(feature = "serialize")]
 mod value;
-pub mod variant;
 pub mod verify;
 
 pub use async_copy::{AsyncCopy, BarrierToken, DoubleBuffer, SyncCopy};
@@ -148,10 +145,4 @@ pub fn hir_to_graph(hir: HirModule) -> Result<Graph, hir::LowerError> {
 }
 
 pub use binding_manifest::{BindingManifest, IoBindingEntry};
-pub use component::{CompilationMode, ModelComponent};
-pub use hir_extension::{
-    HirExtensionFn, apply_hir_extensions, apply_hir_extensions_named, register_hir_extension,
-    registered_hir_extensions,
-};
 pub use shape::{Dim, DimBinding, Shape, ada_modulation_launch, ada_modulation_lead_pack};
-pub use variant::{ModelPhase, ModelVariant};

@@ -134,9 +134,7 @@ pub use mahbot_rlx_compile::emulate_format;
 pub use mahbot_rlx_ir::logical_kernel::{KernelDispatchConfig, KernelDispatchPolicy};
 pub use mahbot_rlx_ir::op;
 pub use mahbot_rlx_ir::{
-    BindingManifest, CompilationMode, DType, Graph, HirExtensionFn, IoBindingEntry, ModelComponent,
-    ModelPhase, ModelVariant, Node, NodeId, Op, RngBackend, RngOptions, Shape,
-    apply_hir_extensions, register_hir_extension, registered_hir_extensions,
+    BindingManifest, DType, Graph, IoBindingEntry, Node, NodeId, Op, RngBackend, RngOptions, Shape,
 };
 /// Number formats for [`CompileOptions::number_format`].
 pub use mahbot_rlx_ir::{FloatFormat, FormatScaling, NumberFormat};

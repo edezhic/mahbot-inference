@@ -34,7 +34,6 @@ pub fn body_graph(
     }
     Some(
         ModelFlow::new(format!("body_{fuse:?}_r{rows}"))
-            .with_profile(graphs::profile())
             .input("x", Shape::new(&[rows, pair.body.config().d], DType::F32))
             .layer_stage(graphs::BodyStateStage {
                 model: pair.body.clone(),
@@ -51,7 +50,6 @@ pub fn body_graph(
                 fuse,
                 fused_gate_up,
             })
-            .output("hidden")
             .build(&mut weights)
             .expect("build the body"),
     )

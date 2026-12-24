@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use anyhow::Result;
 
-use crate::{GgufPackedBank, GgufPackedLinear};
+use crate::GgufPackedLinear;
 
 /// Abstract weight source for block emission; keeps the flow crate independent of file formats.
 pub trait WeightSource {
@@ -32,12 +32,6 @@ pub trait WeightSource {
     fn has_packed(&self, key: &str) -> bool {
         let _ = key;
         false
-    }
-
-    /// Optional packed (quantized) **expert bank** for the MoE weight `key`.
-    fn take_packed_bank(&mut self, key: &str) -> Result<Option<GgufPackedBank>> {
-        let _ = key;
-        Ok(None)
     }
 
     /// Every key this source can serve, when it can list them; used by [`Tracked`] and for "closest key" hints on a miss.
@@ -74,9 +68,6 @@ impl<T: WeightSource + ?Sized> WeightSource for &mut T {
     fn has_packed(&self, key: &str) -> bool {
         (**self).has_packed(key)
     }
-    fn take_packed_bank(&mut self, key: &str) -> Result<Option<GgufPackedBank>> {
-        (**self).take_packed_bank(key)
-    }
     fn keys(&self) -> Vec<String> {
         (**self).keys()
     }
@@ -100,9 +91,6 @@ impl<T: WeightSource + ?Sized> WeightSource for Box<T> {
     }
     fn has_packed(&self, key: &str) -> bool {
         (**self).has_packed(key)
-    }
-    fn take_packed_bank(&mut self, key: &str) -> Result<Option<GgufPackedBank>> {
-        (**self).take_packed_bank(key)
     }
     fn keys(&self) -> Vec<String> {
         (**self).keys()
@@ -267,9 +255,6 @@ impl<S: WeightSource, F: Fn(&str) -> String> WeightSource for Renamed<S, F> {
     fn has_packed(&self, key: &str) -> bool {
         self.inner.has_packed(&(self.map)(key))
     }
-    fn take_packed_bank(&mut self, key: &str) -> Result<Option<GgufPackedBank>> {
-        self.inner.take_packed_bank(&(self.map)(key))
-    }
     fn stored_dtype(&self, key: &str) -> Option<mahbot_rlx_ir::DType> {
         self.inner.stored_dtype(&(self.map)(key))
     }
@@ -316,13 +301,6 @@ impl<A: WeightSource, B: WeightSource> WeightSource for Fallback<A, B> {
     fn has_packed(&self, key: &str) -> bool {
         self.primary.has_packed(key) || (!self.primary.has(key) && self.fallback.has_packed(key))
     }
-    fn take_packed_bank(&mut self, key: &str) -> Result<Option<GgufPackedBank>> {
-        match self.primary.take_packed_bank(key)? {
-            Some(p) => Ok(Some(p)),
-            None if !self.primary.has(key) => self.fallback.take_packed_bank(key),
-            None => Ok(None),
-        }
-    }
     fn stored_dtype(&self, key: &str) -> Option<mahbot_rlx_ir::DType> {
         if self.primary.has(key) {
             self.primary.stored_dtype(key)
@@ -362,10 +340,6 @@ impl<S: WeightSource> WeightSource for Prefixed<S> {
     }
     fn has_packed(&self, key: &str) -> bool {
         self.inner.has_packed(&format!("{}{key}", self.prefix))
-    }
-    fn take_packed_bank(&mut self, key: &str) -> Result<Option<GgufPackedBank>> {
-        self.inner
-            .take_packed_bank(&format!("{}{key}", self.prefix))
     }
     fn stored_dtype(&self, key: &str) -> Option<mahbot_rlx_ir::DType> {
         self.inner.stored_dtype(&format!("{}{key}", self.prefix))
@@ -416,10 +390,6 @@ impl<S: WeightSource> WeightSource for Aliased<S> {
     fn has_packed(&self, key: &str) -> bool {
         self.inner.has_packed(self.resolve(key))
     }
-    fn take_packed_bank(&mut self, key: &str) -> Result<Option<GgufPackedBank>> {
-        let k = self.resolve(key).to_string();
-        self.inner.take_packed_bank(&k)
-    }
     fn keys(&self) -> Vec<String> {
         self.inner.keys()
     }
@@ -468,12 +438,6 @@ where
     }
     fn has_packed(&self, key: &str) -> bool {
         !(self.select)(key) && self.inner.has_packed(key)
-    }
-    fn take_packed_bank(&mut self, key: &str) -> Result<Option<GgufPackedBank>> {
-        if (self.select)(key) {
-            return Ok(None);
-        }
-        self.inner.take_packed_bank(key)
     }
     fn keys(&self) -> Vec<String> {
         self.inner.keys()
@@ -571,13 +535,6 @@ impl<S: WeightSource> WeightSource for Tracked<S> {
     }
     fn has_packed(&self, key: &str) -> bool {
         self.inner.has_packed(key)
-    }
-    fn take_packed_bank(&mut self, key: &str) -> Result<Option<GgufPackedBank>> {
-        let r = self.inner.take_packed_bank(key)?;
-        if r.is_some() {
-            self.served.insert(key.to_string());
-        }
-        Ok(r)
     }
     fn keys(&self) -> Vec<String> {
         self.inner.keys()

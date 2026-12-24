@@ -101,12 +101,7 @@ impl DimBinding {
         }
         b
     }
-
-    pub fn batch_past_seq(batch: usize, past_seq: usize) -> Self {
-        Self::from_pairs(&[(sym::BATCH, batch), (sym::PAST_SEQ, past_seq)])
-    }
 }
-
 /// True if any node shape references a dynamic dimension.
 pub fn has_dynamic_dims(graph: &Graph) -> bool {
     graph

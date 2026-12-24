@@ -461,7 +461,6 @@ pub fn asr_encoder(model: Arc<Model>, frames: usize, batch: usize) -> Result<Bui
     let mut weights = LoaderWeights::new(model.clone());
     let qkv_fused = fuse_projection(&mut weights, c.layers, "a.", &QKV_PARTS, "qkv")?;
     let flow = ModelFlow::new(format!("asr_enc_{frames}x{batch}"))
-        .with_profile(profile())
         .input(
             "mel",
             Shape::new(&[batch, 1, c.mel_bins, frames], DType::F32),
@@ -476,8 +475,7 @@ pub fn asr_encoder(model: Arc<Model>, frames: usize, batch: usize) -> Result<Bui
             frames,
             batch,
             qkv_fused,
-        })
-        .output("tokens");
+        });
     flow.build(&mut weights).map_err(Into::into)
 }
 
@@ -485,14 +483,12 @@ pub fn asr_encoder_front(model: Arc<Model>, frames: usize) -> Result<BuiltModel>
     let c = model.clip().clone();
     let mut weights = LoaderWeights::new(model.clone());
     let flow = ModelFlow::new(format!("asr_conv_{frames}"))
-        .with_profile(profile())
         .input("mel", Shape::new(&[1, 1, c.mel_bins, frames], DType::F32))
         .layer_stage(EncoderConvs {
             model,
             frames,
             batch: 1,
-        })
-        .output("flat");
+        });
     flow.build(&mut weights).map_err(Into::into)
 }
 
@@ -502,7 +498,6 @@ pub fn asr_encoder_tail(model: Arc<Model>, frames: usize, batch: usize) -> Resul
     let mut weights = LoaderWeights::new(model.clone());
     let qkv_fused = fuse_projection(&mut weights, c.layers, "a.", &QKV_PARTS, "qkv")?;
     let flow = ModelFlow::new(format!("asr_tail_{frames}x{batch}"))
-        .with_profile(profile())
         .input(
             "flat",
             Shape::new(&[batch.max(1) * asr_tokens(frames), flat], DType::F32),
@@ -512,8 +507,7 @@ pub fn asr_encoder_tail(model: Arc<Model>, frames: usize, batch: usize) -> Resul
             frames,
             batch,
             qkv_fused,
-        })
-        .output("tokens");
+        });
     flow.build(&mut weights).map_err(Into::into)
 }
 
@@ -558,12 +552,6 @@ impl LayerStage for ProjectorStage {
             StageArtifacts::hidden_only(sh),
         ))
     }
-}
-
-pub fn profile() -> mahbot_rlx_flow::CompileProfile {
-    let mut p = mahbot_rlx_flow::CompileProfile::encoder();
-    p.fusion.policy = mahbot_rlx_flow::FusionPolicyKind::Direct;
-    p
 }
 
 pub fn compile_encoder(built: BuiltModel) -> Result<Compiled> {
@@ -1072,7 +1060,6 @@ pub fn body_new_rows_head_chain(
     let mut weights = LoaderWeights::new(model.clone());
     let (fuse, fused_gate_up) = fuse_layer_projections(&mut weights, cfg.layers)?;
     let flow = ModelFlow::new(format!("body_rows_{rows}x{pieces}_p{prefix}_h{head}"))
-        .with_profile(profile())
         .input("x", Shape::new(&[m, cfg.d], DType::F32))
         .layer_stage(BodyStateStage {
             model,
@@ -1088,8 +1075,7 @@ pub fn body_new_rows_head_chain(
             packed_feed: false,
             fuse,
             fused_gate_up,
-        })
-        .output("hidden");
+        });
     flow.build(&mut weights).map_err(Into::into)
 }
 
@@ -1097,13 +1083,11 @@ pub fn projector_chain(pair: Arc<Pair>, tokens: usize) -> Result<BuiltModel> {
     let dim = pair.sound.clip().dim;
     let mut weights = PairWeights::new(pair.body.clone(), pair.sound.clone());
     let flow = ModelFlow::new(format!("projector_{tokens}"))
-        .with_profile(profile())
         .input("features", Shape::new(&[tokens, dim], DType::F32))
         .layer_stage(ProjectorStage {
             model: pair.sound.clone(),
             tokens,
-        })
-        .output("x");
+        });
     flow.build(&mut weights).map_err(Into::into)
 }
 
@@ -1129,7 +1113,6 @@ fn body_planes_graph(
     let mut weights = LoaderWeights::new(model.clone());
     let (fuse, fused_gate_up) = fuse_layer_projections(&mut weights, cfg.layers)?;
     let flow = ModelFlow::new(format!("body_capacity_planes_{capacity}_{rows}"))
-        .with_profile(profile())
         .input("x", Shape::new(&[rows, cfg.d], DType::F32))
         .layer_stage(BodyStateStage {
             model,
@@ -1145,8 +1128,7 @@ fn body_planes_graph(
             packed_feed: false,
             fuse,
             fused_gate_up,
-        })
-        .output("hidden");
+        });
     flow.build(&mut weights).map_err(Into::into)
 }
 
@@ -1185,7 +1167,6 @@ pub fn lfm3_prompt_chunk(
 ) -> Result<BuiltModel> {
     let mut weights = LoaderWeights::new(model.clone());
     let flow = ModelFlow::new(lfm3_prompt_name(rows, capacity, bound))
-        .with_profile(profile())
         .input("x", Shape::new(&[rows, model.lfm3().d], DType::F32))
         .layer_stage(Lfm3Stage {
             plan: Lfm3Plan::of_chunk(model.lfm3())?,
@@ -1196,8 +1177,7 @@ pub fn lfm3_prompt_chunk(
             bound,
             cache,
             capture,
-        })
-        .output("hidden");
+        });
     flow.build(&mut weights).map_err(Into::into)
 }
 
@@ -1205,10 +1185,8 @@ pub fn lfm3_prompt_chunk(
 pub fn lfm3_head(model: Arc<Model>) -> Result<BuiltModel> {
     let mut weights = LoaderWeights::new(model.clone());
     let flow = ModelFlow::new("lfm3_head")
-        .with_profile(profile())
         .input("x", Shape::new(&[1, model.lfm3().d], DType::F32))
-        .layer_stage(Lfm3HeadStage { model })
-        .output("logits");
+        .layer_stage(Lfm3HeadStage { model });
     flow.build(&mut weights).map_err(Into::into)
 }
 
@@ -1239,7 +1217,6 @@ pub(crate) fn lfm3_step_capture(
 ) -> Result<BuiltModel> {
     let mut weights = LoaderWeights::new(model.clone());
     let flow = ModelFlow::new(lfm3_step_name(capacity, bound))
-        .with_profile(profile())
         .input("x", Shape::new(&[1, model.lfm3().d], DType::F32))
         .layer_stage(Lfm3Stage {
             plan: Lfm3Plan::of(model.lfm3())?,
@@ -1250,8 +1227,7 @@ pub(crate) fn lfm3_step_capture(
             bound,
             cache,
             capture,
-        })
-        .output("hidden");
+        });
     flow.build(&mut weights).map_err(Into::into)
 }
 
@@ -2447,10 +2423,8 @@ impl LayerStage for SpeakerStage {
 pub fn speaker_encoder(model: Arc<Model>, frames: usize, out: usize) -> Result<BuiltModel> {
     let mut weights = LoaderWeights::new(model.clone());
     let flow = ModelFlow::new(format!("speaker_{frames}"))
-        .with_profile(profile())
         .input("mel", Shape::new(&[1, 128, 1, frames], DType::F32))
-        .layer_stage(SpeakerStage { model, frames, out })
-        .output("spk");
+        .layer_stage(SpeakerStage { model, frames, out });
     flow.build(&mut weights).map_err(Into::into)
 }
 
@@ -3068,7 +3042,6 @@ pub fn tts_code_predictor_frame(
     let fused = fuse_projection(&mut weights, blocks, "a.gen.code.", &QKV_PARTS, "qkv")?;
     let fused_gate_up = fuse_gate_up(&mut weights, blocks, "a.gen.code.")?;
     let flow = ModelFlow::new("tts_code_frame")
-        .with_profile(profile())
         .input("hidden", Shape::new(&[d_talker], DType::F32))
         .layer_stage(CodePredictorFrameStage {
             model,
@@ -3077,8 +3050,7 @@ pub fn tts_code_predictor_frame(
             fused,
             fused_gate_up,
             sampler,
-        })
-        .output("codes");
+        });
     flow.build(&mut weights).map_err(Into::into)
 }
 
@@ -4450,7 +4422,7 @@ pub fn synthesis_sound_group(
     let d_out = model.plan("a.gen.wav.tfm.in_proj.weight")?.in_out().0;
     let (ch, l) = dac_stage_io(stages.start, frames);
     let mut weights = LoaderWeights::new(model.clone());
-    let flow = ModelFlow::new(sound_graph_name(&stages, frames, prefix)).with_profile(profile());
+    let flow = ModelFlow::new(sound_graph_name(&stages, frames, prefix));
     let flow = if stages.start == 0 {
         flow.input("codes", Shape::new(&[(levels + 1) * frames], DType::F32))
             .layer_stage(QuantDecodeStage {
@@ -4475,7 +4447,6 @@ pub fn synthesis_sound_group(
         frames,
         stages,
     })
-    .output("waveform")
     .build(&mut weights)
     .map_err(Into::into)
 }
@@ -4701,7 +4672,6 @@ pub fn mel_frontend(frames: usize, bins: usize, batch: usize) -> Result<BuiltMod
     let samples = hop * frames;
     let mut weights = NoWeights;
     let flow = ModelFlow::new(format!("mel_{frames}x{batch}"))
-        .with_profile(profile())
         .input("audio", Shape::new(&[batch * samples], DType::F32))
         .layer_stage(MelStage {
             frames,
@@ -4709,8 +4679,7 @@ pub fn mel_frontend(frames: usize, bins: usize, batch: usize) -> Result<BuiltMod
             window,
             hop,
             batch,
-        })
-        .output("mel");
+        });
     flow.build(&mut weights).map_err(Into::into)
 }
 

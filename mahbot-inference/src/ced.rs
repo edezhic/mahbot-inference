@@ -631,13 +631,11 @@ impl Tagger {
             pos,
         };
         let flow = ModelFlow::new("ced_tagger")
-            .with_profile(graphs::profile())
             .input(
                 "patches",
                 Shape::new(&[config.token_count(), config.patch_width()], DType::F32),
             )
-            .layer_stage(stage)
-            .output("labels");
+            .layer_stage(stage);
         let mut weights = LoaderWeights::new(model.clone());
         let mut built = flow.build(&mut weights)?;
         for plan in model.plans.iter().filter(|p| p.store == Store::F16Linear) {

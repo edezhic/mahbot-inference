@@ -25,7 +25,7 @@ pub fn f64_format() -> bool {
 }
 
 /// Cross-stage shared handles (RoPE tables, zero-beta, residual skip, …).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct FlowState {
     pub rope_cos: Option<HirNodeId>,
     pub rope_sin: Option<HirNodeId>,
@@ -40,10 +40,28 @@ pub struct FlowState {
     pub side_outputs: Vec<(String, HirNodeId)>,
     /// Packed U8 quant blobs, drained into [`crate::BuiltModel::typed_params`].
     pub typed_params: Vec<(String, Vec<u8>, DType)>,
-    /// `None` ⇒ `RLX_WEIGHT_STORAGE`, else f32.
-    pub weight_storage: Option<crate::WeightStorage>,
+    /// `RLX_WEIGHT_STORAGE`, else f32.
+    pub weight_storage: crate::WeightStorage,
     /// Trap: a second `take_packed` on a consuming loader sees `None` and would wrongly fall back to F32, so a shared projection reuses this entry.
     pub packed_linears: HashMap<String, (HirNodeId, usize, QuantScheme)>,
+}
+
+impl Default for FlowState {
+    fn default() -> Self {
+        Self {
+            rope_cos: None,
+            rope_sin: None,
+            zero_beta: None,
+            residual_skip: None,
+            residual_shape: None,
+            inputs: HashMap::new(),
+            loaded_params: HashMap::new(),
+            side_outputs: Vec::new(),
+            typed_params: Vec::new(),
+            weight_storage: crate::WeightStorage::from_env().unwrap_or(crate::WeightStorage::F32),
+            packed_linears: HashMap::new(),
+        }
+    }
 }
 
 /// Internal builder context.
@@ -502,11 +520,9 @@ impl FlowCtx<'_> {
 }
 
 impl FlowState {
-    /// The weight storage in force: the flow's setting, else `RLX_WEIGHT_STORAGE`.
+    /// The weight storage in force.
     pub fn weight_storage(&self) -> crate::WeightStorage {
         self.weight_storage
-            .or_else(crate::WeightStorage::from_env)
-            .unwrap_or(crate::WeightStorage::F32)
     }
 }
 

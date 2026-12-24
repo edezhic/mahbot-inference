@@ -5,14 +5,10 @@
 //! Block assembly-line API for RLX model builders.
 
 pub mod blocks;
-mod composite;
 mod context;
 mod dsl;
-mod execution;
-mod extension;
 mod flow;
 mod layer;
-mod profile;
 pub mod rope;
 mod stage;
 mod stage_contract;
@@ -24,17 +20,10 @@ pub mod prelude;
 
 pub use blocks::RopeTablesStage;
 pub use blocks::{BertEncoderLayerSpec, BertEncoderLayerStage, BertQkvStyle};
-pub use composite::LayerComposition;
 // `FlowCtx` is the emission surface a downstream `LayerStage` receives, so it must be nameable outside the crate for the extension seam to be usable.
 pub use context::{FlowCtx, FlowState, f64_format};
-pub use execution::{ExecutionPreset, ModelExecutionConfig};
-pub use extension::FlowExtensionPlan;
 pub use flow::{BuiltModel, ModelFlow};
 pub use layer::LayerStack;
-pub use profile::{
-    BackendOverrides, CompileProfile, CpuBackendProfile, FusionPolicyKind, FusionProfile,
-    FusionTargetKind, MixedPrecisionKind, PassProfile, PrecisionKind, PrecisionProfile,
-};
 pub use rope::{
     Llama3Scaling, YarnScaling, build_default_tables, build_mrope_tables, build_mrope_text_tables,
     build_tables, build_yarn_tables, default_inv_freq, llama3_scaled_inv_freq,
@@ -49,14 +38,6 @@ pub use weight::{
     Aliased, CloningSource, Fallback, MapWeights, Mapped, Prefixed, Renamed, TensorLookup, Tracked,
     WeightReport, WeightSource, WeightSourceExt, missing_weight, transpose_2d,
 };
-
-use std::collections::HashMap;
-
-/// Compatibility shim: packed GGUF matmul weights (used by some model loaders).
-#[derive(Debug, Clone, Default)]
-pub struct GgufPackedParams {
-    pub linears: HashMap<String, GgufPackedLinear>,
-}
 
 /// One packed linear weight: quantized bytes + bias.
 #[derive(Debug, Clone)]
@@ -104,14 +85,4 @@ impl From<Vec<u8>> for PackedBlob {
             bytes: Some(bytes),
         }
     }
-}
-
-/// A packed **MoE expert bank**: `num_experts` contiguous `[out_dim, in_dim]` quant slabs in one blob.
-#[derive(Debug, Clone)]
-pub struct GgufPackedBank {
-    pub w_q: Vec<u8>,
-    pub scheme: mahbot_rlx_ir::quant::QuantScheme,
-    pub num_experts: usize,
-    pub in_dim: usize,
-    pub out_dim: usize,
 }

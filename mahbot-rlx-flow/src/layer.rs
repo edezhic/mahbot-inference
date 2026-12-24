@@ -13,17 +13,13 @@ use crate::blocks::{
 use crate::stage::FlowStage;
 
 /// Stack transformer sub-blocks into one named layer stage.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct LayerStack {
     name: Option<String>,
     stages: Vec<FlowStage>,
 }
 
 impl LayerStack {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     pub fn named(name: impl Into<String>) -> Self {
         Self {
             name: Some(name.into()),
@@ -53,18 +49,6 @@ impl LayerStack {
         self
     }
 
-    pub fn swiglu(
-        mut self,
-        gate_key: impl Into<String>,
-        up_key: impl Into<String>,
-        down_key: impl Into<String>,
-    ) -> Self {
-        self.stages.push(FlowStage::SwiGlu(SwiGluStage::new(
-            gate_key, up_key, down_key,
-        )));
-        self
-    }
-
     pub fn swiglu_hf_mlp(mut self, prefix: impl Into<String>) -> Self {
         self.stages
             .push(FlowStage::SwiGlu(SwiGluStage::hf_mlp(prefix)));
@@ -74,22 +58,6 @@ impl LayerStack {
     pub fn self_attn_prefill(mut self, spec: SelfAttnPrefillSpec) -> Self {
         self.stages
             .push(FlowStage::SelfAttnPrefill(SelfAttnPrefillStage::new(spec)));
-        self
-    }
-
-    pub fn stage(mut self, stage: FlowStage) -> Self {
-        self.stages.push(stage);
-        self
-    }
-
-    /// Stack a downstream-defined [`LayerStage`](crate::LayerStage) block (extension seam — see [`ModelFlow::layer_stage`](crate::ModelFlow::layer_stage)).
-    pub fn layer_stage(mut self, stage: impl crate::LayerStage + 'static) -> Self {
-        self.stages.push(FlowStage::dynamic(stage));
-        self
-    }
-
-    pub fn stages(mut self, stages: impl IntoIterator<Item = FlowStage>) -> Self {
-        self.stages.extend(stages);
         self
     }
 
