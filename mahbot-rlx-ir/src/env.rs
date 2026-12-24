@@ -131,12 +131,6 @@ fn change(key: String, value: Option<Option<String>>) {
     memo.clear();
 }
 
-pub fn reload() {
-    let mut memo = memo_write();
-    CHANGE.fetch_add(1, Ordering::SeqCst);
-    memo.clear();
-}
-
 /// `f` of the value of `key` (an `RLX_*` name, or one without the prefix): from the resolved cache, else resolved now and kept.
 fn with_value<R>(key: &str, f: impl FnOnce(Option<&str>) -> R) -> R {
     with_value_result(key, |value| match value {
@@ -204,18 +198,6 @@ fn with_value_result<R>(
     }
 }
 
-pub fn implied() -> Vec<(&'static str, String, crate::env_registry::Layer)> {
-    let raw = |k: &str| {
-        // Bound before the match, as in `with_value`: no lock across `getenv`.
-        let code = map_read().get(k).map(|e| e.value.clone());
-        match code {
-            Some(v) => v,
-            None => std::env::var(k).ok(),
-        }
-    };
-    crate::env_registry::layered_values(&raw)
-}
-
 fn warn_unknown_once() {
     use std::sync::atomic::{AtomicBool, Ordering};
     static DONE: AtomicBool = AtomicBool::new(false);
@@ -275,15 +257,7 @@ pub fn var(key: &str) -> Option<String> {
     with_value(key, |v| v.map(String::from))
 }
 
-pub fn read(key: &str) -> Result<String, std::env::VarError> {
-    if key.starts_with("RLX_") {
-        var_result(key)
-    } else {
-        std::env::var(key)
-    }
-}
-
-/// [`read`] returning an `OsString`, `std::env::var_os`-shaped.
+/// `std::env::var_os`-shaped read, routing `RLX_*` through the override layer.
 pub fn read_os(key: &str) -> Option<OsString> {
     if key.starts_with("RLX_") {
         var_os(key)
@@ -387,38 +361,6 @@ fn truthy(v: &str) -> bool {
         return s != "0";
     }
     true // any other non-empty value counts as enabled
-}
-
-/// Bulk builder for code-side `RLX_*` overrides.
-#[derive(Debug, Clone, Default)]
-pub struct RlxEnv {
-    pairs: Vec<(String, String)>,
-}
-
-impl RlxEnv {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn set(mut self, key: impl AsRef<str>, value: impl Into<String>) -> Self {
-        self.pairs.push((normalize_key(key.as_ref()), value.into()));
-        self
-    }
-
-    pub fn flag(mut self, key: impl AsRef<str>, on: bool) -> Self {
-        self.pairs.push((
-            normalize_key(key.as_ref()),
-            if on { "1" } else { "0" }.into(),
-        ));
-        self
-    }
-
-    /// Apply all pairs to the global override map.
-    pub fn apply(self) {
-        for (k, v) in self.pairs {
-            set(&k, v);
-        }
-    }
 }
 
 pub struct RuntimeOverrides {

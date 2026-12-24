@@ -307,16 +307,6 @@ pub fn layered(name: &str, raw: &impl Fn(&str) -> Option<String>) -> Option<(Str
         .flatten()
 }
 
-/// Every registered variable the layers set, with its value and source.
-/// Explicit settings are not included.
-pub fn layered_values(raw: &impl Fn(&str) -> Option<String>) -> Vec<(&'static str, String, Layer)> {
-    REGISTRY
-        .iter()
-        .filter(|e| raw(e.name).is_none())
-        .filter_map(|e| layered(e.name, raw).map(|(v, l)| (e.name, v, l)))
-        .collect()
-}
-
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ConfigFile {
     pub top: Vec<(String, String)>,
@@ -493,10 +483,10 @@ mod tests {
         let raw = reader(&[("RLX_PROFILE", "debug,nans")]);
         assert_eq!(super::resolve("RLX_DEBUG_NANS", &raw).as_deref(), Some("1"));
         assert_eq!(super::resolve("RLX_VERBOSE", &raw).as_deref(), Some("1"));
-        let layered = super::layered_values(&raw);
-        assert!(layered.iter().any(
-            |(n, _, l)| *n == "RLX_LINT_NUMERICS" && *l == super::Layer::Profile("nans".into())
-        ));
+        assert_eq!(
+            super::layered("RLX_LINT_NUMERICS", &raw),
+            Some(("1".into(), super::Layer::Profile("nans".into())))
+        );
     }
 
     #[test]

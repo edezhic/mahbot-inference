@@ -97,7 +97,7 @@ pub fn cpu_pool_width() -> usize {
     mahbot_rlx_cpu::pool::num_threads()
 }
 
-pub use mahbot_rlx_ir::env::{self, RlxEnv, RuntimeOverrides};
+pub use mahbot_rlx_ir::env::{self, RuntimeOverrides};
 pub use session::Session;
 pub use stages::{
     compile_graph_stages, compile_graph_stages_for_backend, compile_hir_stages,

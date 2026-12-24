@@ -64,7 +64,7 @@ pub use dynamic::{
     infer_bindings_from_inputs, same_binding, sync_concat_shapes, sync_expand_ops,
     sync_graph_shapes, sync_narrow_ops, sync_reshape_ops,
 };
-pub use env::{RlxEnv, RuntimeOverrides, flag, is_unset, parse_or, set, unset, var, var_os};
+pub use env::{RuntimeOverrides, flag, is_unset, parse_or, set, unset, var, var_os};
 pub use env_registry::{
     EnvKind, EnvLayer, EnvStability, EnvVarEntry, REGISTRY as ENV_REGISTRY, canonical_name,
     is_registered, lookup as env_lookup,

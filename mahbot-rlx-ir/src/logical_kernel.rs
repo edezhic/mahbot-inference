@@ -20,7 +20,7 @@ pub enum KernelDispatchPolicy {
 
 impl KernelDispatchPolicy {
     pub fn from_env() -> Self {
-        let v = env::var("KERNEL_DISPATCH").or_else(|| env::var("RLX_KERNEL_DISPATCH"));
+        let v = env::var("RLX_KERNEL_DISPATCH");
         match v.as_deref() {
             Some("common") | Some("force_common") | Some("ForceCommon") => Self::ForceCommon,
             Some("native") | Some("force_native") | Some("ForceNative") => Self::ForceNative,
