@@ -1061,22 +1061,9 @@ pub enum Lfm3Pass {
 ///
 /// In key visits — the denominator here, not seconds — a whole-context layer walks every key of a
 /// row: `q` per row over a prompt pass of `q` rows, `k_s` at a decode step. A windowed layer walks
-/// only the keys its mask keeps, and the mask is what states them. On the prompt pass the processor
-/// walks blocks of `mahbot-rlx-cpu`'s `SCORE_BLOCK_ROWS` rows (`B` below), and the block starting at
-/// row `b0` reads `[max(0, b0 - window), b1)`: each of its `rows` rows pays for that whole span, so
-/// the block costs `rows·(rows + min(b0, window))` — a row costs the span itself, not a share of it.
-/// At a decode step the processor reads from the mask's first visible key to the plane's end: a
-/// windowed layer's span is `slots + 1` rows — its whole plane — or `slots` on the one step whose
-/// overwritten slot is slot 0, with `slots = min(capacity, window + 1)`; a whole-context layer's
-/// span is `k_s`. The graphics decode step walks the whole plane, short as it now is, and stands the
-/// masked key dot down. The family is 24 layers: 11 attention (5 windowed at indices 4, 8, 12, 16
-/// and 20, 6 whole-context) and 13 short convolutions that never touch the cache. So the windowed
-/// layers' share of the attention key visits falls from
-/// `5/11 ≈ 45.45%`, where every layer walks every key, to
-/// `5·Σ_b rows_b·(rows_b + min(b0, window)) / (5·Σ_b … + 6·q²)` over one prompt pass — and at a
-/// decode step `5·(slots + 1)/(5·(slots + 1) + 6·k_s)` — with `window = 256` and `B = 32`. A prompt
-/// chunk's windowed layers read only their ring and the chunk's own keys, while the whole-context
-/// layers read the bound's keys.
+/// only the keys its mask keeps, and the mask is what states them. A prompt chunk's windowed layers
+/// read only their ring and the chunk's own keys, while the whole-context layers read the bound's
+/// keys.
 ///
 /// A plane holds only the rows its mask can still show, plus the append's scratch row: a
 /// whole-context layer's `bound + 1`, a windowed layer's `min(capacity, window + 1) + 1` — one
@@ -1084,13 +1071,10 @@ pub enum Lfm3Pass {
 /// copy or shift ever moves a row. When the call's context does not fit, `bound` is smaller than
 /// `capacity`: the sink-plus-recent rule pins the first `sinks` keys and rings the recent keys over
 /// the remaining slots, compactly, so the plane is still scanned only at its own short length. A
-/// plane is told its representation ([`PlaneForm`]): at eight bits
-/// an element a context row costs `6 · 2 · 4 · (128 + 8) = 6,528` bytes, all of it in the six
-/// whole-context layers plus the five windowed layers' rings of `min(capacity, window + 1) + 1`
-/// rows; half width costs 12,288 and the exact 32-bit cache 24,576, and a device that cannot unpack
-/// a half falls back to the last of those. Skipping a key the mask hides is exact — its weight is
-/// zero — but a wrapped plane hands the visible addends to the sum in the plane's order rather than
-/// the position's, so the rounding can move and a pinned answer with it; a call whose capacity is at
+/// plane is told its representation ([`PlaneForm`]), and a device that cannot unpack a half falls
+/// back to the exact 32-bit cache. Skipping a key the mask hides is exact — its weight is zero —
+/// but a wrapped plane hands the visible addends to the sum in the plane's order rather than the
+/// position's, so the rounding can move and a pinned answer with it; a call whose capacity is at
 /// most `window + 1` never wraps. A bounded whole-context cache (`bound < capacity`) is the one
 /// place keys are dropped by design: that is the measured trade, not a rounding difference.
 pub struct Lfm3Stage {
@@ -1111,7 +1095,7 @@ pub struct Lfm3Stage {
     /// keys in f32 and writes the half planes from the host).
     pub cache: Cache,
     /// Publish each short-convolution layer's per-token mixing rows as side outputs (`mix{block}`),
-    /// after the plan's own sides and the chunk's `last` row: the prefix store rebuilds the
+    /// after the plan's own sides and, for a chunk, its `last` row: the prefix store rebuilds the
     /// convolution state at any token boundary from them. A prompt chunk and a decode step both
     /// publish them; a captured half-cache step also publishes its raw f32 key and value rows.
     pub capture: bool,
@@ -1257,12 +1241,15 @@ pub fn lfm3_chunk_mask(
     mask
 }
 
-/// The whole layout of a pass's outputs: output 0 is the hidden rows, output 1 the logits, then the
-/// side outputs this plan names in order, each layer's own among them.
+/// The whole layout of a pass's outputs. Output 0 is the hidden rows. A decode step follows them
+/// with its logits at output 1 and the side outputs this plan names from output 2; a prompt chunk
+/// publishes no logits, so its sides start at output 1 and its `last` row follows them. Capture
+/// rows come last: a step's mixing rows then raw key/value rows, a chunk's mixing rows after its
+/// `last` row.
 pub struct Lfm3Plan {
-    pub logits: usize,
     pub layers: Vec<Lfm3Sides>,
-    /// The side outputs the pass publishes after the logits, in output order.
+    /// The side outputs the pass publishes in output order, after the hidden rows and, for a step,
+    /// the logits.
     pub side_outputs: Vec<String>,
     pub planes: usize,
     pub blocks: usize,
@@ -1292,6 +1279,12 @@ pub enum Lfm3Sides {
 /// Rows of a resident plane zeroed per host write: bounds the zero-seed buffer independently of
 /// the context capacity, so a long call does not allocate a capacity-sized zero image.
 pub(crate) const ZERO_SEED_ROWS: usize = 1024;
+
+/// The output index where a decode step's side outputs begin: after the hidden rows and the logits.
+const STEP_SIDES_BASE: usize = 2;
+/// The output index where a prompt chunk's side outputs begin: after the hidden rows alone, since a
+/// chunk publishes no logits.
+const CHUNK_SIDES_BASE: usize = 1;
 
 /// The file-backed model-weight bytes of the graph just built on this thread.
 pub(crate) fn built_weights_bytes(graph: &mahbot_rlx_ir::Graph) -> u64 {
@@ -1399,35 +1392,36 @@ impl Lfm3Plan {
 
     /// The one derivation of the layout, refused when the file's attention layers disagree on the
     /// width of a key row: the resident planes hold one width, so a file that declares two is not
-    /// something this cache can serve.
+    /// something this cache can serve. A step publishes its logits at output 1, so its sides begin
+    /// at `STEP_SIDES_BASE`.
     pub fn of(cfg: &Lfm3Config) -> Result<Self> {
-        Self::with_sides_base(cfg, 2)
+        Self::with_sides_base(cfg, STEP_SIDES_BASE)
     }
 
     /// A prompt chunk publishes no logits — the last chunk's row goes through the head graph — so
-    /// its layer sides begin after the primary hidden output alone.
+    /// its layer sides begin at `CHUNK_SIDES_BASE`, after the primary hidden output alone, and its
+    /// `last` row follows the sides.
     pub fn of_chunk(cfg: &Lfm3Config) -> Result<Self> {
-        Self::with_sides_base(cfg, 1)
+        Self::with_sides_base(cfg, CHUNK_SIDES_BASE)
     }
 
     /// The output indices of a captured step's per-block mixing rows, published after the step's
     /// layer sides.
     pub fn step_capture_mixes(&self) -> std::ops::Range<usize> {
-        let base = 2 + self.side_outputs.len();
+        let base = STEP_SIDES_BASE + self.side_outputs.len();
         base..base + self.blocks
     }
 
     /// The output indices of a captured step's raw half-cache key and value rows, published after
     /// the mixing rows.
     pub fn step_capture_raws(&self) -> std::ops::Range<usize> {
-        let base = 2 + self.side_outputs.len() + self.blocks;
+        let base = STEP_SIDES_BASE + self.side_outputs.len() + self.blocks;
         base..base + 2 * self.planes
     }
 
     fn with_sides_base(cfg: &Lfm3Config, sides_base: usize) -> Result<Self> {
         let mut layers = Vec::with_capacity(cfg.kinds.len());
         let mut side_outputs = Vec::new();
-        // The sides begin after the primary output and, where the pass publishes them, its logits.
         let (mut at, mut planes, mut blocks) = (sides_base, 0, 0);
         let mut hkv: Option<usize> = None;
         for (i, kind) in cfg.kinds.iter().enumerate() {
@@ -1463,7 +1457,6 @@ impl Lfm3Plan {
             }
         }
         Ok(Self {
-            logits: 1,
             layers,
             side_outputs,
             planes,
@@ -4054,9 +4047,9 @@ impl mahbot_rlx_flow::WeightSource for NoWeights {
 #[cfg(test)]
 mod tests {
     use super::{
-        CHUNK_MASK_DROP, FRONT_WINDOW, Head, Lfm3Config, Lfm3Layer, Lfm3Plan, MIN_BOUND_ROWS,
-        Retention, front_lengths, lfm3_chunk_mask, lfm3_step_mask, resident_rows, resident_slots,
-        ring_slots, windows,
+        CHUNK_MASK_DROP, FRONT_WINDOW, Head, Lfm3Config, Lfm3Layer, Lfm3Plan, Lfm3Sides,
+        MIN_BOUND_ROWS, Retention, front_lengths, lfm3_chunk_mask, lfm3_step_mask, resident_rows,
+        resident_slots, ring_slots, windows,
     };
 
     fn lfm3_config(kinds: Vec<Lfm3Layer>) -> Lfm3Config {
@@ -4253,7 +4246,7 @@ mod tests {
 
     #[test]
     fn the_plan_states_every_layer_and_refuses_mixed_key_widths() {
-        let plan = Lfm3Plan::of(&lfm3_config(vec![
+        let cfg = lfm3_config(vec![
             Lfm3Layer::ShortConv,
             Lfm3Layer::Attention {
                 kv_heads: 2,
@@ -4263,25 +4256,42 @@ mod tests {
                 kv_heads: 2,
                 windowed: true,
             },
-        ]))
-        .expect("attention layers of one key width");
+        ]);
+        let plan = Lfm3Plan::of(&cfg).expect("attention layers of one key width");
         assert_eq!(
             plan.side_outputs
                 .iter()
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
             ["snext0", "knew1", "vnew1", "knew2", "vnew2"],
-            "the sides follow the logits in layer order"
+            "the sides follow the hidden rows and logits in layer order"
         );
         assert_eq!(
             (plan.planes, plan.blocks, plan.hkv, plan.state_elems),
             (2, 1, 8, 16),
             "the planes, the blocks, the key row's width and the state block's size"
         );
+        let indices = |plan: &Lfm3Plan| {
+            plan.layers
+                .iter()
+                .map(|sides| match *sides {
+                    Lfm3Sides::ShortConv { state, .. } => (state, state),
+                    Lfm3Sides::Attention { k, v, .. } => (k, v),
+                })
+                .collect::<Vec<_>>()
+        };
         assert_eq!(
-            plan.logits + 1 + plan.side_outputs.len(),
-            7,
-            "every side the plan names is one output of the pass"
+            indices(&plan),
+            [(2, 2), (3, 4), (5, 6)],
+            "a step's sides begin after output 0's hidden rows and output 1's logits"
+        );
+        assert_eq!(plan.step_capture_mixes(), 7..8);
+        assert_eq!(plan.step_capture_raws(), 8..12);
+        let chunk = Lfm3Plan::of_chunk(&cfg).expect("attention layers of one key width");
+        assert_eq!(
+            indices(&chunk),
+            [(1, 1), (2, 3), (4, 5)],
+            "a chunk publishes no logits, so its sides begin after the hidden rows alone"
         );
         assert!(
             Lfm3Plan::of(&lfm3_config(vec![
