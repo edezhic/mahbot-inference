@@ -9,13 +9,10 @@
 
 use crate::DeviceArena;
 use mahbot_rlx_ir::{DType, Shape};
-use std::sync::Once;
 
-/// Whether a generic host-delegate exists for `name`. Registers the ONNX reference
-/// kernels once.
+/// Whether a generic host-delegate exists for `name`.
 pub fn has_host_kernel(name: &str) -> bool {
-    static REG: Once = Once::new();
-    REG.call_once(mahbot_rlx_cpu::onnx_ref::register_onnx_reference_kernels);
+    mahbot_rlx_cpu::onnx_ref::register_onnx_reference_kernels();
     mahbot_rlx_cpu::op_registry::lookup_cpu_kernel(name).is_some()
 }
 

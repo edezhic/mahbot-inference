@@ -152,10 +152,8 @@ pub fn compile_thunks_with_rng(
     arena: &Arena,
     rng: mahbot_rlx_ir::RngOptions,
 ) -> ThunkSchedule {
-    // Ensure the ONNX reference kernels (ScatterND / NonZero / GatherND / Einsum / Mod / …) are registered
-    // before any `Op::Custom('onnx.*')` node is compiled.
-    static ONNX_KERNELS: std::sync::Once = std::sync::Once::new();
-    ONNX_KERNELS.call_once(crate::onnx_ref::register_onnx_reference_kernels);
+    // Register the ONNX reference kernels before any `Op::Custom("onnx.*")` node is compiled.
+    crate::onnx_ref::register_onnx_reference_kernels();
     let rng_shared = Arc::new(std::sync::RwLock::new(rng));
     let mut thunks = Vec::with_capacity(graph.len());
 

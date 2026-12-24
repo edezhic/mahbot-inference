@@ -26,8 +26,7 @@ impl Backend for CpuBackend {
 
     fn compile(&self, graph: Graph, options: &CompileOptions) -> Box<dyn ExecutableGraph> {
         use mahbot_rlx_fusion::Pass as _;
-        static ONNX_KERNELS: std::sync::Once = std::sync::Once::new();
-        ONNX_KERNELS.call_once(mahbot_rlx_cpu::onnx_ref::register_onnx_reference_kernels);
+        mahbot_rlx_cpu::onnx_ref::register_onnx_reference_kernels();
         let graph = mahbot_rlx_fusion::LowerIf.run(graph);
         if let Err(errors) =
             mahbot_rlx_compile::legalize_for_backend(&graph, mahbot_rlx_cpu::SUPPORTED_OPS)

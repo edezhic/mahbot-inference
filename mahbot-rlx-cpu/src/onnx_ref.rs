@@ -4,16 +4,14 @@
 
 //! Reference CPU kernels for generic `Op::Custom("onnx.*")` ops.
 
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 
 use crate::op_registry::{CpuKernel, CpuTensorMut, CpuTensorRef, register_cpu_kernel};
 use mahbot_rlx_ir::DType;
 
 const MOD: &str = "onnx.Mod";
-const IS_NAN: &str = "onnx.IsNaN";
 
 struct ModKernel;
-struct IsNaNKernel;
 
 impl CpuKernel for ModKernel {
     fn name(&self) -> &str {
@@ -82,33 +80,8 @@ impl CpuKernel for ModKernel {
     }
 }
 
-impl CpuKernel for IsNaNKernel {
-    fn name(&self) -> &str {
-        IS_NAN
-    }
-
-    fn execute(
-        &self,
-        inputs: &[CpuTensorRef<'_>],
-        output: CpuTensorMut<'_>,
-        _attrs: &[u8],
-    ) -> Result<(), String> {
-        let x = inputs
-            .first()
-            .ok_or("onnx.IsNaN: missing input")?
-            .expect_f32("x")?;
-        let out = output.expect_bool_mut("out")?;
-        let n = x.len().min(out.len());
-        for i in 0..n {
-            out[i] = u8::from(x[i].is_nan());
-        }
-        Ok(())
-    }
-}
-
-/// Register generic ONNX reference kernels (Mod, IsNaN, …).
+/// Register the generic ONNX reference kernels once.
 pub fn register_onnx_reference_kernels() {
-    register_cpu_kernel(Arc::new(ModKernel));
-    register_cpu_kernel(Arc::new(IsNaNKernel));
-    crate::onnx_indexing::register_onnx_indexing_kernels();
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| register_cpu_kernel(Arc::new(ModKernel)));
 }
