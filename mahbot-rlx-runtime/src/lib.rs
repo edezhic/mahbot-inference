@@ -105,7 +105,7 @@ pub use stages::{
     pipeline_for,
 };
 
-pub use mahbot_rlx_ir::{CacheBuster, Tick};
+pub use mahbot_rlx_ir::Tick;
 
 pub use mahbot_rlx_compile::FusionOptions;
 pub use mahbot_rlx_compile::{OpKind, PrecisionPolicy};

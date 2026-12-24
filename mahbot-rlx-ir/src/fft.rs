@@ -292,22 +292,6 @@ pub enum FftQScale {
 }
 
 impl FftQScale {
-    /// Bits of precision this policy gives up on a length-`n` transform.
-    pub fn bits_lost(self, n: usize) -> u32 {
-        let stages = n.trailing_zeros();
-        match self {
-            Self::None | Self::Saturating => 0,
-            Self::EveryOther => stages.div_ceil(2),
-            Self::PerStage => stages,
-        }
-    }
-
-    /// Magnitude growth this policy leaves for the caller to have headroom for.
-    /// `None`/`Saturating` absorb none of the `n`-fold worst case.
-    pub fn headroom_needed(self, n: usize) -> u32 {
-        n.trailing_zeros() - self.bits_lost(n)
-    }
-
     pub fn tag(self) -> u32 {
         match self {
             Self::None => 0,

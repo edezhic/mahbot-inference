@@ -62,10 +62,6 @@ impl PhaseSchedule {
 
     /// Nodes in a given phase, in schedule order when `schedule` is provided,
     /// otherwise sorted by [`NodeId`].
-    pub fn nodes_in(&self, phase: Phase) -> Vec<NodeId> {
-        self.nodes_in_ordered(phase, None)
-    }
-
     pub fn nodes_in_ordered(&self, phase: Phase, schedule: Option<&[NodeId]>) -> Vec<NodeId> {
         if let Some(order) = schedule {
             return order

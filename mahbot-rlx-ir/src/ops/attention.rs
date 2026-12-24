@@ -73,8 +73,8 @@ impl Graph {
         self.push(Op::KvUnpack { pack }, vec![rows], shape, None)
     }
 
-    /// Scaled dot-product attention with a custom (caller-supplied) mask.
-    /// Equivalent to `attention_kind(.., MaskKind::Custom, ..)`.
+    /// Scaled dot-product attention with a caller-supplied mask tensor as the
+    /// fourth input. Use [`Self::attention_kind`] for a kernel-synthesized mask.
     pub fn attention(
         &mut self,
         q: NodeId,

@@ -280,11 +280,6 @@ impl Op {
         self.kind().has(OpCaps::CONST_FOLDABLE)
     }
 
-    /// True if this is a composite op with a decomposition into primitives.
-    pub fn is_fused(&self) -> bool {
-        self.kind().has(OpCaps::FUSED)
-    }
-
     /// True if this op carries nested [`Graph`](crate::Graph) bodies.
     /// Equivalent to `!self.subgraphs().is_empty()`, without the walk.
     pub fn has_nested_body(&self) -> bool {

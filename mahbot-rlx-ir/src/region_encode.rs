@@ -59,25 +59,6 @@ impl RegionNchwDims {
     }
 }
 
-/// 3D launch grid for resize-prologue region kernels (width x height x N*C).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PrologueLaunchGrid {
-    pub width: u32,
-    pub height: u32,
-    pub depth: u32,
-}
-
-impl PrologueLaunchGrid {
-    pub fn from_output_shape(shape: &Shape) -> Option<Self> {
-        let d = RegionNchwDims::from_shape(shape)?;
-        Some(Self {
-            width: d.w,
-            height: d.h,
-            depth: d.n * d.c,
-        })
-    }
-}
-
 /// Encode operand for region chain steps (shared across CPU and wgpu).
 pub fn encode_chain_operand(op: &ChainOperand) -> u32 {
     match *op {

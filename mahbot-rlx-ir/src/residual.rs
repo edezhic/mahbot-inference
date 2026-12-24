@@ -4,7 +4,7 @@
 
 //! **Multi-level residual quantization** — the low-precision analog of double-word extended precision.
 
-use crate::quant::{QuantScheme, ScaledFormat};
+use crate::quant::ScaledFormat;
 
 /// A block quantized to `levels` residual FP-code levels: a per-level block
 /// `scale` plus one code per element per level.
@@ -68,45 +68,6 @@ pub fn residual_dequantize(rb: &ResidualBlock) -> Vec<f32> {
 /// Convenience: round-trip a block through `levels` residual levels of `fmt`.
 pub fn residual_roundtrip(block: &[f32], fmt: ScaledFormat, levels: usize) -> Vec<f32> {
     residual_dequantize(&residual_quantize(block, fmt, levels))
-}
-
-fn dequant_rows(
-    data: &[f32],
-    rows: usize,
-    cols: usize,
-    fmt: ScaledFormat,
-    levels: usize,
-    block: usize,
-) -> Vec<f32> {
-    let mut out = vec![0.0f32; rows * cols];
-    for r in 0..rows {
-        let base = r * cols;
-        let mut c0 = 0;
-        while c0 < cols {
-            let c1 = (c0 + block).min(cols);
-            let de = residual_roundtrip(&data[base + c0..base + c1], fmt, levels);
-            out[base + c0..base + c1].copy_from_slice(&de);
-            c0 = c1;
-        }
-    }
-    out
-}
-
-pub fn scheme_roundtrip_rows(
-    scheme: QuantScheme,
-    data: &[f32],
-    rows: usize,
-    cols: usize,
-) -> Option<Vec<f32>> {
-    let (fmt, levels, group) = scheme.mxfp4x2_config()?;
-    Some(dequant_rows(
-        data,
-        rows,
-        cols,
-        fmt,
-        levels as usize,
-        group as usize,
-    ))
 }
 
 #[cfg(test)]

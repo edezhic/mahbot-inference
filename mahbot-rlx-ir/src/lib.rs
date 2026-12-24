@@ -84,7 +84,7 @@ pub use logical_kernel::{
     KernelDispatchConfig, KernelDispatchPolicy, LogicalKernelEntry, logical_kinds_in_graph,
     registered_logical_kernels, should_lower_to_common,
 };
-pub use measure::{CacheBuster, Tick};
+pub use measure::Tick;
 pub use mir::{MirModule, MirNode, MirNodeId, MirOp};
 pub use module::{GraphModule, GraphStage};
 pub use number_format::{FloatFormat, FormatScaling, NumberFormat};
@@ -100,19 +100,17 @@ pub use phase::{Phase, PhaseSchedule, derive_phases};
 pub use provenance::{NodeOrigin, node_label, stamp_pass_origins};
 pub use quant::{QuantMap, QuantScheme, ScaleLayout, ScaledFormat};
 pub use region_encode::{
-    FK_BATCH_SINGLE_KERNEL_MAX, PrologueLaunchGrid, REGION_META_WORDS, REGION_PROLOGUE_NONE,
+    FK_BATCH_SINGLE_KERNEL_MAX, REGION_META_WORDS, REGION_PROLOGUE_NONE,
     REGION_PROLOGUE_RESIZE_NEAREST_2X_NCHW, RegionNchwDims, batch_region_slice_dst_off_f32,
     batch_region_slice_elems, batch_region_slice_shape, encode_chain_operand, encode_chain_steps,
     encode_elementwise_region_meta, encode_prologue_tail, fk_batch_single_kernel_enabled,
     fk_batch_use_single_launch,
 };
 pub use rng::{
-    BNNS_AES_CTR_STATE_SIZE, BnnsAesCtr128, GUMBEL_UNIFORM_EPS, NativeBnnsGumbelMax, Philox4x32,
-    RngBackend, RngOptions, argmax_f32, bnns_categorical_from_uniform, bnns_entropy_seed,
-    bnns_generator_state_is_fresh, bnns_gumbel_from_uniform, bnns_gumbel01_from_bytes,
-    bnns_seed_from_generator_state, bnns_uniform_f32_from_bytes, bnns_uniform_f32_from_u32,
-    bnns_uniform_int_from_u32, combine_seed, fill_normal_like, fill_uniform_like,
-    gumbel_max_argmax_with, gumbel01_from_uniform, ort_engine_seed,
+    BNNS_AES_CTR_STATE_SIZE, BnnsAesCtr128, GUMBEL_UNIFORM_EPS, Philox4x32, RngBackend, RngOptions,
+    argmax_f32, bnns_categorical_from_uniform, bnns_entropy_seed, bnns_generator_state_is_fresh,
+    bnns_seed_from_generator_state, bnns_uniform_f32_from_u32, combine_seed, fill_normal_like,
+    fill_uniform_like, gumbel_max_argmax_with, gumbel01_from_uniform, ort_engine_seed,
 };
 pub use verify::{VerifyError, verify, verify_all, verify_shapes, verify_unique_leaf_names};
 

@@ -6,7 +6,6 @@
 
 use crate::hir::{HirModule, HirNodeId};
 use crate::op::*;
-use crate::quant::{ScaleLayout, ScaledFormat};
 use crate::shape;
 use crate::{DType, Op, Shape};
 
@@ -49,33 +48,6 @@ impl<'a> HirMut<'a> {
 
     pub fn set_outputs(&mut self, outputs: Vec<HirNodeId>) {
         self.0.set_outputs(outputs);
-    }
-
-    /// Asymmetric SDPA: V/output per-head width `v_head_dim` differs from the
-    /// Q/K score width `head_dim` (MLA). Q/K/V only; kernel-synthesized mask.
-    pub fn attention_kind_vdim(
-        &mut self,
-        q: HirNodeId,
-        k: HirNodeId,
-        v: HirNodeId,
-        num_heads: usize,
-        head_dim: usize,
-        v_head_dim: usize,
-        mask_kind: MaskKind,
-        shape: Shape,
-    ) -> HirNodeId {
-        self.0.mir(
-            crate::ops::attention::attention_kind_op(
-                num_heads,
-                head_dim,
-                Some(v_head_dim),
-                mask_kind,
-                None,
-                None,
-            ),
-            vec![q, k, v],
-            shape,
-        )
     }
 
     /// Scaled dot-product attention with a caller-supplied mask tensor
@@ -164,62 +136,14 @@ impl<'a> HirMut<'a> {
         )
     }
 
-    /// Bilinear 2-D resize of NCHW `x` to `[N, C, out_h, out_w]` — see
-    /// `Self::resize_separable`.
-    pub fn resize_bilinear2d(
-        &mut self,
-        x: HirNodeId,
-        out_h: usize,
-        out_w: usize,
-        align_corners: bool,
-    ) -> HirNodeId {
-        self.resize_separable(x, out_h, out_w, align_corners, false, false)
-    }
-
-    /// Bicubic 2-D resize of NCHW `x` to `[N, C, out_h, out_w]` — see
-    /// `Self::resize_separable` (PyTorch cubic-convolution kernel, `a = -0.75`).
-    pub fn resize_bicubic2d(
-        &mut self,
-        x: HirNodeId,
-        out_h: usize,
-        out_w: usize,
-        align_corners: bool,
-    ) -> HirNodeId {
-        self.resize_separable(x, out_h, out_w, align_corners, true, false)
-    }
-
-    /// Antialiased bilinear resize (`_upsample_bilinear2d_aa`): downsampling
-    /// widens the filter by the scale factor and renormalizes.
-    pub fn resize_bilinear2d_aa(
-        &mut self,
-        x: HirNodeId,
-        out_h: usize,
-        out_w: usize,
-        align_corners: bool,
-    ) -> HirNodeId {
-        self.resize_separable(x, out_h, out_w, align_corners, false, true)
-    }
-
-    /// Antialiased bicubic resize (`_upsample_bicubic2d_aa`).
-    pub fn resize_bicubic2d_aa(
-        &mut self,
-        x: HirNodeId,
-        out_h: usize,
-        out_w: usize,
-        align_corners: bool,
-    ) -> HirNodeId {
-        self.resize_separable(x, out_h, out_w, align_corners, true, true)
-    }
-
-    /// Separable 2-D resize (bilinear/bicubic, optionally antialiased) of NCHW `x`.
+    /// Separable bilinear 2-D resize of NCHW `x` to `[N, C, out_h, out_w]`.
+    #[cfg(test)]
     fn resize_separable(
         &mut self,
         x: HirNodeId,
         out_h: usize,
         out_w: usize,
         align_corners: bool,
-        cubic: bool,
-        antialias: bool,
     ) -> HirNodeId {
         let in_s = self.shape(x).clone();
         let n = in_s.dim(0).unwrap_static();
@@ -229,7 +153,7 @@ impl<'a> HirMut<'a> {
 
         // ── W (last) axis: [N·C·H_in, W_in] @ [W_in, out_w] ──
         let wmat = {
-            let data = interp_matrix_bytes(w_in, out_w, align_corners, cubic, antialias);
+            let data = interp_matrix_bytes(w_in, out_w, align_corners);
             self.0.mir(
                 Op::Constant { data },
                 vec![],
@@ -244,7 +168,7 @@ impl<'a> HirMut<'a> {
         let xt = self.transpose_(xw4, vec![0, 1, 3, 2]); // [N, C, out_w, H_in]
         let xt2 = self.reshape_(xt, vec![(n * c * out_w) as i64, h_in as i64]);
         let hmat = {
-            let data = interp_matrix_bytes(h_in, out_h, align_corners, cubic, antialias);
+            let data = interp_matrix_bytes(h_in, out_h, align_corners);
             self.0.mir(
                 Op::Constant { data },
                 vec![],
@@ -519,7 +443,7 @@ impl<'a> HirMut<'a> {
                     let by = self.gs_floor(cy);
                     let tx = self.gs_bin(BinaryOp::Sub, cx, bx);
                     let ty = self.gs_bin(BinaryOp::Sub, cy, by);
-                    // 4 taps at base+{-1,0,1,2}; weights are cubic_filter(dist).
+                    // 4 taps at base+{-1,0,1,2}; weights are the Keys cubic kernel (a = -0.75).
                     let offs = [-1.0f64, 0.0, 1.0, 2.0];
                     // dist(t) for tap k: |k_off − t|; branch inner = (k in {0,1} rel).
                     let wx: Vec<HirNodeId> = (0..4)
@@ -572,13 +496,8 @@ fn cubic_dist_params(k: usize) -> (f64, f64, bool) {
     }
 }
 
-fn resize_source_index(
-    j: usize,
-    l_in: usize,
-    l_out: usize,
-    align_corners: bool,
-    cubic: bool,
-) -> f64 {
+#[cfg(test)]
+fn resize_source_index(j: usize, l_in: usize, l_out: usize, align_corners: bool) -> f64 {
     if align_corners {
         if l_out <= 1 {
             0.0
@@ -587,122 +506,31 @@ fn resize_source_index(
         }
     } else {
         let s = (j as f64 + 0.5) * (l_in as f64 / l_out as f64) - 0.5;
-        if cubic { s } else { s.max(0.0) }
+        s.max(0.0)
     }
 }
 
-/// PyTorch cubic-convolution kernel weights (Keys, `a = -0.75`) for fractional
-/// offset `t ∈ [0, 1)`, over the 4 taps at `floor(src) + {-1, 0, 1, 2}`.
-fn cubic_coeffs(t: f64) -> [f64; 4] {
-    [
-        cubic_filter(t + 1.0),
-        cubic_filter(t),
-        cubic_filter(1.0 - t),
-        cubic_filter(2.0 - t),
-    ]
-}
-
-/// Triangle (linear) reconstruction filter, support radius 1.
-fn linear_filter(x: f64) -> f64 {
-    let a = x.abs();
-    if a < 1.0 { 1.0 - a } else { 0.0 }
-}
-
-/// Keys cubic filter (`a = -0.75`), support radius 2.
-fn cubic_filter(x: f64) -> f64 {
-    const A: f64 = -0.75;
-    let a = x.abs();
-    if a < 1.0 {
-        ((A + 2.0) * a - (A + 3.0)) * a * a + 1.0
-    } else if a < 2.0 {
-        ((A * a - 5.0 * A) * a + 8.0 * A) * a - 4.0 * A
-    } else {
-        0.0
-    }
-}
-
-/// Row-major `[l_in, l_out]` interpolation matrix (`out[.., j] = Σ_i in·M[i,j]`).
-fn interp_matrix_plain(l_in: usize, l_out: usize, align_corners: bool, cubic: bool) -> Vec<f32> {
+/// Row-major `[l_in, l_out]` bilinear interpolation matrix (`out[.., j] = Σ_i in·M[i,j]`).
+#[cfg(test)]
+fn interp_matrix_plain(l_in: usize, l_out: usize, align_corners: bool) -> Vec<f32> {
     let mut m = vec![0f32; l_in * l_out];
     let clamp_idx = |i: i64| -> usize { i.clamp(0, l_in as i64 - 1) as usize };
     for j in 0..l_out {
-        let src = resize_source_index(j, l_in, l_out, align_corners, cubic);
+        let src = resize_source_index(j, l_in, l_out, align_corners);
         let base = src.floor();
         let t = src - base;
-        if cubic {
-            let ix = base as i64;
-            for (k, &w) in cubic_coeffs(t).iter().enumerate() {
-                let idx = clamp_idx(ix - 1 + k as i64);
-                m[idx * l_out + j] += w as f32;
-            }
-        } else {
-            let i0 = clamp_idx(base as i64);
-            let i1 = clamp_idx(base as i64 + 1);
-            m[i0 * l_out + j] += (1.0 - t) as f32;
-            m[i1 * l_out + j] += t as f32;
-        }
-    }
-    m
-}
-
-fn interp_matrix_aa(l_in: usize, l_out: usize, align_corners: bool, cubic: bool) -> Vec<f32> {
-    let scale = if align_corners {
-        if l_out <= 1 {
-            0.0
-        } else {
-            (l_in as f64 - 1.0) / (l_out as f64 - 1.0)
-        }
-    } else {
-        l_in as f64 / l_out as f64
-    };
-    // Antialias only affects downsampling; PyTorch ignores it when upsampling.
-    if scale < 1.0 {
-        return interp_matrix_plain(l_in, l_out, align_corners, cubic);
-    }
-    let radius = if cubic { 2.0 } else { 1.0 };
-    let (support, invscale) = (radius * scale, 1.0 / scale);
-    let filt = |x: f64| {
-        if cubic {
-            cubic_filter(x)
-        } else {
-            linear_filter(x)
-        }
-    };
-    let mut m = vec![0f32; l_in * l_out];
-    for j in 0..l_out {
-        let center = scale * (j as f64 + 0.5);
-        // `as i64` truncates toward zero — matches C++ static_cast<int64_t>.
-        let xmin = (((center - support + 0.5) as i64).max(0)) as usize;
-        let xmax = (((center + support + 0.5) as i64).min(l_in as i64)) as usize;
-        let mut total = 0.0f64;
-        let mut ws = Vec::with_capacity(xmax.saturating_sub(xmin));
-        for i in xmin..xmax {
-            let w = filt((i as f64 + 0.5 - center) * invscale);
-            ws.push(w);
-            total += w;
-        }
-        if total != 0.0 {
-            for (k, w) in ws.iter().enumerate() {
-                m[(xmin + k) * l_out + j] = (w / total) as f32;
-            }
-        }
+        let i0 = clamp_idx(base as i64);
+        let i1 = clamp_idx(base as i64 + 1);
+        m[i0 * l_out + j] += (1.0 - t) as f32;
+        m[i1 * l_out + j] += t as f32;
     }
     m
 }
 
 /// Row-major `[l_in, l_out]` f32 interpolation matrix as LE bytes.
-fn interp_matrix_bytes(
-    l_in: usize,
-    l_out: usize,
-    align_corners: bool,
-    cubic: bool,
-    antialias: bool,
-) -> Vec<u8> {
-    let m = if antialias {
-        interp_matrix_aa(l_in, l_out, align_corners, cubic)
-    } else {
-        interp_matrix_plain(l_in, l_out, align_corners, cubic)
-    };
+#[cfg(test)]
+fn interp_matrix_bytes(l_in: usize, l_out: usize, align_corners: bool) -> Vec<u8> {
+    let m = interp_matrix_plain(l_in, l_out, align_corners);
     let mut bytes = Vec::with_capacity(m.len() * 4);
     for v in m {
         bytes.extend_from_slice(&v.to_le_bytes());
@@ -717,64 +545,6 @@ pub trait HirGraphExt {
     fn add_node(&mut self, op: Op, inputs: Vec<HirNodeId>, shape: Shape) -> HirNodeId;
 
     fn mm(&mut self, lhs: HirNodeId, rhs: HirNodeId) -> HirNodeId;
-
-    fn scaled_quantize(
-        &mut self,
-        x: HirNodeId,
-        fmt: ScaledFormat,
-        layout: ScaleLayout,
-    ) -> (HirNodeId, HirNodeId) {
-        let xs = self.shape(x).clone();
-        let cols = xs.dim(xs.rank() - 1).unwrap_static();
-        let rows = xs.num_elements().unwrap() / cols.max(1);
-        let scale_shape = match layout {
-            ScaleLayout::PerTensor => Shape::new(&[1], layout.scale_dtype()),
-            _ => Shape::new(
-                &[rows, cols.div_ceil(layout.block() as usize)],
-                layout.scale_dtype(),
-            ),
-        };
-        let scale = self.add_node(
-            Op::ScaledQuantScale {
-                format: fmt,
-                scale_layout: layout,
-            },
-            vec![x],
-            scale_shape,
-        );
-        let codes = self.add_node(
-            Op::ScaledQuantize {
-                format: fmt,
-                scale_layout: layout,
-            },
-            vec![x, scale],
-            xs.with_dtype(DType::U8),
-        );
-        (codes, scale)
-    }
-
-    /// Native low-precision GEMM (TN: `lhs [m,k] · rhs [n,k]ᵀ → [m,n]` f32).
-    fn scaled_matmul(
-        &mut self,
-        lhs: HirNodeId,
-        rhs: HirNodeId,
-        fmt: ScaledFormat,
-        layout: ScaleLayout,
-    ) -> HirNodeId {
-        let m = self.shape(lhs).dim(0).unwrap_static();
-        let n = self.shape(rhs).dim(0).unwrap_static();
-        let (lq, ls) = self.scaled_quantize(lhs, fmt, layout);
-        let (rq, rs) = self.scaled_quantize(rhs, fmt, layout);
-        self.add_node(
-            Op::ScaledMatMul {
-                lhs_format: fmt,
-                rhs_format: fmt,
-                scale_layout: layout,
-            },
-            vec![lq, rq, ls, rs],
-            Shape::new(&[m, n], DType::F32),
-        )
-    }
 
     fn add(&mut self, lhs: HirNodeId, rhs: HirNodeId) -> HirNodeId;
     fn sub(&mut self, lhs: HirNodeId, rhs: HirNodeId) -> HirNodeId;
@@ -859,17 +629,6 @@ pub trait HirGraphExt {
     fn kv_append(&mut self, cache: HirNodeId, row: HirNodeId, axis: usize, pos: usize)
     -> HirNodeId;
     fn gather_(&mut self, table: HirNodeId, indices: HirNodeId, axis: usize) -> HirNodeId;
-
-    fn grouped_matmul(
-        &mut self,
-        input: HirNodeId,
-        weight: HirNodeId,
-        expert_idx: HirNodeId,
-    ) -> HirNodeId {
-        let shape = crate::shape::grouped_matmul_shape(self.shape(input), self.shape(weight))
-            .unwrap_or_else(|e| panic!("{e}"));
-        self.add_node(Op::GroupedMatMul, vec![input, weight, expert_idx], shape)
-    }
 
     fn eq(&mut self, lhs: HirNodeId, rhs: HirNodeId) -> HirNodeId;
     fn lt(&mut self, lhs: HirNodeId, rhs: HirNodeId) -> HirNodeId;
@@ -1293,19 +1052,6 @@ impl HirGraphExt for HirMut<'_> {
         HirMut::attention(self, q, k, v, mask, num_heads, head_dim, s)
     }
 
-    fn attention_kind(
-        &mut self,
-        q: HirNodeId,
-        k: HirNodeId,
-        v: HirNodeId,
-        num_heads: usize,
-        head_dim: usize,
-        mask_kind: MaskKind,
-        shape: Shape,
-    ) -> HirNodeId {
-        self.attention_kind_opts(q, k, v, num_heads, head_dim, mask_kind, shape, None, None)
-    }
-
     fn attention_kind_opts(
         &mut self,
         q: HirNodeId,
@@ -1460,37 +1206,15 @@ mod tests {
     use crate::HirModule;
 
     #[test]
-    fn resize_bilinear2d_shape() {
+    fn resize_separable_shape() {
         let mut hir = HirModule::new("bl".to_string());
         let mut b = HirMut::new(&mut hir);
         let x = b.input("x", Shape::new(&[1, 3, 8, 8], DType::F32));
-        let y = b.resize_bilinear2d(x, 16, 20, false);
+        let y = b.resize_separable(x, 16, 20, false);
         let s = b.shape(y);
         assert_eq!(s.dim(0).unwrap_static(), 1);
         assert_eq!(s.dim(1).unwrap_static(), 3);
         assert_eq!(s.dim(2).unwrap_static(), 16);
         assert_eq!(s.dim(3).unwrap_static(), 20);
-    }
-
-    fn matrix(l_in: usize, l_out: usize, align_corners: bool, cubic: bool) -> Vec<f32> {
-        interp_matrix_plain(l_in, l_out, align_corners, cubic)
-    }
-
-    #[test]
-    fn cubic_matrix_interpolates_samples() {
-        let (li, lo) = (4usize, 7usize);
-        let m = matrix(li, lo, true, true);
-        assert!((m[0] - 1.0).abs() < 1e-6); // col 0 → sample 0
-        assert!((m[(li - 1) * lo + (lo - 1)] - 1.0).abs() < 1e-6); // last col → last sample
-    }
-
-    #[test]
-    fn aa_matrix_bilinear_downsample_4_to_2() {
-        let m = interp_matrix_aa(4, 2, false, false);
-        let (a, b) = (3.0f32 / 7.0, 1.0f32 / 7.0);
-        let want = [a, 0.0, a, b, b, a, 0.0, a]; // row-major [4,2]
-        for (g, w) in m.iter().zip(want) {
-            assert!((g - w).abs() < 1e-4, "aa {m:?}");
-        }
     }
 }

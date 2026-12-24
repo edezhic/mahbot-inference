@@ -89,51 +89,6 @@ fn cntfrq_hz() -> u64 {
     })
 }
 
-pub struct CacheBuster {
-    buf: Vec<u8>,
-}
-
-impl CacheBuster {
-    pub fn new() -> Self {
-        Self::with_bytes(32 * 1024 * 1024)
-    }
-
-    pub fn with_bytes(bytes: usize) -> Self {
-        Self {
-            buf: vec![0u8; bytes],
-        }
-    }
-
-    /// Walk the buffer once, touching every cache line. After this
-    /// returns, the previous workload's data is evicted.
-    #[inline(never)]
-    pub fn thrash(&mut self) {
-        // 64-byte stride matches the cacheline size on Apple Silicon.
-        // Use a volatile-ish read+write so the optimizer can't elide.
-        let len = self.buf.len();
-        let ptr = self.buf.as_mut_ptr();
-        let mut acc: u8 = 0;
-        let mut i = 0usize;
-        while i < len {
-            unsafe {
-                let p = ptr.add(i);
-                acc = acc.wrapping_add(std::ptr::read_volatile(p));
-                std::ptr::write_volatile(p, acc);
-            }
-            i += 64;
-        }
-        // Write the accumulator somewhere observable so dead-store
-        // elimination doesn't drop the loop on aggressive opt levels.
-        std::hint::black_box(acc);
-    }
-}
-
-impl Default for CacheBuster {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

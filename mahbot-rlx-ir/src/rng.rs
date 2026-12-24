@@ -345,30 +345,6 @@ impl BnnsAesCtr128 {
         }
     }
 
-    /// One Espresso-compatible Gumbel value from BNNS's private byte mapping.
-    pub fn gumbel01(&mut self) -> f32 {
-        gumbel01_from_uniform(self.next_f32())
-    }
-
-    /// BNNS activation Gumbel: `−log(−log(α·U+β)+β)`.
-    pub fn gumbel(&mut self, alpha: f32, beta: f32) -> f32 {
-        bnns_gumbel_from_uniform(self.next_f32(), alpha, beta)
-    }
-
-    /// Fill `out` with Gumbel(0,1) samples from the BNNS AES-CTR stream.
-    pub fn fill_gumbel01(&mut self, out: &mut [f32]) {
-        for value in out {
-            *value = self.gumbel01();
-        }
-    }
-
-    /// Fill with BNNS-style Gumbel(`α`, `β`) noise.
-    pub fn fill_gumbel(&mut self, out: &mut [f32], alpha: f32, beta: f32) {
-        for value in out {
-            *value = self.gumbel(alpha, beta);
-        }
-    }
-
     pub fn normal(&mut self) -> f32 {
         if let Some(spare) = self.normal_spare.take() {
             return spare;
@@ -390,18 +366,6 @@ impl BnnsAesCtr128 {
         self.normal_spare = None;
     }
 
-    /// Uniform integer in `[lo, hi)` via Lemire multiply-high on AES words.
-    pub fn uniform_int(&mut self, lo: i64, hi: i64) -> i64 {
-        bnns_uniform_int_from_u32(self.next_u32(), lo, hi)
-    }
-
-    /// Fill `out` with integers in `[lo, hi)`.
-    pub fn fill_uniform_int(&mut self, out: &mut [i64], lo: i64, hi: i64) {
-        for value in out {
-            *value = self.uniform_int(lo, hi);
-        }
-    }
-
     pub fn fill_categorical(
         &mut self,
         out: &mut [f32],
@@ -413,169 +377,6 @@ impl BnnsAesCtr128 {
             *value = bnns_categorical_from_uniform(self.next_f32(), &probs) as f32;
         }
     }
-
-    /// Espresso `gumbel_max` using BNNS uniforms + ε-clamped ICDF.
-    pub fn gumbel_max_argmax(&mut self, logits: &[f32], scale: f32) -> usize {
-        gumbel_max_argmax_with(logits, scale, || self.gumbel01())
-    }
-
-    /// BNNS `GumbelMax` activation: `argmax_j(logit_j + Gumbel(α,β))`.
-    pub fn bnns_gumbel_max_argmax(&mut self, logits: &[f32], alpha: f32, beta: f32) -> usize {
-        gumbel_max_argmax_with(logits, 1.0, || self.gumbel(alpha, beta))
-    }
-}
-
-#[cfg(target_os = "macos")]
-pub struct NativeBnnsGumbelMax {
-    _guard: std::sync::MutexGuard<'static, ()>,
-}
-
-#[cfg(target_os = "macos")]
-static NATIVE_BNNS_GUMBEL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-#[cfg(target_os = "macos")]
-impl NativeBnnsGumbelMax {
-    /// Initialize the native BNNS stream and retain exclusive RLX access.
-    pub fn new(seed: u64) -> Option<Self> {
-        #[link(name = "Accelerate", kind = "framework")]
-        unsafe extern "C" {
-            fn BNNSInitGumbel(seed: u64);
-        }
-
-        let guard = NATIVE_BNNS_GUMBEL_LOCK.lock().ok()?;
-        // SAFETY: the private function takes one scalar and updates the
-        // process-global Gumbel state synchronously.
-        unsafe { BNNSInitGumbel(seed) };
-        Some(Self { _guard: guard })
-    }
-
-    /// Sample one class through `BNNSDirectApplyActivationBatch`.
-    pub fn argmax(&mut self, logits: &[f32], alpha: f32, beta: f32) -> Option<usize> {
-        native_bnns_gumbel_max_argmax_impl(logits, alpha, beta)
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-pub struct NativeBnnsGumbelMax;
-
-#[cfg(not(target_os = "macos"))]
-impl NativeBnnsGumbelMax {
-    pub fn new(_seed: u64) -> Option<Self> {
-        None
-    }
-
-    pub fn argmax(&mut self, _logits: &[f32], _alpha: f32, _beta: f32) -> Option<usize> {
-        None
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn native_bnns_gumbel_max_argmax_impl(logits: &[f32], alpha: f32, beta: f32) -> Option<usize> {
-    #[repr(C, align(64))]
-    #[derive(Clone, Copy)]
-    struct AlignedF32Block([f32; 16]);
-
-    #[repr(C)]
-    struct BnnsNdArrayDescriptor {
-        flags: u32,
-        layout: u32,
-        size: [usize; 8],
-        stride: [usize; 8],
-        data: *mut core::ffi::c_void,
-        data_type: u32,
-        table_data: *mut core::ffi::c_void,
-        table_data_type: u32,
-        data_scale: f32,
-        data_bias: f32,
-    }
-
-    #[repr(C)]
-    struct BnnsActivation {
-        function: u32,
-        alpha: f32,
-        beta: f32,
-        iscale: i32,
-        ioffset: i32,
-        ishift: i32,
-        iscale_per_channel: *const i32,
-        ioffset_per_channel: *const i32,
-        ishift_per_channel: *const i32,
-    }
-
-    #[repr(C)]
-    struct BnnsLayerParametersActivation {
-        i_desc: BnnsNdArrayDescriptor,
-        o_desc: BnnsNdArrayDescriptor,
-        activation: BnnsActivation,
-        axis_flags: u32,
-    }
-
-    #[link(name = "Accelerate", kind = "framework")]
-    unsafe extern "C" {
-        fn BNNSDirectApplyActivationBatch(
-            layer_params: *const BnnsLayerParametersActivation,
-            filter_params: *const core::ffi::c_void,
-            batch_size: usize,
-            in_stride: usize,
-            out_stride: usize,
-        ) -> i32;
-    }
-
-    const BNNS_LAYOUT_VECTOR: u32 = 0x1_0000;
-    const BNNS_FLOAT32: u32 = 0x1_0000 | 32;
-    const BNNS_ACTIVATION_GUMBEL_MAX: u32 = 14;
-
-    fn desc(data: *mut f32, n: usize) -> BnnsNdArrayDescriptor {
-        BnnsNdArrayDescriptor {
-            flags: 0,
-            layout: BNNS_LAYOUT_VECTOR,
-            size: [n, 0, 0, 0, 0, 0, 0, 0],
-            stride: [0; 8],
-            data: data.cast(),
-            data_type: BNNS_FLOAT32,
-            table_data: core::ptr::null_mut(),
-            table_data_type: 0,
-            data_scale: 1.0,
-            data_bias: 0.0,
-        }
-    }
-
-    if logits.is_empty() {
-        return None;
-    }
-    // BNNS partitions this activation according to pointer alignment.
-    // Espresso's activation buffers are 64-byte aligned.
-    let mut input = vec![AlignedF32Block([0.0; 16]); logits.len().div_ceil(16)];
-    for (i, &value) in logits.iter().enumerate() {
-        input[i / 16].0[i % 16] = value;
-    }
-    let mut output = AlignedF32Block([0.0; 16]);
-    let params = BnnsLayerParametersActivation {
-        i_desc: desc(input.as_mut_ptr().cast(), logits.len()),
-        o_desc: desc(output.0.as_mut_ptr(), 1),
-        activation: BnnsActivation {
-            function: BNNS_ACTIVATION_GUMBEL_MAX,
-            alpha,
-            beta,
-            iscale: 0,
-            ioffset: 0,
-            ishift: 0,
-            iscale_per_channel: core::ptr::null(),
-            ioffset_per_channel: core::ptr::null(),
-            ishift_per_channel: core::ptr::null(),
-        },
-        axis_flags: 0,
-    };
-    // SAFETY: descriptors point to live contiguous f32 buffers for this
-    // synchronous call and mirror the SDK C layout.
-    let rc =
-        unsafe { BNNSDirectApplyActivationBatch(&params, core::ptr::null(), 1, logits.len(), 1) };
-    let output = output.0[0];
-    if rc != 0 || !output.is_finite() || output < 0.0 {
-        return None;
-    }
-    let index = output as usize;
-    (index < logits.len() && output == index as f32).then_some(index)
 }
 
 /// Byte length of `BNNSRandomGeneratorGetState` for AES-CTR generators.
@@ -634,37 +435,6 @@ fn fill_os_entropy(out: &mut [u8]) {
 
 pub fn bnns_uniform_f32_from_u32(word: u32) -> f32 {
     (word as f32) * (1.0 / 4_294_967_296.0)
-}
-
-/// Convert four consecutive AES bytes to BNNS's uniform float.
-pub fn bnns_uniform_f32_from_bytes(bytes: [u8; 4]) -> f32 {
-    bnns_uniform_f32_from_u32(u32::from_le_bytes(bytes))
-}
-
-/// Convert four consecutive AES bytes through BNNS's uniform mapping and the
-/// Espresso Gumbel inverse CDF.
-pub fn bnns_gumbel01_from_bytes(bytes: [u8; 4]) -> f32 {
-    gumbel01_from_uniform(bnns_uniform_f32_from_bytes(bytes))
-}
-
-/// Map an AES word into `[lo, hi)` via Lemire multiply-high.
-pub fn bnns_uniform_int_from_u32(word: u32, lo: i64, hi: i64) -> i64 {
-    if lo >= hi {
-        return lo;
-    }
-    let span = (hi - lo) as u64;
-    let offset = ((word as u64).wrapping_mul(span)) >> 32;
-    lo.wrapping_add(offset as i64)
-}
-
-pub fn bnns_gumbel_from_uniform(u: f32, alpha: f32, beta: f32) -> f32 {
-    let u = if beta == 0.0 {
-        u.clamp(GUMBEL_UNIFORM_EPS, 1.0 - GUMBEL_UNIFORM_EPS)
-    } else {
-        u
-    };
-    let inner = alpha.mul_add(u, beta).max(f32::MIN_POSITIVE);
-    -((-inner.ln()) + beta).ln()
 }
 
 /// Inverse-CDF categorical index from one BNNS uniform in `[0, 1)`.

@@ -87,14 +87,6 @@ impl Graph {
         self.vars = vars;
     }
 
-    pub fn name_output(&mut self, index: usize, name: impl Into<String>) {
-        let name = name.into();
-        match self.output_names.binary_search_by_key(&index, |(i, _)| *i) {
-            Ok(at) => self.output_names[at].1 = name,
-            Err(at) => self.output_names.insert(at, (index, name)),
-        }
-    }
-
     /// Set the outputs and their names together, in order.
     pub fn set_named_outputs<S: Into<String>>(
         &mut self,
@@ -116,14 +108,6 @@ impl Graph {
             .map(|at| self.output_names[at].1.as_str())
     }
 
-    /// The index of the output named `name`.
-    pub fn output_index(&self, name: &str) -> Option<usize> {
-        self.output_names
-            .iter()
-            .find(|(_, n)| n == name)
-            .map(|(i, _)| *i)
-    }
-
     /// Named outputs: `(output index, name)` pairs, by index.
     pub fn output_names(&self) -> &[(usize, String)] {
         &self.output_names
@@ -134,11 +118,6 @@ impl Graph {
         names.sort_by_key(|(i, _)| *i);
         names.dedup_by_key(|(i, _)| *i);
         self.output_names = names;
-    }
-
-    /// True if any shape is symbolic.
-    pub fn is_symbolic(&self) -> bool {
-        self.has_dynamic_dims()
     }
 
     /// Number of nodes in the graph.
@@ -181,8 +160,9 @@ impl Graph {
 
     // ── Node constructors ───────────────────────────────────────
 
-    /// Append a node to the graph. `pub(crate)` so per-op builder
-    /// files in `mahbot_rlx_ir::ops::*` can call it (plan #53).
+    /// Append a node to the graph. Public cross-crate constructor used by the
+    /// CPU and wgpu backends; per-op builders in `mahbot_rlx_ir::ops::*` use
+    /// the internal `push`.
     pub fn append_node(
         &mut self,
         op: Op,
@@ -268,11 +248,6 @@ impl Graph {
     /// Topological order (already guaranteed by construction — just node indices).
     pub fn topo_order(&self) -> impl Iterator<Item = NodeId> + '_ {
         (0..self.nodes.len()).map(|i| NodeId(i as u32))
-    }
-
-    /// True if any node shape uses a `Dim::Dynamic` symbol.
-    pub fn has_dynamic_dims(&self) -> bool {
-        crate::dynamic::has_dynamic_dims(self)
     }
 
     /// All dynamic symbols referenced in this graph.

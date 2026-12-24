@@ -1810,14 +1810,6 @@ impl Arity {
         }
     }
 
-    pub fn max_operands(self) -> Option<usize> {
-        match self {
-            Arity::Exact(k) => Some(k),
-            Arity::Range { max, .. } => Some(max),
-            Arity::AtLeast(_) => None,
-        }
-    }
-
     /// Whether any operand count is permitted (`AtLeast(0)`).
     pub fn is_unconstrained(self) -> bool {
         matches!(self, Arity::AtLeast(0))

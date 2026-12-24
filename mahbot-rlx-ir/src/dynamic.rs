@@ -64,25 +64,6 @@ impl Shape {
     pub fn batch_seq_2d(batch: u32, seq: u32, dtype: DType) -> Self {
         Self::from_dims(&[Dim::Dynamic(batch), Dim::Dynamic(seq)], dtype)
     }
-
-    /// `[batch, seq, heads, head_dim]` attention layout.
-    pub fn batch_seq_heads(
-        batch: u32,
-        seq: u32,
-        heads: usize,
-        head_dim: usize,
-        dtype: DType,
-    ) -> Self {
-        Self::from_dims(
-            &[
-                Dim::Dynamic(batch),
-                Dim::Dynamic(seq),
-                Dim::Static(heads),
-                Dim::Static(head_dim),
-            ],
-            dtype,
-        )
-    }
 }
 
 impl DimBinding {
