@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! What a compiled schedule asks the **host** to do, and where those asks can be batched.
+//! What a compiled schedule asks the **host** to do, and how those asks group into batches.
 
 use super::step::{Step, step_is_tail_host, step_name, step_runs_on_host};
 use std::collections::BTreeMap;
@@ -33,6 +33,21 @@ pub enum HostIo {
 const F32: u64 = 4;
 
 pub(crate) fn host_io(step: &Step) -> HostIo {
+    if let Some(copy) = step.copy_geometry() {
+        // The row move runs on the host only to batch its device copies — it never reads back —
+        // and its regions are stated here so the two copy kinds cannot drift: without them the
+        // step would report unknown I/O and get a spurious solo batch in the host summary.
+        return HostIo::Known {
+            reads: vec![Region {
+                off: copy.src,
+                bytes: copy.span(copy.row.src_stride),
+            }],
+            writes: vec![Region {
+                off: copy.dst,
+                bytes: copy.span(copy.row.dst_stride),
+            }],
+        };
+    }
     match step {
         Step::Conv2dHost {
             n,
@@ -73,45 +88,6 @@ pub(crate) fn host_io(step: &Step) -> HostIo {
                 }],
             }
         }
-        Step::BufferCopy {
-            src_byte_off,
-            dst_byte_off,
-            bytes,
-        } => HostIo::Known {
-            reads: vec![Region {
-                off: *src_byte_off,
-                bytes: u64::from(*bytes),
-            }],
-            writes: vec![Region {
-                off: *dst_byte_off,
-                bytes: u64::from(*bytes),
-            }],
-        },
-        Step::BufferCopyRows {
-            src_byte_off,
-            dst_byte_off,
-            bytes,
-            rows,
-            src_stride,
-            dst_stride,
-        } => {
-            // The row move runs on the host only to batch its device copies — it never reads back —
-            // and its regions are stated here so the two copy kinds cannot drift: without them the
-            // step would report unknown I/O and get a spurious solo batch in the host summary.
-            let span = |stride: u32| {
-                u64::from(rows.saturating_sub(1)) * u64::from(stride) + u64::from(*bytes)
-            };
-            HostIo::Known {
-                reads: vec![Region {
-                    off: *src_byte_off,
-                    bytes: span(*src_stride),
-                }],
-                writes: vec![Region {
-                    off: *dst_byte_off,
-                    bytes: span(*dst_stride),
-                }],
-            }
-        }
         _ => HostIo::Unknown,
     }
 }
@@ -125,12 +101,6 @@ pub struct HostBatch {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostGroup {
     pub batches: Vec<HostBatch>,
-}
-
-impl HostGroup {
-    fn steps(&self) -> usize {
-        self.batches.iter().map(|b| b.steps.len()).sum()
-    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -157,7 +127,9 @@ impl HostPlan {
     }
 
     pub fn serial_sync_points(&self) -> usize {
-        self.groups.iter().map(HostGroup::steps).sum()
+        // Every non-tail host step lands in exactly one batch of one group, so the unbatched
+        // count is the stored host-step count.
+        self.host_steps
     }
 
     pub fn is_empty(&self) -> bool {
@@ -180,6 +152,12 @@ impl HostPlan {
             })
             .collect::<Vec<_>>()
             .join(", ");
+        if self.host_steps == 0 {
+            return format!(
+                "{} of {} steps run on the host after the graph ({kinds})",
+                self.tail_host_steps, self.total_steps
+            );
+        }
         let mut s = format!(
             "{} of {} steps run on the host in {} sync point{} ({kinds})",
             self.host_steps + self.tail_host_steps,
@@ -201,10 +179,6 @@ impl HostPlan {
     }
 }
 
-pub(crate) fn host_step_kind(step: &Step) -> &'static str {
-    step_name(step)
-}
-
 pub fn plan(schedule: &[Step]) -> HostPlan {
     let mut out = HostPlan {
         total_steps: schedule.len(),
@@ -216,7 +190,7 @@ pub fn plan(schedule: &[Step]) -> HostPlan {
         let step = &schedule[i];
         if step_is_tail_host(step) {
             out.tail_host_steps += 1;
-            *out.kinds.entry(host_step_kind(step)).or_default() += 1;
+            *out.kinds.entry(step_name(step)).or_default() += 1;
             i += 1;
             continue;
         }
@@ -230,7 +204,7 @@ pub fn plan(schedule: &[Step]) -> HostPlan {
             && step_runs_on_host(&schedule[i])
             && !step_is_tail_host(&schedule[i])
         {
-            *out.kinds.entry(host_step_kind(&schedule[i])).or_default() += 1;
+            *out.kinds.entry(step_name(&schedule[i])).or_default() += 1;
             out.host_steps += 1;
             i += 1;
         }

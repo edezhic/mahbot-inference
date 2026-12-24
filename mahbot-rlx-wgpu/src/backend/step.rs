@@ -821,12 +821,16 @@ pub(crate) struct CopyGeometry {
 }
 
 impl CopyGeometry {
+    /// The bytes one operand touches: `row.rows` rows of `bytes`, `stride` apart.
+    pub(crate) fn span(self, stride: u32) -> u64 {
+        u64::from(self.row.rows.saturating_sub(1)) * u64::from(stride) + self.bytes
+    }
+
     /// `(src, dst, span)`: the furthest byte either operand touches, measured from whichever of the
     /// two starts further out — the window a route must fit, not what one row moves.
     pub(crate) fn extent(self) -> (u64, u64, u64) {
-        let spread = u64::from(self.row.rows.saturating_sub(1));
-        let src_end = self.src + spread * u64::from(self.row.src_stride) + self.bytes;
-        let dst_end = self.dst + spread * u64::from(self.row.dst_stride) + self.bytes;
+        let src_end = self.src + self.span(self.row.src_stride);
+        let dst_end = self.dst + self.span(self.row.dst_stride);
         (
             self.src,
             self.dst,
