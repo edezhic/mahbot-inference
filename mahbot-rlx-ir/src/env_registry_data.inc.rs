@@ -1760,15 +1760,6 @@
         layer: EnvLayer::Compile,
     },
     EnvVarEntry {
-        name: "RLX_WEIGHT_STORAGE",
-        group: "compile",
-        summary: "Store dense matmul weights as auto|f32|f16|bf16 (auto = the checkpoint's own float width, lossless); mahbot-rlx-flow builds keep f32 when unset",
-        kind: EnvKind::String,
-        stability: EnvStability::Public,
-        aliases: &[],
-        layer: EnvLayer::Compile,
-    },
-    EnvVarEntry {
         name: "RLX_NUMBER_FORMAT_KEEP",
         group: "compile",
         summary: "Comma list of op kinds (e.g. Softmax,RmsNorm) whose outputs stay unrounded under RLX_NUMBER_FORMAT; `!Kind` rounds ONLY that kind",

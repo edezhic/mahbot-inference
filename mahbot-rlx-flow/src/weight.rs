@@ -19,20 +19,6 @@ pub trait WeightSource {
         let _ = key;
         Ok(None)
     }
-
-    /// The float dtype `key` is stored in; `take` always widens to f32, so this is how [`crate::WeightStorage::Auto`] learns it can keep a half tensor.
-    fn stored_dtype(&self, key: &str) -> Option<mahbot_rlx_ir::DType> {
-        let _ = key;
-        None
-    }
-
-    /// The rank-2 tensor `key` as its raw half-precision bytes, transposed when asked: the values [`Self::take`] returns without the f32 round trip.
-    ///
-    /// Trap: opt-in only — whoever reads `typed_params` must then upload each entry by its dtype, not as a quant blob.
-    fn take_half(&mut self, key: &str, transpose: bool) -> Result<Option<(Vec<u8>, Vec<usize>)>> {
-        let _ = (key, transpose);
-        Ok(None)
-    }
 }
 
 impl<T: WeightSource + ?Sized> WeightSource for &mut T {
@@ -43,12 +29,6 @@ impl<T: WeightSource + ?Sized> WeightSource for &mut T {
     fn take_packed(&mut self, key: &str) -> Result<Option<GgufPackedLinear>> {
         (**self).take_packed(key)
     }
-    fn stored_dtype(&self, key: &str) -> Option<mahbot_rlx_ir::DType> {
-        (**self).stored_dtype(key)
-    }
-    fn take_half(&mut self, key: &str, transpose: bool) -> Result<Option<(Vec<u8>, Vec<usize>)>> {
-        (**self).take_half(key, transpose)
-    }
 }
 
 impl<T: WeightSource + ?Sized> WeightSource for Box<T> {
@@ -57,11 +37,5 @@ impl<T: WeightSource + ?Sized> WeightSource for Box<T> {
     }
     fn take_packed(&mut self, key: &str) -> Result<Option<GgufPackedLinear>> {
         (**self).take_packed(key)
-    }
-    fn stored_dtype(&self, key: &str) -> Option<mahbot_rlx_ir::DType> {
-        (**self).stored_dtype(key)
-    }
-    fn take_half(&mut self, key: &str, transpose: bool) -> Result<Option<(Vec<u8>, Vec<usize>)>> {
-        (**self).take_half(key, transpose)
     }
 }

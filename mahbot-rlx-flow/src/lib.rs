@@ -7,7 +7,6 @@
 mod context;
 mod flow;
 mod stage_contract;
-pub mod storage;
 mod value;
 mod weight;
 
@@ -15,7 +14,6 @@ mod weight;
 pub use context::{FlowCtx, FlowState};
 pub use flow::{BuiltModel, ModelFlow};
 pub use stage_contract::{DynStage, LayerStage};
-pub use storage::{WEIGHT_STORAGE_ENV, WeightStorage};
 pub use value::FlowValue;
 pub use weight::WeightSource;
 

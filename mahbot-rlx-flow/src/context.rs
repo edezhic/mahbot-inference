@@ -17,6 +17,7 @@ use crate::weight::WeightSource;
 
 /// Cross-stage shared handles (loaded params, side outputs, packed linears).
 #[derive(Debug)]
+#[derive(Default)]
 pub struct FlowState {
     /// Reuse param nodes when several stages in one layer load the same key.
     pub loaded_params: HashMap<String, HirNodeId>,
@@ -24,23 +25,10 @@ pub struct FlowState {
     pub side_outputs: Vec<(String, HirNodeId)>,
     /// Packed U8 quant blobs, drained into [`crate::BuiltModel::typed_params`].
     pub typed_params: Vec<(String, Vec<u8>, DType)>,
-    /// `RLX_WEIGHT_STORAGE`, else f32.
-    pub weight_storage: crate::WeightStorage,
     /// Trap: a second `take_packed` on a consuming loader sees `None` and would wrongly fall back to F32, so a shared projection reuses this entry.
     pub packed_linears: HashMap<String, (HirNodeId, usize, QuantScheme)>,
 }
 
-impl Default for FlowState {
-    fn default() -> Self {
-        Self {
-            loaded_params: HashMap::new(),
-            side_outputs: Vec::new(),
-            typed_params: Vec::new(),
-            weight_storage: crate::WeightStorage::from_env().unwrap_or(crate::WeightStorage::F32),
-            packed_linears: HashMap::new(),
-        }
-    }
-}
 
 /// Internal builder context.
 pub struct FlowCtx<'a> {
@@ -67,7 +55,7 @@ impl FlowCtx<'_> {
             .clone())
     }
 
-    /// Load a matmul weight matrix under the flow's [`WeightStorage`](crate::WeightStorage); use for the `B` of a matmul only.
+    /// Load a matmul weight matrix as an f32 param; use for the `B` of a matmul only.
     pub fn load_matrix(&mut self, key: &str, transpose: bool) -> Result<HirNodeId> {
         let hir = self
             .module
@@ -203,14 +191,7 @@ impl FlowCtx<'_> {
     }
 }
 
-impl FlowState {
-    /// The weight storage in force.
-    pub fn weight_storage(&self) -> crate::WeightStorage {
-        self.weight_storage
-    }
-}
-
-/// Load a matmul weight under the flow's [`crate::WeightStorage`]: a rank-2 tensor resolving to f16 / bf16 becomes a param of that dtype, else f32.
+/// Load a matmul weight as an f32 param.
 fn load_matrix_into(
     hir: &mut HirModule,
     params: &mut HashMap<String, Vec<f32>>,
@@ -223,27 +204,8 @@ fn load_matrix_into(
     if let Some(&id) = state.loaded_params.get(&cache_key) {
         return Ok(id);
     }
-    let stored = weights.stored_dtype(key);
-    let dtype = state.weight_storage().resolve(stored);
-    if matches!(dtype, DType::F16 | DType::BF16) && stored == Some(dtype) {
-        if let Some((bytes, shape)) = weights.take_half(key, transpose)? {
-            anyhow::ensure!(
-                shape.len() == 2 && bytes.len() == 2 * shape.iter().product::<usize>(),
-                "take_half `{key}`: {} bytes for shape {shape:?}",
-                bytes.len()
-            );
-            let id = hir.param(key, Shape::new(&shape, dtype));
-            state.typed_params.push((key.to_string(), bytes, dtype));
-            state.loaded_params.insert(cache_key, id);
-            return Ok(id);
-        }
-    }
     let (data, shape) = weights.take(key, transpose)?;
-    let half = matches!(dtype, DType::F16 | DType::BF16) && shape.len() == 2;
-    let id = hir.param(
-        key,
-        Shape::new(&shape, if half { dtype } else { DType::F32 }),
-    );
+    let id = hir.param(key, Shape::new(&shape, DType::F32));
     params.insert(key.to_string(), data);
     state.loaded_params.insert(cache_key, id);
     Ok(id)
