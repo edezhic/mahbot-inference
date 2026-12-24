@@ -2712,8 +2712,8 @@ pub fn matmul_coop_f32_portable_kernel(device: &wgpu::Device) -> Option<&'static
         .as_ref()
 }
 
-fn coop_f16_vk_device_ready(device: &wgpu::Device) -> bool {
-    if mahbot_rlx_ir::env::flag("RLX_WGPU_COOP_F16_VK_DISABLE")
+pub(crate) fn coop_f16_vk_device_ready(device: &wgpu::Device) -> bool {
+    if mahbot_rlx_ir::env::flag("RLX_WGPU_NO_COOP_F16_VK")
         || !mahbot_rlx_ir::env::flag("RLX_WGPU_COOP_F16_VK_ENABLE")
     {
         return false;

@@ -1961,23 +1961,10 @@ pub(crate) fn prepare_arena_copy(
 /// `coopMultiplyAdd` interact with strided arena buffers on non-Apple drivers — and needs a focused
 /// reproducer before it can be fixed in `mahbot-rlx-wgpu`.
 fn coop_f16_vk_eligible(dev: &wgpu::Device, m: u32, k: u32, n: u32) -> bool {
-    if mahbot_rlx_ir::env::flag("RLX_WGPU_NO_COOP_F16_VK")
-        || mahbot_rlx_ir::env::flag("RLX_WGPU_COOP_F16_VK_DISABLE")
-    {
-        return false;
-    }
-    if !mahbot_rlx_ir::env::flag("RLX_WGPU_COOP_F16_VK_ENABLE") {
-        return false;
-    }
     m.is_multiple_of(16)
         && k.is_multiple_of(16)
         && n.is_multiple_of(16)
-        && dev
-            .features()
-            .contains(wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX)
-        && dev.features().contains(wgpu::Features::SHADER_F16)
-        && crate::device::coop_discrete_backend()
-        && crate::device::coop_f16_16x16_supported()
+        && crate::kernels::coop_f16_vk_device_ready(dev)
 }
 
 fn dispatch_wide_f32_matmul(

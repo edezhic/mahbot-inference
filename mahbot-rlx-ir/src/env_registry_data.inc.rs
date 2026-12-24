@@ -796,14 +796,6 @@
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
-        name: "RLX_WGPU_COOP_F16_VK_DISABLE",
-        group: "wgpu",
-        summary: "Disable f16 cooperative-matrix matmul on Vulkan",
-        kind: EnvKind::Bool,
-        stability: EnvStability::Bisect,
-        layer: EnvLayer::Backend("wgpu"),
-    },
-    EnvVarEntry {
         name: "RLX_WGPU_COOP_F16_VK_ENABLE",
         group: "wgpu",
         summary: "Re-enable f16 cooperative-matrix matmul on Vulkan (at your risk)",
