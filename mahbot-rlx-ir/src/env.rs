@@ -345,7 +345,12 @@ pub fn parse_or<T: FromStr>(key: &str, default: T) -> T {
     with_value(key, |v| v.and_then(|s| s.parse().ok())).unwrap_or(default)
 }
 
-fn truthy(v: &str) -> bool {
+/// Loose truthiness rule behind [`flag`] and [`flag_or`].
+///
+/// Surrounding whitespace is trimmed and tokens are compared ASCII-case-insensitively:
+/// empty, `0`, `false`, `off` and `no` are false; `1`, `true`, `yes`, `on` and any
+/// non-zero all-digit value are true; any other non-empty value also counts as true.
+pub fn truthy(v: &str) -> bool {
     let s = v.trim();
     if s.is_empty() {
         return false;

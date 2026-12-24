@@ -824,12 +824,8 @@ impl Transcriber {
         let tiling = tile_indexed(&plan.pieces, audio16.len());
         let plan_ms = t_plan.ms();
 
-        let split = std::env::var("MAHBOT_PHASE_SPLIT").is_ok_and(|v| {
-            !matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "" | "0" | "false" | "off" | "no"
-            )
-        });
+        let split =
+            std::env::var("MAHBOT_PHASE_SPLIT").is_ok_and(|v| mahbot_rlx_ir::env::truthy(&v));
         let (passes_before, tokens_before) = (lanes::passes(), lanes::tokens());
         let Pieces {
             walk,
