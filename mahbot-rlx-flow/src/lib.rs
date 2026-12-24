@@ -9,7 +9,6 @@ mod context;
 mod dsl;
 mod flow;
 mod layer;
-pub mod rope;
 mod stage;
 mod stage_contract;
 pub mod storage;
@@ -24,12 +23,6 @@ pub use blocks::{BertEncoderLayerSpec, BertEncoderLayerStage, BertQkvStyle};
 pub use context::{FlowCtx, FlowState, f64_format};
 pub use flow::{BuiltModel, ModelFlow};
 pub use layer::LayerStack;
-pub use rope::{
-    Llama3Scaling, YarnScaling, build_default_tables, build_mrope_tables, build_mrope_text_tables,
-    build_tables, build_yarn_tables, default_inv_freq, llama3_scaled_inv_freq,
-    mrope_row_for_sections, mrope_row_for_sections_ex, mrope_section_for_pair, mrope_sections4,
-    ntk_scaled_inv_freq, yarn_mscale, yarn_scaled_inv_freq,
-};
 pub use stage::FlowStage;
 pub use stage_contract::{DynStage, LayerStage, StageArtifacts};
 pub use storage::{WEIGHT_STORAGE_ENV, WeightStorage};

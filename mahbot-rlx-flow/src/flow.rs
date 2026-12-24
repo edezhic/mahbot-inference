@@ -7,7 +7,6 @@
 use std::collections::HashMap;
 
 use anyhow::Result;
-use mahbot_rlx_ir::hir::HirModule;
 use mahbot_rlx_ir::{Graph, GraphModule, GraphStage, Shape, hir_to_graph};
 
 use crate::context::{FlowCtx, FlowState};
@@ -96,7 +95,6 @@ impl ModelFlow {
             module,
             params,
             typed_params,
-            primary_shape: primary.shape,
             share_past_generated: self.share_past_generated,
         })
     }
@@ -112,18 +110,9 @@ pub struct BuiltModel {
     pub params: HashMap<String, Vec<f32>>,
     /// Packed U8 params attached after compile via `set_param_typed`.
     pub typed_params: Vec<(String, Vec<u8>, mahbot_rlx_ir::DType)>,
-    primary_shape: Shape,
 }
 
 impl BuiltModel {
-    pub fn primary_shape(&self) -> &Shape {
-        &self.primary_shape
-    }
-
-    pub fn into_hir(self) -> Option<HirModule> {
-        self.module.into_hir()
-    }
-
     pub fn into_graph(self) -> Result<Graph> {
         if self.module.stage() == GraphStage::Hir {
             let hir = self
@@ -195,13 +184,13 @@ mod tests {
     #[test]
     fn packed_linear_emits_dequant_matmul() {
         let built = packed_flow("packed_smoke", false);
-        let ps = built.primary_shape();
-        assert_eq!(ps.rank(), 3);
-        assert_eq!(ps.dim(2).unwrap_static(), 8);
         assert_eq!(built.typed_params.len(), 1);
         assert_eq!(built.typed_params[0].2, DType::U8);
         assert_eq!(built.typed_params[0].1.len(), 8 * 144);
-        let hir = built.into_hir().unwrap();
+        let hir = built.module.into_hir().unwrap();
+        let ps = hir.node(hir.outputs[0]).shape.clone();
+        assert_eq!(ps.rank(), 3);
+        assert_eq!(ps.dim(2).unwrap_static(), 8);
         let has_dqmm = hir
             .nodes()
             .iter()
