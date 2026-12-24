@@ -215,7 +215,8 @@ fn run_copy_then_mel() {
     );
 }
 
-const COUNTER_PREFIX: &str = "[wgpu-counters] steps=2 host=0 tail_host=1 uniforms=1 bind_groups=1";
+const COUNTER_PREFIX: &str =
+    "[wgpu-counters] steps=2 host=0 tail_host=1 uniforms=1 bind_groups=1 final_gpu_ui=1";
 
 #[test]
 fn hosted_audio_steps_are_walked_only_where_the_route_can_reach_them() {

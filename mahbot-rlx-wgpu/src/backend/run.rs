@@ -722,13 +722,11 @@ impl WgpuExecutable {
         if need_uniform_writes {
             let mut gpu_ui = 0usize;
             for (step_i, step) in self.schedule.iter().enumerate() {
-                if step_runs_on_host(step) {
+                if !step_owns_slot(step) {
                     continue;
                 }
                 if self.static_once_done && self.static_once_steps.contains(&step_i) {
-                    if step_owns_slot(step) {
-                        gpu_ui += 1;
-                    }
+                    gpu_ui += 1;
                     continue;
                 }
                 if mahbot_rlx_ir::env::var("RLX_DBG_STEP").is_some() {
@@ -1332,9 +1330,7 @@ impl WgpuExecutable {
                     }
                     Step::WgpuGpuKernel { .. } => {}
                 }
-                if step_owns_slot(step) {
-                    gpu_ui += 1;
-                }
+                gpu_ui += 1;
             }
             if mahbot_rlx_ir::env::flag("RLX_WGPU_DBG_COUNTERS") {
                 let host = self

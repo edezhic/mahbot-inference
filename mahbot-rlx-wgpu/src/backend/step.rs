@@ -1178,13 +1178,13 @@ pub(crate) fn step_is_tail_host(step: &Step) -> bool {
     matches!(step, Step::WelchPeaksHost { .. } | Step::LogMelHost { .. })
 }
 
-/// Whether a device step owns a slot in an executable's `uniforms` and `bind_groups`: every step
-/// that does not run on the host. The run loop advances `gpu_ui` for every step it dispatches or
-/// skips at this run's extent (whose pre-built bind group still occupies its index), but not for a
-/// `step_is_tail_host` step, which it passes over at the top of the pass — that is safe because the
-/// placement guard admits such a step only as the schedule's last, so no later step's index moves.
+/// Whether a step owns a slot in an executable's `uniforms` and `bind_groups`: every step that
+/// neither runs on the host nor is a `step_is_tail_host` step, which lowering gives no slot and
+/// the encode pass passes over at the top. The pre-pass uniform write and `set_sample_seeds`
+/// advance `gpu_ui` on exactly these steps; the placement guard admits a tail-host step only as
+/// the schedule's last, so no later step's index moves.
 pub(crate) fn step_owns_slot(step: &Step) -> bool {
-    !step_runs_on_host(step)
+    !step_runs_on_host(step) && !step_is_tail_host(step)
 }
 
 pub(crate) fn step_runs_on_host(step: &Step) -> bool {
