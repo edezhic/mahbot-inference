@@ -455,6 +455,82 @@ fn expand_swiglu(
     out.binary(BinaryOp::Mul, up, silu_g, out_shape.clone())
 }
 
+/// Bias-folded matmul with an optional trailing activation. Unfolded, it emits
+/// `matmul → add → activation` in that order; folded, the policy collapses the
+/// epilogue into one `FusedMatMulBiasAct`.
+fn matmul_bias_act(
+    out: &mut Graph,
+    policy: &dyn DecomposePolicy,
+    a: NodeId,
+    w: NodeId,
+    bias: Option<NodeId>,
+    shape: Shape,
+    activation: Option<Activation>,
+) -> NodeId {
+    if let Some(b) = bias {
+        if policy.fold_matmul_bias_act() {
+            return out.fused_matmul_bias_act(a, w, b, activation, shape);
+        }
+    }
+    let mm = out.matmul(a, w, shape.clone());
+    let mm = match bias {
+        Some(b) => out.binary(BinaryOp::Add, mm, b, shape.clone()),
+        None => mm,
+    };
+    match activation {
+        Some(act) => out.activation(act, mm, shape),
+        None => mm,
+    }
+}
+
+/// `[B, S, H·D] → [B, H, S, D]`: reshape then transpose heads ahead of sequence.
+fn to_bhsd(
+    out: &mut Graph,
+    t: NodeId,
+    batch: usize,
+    seq: usize,
+    heads: usize,
+    hd: usize,
+    dtype: DType,
+) -> NodeId {
+    let r = out.reshape(
+        t,
+        vec![batch as i64, seq as i64, heads as i64, hd as i64],
+        Shape::new(&[batch, seq, heads, hd], dtype),
+    );
+    out.add_node(
+        Op::Transpose {
+            perm: vec![0, 2, 1, 3],
+        },
+        vec![r],
+        Shape::new(&[batch, heads, seq, hd], dtype),
+    )
+}
+
+/// `[B, H, S, D] → [B, S, H·D]`: the inverse of [`to_bhsd`].
+fn from_bhsd(
+    out: &mut Graph,
+    t: NodeId,
+    batch: usize,
+    seq: usize,
+    heads: usize,
+    hd: usize,
+    out_shape: Shape,
+) -> NodeId {
+    let bsd = out.add_node(
+        Op::Transpose {
+            perm: vec![0, 2, 1, 3],
+        },
+        vec![t],
+        Shape::new(&[batch, seq, heads, hd], out_shape.dtype()),
+    );
+    out.reshape(
+        bsd,
+        vec![batch as i64, seq as i64, (heads * hd) as i64],
+        out_shape,
+    )
+}
+
 fn expand_fab(
     out: &mut Graph,
     src_graph: &Graph,
@@ -493,21 +569,15 @@ fn expand_fab(
         (usize::MAX, usize::MAX)
     };
 
-    // Fold bias into the matmul epilogue when the backend lowers it natively.
-    let qkv = if has_bias {
-        if policy.fold_matmul_bias_act() {
-            out.add_node(
-                Op::FusedMatMulBiasAct { activation: None },
-                vec![inputs[0], inputs[1], inputs[qkv_b_idx]],
-                qkv_shape.clone(),
-            )
-        } else {
-            let qkv = out.matmul(inputs[0], inputs[1], qkv_shape.clone());
-            out.binary(BinaryOp::Add, qkv, inputs[qkv_b_idx], qkv_shape.clone())
-        }
-    } else {
-        out.matmul(inputs[0], inputs[1], qkv_shape.clone())
-    };
+    let qkv = matmul_bias_act(
+        out,
+        policy,
+        inputs[0],
+        inputs[1],
+        has_bias.then(|| inputs[qkv_b_idx]),
+        qkv_shape,
+        None,
+    );
 
     let q = out.add_node(
         Op::Narrow {
@@ -539,23 +609,9 @@ fn expand_fab(
 
     // Rope requires rank-4 [B, H, S, D]; only the no-rope path can stay rank-3.
     let attn = if has_rope || !policy.attention_accepts_rank3() {
-        let to_bhsd = |out: &mut Graph, t: NodeId| -> NodeId {
-            let r = out.reshape(
-                t,
-                vec![batch as i64, seq as i64, num_heads as i64, head_dim as i64],
-                Shape::new(&[batch, seq, num_heads, head_dim], dtype),
-            );
-            out.add_node(
-                Op::Transpose {
-                    perm: vec![0, 2, 1, 3],
-                },
-                vec![r],
-                bhsd_shape.clone(),
-            )
-        };
-        let mut q4 = to_bhsd(out, q);
-        let mut k4 = to_bhsd(out, k);
-        let v4 = to_bhsd(out, v);
+        let mut q4 = to_bhsd(out, q, batch, seq, num_heads, head_dim, dtype);
+        let mut k4 = to_bhsd(out, k, batch, seq, num_heads, head_dim, dtype);
+        let v4 = to_bhsd(out, v, batch, seq, num_heads, head_dim, dtype);
 
         if has_rope {
             q4 = out.add_node(
@@ -578,69 +634,22 @@ fn expand_fab(
             );
         }
 
-        let attn_4d = out.add_node(
-            Op::Attention {
-                num_heads,
-                head_dim,
-                v_head_dim: None,
-                mask_kind: mahbot_rlx_ir::op::MaskKind::Custom,
-                score_scale: None,
-                attn_logit_softcap: None,
-                kv_pack: None,
-            },
-            vec![q4, k4, v4, inputs[3]],
-            bhsd_shape.clone(),
-        );
-
-        // [B, H, S, D] → [B, S, H, D] → [B, S, H*D].
-        let bsd = out.add_node(
-            Op::Transpose {
-                perm: vec![0, 2, 1, 3],
-            },
-            vec![attn_4d],
-            Shape::new(&[batch, seq, num_heads, head_dim], dtype),
-        );
-        out.reshape(
-            bsd,
-            vec![batch as i64, seq as i64, inner as i64],
-            proj_shape.clone(),
-        )
+        let attn_4d = out.attention(q4, k4, v4, inputs[3], num_heads, head_dim, bhsd_shape);
+        from_bhsd(out, attn_4d, batch, seq, num_heads, head_dim, proj_shape)
     } else {
         // Rank-3 in, rank-3 out (BERT-style, no rope).
-        out.add_node(
-            Op::Attention {
-                num_heads,
-                head_dim,
-                v_head_dim: None,
-                mask_kind: mahbot_rlx_ir::op::MaskKind::Custom,
-                score_scale: None,
-                attn_logit_softcap: None,
-                kv_pack: None,
-            },
-            vec![q, k, v, inputs[3]],
-            proj_shape.clone(),
-        )
+        out.attention(q, k, v, inputs[3], num_heads, head_dim, proj_shape)
     };
 
-    if has_bias {
-        if policy.fold_matmul_bias_act() {
-            out.add_node(
-                Op::FusedMatMulBiasAct { activation: None },
-                vec![attn, inputs[2], inputs[out_b_idx]],
-                out_shape.clone(),
-            )
-        } else {
-            let out_proj = out.matmul(attn, inputs[2], out_shape.clone());
-            out.binary(
-                BinaryOp::Add,
-                out_proj,
-                inputs[out_b_idx],
-                out_shape.clone(),
-            )
-        }
-    } else {
-        out.matmul(attn, inputs[2], out_shape.clone())
-    }
+    matmul_bias_act(
+        out,
+        policy,
+        attn,
+        inputs[2],
+        has_bias.then(|| inputs[out_b_idx]),
+        out_shape.clone(),
+        None,
+    )
 }
 
 fn expand_ftl(
@@ -722,21 +731,7 @@ fn expand_ftl(
     let proj_shape = Shape::new(&[batch, seq, inner], dtype);
     let qkv_shape = Shape::new(&[batch, seq, 3 * inner], dtype);
 
-    let qkv = match qkv_b {
-        Some(b) => {
-            if policy.fold_matmul_bias_act() {
-                out.add_node(
-                    Op::FusedMatMulBiasAct { activation: None },
-                    vec![hidden, qkv_w, b],
-                    qkv_shape.clone(),
-                )
-            } else {
-                let qkv = out.matmul(hidden, qkv_w, qkv_shape.clone());
-                out.binary(BinaryOp::Add, qkv, b, qkv_shape.clone())
-            }
-        }
-        None => out.matmul(hidden, qkv_w, qkv_shape.clone()),
-    };
+    let qkv = matmul_bias_act(out, policy, hidden, qkv_w, qkv_b, qkv_shape, None);
     let q = out.add_node(
         Op::Narrow {
             axis: 2,
@@ -767,80 +762,17 @@ fn expand_ftl(
 
     // BERT-style: no Rope, so rank-3 attention is possible.
     let attn = if policy.attention_accepts_rank3() {
-        out.add_node(
-            Op::Attention {
-                num_heads,
-                head_dim,
-                v_head_dim: None,
-                mask_kind: mahbot_rlx_ir::op::MaskKind::Custom,
-                score_scale: None,
-                attn_logit_softcap: None,
-                kv_pack: None,
-            },
-            vec![q, k, v, mask],
-            proj_shape.clone(),
-        )
+        out.attention(q, k, v, mask, num_heads, head_dim, proj_shape)
     } else {
         let bhsd = Shape::new(&[batch, num_heads, seq, head_dim], dtype);
-        let to_bhsd = |out: &mut Graph, t: NodeId| -> NodeId {
-            let r = out.reshape(
-                t,
-                vec![batch as i64, seq as i64, num_heads as i64, head_dim as i64],
-                Shape::new(&[batch, seq, num_heads, head_dim], dtype),
-            );
-            out.add_node(
-                Op::Transpose {
-                    perm: vec![0, 2, 1, 3],
-                },
-                vec![r],
-                bhsd.clone(),
-            )
-        };
-        let q = to_bhsd(out, q);
-        let k = to_bhsd(out, k);
-        let v = to_bhsd(out, v);
-        let attn_4d = out.add_node(
-            Op::Attention {
-                num_heads,
-                head_dim,
-                v_head_dim: None,
-                mask_kind: mahbot_rlx_ir::op::MaskKind::Custom,
-                score_scale: None,
-                attn_logit_softcap: None,
-                kv_pack: None,
-            },
-            vec![q, k, v, mask],
-            bhsd.clone(),
-        );
-        let attn_bsd = out.add_node(
-            Op::Transpose {
-                perm: vec![0, 2, 1, 3],
-            },
-            vec![attn_4d],
-            Shape::new(&[batch, seq, num_heads, head_dim], dtype),
-        );
-        out.reshape(
-            attn_bsd,
-            vec![batch as i64, seq as i64, inner as i64],
-            proj_shape.clone(),
-        )
+        let q = to_bhsd(out, q, batch, seq, num_heads, head_dim, dtype);
+        let k = to_bhsd(out, k, batch, seq, num_heads, head_dim, dtype);
+        let v = to_bhsd(out, v, batch, seq, num_heads, head_dim, dtype);
+        let attn_4d = out.attention(q, k, v, mask, num_heads, head_dim, bhsd);
+        from_bhsd(out, attn_4d, batch, seq, num_heads, head_dim, proj_shape)
     };
 
-    let attn_out = match out_b {
-        Some(b) => {
-            if policy.fold_matmul_bias_act() {
-                out.add_node(
-                    Op::FusedMatMulBiasAct { activation: None },
-                    vec![attn, out_w, b],
-                    out_shape.clone(),
-                )
-            } else {
-                let attn_out = out.matmul(attn, out_w, out_shape.clone());
-                out.binary(BinaryOp::Add, attn_out, b, out_shape.clone())
-            }
-        }
-        None => out.matmul(attn, out_w, out_shape.clone()),
-    };
+    let attn_out = matmul_bias_act(out, policy, attn, out_w, out_b, out_shape.clone(), None);
 
     let h1 = if policy.fold_residual_ln() {
         out.add_node(
@@ -868,42 +800,8 @@ fn expand_ftl(
     let inter_dim = fc1_w_shape[1].unwrap_static();
     let inter_shape = Shape::new(&[batch, seq, inter_dim], dtype);
     // The activation rides the matmul epilogue when it is folded.
-    let fc1_act = match fc1_b {
-        Some(b) => {
-            if policy.fold_matmul_bias_act() {
-                out.add_node(
-                    Op::FusedMatMulBiasAct {
-                        activation: Some(activation),
-                    },
-                    vec![h1, fc1_w, b],
-                    inter_shape.clone(),
-                )
-            } else {
-                let fc1_out = out.matmul(h1, fc1_w, inter_shape.clone());
-                let fc1_out = out.binary(BinaryOp::Add, fc1_out, b, inter_shape.clone());
-                out.activation(activation, fc1_out, inter_shape.clone())
-            }
-        }
-        None => {
-            let fc1_out = out.matmul(h1, fc1_w, inter_shape.clone());
-            out.activation(activation, fc1_out, inter_shape.clone())
-        }
-    };
-    let ffn_out = match fc2_b {
-        Some(b) => {
-            if policy.fold_matmul_bias_act() {
-                out.add_node(
-                    Op::FusedMatMulBiasAct { activation: None },
-                    vec![fc1_act, fc2_w, b],
-                    out_shape.clone(),
-                )
-            } else {
-                let fc2_out = out.matmul(fc1_act, fc2_w, out_shape.clone());
-                out.binary(BinaryOp::Add, fc2_out, b, out_shape.clone())
-            }
-        }
-        None => out.matmul(fc1_act, fc2_w, out_shape.clone()),
-    };
+    let fc1_act = matmul_bias_act(out, policy, h1, fc1_w, fc1_b, inter_shape, Some(activation));
+    let ffn_out = matmul_bias_act(out, policy, fc1_act, fc2_w, fc2_b, out_shape.clone(), None);
 
     if policy.fold_residual_ln() {
         out.add_node(
@@ -1207,24 +1105,9 @@ fn expand_attention_rank3(
             out_shape.clone(),
         )
     } else {
-        let to_bhsd = |out: &mut Graph, x: NodeId, seq: usize| -> NodeId {
-            let r = out.reshape(
-                x,
-                vec![batch as i64, seq as i64, num_heads as i64, head_dim as i64],
-                Shape::new(&[batch, seq, num_heads, head_dim], dtype),
-            );
-            out.add_node(
-                Op::Transpose {
-                    perm: vec![0, 2, 1, 3],
-                },
-                vec![r],
-                Shape::new(&[batch, num_heads, seq, head_dim], dtype),
-            )
-        };
-
-        let q4 = to_bhsd(out, new_inputs[0], seq_q);
-        let k4 = to_bhsd(out, new_inputs[1], seq_k);
-        let v4 = to_bhsd(out, new_inputs[2], seq_k);
+        let q4 = to_bhsd(out, new_inputs[0], batch, seq_q, num_heads, head_dim, dtype);
+        let k4 = to_bhsd(out, new_inputs[1], batch, seq_k, num_heads, head_dim, dtype);
+        let v4 = to_bhsd(out, new_inputs[2], batch, seq_k, num_heads, head_dim, dtype);
 
         let bhsd = Shape::new(&[batch, num_heads, seq_q, head_dim], dtype);
         let mut attn_inputs = vec![q4, k4, v4];
@@ -1287,16 +1170,13 @@ fn expand_attention_rank3(
         );
 
         // Inverse: [B, H, S, D] → [B, S, H, D] → [B, S, H*D].
-        let bsd = out.add_node(
-            Op::Transpose {
-                perm: vec![0, 2, 1, 3],
-            },
-            vec![attn_4d],
-            Shape::new(&[batch, seq_q, num_heads, head_dim], dtype),
-        );
-        out.reshape(
-            bsd,
-            vec![batch as i64, seq_q as i64, (num_heads * head_dim) as i64],
+        from_bhsd(
+            out,
+            attn_4d,
+            batch,
+            seq_q,
+            num_heads,
+            head_dim,
             out_shape.clone(),
         )
     }
