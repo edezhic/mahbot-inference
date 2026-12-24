@@ -4,8 +4,8 @@
 
 //! Backend registry — a single registration point for all backends.
 
+use crate::Device;
 use crate::backend::Backend;
-use mahbot_rlx_driver::Device;
 use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock};
 

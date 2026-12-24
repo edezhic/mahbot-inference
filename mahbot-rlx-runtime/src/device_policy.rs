@@ -4,7 +4,7 @@
 
 //! Backend allowlists, env-driven defaults and selection introspection; a policy resolves per compile and never switches mid-run.
 
-use mahbot_rlx_driver::Device;
+use crate::Device;
 use mahbot_rlx_ir::Graph;
 
 use crate::cost::fastest_device_for_with_policy;

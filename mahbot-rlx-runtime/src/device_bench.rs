@@ -4,7 +4,7 @@
 
 //! Warm-all and micro-benchmark helpers for backend ranking.
 
-use mahbot_rlx_driver::Device;
+use crate::Device;
 use mahbot_rlx_ir::Tick;
 
 use crate::graph_devices::GraphDevices;

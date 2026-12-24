@@ -564,14 +564,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mahbot-rlx-driver"
-version = "0.4.0"
-dependencies = [
- "half",
- "mahbot-rlx-ir",
-]
-
-[[package]]
 name = "mahbot-rlx-fastmath"
 version = "0.4.0"
 dependencies = [
@@ -669,7 +661,6 @@ dependencies = [
  "half",
  "mahbot-rlx-compile",
  "mahbot-rlx-cpu",
- "mahbot-rlx-driver",
  "mahbot-rlx-flow",
  "mahbot-rlx-fusion",
  "mahbot-rlx-gguf",

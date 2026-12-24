@@ -2,9 +2,9 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use super::*;
+use crate::arena::{read_typed_to_f32, write_typed_from_f32};
 use mahbot_rlx_compile::memory::{self, MemoryPlan};
 use mahbot_rlx_cpu::{arena::Arena, thunk};
-use mahbot_rlx_driver::arena::{read_typed_to_f32, write_typed_from_f32};
 use mahbot_rlx_ir::{DType, NodeId, Op};
 use std::num::NonZeroUsize;
 
@@ -46,7 +46,7 @@ impl Backend for CpuBackend {
         let mut compile_opts = options.clone();
         compile_opts.arena_alignment = cfg.arena_alignment;
         let compile_result = crate::stages::compile_graph_stages_for_backend(
-            mahbot_rlx_driver::Device::Cpu,
+            crate::Device::Cpu,
             graph,
             &compile_opts,
             mahbot_rlx_cpu::SUPPORTED_OPS,

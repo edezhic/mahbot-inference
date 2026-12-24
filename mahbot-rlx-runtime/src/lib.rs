@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! RLX Runtime — the user-facing API. A param-sharing scope shares read-only weights between the executables compiled inside it.
+//!
+//! The `mahbot-rlx-ir → backends → mahbot-rlx-runtime` chain stays strictly one-way.
 
 pub fn set_param_sharing_scope(label: &str) {
     #[cfg(feature = "gpu")]
@@ -38,6 +40,7 @@ pub fn with_param_sharing_scope<R>(label: &str, f: impl FnOnce() -> R) -> R {
     out
 }
 
+pub mod arena;
 pub mod backend;
 pub mod binding_limit;
 pub mod capabilities;
@@ -45,6 +48,7 @@ pub mod compiled;
 pub mod cost;
 mod cpu_low_precision;
 mod deferred;
+pub mod device;
 pub mod device_bench;
 pub mod device_ext;
 pub mod device_policy;
@@ -69,6 +73,7 @@ pub use binding_limit::{
 pub use capabilities::ExecutableCapabilities;
 pub use compiled::CompiledGraph;
 pub use cost::fastest_device_for;
+pub use device::{Device, DeviceFromStrError};
 pub use device_bench::{DeviceBenchResult, benchmark_devices, warm_all};
 pub use device_ext::{
     available_devices, devices_for, dispatch_report_for_device,
@@ -89,7 +94,6 @@ pub use io_check::{IoError, TensorInfo};
 pub use mahbot_rlx_compile::CapacityRefusal;
 /// Native low-precision GEMM config for [`CompileOptions::scaled_quant`].
 pub use mahbot_rlx_compile::scaled_quant_insert::ScaledQuantConfig;
-pub use mahbot_rlx_driver::Device;
 pub use options::{CompileOptions, HalfCasts};
 pub use precision::Precision;
 pub use registry::{BackendFactory, backend_for, register_backend, registered_devices};

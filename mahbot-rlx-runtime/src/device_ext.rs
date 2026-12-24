@@ -2,9 +2,9 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Engine-layer extensions for [`mahbot_rlx_driver::Device`].
+//! Engine-layer extensions for [`crate::Device`].
 
-use mahbot_rlx_driver::Device;
+use crate::Device;
 use mahbot_rlx_ir::{Graph, Op};
 
 use crate::CompileOptions;

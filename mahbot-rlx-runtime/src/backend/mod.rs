@@ -725,7 +725,7 @@ pub trait Backend: Send + Sync {
     fn compile_hir(
         &self,
         hir: HirModule,
-        device: mahbot_rlx_driver::Device,
+        device: crate::Device,
         options: &CompileOptions,
     ) -> Result<Box<dyn ExecutableGraph>, mahbot_rlx_ir::hir::LowerError> {
         let result = crate::stages::compile_hir_stages(device, hir, options)?;
@@ -737,7 +737,7 @@ pub trait Backend: Send + Sync {
     fn compile_module(
         &self,
         module: mahbot_rlx_ir::GraphModule,
-        device: mahbot_rlx_driver::Device,
+        device: crate::Device,
         options: &CompileOptions,
     ) -> Result<Box<dyn ExecutableGraph>, mahbot_rlx_ir::hir::LowerError> {
         let result = crate::stages::compile_module_stages(device, module, options)?;
@@ -811,7 +811,7 @@ fn declared_output_dtypes(
 pub fn compile_hir(
     backend: &dyn Backend,
     hir: HirModule,
-    device: mahbot_rlx_driver::Device,
+    device: crate::Device,
     options: &CompileOptions,
 ) -> Result<Box<dyn ExecutableGraph>, mahbot_rlx_ir::hir::LowerError> {
     backend.compile_hir(hir, device, options)
@@ -821,7 +821,7 @@ pub fn compile_hir(
 pub fn compile_module(
     backend: &dyn Backend,
     module: mahbot_rlx_ir::GraphModule,
-    device: mahbot_rlx_driver::Device,
+    device: crate::Device,
     options: &CompileOptions,
 ) -> Result<Box<dyn ExecutableGraph>, mahbot_rlx_ir::hir::LowerError> {
     backend.compile_module(module, device, options)

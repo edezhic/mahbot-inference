@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Whether a graph keeps its arena in one buffer binding, and the arithmetic that decides it.
-use mahbot_rlx_driver::Device;
+use crate::Device;
 use mahbot_rlx_ir::Graph;
 
 pub fn device_binding_limit(device: Device) -> Option<u64> {

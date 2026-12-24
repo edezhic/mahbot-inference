@@ -29,7 +29,7 @@ impl Device {
         }
     }
 
-    /// All variants; pair with `mahbot_rlx_runtime::available_devices()` to filter.
+    /// All variants; pair with [`crate::available_devices()`] to filter.
     pub fn all() -> &'static [Device] {
         &[Device::Cpu, Device::Gpu]
     }

@@ -4,11 +4,11 @@
 
 //! Session — the main entry point for compiling and executing graphs.
 
+use crate::Device;
 use crate::backend::Backend;
 use crate::compiled::CompiledGraph;
 use crate::precision::Precision;
 use mahbot_rlx_compile::PrecisionPolicy;
-use mahbot_rlx_driver::Device;
 use mahbot_rlx_ir::Graph;
 use mahbot_rlx_ir::GraphModule;
 use mahbot_rlx_ir::hir::HirModule;

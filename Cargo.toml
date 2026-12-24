@@ -9,7 +9,6 @@ members = [
     "mahbot-rlx-fusion",
     "mahbot-rlx-unfuse",
     "mahbot-rlx-compile",
-    "mahbot-rlx-driver",
     "mahbot-rlx-runtime",
     # The two devices one run picks between, and the GPU support they keep.
     "mahbot-rlx-cpu",
@@ -46,7 +45,6 @@ mahbot-rlx-flow = { path = "mahbot-rlx-flow", version = "0.4.0" }
 mahbot-rlx-fusion = { path = "mahbot-rlx-fusion", version = "0.4.0" }
 mahbot-rlx-unfuse = { path = "mahbot-rlx-unfuse", version = "0.4.0" }
 mahbot-rlx-compile = { path = "mahbot-rlx-compile", version = "0.4.0" }
-mahbot-rlx-driver = { path = "mahbot-rlx-driver", version = "0.4.0" }
 mahbot-rlx-runtime = { path = "mahbot-rlx-runtime", version = "0.4.0" }
 mahbot-rlx-cpu = { path = "mahbot-rlx-cpu", version = "0.4.0" }
 mahbot-rlx-wgpu = { path = "mahbot-rlx-wgpu", version = "0.4.0" }

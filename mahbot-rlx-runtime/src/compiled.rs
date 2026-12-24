@@ -4,8 +4,8 @@
 
 //! Compiled graph — the hot-path execution object.
 
+use crate::Device;
 use crate::backend::ExecutableGraph;
-use mahbot_rlx_driver::Device;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 

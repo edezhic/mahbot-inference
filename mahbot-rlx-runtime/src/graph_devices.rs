@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use mahbot_rlx_driver::Device;
+use crate::Device;
 use mahbot_rlx_ir::{DType, Graph};
 
 use crate::compiled::CompiledGraph;

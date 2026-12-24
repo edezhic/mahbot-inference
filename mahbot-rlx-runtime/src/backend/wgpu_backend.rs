@@ -30,7 +30,7 @@ impl Backend for WgpuBackend {
         let graph = crate::precompile::precompile_cleanup(graph, options);
         let graph = mahbot_rlx_compile::LegalizeBroadcast.run(graph);
         let compile_result = crate::stages::compile_graph_stages_for_backend(
-            mahbot_rlx_driver::Device::Gpu,
+            crate::Device::Gpu,
             graph,
             options,
             mahbot_rlx_wgpu::SUPPORTED_OPS,

@@ -4,8 +4,8 @@
 
 //! Shared HIR → MIR → LIR compile stages for runtime backends.
 
+use crate::Device;
 use mahbot_rlx_compile::{CompilePipeline, CompileResult, FusionTarget};
-use mahbot_rlx_driver::Device;
 use mahbot_rlx_fusion::FusionReport;
 use mahbot_rlx_ir::Graph;
 use mahbot_rlx_ir::GraphModule;

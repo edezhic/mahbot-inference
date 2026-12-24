@@ -4,8 +4,8 @@
 
 //! Dynamic-shape support that works on EVERY backend.
 
+use crate::Device;
 use crate::backend::{Backend, ExecutableGraph};
-use mahbot_rlx_driver::Device;
 use mahbot_rlx_ir::dynamic::{
     infer_bindings_from_f32_inputs, infer_bindings_from_inputs, same_binding, specialize,
 };
