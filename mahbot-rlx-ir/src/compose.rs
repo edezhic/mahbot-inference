@@ -4,7 +4,7 @@
 
 //! Combine graphs into one, and split one graph into several.
 
-use crate::dynamic::{SymAttr, SymDef};
+use crate::dynamic::SymDef;
 use crate::infer_shape::infer_output_shape;
 use crate::{Graph, NodeId, Op, Shape};
 use std::collections::{HashMap, HashSet};
@@ -339,12 +339,6 @@ impl Graph {
             map.push(id);
         }
 
-        let mut sym_attrs = self.sym_attrs().to_vec();
-        sym_attrs.extend(src.sym_attrs().iter().map(|attr| SymAttr {
-            node: map[attr.node.0 as usize],
-            ..attr.clone()
-        }));
-        self.set_sym_attrs(sym_attrs);
         self.set_sym_defs(sym_defs);
 
         let vars = src
@@ -377,12 +371,6 @@ impl Graph {
             map[node.id.0 as usize] = Some(g.add_node_like(node, inputs));
         }
         g.outputs = outputs.iter().map(|o| map[o.0 as usize].unwrap()).collect();
-        g.set_sym_attrs(
-            self.sym_attrs()
-                .iter()
-                .filter_map(|a| map[a.node.0 as usize].map(|node| SymAttr { node, ..a.clone() }))
-                .collect(),
-        );
         g.set_sym_defs(self.sym_defs().to_vec());
         let vars = self
             .vars()
@@ -616,15 +604,6 @@ impl Graph {
                 }
             }
             g.outputs = outs;
-            g.set_sym_attrs(
-                self.sym_attrs()
-                    .iter()
-                    .filter_map(|a| {
-                        let node = *local.get(&a.node)?;
-                        (!is_leaf(a.node)).then(|| SymAttr { node, ..a.clone() })
-                    })
-                    .collect(),
-            );
             g.set_sym_defs(self.sym_defs().to_vec());
             g.set_vars(
                 self.vars()

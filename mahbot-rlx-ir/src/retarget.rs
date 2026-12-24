@@ -6,7 +6,6 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::dynamic::SymAttr;
 use crate::shape::Dim;
 use crate::{DType, Graph, NodeId, Op, Shape};
 
@@ -64,7 +63,7 @@ pub fn embedding_tables_as(graph: &mut Graph, dtype: DType) -> usize {
     if targets.is_empty() {
         return 0;
     }
-    let rebuilt = crate::stateful::rebuild(graph, |out, _, node, inputs| {
+    let rebuilt = crate::stateful::rebuild(graph, |out, node, inputs| {
         if targets.contains(&node.id) {
             let shape = Shape::from_dims(node.shape.dims(), dtype);
             let id = out.add_node(node.op.clone(), vec![], shape);
@@ -136,7 +135,7 @@ fn before_repeat_kv(g: &Graph, id: NodeId) -> Option<NodeId> {
 
 pub fn gqa_native_attention(graph: &Graph) -> Result<(Graph, usize), String> {
     let mut rewired = 0;
-    let g = crate::stateful::rebuild(graph, |out, _, node, inputs| {
+    let g = crate::stateful::rebuild(graph, |out, node, inputs| {
         let Op::Attention { kv_pack: None, .. } = node.op else {
             return Ok(None);
         };
@@ -192,18 +191,6 @@ pub fn prune(graph: &Graph) -> Graph {
     }
     out.set_outputs(graph.outputs.iter().map(|o| map[o]).collect());
     out.set_vars(graph.vars().iter().map(|(i, o)| (map[i], *o)).collect());
-    out.set_sym_attrs(
-        graph
-            .sym_attrs()
-            .iter()
-            .filter_map(|a| {
-                Some(SymAttr {
-                    node: *map.get(&a.node)?,
-                    ..a.clone()
-                })
-            })
-            .collect(),
-    );
     out.set_sym_defs(graph.sym_defs().to_vec());
     out
 }

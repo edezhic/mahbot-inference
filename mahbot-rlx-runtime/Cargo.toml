@@ -33,7 +33,7 @@ gpu = ["cpu", "dep:mahbot-rlx-wgpu"]
 hand-run = ["gpu"]
 
 [dependencies]
-mahbot-rlx-ir = { workspace = true, features = ["serialize"] }
+mahbot-rlx-ir = { workspace = true }
 mahbot-rlx-driver = { workspace = true }
 mahbot-rlx-cpu = { workspace = true, optional = true }
 mahbot-rlx-wgpu = { workspace = true, optional = true }

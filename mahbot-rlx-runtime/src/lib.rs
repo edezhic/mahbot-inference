@@ -38,7 +38,6 @@ pub fn with_param_sharing_scope<R>(label: &str, f: impl FnOnce() -> R) -> R {
     out
 }
 
-pub mod aot_cache;
 pub mod backend;
 pub mod binding_limit;
 pub mod capabilities;
@@ -62,7 +61,6 @@ pub mod try_compile;
 
 pub use mahbot_rlx_ir::perfetto;
 
-pub use aot_cache::{AotCache, AotCacheError};
 pub use backend::{Backend, ExecutableGraph, compile_hir, compile_module};
 pub use binding_limit::{
     binding_arena_bytes, binding_largest_tensor_bytes, device_binding_limit, device_stripe_reserve,

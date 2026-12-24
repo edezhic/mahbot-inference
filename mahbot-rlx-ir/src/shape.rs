@@ -8,7 +8,6 @@ use crate::DType;
 use smallvec::SmallVec;
 
 /// A single dimension — either a concrete size or a symbolic dynamic dim.
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Dim {
     /// Known at graph construction time.
@@ -46,7 +45,6 @@ impl core::fmt::Display for Dim {
     }
 }
 
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Shape {
     dims: SmallVec<[Dim; 4]>,

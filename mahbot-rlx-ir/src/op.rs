@@ -6,7 +6,6 @@
 
 use crate::DType;
 
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Activation {
     Gelu,
@@ -68,7 +67,6 @@ impl Activation {
     }
 }
 
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BinaryOp {
     Add,
@@ -107,7 +105,6 @@ impl BinaryOp {
     }
 }
 
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CmpOp {
     Eq,
@@ -119,7 +116,6 @@ pub enum CmpOp {
 }
 
 /// ONNX ScatterND `reduction`: `none` overwrites, the rest combine with the existing value (duplicate indices).
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ScatterNdReduction {
     #[default]
@@ -130,8 +126,7 @@ pub enum ScatterNdReduction {
     Min,
 }
 
-/// What kind of attention mask the kernel should apply. New variants go last: bincode stores the declaration order as the discriminant.
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
+/// What kind of attention mask the kernel should apply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MaskKind {
     /// No masking — every position attends to every position.
@@ -148,7 +143,6 @@ pub enum MaskKind {
     Window(usize),
 }
 
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReduceOp {
     Sum,
@@ -160,7 +154,6 @@ pub enum ReduceOp {
 
 /// Parameter-free per-variant discriminant for backend-supported-set checks.
 #[non_exhaustive]
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OpKind {
     Input,
@@ -273,7 +266,6 @@ pub enum OpKind {
 }
 
 /// An operand inside a fused `ChainStep`: either a graph input or an `ElementwiseRegion` input.
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ChainOperand {
     Input(u32),
@@ -281,7 +273,6 @@ pub enum ChainOperand {
 }
 
 /// One step in a fused element-wise chain; each step produces exactly one scalar result per element.
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq)]
 pub enum ChainStep {
     Activation(Activation, ChainOperand),
@@ -292,7 +283,6 @@ pub enum ChainStep {
     Where(ChainOperand, ChainOperand, ChainOperand),
 }
 
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum RegionPrologue {
     #[default]
@@ -301,14 +291,12 @@ pub enum RegionPrologue {
     ResizeNearest2x,
 }
 
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq)]
 pub enum TransformStep {
     ResizeNearest2x(ChainOperand),
 }
 
 /// Pairing convention for `Op::Rope`: families bake the rotation into their weights differently, so the style is explicit.
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum RopeStyle {
     #[default]
@@ -317,7 +305,6 @@ pub enum RopeStyle {
 }
 
 /// Pre-modulation normalization flavor for `Op::AdaLayerNorm`; both normalize over the last axis with no affine.
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum AdaNormKind {
     #[default]
@@ -326,7 +313,6 @@ pub enum AdaNormKind {
 }
 
 /// An operation in the RLX IR graph.
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PadMode {
     Constant(f32),
@@ -344,7 +330,6 @@ pub enum PadMode {
 /// code bytes and then its `head_dim / block` scales, so a reader that has found a head's first
 /// element finds that head's scales a fixed `head_dim` bytes on, whatever row it is in. A block that
 /// did not divide the head width would straddle two heads and the two would have to share a scale.
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct KvPack {
     /// Elements sharing one scale. Divides `head_dim`, so a block never straddles a head.
@@ -403,7 +388,6 @@ impl KvPack {
 }
 
 #[non_exhaustive]
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq)]
 pub enum Op {
     // ── Graph inputs ──
@@ -960,7 +944,6 @@ pub enum Op {
     Fft {
         inverse: bool,
         norm: crate::fft::FftNorm,
-        #[cfg_attr(feature = "serialize", serde(default))]
         algo: crate::fft::FftAlgo,
     },
 
@@ -1898,39 +1881,5 @@ mod arity_tests {
             assert_eq!(op.arity(), want_arity, "arity for {op}");
             assert_eq!(op.num_inputs(), want_count, "num_inputs for {op}");
         }
-    }
-}
-
-#[cfg(test)]
-mod mask_kind_encoding_tests {
-
-    /// bincode encodes the *declaration index* as the discriminant and the LIR AOT cache stores it, so variants are only ever appended.
-    #[test]
-    fn mask_kind_variants_stay_append_only() {
-        let src = include_str!("op.rs");
-        let head = "pub enum MaskKind {";
-        let start = src.find(head).expect("MaskKind enum") + head.len();
-        let body = &src[start..];
-        let body = &body[..body.find("\n}").expect("MaskKind body end")];
-        let declared: Vec<&str> = body
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with("///"))
-            .map(|line| line.trim_end_matches(','))
-            .collect();
-        assert_eq!(
-            declared,
-            [
-                "None",
-                "Causal",
-                "SlidingWindow(usize)",
-                "Custom",
-                "Bias",
-                "Window(usize)",
-            ],
-            "MaskKind declaration order changed; bincode encodes it as the \
-             discriminant, so a new kind must be appended and the existing five \
-             must keep their slots"
-        );
     }
 }

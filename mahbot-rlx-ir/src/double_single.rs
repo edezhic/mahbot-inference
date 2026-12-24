@@ -6,7 +6,6 @@
 
 /// Arithmetic on df tensors (`Op::DoubleSingle`). All shapes below are
 /// logical; the F32 tensors carry a trailing axis of 2.
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum DfOp {
     /// Elementwise, numpy broadcasting: `[a, b] -> out`.

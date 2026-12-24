@@ -7,7 +7,6 @@
 use crate::{Graph, Node, NodeId, Op};
 
 /// Mid-level module — optimizer input.
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq)]
 pub struct MirModule {
     inner: Graph,

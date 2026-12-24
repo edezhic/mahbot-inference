@@ -6,7 +6,6 @@
 
 use crate::{DType, Shape};
 
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum FftNorm {
     #[default]
@@ -52,7 +51,6 @@ impl FftNorm {
     }
 }
 
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum FftAlgo {
     #[default]
@@ -164,7 +162,6 @@ pub fn apply_fft_policy(graph: &mut crate::Graph) -> usize {
 }
 
 /// Whether pocketfft's `x ± a*b` expressions are fused.
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum FftContraction {
     #[default]
@@ -177,7 +174,6 @@ pub enum FftContraction {
 }
 
 /// How pocketfft's twiddle `cos(a)`, `sin(a)` pairs are evaluated.
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum FftTwiddles {
     /// What a clang build does on this target (`AppleSinCos` on macOS, else
@@ -292,7 +288,6 @@ pub fn rfftfreq(n: usize) -> Vec<f64> {
     (0..half).map(|k| k as f64 / n as f64).collect()
 }
 
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum FftQScale {
     #[default]

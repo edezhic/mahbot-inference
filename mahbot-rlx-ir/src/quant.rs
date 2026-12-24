@@ -8,7 +8,6 @@ use crate::NodeId;
 use std::collections::HashMap;
 
 /// How a tensor is quantized.
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum QuantScheme {
     /// Symmetric int8 with one scale per `block_size` elements.
@@ -473,7 +472,6 @@ impl core::fmt::Display for QuantScheme {
 }
 
 /// Element format for a **native low-precision tensor-core GEMM** operand (see [`crate::op::Op::ScaledMatMul`]).
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ScaledFormat {
     /// OCP FP8 E4M3 — bias 7, no infinities, only `S.1111.111` is NaN. Max ±448.
@@ -731,7 +729,6 @@ fn take_leading_u32(s: &str) -> Option<(u32, &str)> {
 }
 
 /// How scale factors are laid out for an [`crate::op::Op::ScaledMatMul`] operand.
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ScaleLayout {
     /// One f32 amax scale for the whole operand (classic per-tensor FP8 GEMM).

@@ -55,7 +55,7 @@ pub fn legalize_int_storage(graph: Graph) -> Graph {
     if !touches_int && !gather_int_index && !reduce_i64 {
         return graph;
     }
-    rebuild(&graph, |g, _attrs, node, inputs| {
+    rebuild(&graph, |g, node, inputs| {
         if integer_safe(&node.op) {
             return Ok(None);
         }

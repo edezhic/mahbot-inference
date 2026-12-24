@@ -3,7 +3,7 @@ name = "mahbot-rlx-ir"
 version                = "0.4.0"
 edition.workspace      = true
 rust-version.workspace = true
-description = "Tensor IR for the RLX ML compiler — standalone, serializable, optimizable"
+description = "Tensor IR for the RLX ML compiler — standalone, optimizable"
 authors.workspace      = true
 license.workspace      = true
 keywords.workspace     = true
@@ -15,15 +15,11 @@ documentation          = "https://docs.rs/mahbot-rlx-ir"
 name = "mahbot_rlx_ir"
 
 [dependencies]
-smallvec = { version = "1", features = ["serde"] }
-serde = { version = "1", features = ["derive"], optional = true }
-serde_json = { version = "1", optional = true }
-bincode = { version = "1", optional = true }
+smallvec = "1"
 aes = "0.9.1"
 half = "2"
 
 [features]
-serialize = ["dep:serde", "dep:serde_json", "dep:bincode"]
 # Targets gated behind this feature are the hand-run circle:
 # `cargo test -p mahbot-rlx-ir --features hand-run --tests` runs them, a routine
 # `cargo test` does not build them.
@@ -33,7 +29,6 @@ hand-run = []
 workspace = true
 
 [package.metadata.docs.rs]
-features       = ["serialize"]
 rustdoc-args   = ["--cfg", "docsrs"]
 all-features   = false
 

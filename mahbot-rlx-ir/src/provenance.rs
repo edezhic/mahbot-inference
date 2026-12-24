@@ -10,7 +10,6 @@ use crate::hir::HirNodeId;
 use crate::{Graph, NodeId};
 
 /// Where a MIR node came from and how it was produced.
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NodeOrigin {
     /// Source HIR block node, when lowered from `HirModule`.

@@ -4,7 +4,6 @@
 
 //! Fusion policy for HIR → MIR lowering.
 
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FusionPolicy {
     #[default]

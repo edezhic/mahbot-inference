@@ -5,15 +5,12 @@
 //! **LIR** — low-level IR.
 
 use std::collections::HashMap;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 
 use crate::mir::MirModule;
 use crate::phase::{Phase, PhaseSchedule};
 use crate::{Graph, NodeId, Op};
 
 /// A buffer slot in the arena.
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LirBufferSlot {
     pub offset: usize,
@@ -21,7 +18,6 @@ pub struct LirBufferSlot {
 }
 
 /// A view node that aliases part of a root buffer (no separate allocation).
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LirViewAlias {
     pub root: NodeId,
@@ -29,7 +25,6 @@ pub struct LirViewAlias {
 }
 
 /// Named graph boundaries — stable handles for runtime I/O wiring.
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LirIoManifest {
     pub inputs: Vec<(String, NodeId)>,
@@ -57,7 +52,6 @@ impl LirIoManifest {
 }
 
 /// Liveness-aware buffer assignment + execution metadata.
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LirBufferPlan {
     pub arena_size: usize,
@@ -113,37 +107,7 @@ impl LirBufferPlan {
     }
 }
 
-/// Stable compile fingerprint for AOT cache keys.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct LirFingerprint(pub u64);
-
-impl LirFingerprint {
-    pub fn of(module: &LirModule) -> Self {
-        let mut h = DefaultHasher::new();
-        module.mir.name().hash(&mut h);
-        module.mir.len().hash(&mut h);
-        for node in module.mir.as_graph().nodes() {
-            node.id.0.hash(&mut h);
-            format!("{}", node.op).hash(&mut h);
-            node.shape.hash(&mut h);
-            node.inputs.len().hash(&mut h);
-            for inp in &node.inputs {
-                inp.0.hash(&mut h);
-            }
-        }
-        for out in module.mir.as_graph().outputs.iter() {
-            out.0.hash(&mut h);
-        }
-        module.buffers.arena_size.hash(&mut h);
-        module.buffers.schedule.len().hash(&mut h);
-        module.buffers.alignment.hash(&mut h);
-        module.buffers.view_aliases.len().hash(&mut h);
-        Self(h.finish())
-    }
-}
-
 /// Low-level module — backend compile input after optimization.
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq)]
 pub struct LirModule {
     pub mir: MirModule,
@@ -161,10 +125,6 @@ impl LirModule {
 
     pub fn arena_size(&self) -> usize {
         self.buffers.arena_size
-    }
-
-    pub fn fingerprint(&self) -> LirFingerprint {
-        LirFingerprint::of(self)
     }
 
     pub fn plan(&self) -> &LirBufferPlan {
@@ -190,37 +150,5 @@ impl LirModule {
 
     pub fn dynamic_symbols(&self) -> &[u32] {
         &self.buffers.dynamic_symbols
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{DType, Shape};
-
-    fn f32_shape(d: &[usize]) -> Shape {
-        Shape::new(d, DType::F32)
-    }
-
-    #[test]
-    fn fingerprint_is_stable() {
-        let mut g = Graph::new("m");
-        let x = g.input("x", f32_shape(&[2]));
-        g.set_outputs(vec![x]);
-        let mir = MirModule::from_graph(g);
-        let plan = LirBufferPlan {
-            arena_size: 8,
-            assignments: [(x, LirBufferSlot { offset: 0, size: 8 })]
-                .into_iter()
-                .collect(),
-            schedule: vec![x],
-            io: LirIoManifest {
-                inputs: vec![("x".into(), x)],
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let lir = LirModule::new(mir, plan);
-        assert_eq!(lir.fingerprint(), lir.fingerprint());
     }
 }

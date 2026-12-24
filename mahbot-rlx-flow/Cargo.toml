@@ -15,7 +15,7 @@ documentation          = "https://docs.rs/mahbot-rlx-flow"
 name = "mahbot_rlx_flow"
 
 [dependencies]
-mahbot-rlx-ir = { workspace = true, features = ["serialize"] }
+mahbot-rlx-ir = { workspace = true }
 anyhow = "1"
 half = "2"
 

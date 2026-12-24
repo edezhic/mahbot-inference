@@ -9,7 +9,6 @@ use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
 
 /// Which RNG implementation to use for `Op::RngNormal` / `Op::RngUniform`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 pub enum RngBackend {
     /// Philox4×32-10 sequential stream (RLX native default).
     #[default]
@@ -24,7 +23,6 @@ pub enum RngBackend {
 
 /// Compile-time / execute-time RNG policy for graphs containing random ops.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 pub struct RngOptions {
     /// Global seed mixed into per-node keys (maps to ORT session seed).
     pub seed: u64,

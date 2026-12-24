@@ -142,7 +142,6 @@ pub fn inspect_graph_diff(before: &Graph, after: &Graph) -> String {
 pub fn inspect_lir(lir: &LirModule) -> String {
     let mut out = String::new();
     writeln!(out, "lir @{} {{", lir.name()).unwrap();
-    writeln!(out, "  fingerprint: {:016x}", lir.fingerprint().0).unwrap();
     writeln!(out).unwrap();
     out.push_str(&inspect_buffer_plan(&lir.buffers));
     if !lir.buffers.phases.is_empty() {
@@ -484,7 +483,6 @@ mod tests {
         let text = inspect_lir(&lir);
         assert!(text.contains("lir @l"));
         assert!(text.contains("arena: 16 bytes"));
-        assert!(text.contains("fingerprint:"));
         assert!(text.contains("--- mir ---"));
     }
 }

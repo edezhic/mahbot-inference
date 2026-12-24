@@ -9,7 +9,6 @@ use std::collections::HashMap;
 use crate::{Graph, NodeId, Op};
 
 /// Where in a streaming forward pass a node belongs.
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Phase {
     /// One-time setup: embedding lookup, KV init, prompt prefill.
@@ -31,7 +30,6 @@ impl Phase {
 }
 
 /// Per-node phase assignment for a streaming graph.
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PhaseSchedule {
     map: HashMap<NodeId, Phase>,

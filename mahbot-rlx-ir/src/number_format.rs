@@ -9,7 +9,6 @@ use core::str::FromStr;
 
 use crate::quant::ScaledFormat;
 
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FloatFormat {
     pub exp_bits: u8,
@@ -286,7 +285,6 @@ impl fmt::Display for FloatFormat {
 }
 
 /// How values share a scale before rounding to a [`FloatFormat`].
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FormatScaling {
     /// Round the raw values (the norm for `f16` / `bf16`).
@@ -310,7 +308,6 @@ impl FormatScaling {
 }
 
 /// How numbers are represented when a graph runs.
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum NumberFormat {
     /// IEEE binary32 — the default; nothing is rewritten.

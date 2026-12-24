@@ -50,12 +50,8 @@ pub mod rng;
 pub mod stateful;
 pub use nvfp4::{FP4_E2M1_LUT, NVFP4_GROUP_SIZE, fp4_e2m1_to_f32, fp8_e4m3_scale_to_f32};
 pub mod binding_manifest;
-#[cfg(feature = "serialize")]
-pub mod serialize;
 pub mod shape;
 pub mod span;
-#[cfg(feature = "serialize")]
-mod value;
 pub mod verify;
 
 pub use async_copy::{AsyncCopy, BarrierToken, DoubleBuffer, SyncCopy};
@@ -95,9 +91,7 @@ pub use inspect::{
     inspect_buffer_plan, inspect_graph, inspect_graph_diff, inspect_hir, inspect_hir_stats,
     inspect_lir, inspect_mir, inspect_mir_diff, inspect_mir_stats,
 };
-pub use lir::{
-    LirBufferPlan, LirBufferSlot, LirFingerprint, LirIoManifest, LirModule, LirViewAlias,
-};
+pub use lir::{LirBufferPlan, LirBufferSlot, LirIoManifest, LirModule, LirViewAlias};
 pub use logical_kernel::{
     KernelDispatchConfig, KernelDispatchPolicy, LogicalKernelEntry, logical_kinds_in_graph,
     registered_logical_kernels, should_lower_to_common,
@@ -131,11 +125,6 @@ pub use rng::{
     bnns_seed_from_generator_state, bnns_uniform_f32_from_bytes, bnns_uniform_f32_from_u32,
     bnns_uniform_int_from_u32, combine_seed, fill_normal_like, fill_uniform_like,
     gumbel_max_argmax_with, gumbel01_from_uniform, ort_engine_seed,
-};
-#[cfg(feature = "serialize")]
-pub use serialize::{
-    LIR_BIN_VERSION, hir_from_json, hir_to_json, lir_from_bytes, lir_from_json, lir_to_bytes,
-    lir_to_json,
 };
 pub use verify::{VerifyError, verify, verify_all, verify_shapes, verify_unique_leaf_names};
 

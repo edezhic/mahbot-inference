@@ -26,7 +26,6 @@ use crate::{Op, Shape};
 pub use lower::LowerError;
 
 /// Stable node identifier within a HIR module.
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct HirNodeId(pub u32);
 
@@ -37,7 +36,6 @@ impl core::fmt::Display for HirNodeId {
 }
 
 /// High-level operation — blocks and escape hatches.
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq)]
 pub enum HirOp {
     Input {
@@ -160,7 +158,6 @@ pub enum HirOp {
 }
 
 /// One node in a HIR module.
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone)]
 pub struct HirNode {
     pub id: HirNodeId,
@@ -171,7 +168,6 @@ pub struct HirNode {
 }
 
 /// High-level module — model builder output.
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone)]
 pub struct HirModule {
     pub name: String,
@@ -179,7 +175,6 @@ pub struct HirModule {
     pub outputs: Vec<HirNodeId>,
     /// Output names, `(output index, name)`; lowering puts them on the
     /// graph ([`crate::Graph::output_names`]).
-    #[cfg_attr(feature = "serialize", serde(default))]
     pub output_names: Vec<(usize, String)>,
     /// How block ops lower to MIR. Default: [`FusionPolicy::Direct`]
     /// for new model code (fusion as a first-class citizen).

@@ -121,17 +121,6 @@ pub fn collect_dynamic_symbols(graph: &Graph) -> Vec<u32> {
     syms.into_iter().collect()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SymAttr {
-    pub node: crate::NodeId,
-    pub path: Vec<String>,
-    pub sym: u32,
-    /// The attribute is the size times this, plus `offset` (−1: a start
-    /// that falls as the size grows, `1000 − seq`).
-    pub scale: i64,
-    pub offset: i64,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SymDef {
     pub sym: u32,
@@ -252,7 +241,6 @@ pub fn bind_graph(graph: &Graph, bindings: &DimBinding) -> Graph {
         );
     }
     out.set_outputs(graph.outputs.clone());
-    out.set_sym_attrs(graph.sym_attrs().to_vec());
     out.set_vars(graph.vars().to_vec());
     out.set_sym_defs(
         graph
@@ -268,42 +256,10 @@ pub fn bind_graph(graph: &Graph, bindings: &DimBinding) -> Graph {
 pub fn specialize(graph: &Graph, bindings: &DimBinding) -> Graph {
     let bindings = &with_derived(graph, bindings);
     let mut g = bind_graph(graph, bindings);
-    apply_sym_attrs(&mut g, bindings);
     sync_reshape_ops(&mut g);
     sync_expand_ops(&mut g);
     sync_graph_shapes(&mut g);
     g
-}
-
-/// Write the symbolic attributes `bindings` gives a size; the rest stay.
-fn apply_sym_attrs(g: &mut Graph, bindings: &DimBinding) {
-    let mut left = Vec::new();
-    for a in g.sym_attrs().to_vec() {
-        let Some(size) = bindings.get(a.sym) else {
-            left.push(a);
-            continue;
-        };
-        #[cfg(feature = "serialize")]
-        {
-            let op = &g.node(a.node).op;
-            match crate::value::set_op_int(
-                op,
-                &a.path,
-                size as i128 * i128::from(a.scale) + i128::from(a.offset),
-            ) {
-                Ok(op) => g.node_mut(a.node).op = op,
-                Err(e) => panic!("mahbot-rlx-ir: symbolic attribute of {}: {e}", a.node),
-            }
-        }
-        #[cfg(not(feature = "serialize"))]
-        panic!(
-            "mahbot-rlx-ir: {} has a symbolic attribute ({}); writing it needs the `serialize` feature \
-             (size {size})",
-            a.node,
-            a.path.join(".")
-        );
-    }
-    g.set_sym_attrs(left);
 }
 
 /// After [`bind_graph`], sync `Op::Reshape { new_shape }` with bound node shapes.

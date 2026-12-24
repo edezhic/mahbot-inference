@@ -9,7 +9,6 @@ use crate::{Op, Shape};
 use crate::provenance::NodeOrigin;
 
 /// Stable identifier for a node in the graph. Indices are never reused.
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NodeId(pub u32);
 
@@ -20,7 +19,6 @@ impl core::fmt::Display for NodeId {
 }
 
 /// A single node in the computation graph.
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone)]
 pub struct Node {
     pub id: NodeId,
@@ -36,20 +34,14 @@ pub struct Node {
     pub origin: Option<NodeOrigin>,
 }
 
-#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug)]
 pub struct Graph {
     pub name: String,
     nodes: Vec<Node>,
     /// Output node IDs (the graph's results).
     pub outputs: Vec<NodeId>,
-    #[cfg_attr(feature = "serialize", serde(skip))]
-    sym_attrs: Vec<crate::dynamic::SymAttr>,
-    #[cfg_attr(feature = "serialize", serde(skip))]
     vars: Vec<(NodeId, usize)>,
-    #[cfg_attr(feature = "serialize", serde(skip))]
     sym_defs: Vec<crate::dynamic::SymDef>,
-    #[cfg_attr(feature = "serialize", serde(skip))]
     output_names: Vec<(usize, String)>,
 }
 
@@ -67,21 +59,10 @@ impl Graph {
             name: name.into(),
             nodes: Vec::new(),
             outputs: Vec::new(),
-            sym_attrs: Vec::new(),
             vars: Vec::new(),
             sym_defs: Vec::new(),
             output_names: Vec::new(),
         }
-    }
-
-    /// Op attributes that are a symbol's size ([`crate::dynamic::SymAttr`]).
-    pub fn sym_attrs(&self) -> &[crate::dynamic::SymAttr] {
-        &self.sym_attrs
-    }
-
-    /// Replace the symbolic op attributes.
-    pub fn set_sym_attrs(&mut self, attrs: Vec<crate::dynamic::SymAttr>) {
-        self.sym_attrs = attrs;
     }
 
     /// Symbols derived from others ([`crate::dynamic::SymDef`]).
@@ -155,9 +136,9 @@ impl Graph {
         self.output_names = names;
     }
 
-    /// True if any shape or op attribute is symbolic.
+    /// True if any shape is symbolic.
     pub fn is_symbolic(&self) -> bool {
-        !self.sym_attrs.is_empty() || self.has_dynamic_dims()
+        self.has_dynamic_dims()
     }
 
     /// Number of nodes in the graph.
