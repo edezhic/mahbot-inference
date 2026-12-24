@@ -26,7 +26,6 @@ impl Backend for CpuBackend {
 
     fn compile(&self, graph: Graph, options: &CompileOptions) -> Box<dyn ExecutableGraph> {
         use mahbot_rlx_fusion::Pass as _;
-        mahbot_rlx_cpu::onnx_ref::register_onnx_reference_kernels();
         let graph = mahbot_rlx_fusion::LowerIf.run(graph);
         if let Err(errors) =
             mahbot_rlx_compile::legalize_for_backend(&graph, mahbot_rlx_cpu::SUPPORTED_OPS)
@@ -36,58 +35,19 @@ impl Backend for CpuBackend {
                 mahbot_rlx_compile::format_legalize_error("cpu", &errors)
             );
         }
-        let policy = options.policy.clone();
-        let _precision = options.precision;
-        let cfg = mahbot_rlx_cpu::config::RuntimeConfig::global();
-
         let graph = crate::precompile::precompile_cleanup(graph, options);
-
-        let mut compile_opts = options.clone();
-        compile_opts.arena_alignment = cfg.arena_alignment;
         let compile_result = crate::stages::compile_graph_stages_for_backend(
             crate::Device::Cpu,
             graph,
-            &compile_opts,
+            options,
             mahbot_rlx_cpu::SUPPORTED_OPS,
         );
         crate::stages::maybe_log_fusion(&compile_result.fusion);
-        let fused = compile_result.lir.into_graph();
-        let fused = mahbot_rlx_cpu::prepare_graph_for_thunks(fused);
-
-        let fused = match policy {
-            Some(p) => mahbot_rlx_compile::AutoMixedPrecision::new(p).run(fused),
-            None => fused,
-        };
-
-        let io_manifest = cpu_low_precision::IoDtypeManifest::from_graph(&fused);
-        let exec_graph = if cpu_low_precision::needs_f32_exec(&fused) {
-            cpu_low_precision::promote_to_f32_keeping_half_weights(fused)
-        } else {
-            fused
-        };
-
-        let plan = memory::plan_memory_native_in_order(&exec_graph, cfg.arena_alignment);
-        if mahbot_rlx_ir::env::flag("RLX_CPU_ARENA_REPORT") {
-            eprint!("[rlx-arena-report]\n{}", plan.report());
-        }
-        if cfg.verbose >= 1 {
-            eprintln!(
-                "[rlx] arena: {} bytes, {} buffers, alignment: {}",
-                plan.arena_size,
-                plan.assignments.len(),
-                cfg.arena_alignment
-            );
-        }
-        Box::new(build_cpu_executable(
-            exec_graph,
-            plan,
-            io_manifest,
-            options.rng,
-            cfg.arena_alignment,
-        ))
+        self.compile_lir(compile_result.lir, options)
     }
 
     fn compile_lir(&self, lir: LirModule, options: &CompileOptions) -> Box<dyn ExecutableGraph> {
+        use mahbot_rlx_fusion::Pass as _;
         let prof = mahbot_rlx_ir::env::flag("RLX_PROFILE_COMPILE");
         let tt = if prof {
             Some(std::time::Instant::now())
@@ -95,19 +55,14 @@ impl Backend for CpuBackend {
             None
         };
         let alignment = lir.buffers.alignment.max(options.arena_alignment);
-        let mut graph = lir.into_graph();
-        graph = mahbot_rlx_cpu::prepare_graph_for_thunks(graph);
-        {
-            use mahbot_rlx_fusion::Pass as _;
-            graph = mahbot_rlx_compile::LegalizeBroadcast.run(graph);
-        }
-        if let Some(p) = options.policy.clone() {
-            use mahbot_rlx_fusion::Pass;
-            graph = mahbot_rlx_compile::AutoMixedPrecision::new(p).run(graph);
-        }
+        let graph = mahbot_rlx_cpu::prepare_graph_for_thunks(lir.into_graph());
+        let graph = mahbot_rlx_compile::LegalizeBroadcast.run(graph);
+        let graph = match options.policy.clone() {
+            Some(p) => mahbot_rlx_compile::AutoMixedPrecision::new(p).run(graph),
+            None => graph,
+        };
         let io_manifest = cpu_low_precision::IoDtypeManifest::from_graph(&graph);
-        let promote = cpu_low_precision::needs_f32_exec(&graph);
-        let exec_graph = if promote {
+        let exec_graph = if cpu_low_precision::needs_f32_exec(&graph) {
             cpu_low_precision::promote_to_f32_keeping_half_weights(graph)
         } else {
             graph
