@@ -46,7 +46,6 @@ pub fn body_graph(
                 head,
                 plane_cache: false,
                 lane_cache: false,
-                packed_feed: false,
                 fuse,
                 fused_gate_up,
             })

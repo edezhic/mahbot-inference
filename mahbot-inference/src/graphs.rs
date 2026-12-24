@@ -358,7 +358,6 @@ pub struct BodyStateStage {
     pub head: bool,
     pub plane_cache: bool,
     pub lane_cache: bool,
-    pub packed_feed: bool,
     pub fuse: AttentionFuse,
     pub fused_gate_up: bool,
 }
@@ -391,7 +390,7 @@ impl LayerStage for BodyStateStage {
             "{m} rows do not divide into {pieces} pieces"
         );
         assert!(
-            pieces == 1 || !(self.masked || self.plane_cache || self.row_first || self.packed_feed),
+            pieces == 1 || !(self.masked || self.plane_cache || self.row_first),
             "a group of pieces is a prompt pass, not a masked, cached or row-first one"
         );
         let seq = m / pieces;
@@ -444,9 +443,7 @@ impl LayerStage for BodyStateStage {
         let kv_in = if plane_in.is_some() {
             None
         } else if pre > 0 {
-            let shape = if self.packed_feed && m > 1 && pre % m == 0 {
-                Shape::new(&[pre / m, m * layers * hkv], DType::F32)
-            } else if self.row_first {
+            let shape = if self.row_first {
                 Shape::new(&[pre, layers, hkv], DType::F32)
             } else {
                 Shape::new(&[layers, pre, hkv], DType::F32)
@@ -458,16 +455,6 @@ impl LayerStage for BodyStateStage {
         } else {
             None
         };
-        let kv_in = kv_in.map(|(kp, vp)| {
-            if self.packed_feed && m > 1 && pre % m == 0 {
-                (
-                    emit::reshape(ctx, kp, &[pre as i64, layers as i64, hkv as i64]),
-                    emit::reshape(ctx, vp, &[pre as i64, layers as i64, hkv as i64]),
-                )
-            } else {
-                (kp, vp)
-            }
-        });
         let kv_in = kv_in.map(|(kp, vp)| {
             if self.row_first {
                 (
@@ -686,10 +673,7 @@ impl LayerStage for BodyStateStage {
             ctx.publish_side_output("kpre", &FlowValue::new(k, shape.clone()));
             ctx.publish_side_output("vpre", &FlowValue::new(v, shape));
         } else {
-            let packed = self.packed_feed && out_rows > 1;
-            let kv_shape = if packed {
-                Shape::new(&[1, out_rows * layers * hkv], DType::F32)
-            } else if self.row_first && out_rows > 1 {
+            let kv_shape = if self.row_first && out_rows > 1 {
                 Shape::new(&[out_rows, layers, hkv], DType::F32)
             } else {
                 Shape::new(&[layers, out_rows, hkv], DType::F32)
@@ -702,14 +686,6 @@ impl LayerStage for BodyStateStage {
                 (
                     emit::reshape(ctx, k, &[out_rows as i64, layers as i64, hkv as i64]),
                     emit::reshape(ctx, v, &[out_rows as i64, layers as i64, hkv as i64]),
-                )
-            } else {
-                (k_out, v_out)
-            };
-            let (k_out, v_out) = if packed {
-                (
-                    emit::reshape(ctx, k_out, &[1, (out_rows * layers * hkv) as i64]),
-                    emit::reshape(ctx, v_out, &[1, (out_rows * layers * hkv) as i64]),
                 )
             } else {
                 (k_out, v_out)
@@ -840,7 +816,6 @@ pub fn body_new_rows_head_chain(
             head,
             plane_cache: false,
             lane_cache: false,
-            packed_feed: false,
             fuse,
             fused_gate_up,
         });
@@ -893,7 +868,6 @@ fn body_planes_graph(
             head: true,
             plane_cache: true,
             lane_cache,
-            packed_feed: false,
             fuse,
             fused_gate_up,
         });
