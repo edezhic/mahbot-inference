@@ -1,6 +1,6 @@
 [package]
 name = "mahbot-rlxsl"
-version                = "0.4.0"
+version                = "0.4.1"
 edition.workspace = true
 rust-version.workspace = true
 description = "Scalar-expression manifest + WGSL emitters for RLX's warm-tier unary-activation kernels (single source for activation, binary and double-single math)."

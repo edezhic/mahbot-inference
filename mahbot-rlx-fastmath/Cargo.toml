@@ -1,6 +1,6 @@
 [package]
 name = "mahbot-rlx-fastmath"
-version                = "0.4.0"
+version                = "0.4.1"
 edition.workspace      = true
 rust-version.workspace = true
 description = "Accurate vectorized f32 exp / log / tanh in pure Rust (NEON on aarch64): exp <= 1.07, log <= 0.84, tanh <= 1.34 ulp over every f32, faster than the platform libm"
