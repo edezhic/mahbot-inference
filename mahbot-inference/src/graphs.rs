@@ -1983,6 +1983,7 @@ pub fn dac_stage_io(stage: usize, frames: usize) -> (usize, usize) {
         4 => 768,
         5 => 384,
         6 => 192,
+        8 => 1,
         _ => 96,
     };
     (ch, l)
@@ -2296,26 +2297,18 @@ fn emit_predictor_blocks(
         );
         let k_row = emit::reshape(ctx, k4, &[m as i64, hkv as i64]);
         let v_row = emit::reshape(ctx, v4, &[m as i64, hkv as i64]);
-        let k_src = match k_planes[i] {
-            Some(plane) => emit::h(ctx).kv_append(plane, k_row, 0, pos),
+        let mut plane_src = |planes: &mut [Option<HirNodeId>], row: HirNodeId| match planes[i] {
+            Some(plane) => emit::h(ctx).kv_append(plane, row, 0, pos),
             None => {
                 assert_eq!(pos, 0, "a block's cache plane is seeded at level 0");
                 let zeros = emit::constant(ctx, &[capacity - m, hkv], 0.0);
-                let plane = emit::h(ctx).concat_(vec![k_row, zeros], 0);
-                k_planes[i] = Some(plane);
-                k_row
+                let plane = emit::h(ctx).concat_(vec![row, zeros], 0);
+                planes[i] = Some(plane);
+                row
             }
         };
-        let v_src = match v_planes[i] {
-            Some(plane) => emit::h(ctx).kv_append(plane, v_row, 0, pos),
-            None => {
-                assert_eq!(pos, 0, "a block's cache plane is seeded at level 0");
-                let zeros = emit::constant(ctx, &[capacity - m, hkv], 0.0);
-                let plane = emit::h(ctx).concat_(vec![v_row, zeros], 0);
-                v_planes[i] = Some(plane);
-                v_row
-            }
-        };
+        let k_src = plane_src(k_planes, k_row);
+        let v_src = plane_src(v_planes, v_row);
         let k_all = emit::reshape(
             ctx,
             k_src,

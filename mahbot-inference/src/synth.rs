@@ -727,11 +727,7 @@ impl Synthesis {
                     wave.len()
                 ));
             }
-            let (ch_out, per_out) = if group.end == graphs::DAC_STAGES {
-                (1, graphs::samples_per_frame())
-            } else {
-                graphs::dac_stage_io(group.end, 1)
-            };
+            let (ch_out, per_out) = graphs::dac_stage_io(group.end, 1);
             let mut stitched = vec![0f32; ch_out * frames * per_out];
             for &len in &lengths {
                 let t = Stopwatch::start();
