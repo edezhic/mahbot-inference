@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! PLAN L3: Perfetto / chrome-trace JSON output for cross-backend timeline capture.
+//! Perfetto / chrome-trace JSON output for cross-backend timeline capture.
 
 use std::fs::File;
 use std::io::Write;

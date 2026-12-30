@@ -631,8 +631,8 @@ impl WgpuExecutable {
                         act_id,
                         ..
                     } => {
-                        // PLAN L1 (safe at any batch — c_batch_stride is pre-baked at compile time at FULL m, so scaling
-                        // params.m only changes per-thread bound checks).
+                        // Safe at any batch — c_batch_stride is pre-baked at compile time at FULL m, so scaling
+                        // params.m only changes per-thread bound checks.
                         let m_scaled = scale(*m);
                         let p = MatmulParams {
                             m: m_scaled,
@@ -718,7 +718,7 @@ impl WgpuExecutable {
                         self.write_scaled(dev, gpu_ui, params, |p| p.n_idx = scale(p.n_idx));
                     }
                     Step::Attention { params, .. } => {
-                        // PLAN L1: scale seq_q + seq_k. Stride fields (seq_q_stride / seq_k_stride) stay at the
+                        // Scale seq_q + seq_k. Stride fields (seq_q_stride / seq_k_stride) stay at the
                         // compile-time full extent, so per-(batch, head) offset math in the WGSL stays correct.
                         let mut p = *params;
                         p.seq_q = scale(p.seq_q);
@@ -733,7 +733,7 @@ impl WgpuExecutable {
                         write_uniform(&dev.queue, &self.uniforms[gpu_ui], &p);
                     }
                     Step::Rope { params } => {
-                        // PLAN L1: scale `seq` and `n_total` proportionally. `seq_stride` and `batch` stay at compile-time
+                        // Scale `seq` and `n_total` proportionally. `seq_stride` and `batch` stay at compile-time
                         // values; the WGSL kernel uses them for buffer offsets while `seq` / `n_total` are loop bounds.
                         let mut p = *params;
                         let s_active = scale(p.seq);

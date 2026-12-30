@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! ISA-split intrinsics layer (plan #85).
+//! ISA-split intrinsics layer.
 
 #[cfg(target_arch = "aarch64")]
 pub mod int8;

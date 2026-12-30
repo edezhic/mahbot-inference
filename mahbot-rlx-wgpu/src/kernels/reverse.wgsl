@@ -13,7 +13,7 @@ struct Params {
     total: u32,
     in_off: u32,
     out_off: u32,
-    // PLAN L1 — `1` when the bucket (leading) axis is NOT reversed, so the
+    // `1` when the bucket (leading) axis is NOT reversed, so the
     // active-extent path may scale `total`. `0` keeps the launch at full
     // extent: scaling an axis this kernel flips would flip a rescaled axis.
     scale_leading: u32,

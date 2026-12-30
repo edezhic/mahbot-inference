@@ -505,7 +505,7 @@ pub enum Thunk {
         inner: u32,
     },
 
-    /// 1×1 conv fast path (plan #26). The general Conv2D thunk runs the textbook 7-deep loop; a 1×1
+    /// 1×1 conv fast path. The general Conv2D thunk runs the textbook 7-deep loop; a 1×1
     /// stride-1 padding-0 groups-1 conv is mathematically a per-batch matmul, and dispatching it through
     /// BLAS is 3-10× faster than the scalar nest.
     Conv2D1x1 {
@@ -518,7 +518,7 @@ pub enum Thunk {
         hw: u32,
     },
 
-    /// Fused dequant + matmul (plan #5). Today supports `QuantScheme::Int8Block` (symmetric); other schemes
+    /// Fused dequant + matmul. Today supports `QuantScheme::Int8Block` (symmetric); other schemes
     /// panic at lowering time with a clear message until kernels are added.
     DequantMatMul {
         x: usize,
@@ -652,7 +652,7 @@ pub enum Thunk {
     },
     /// RoPE (rotary position embeddings). `src_row_stride` is elements per source row (defaults to `hidden`
     /// for the standalone case; set to `qkv_axis * inner` when the thunk fusion pass below rewires Rope to
-    /// read directly from the fused QKV buffer — plan #45).
+    /// read directly from the fused QKV buffer).
     Rope {
         src: usize,
         cos: usize,

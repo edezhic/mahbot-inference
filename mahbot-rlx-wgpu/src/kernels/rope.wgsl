@@ -26,7 +26,7 @@ struct Params {
     sin_off: u32,
     out_off: u32,
     last_dim: u32,   // input last dim (== head_dim for single-head; > for QKV-direct)
-    // PLAN L1 — full-extent fields for offset math, set at compile time.
+    // Full-extent fields for offset math, set at compile time.
     batch: u32,
     seq_stride: u32, // full seq, used for per-batch buffer offset.
     style: u32,      // 0 = NeoX rotate-half, 1 = GPT-J interleaved (2i, 2i+1)

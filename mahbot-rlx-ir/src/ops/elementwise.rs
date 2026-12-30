@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Element-wise builders: binary ops, activations (plan #53).
+//! Element-wise builders: binary ops, activations.
 
 use crate::op::{Activation, BinaryOp};
 use crate::{Graph, NodeId, Op, Shape};

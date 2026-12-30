@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Graph I/O builders: inputs, parameters (plan #53).
+//! Graph I/O builders: inputs, parameters.
 
 use crate::{Graph, Node, NodeId, Op, Shape};
 

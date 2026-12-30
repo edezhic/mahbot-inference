@@ -655,7 +655,7 @@ pub trait Backend: Send + Sync {
         Ok(self.compile_mir(mir, options))
     }
 
-    /// PLAN L4: declare which `OpKind`s this backend can lower.
+    /// Declare which `OpKind`s this backend can lower.
     fn supported_ops(&self) -> &'static [mahbot_rlx_ir::OpKind] {
         &[]
     }

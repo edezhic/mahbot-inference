@@ -12,16 +12,6 @@ use mahbot_rlx_fusion::pass::Pass;
 use mahbot_rlx_ir::{Graph, NodeId, Op};
 use std::collections::{HashMap, HashSet};
 
-/// Ops whose output is NOT a deterministic function of their inputs (RNG /
-/// sampling). Treated as dynamic roots so their cone is never hoisted.
-fn is_nondeterministic(op: &Op) -> bool {
-    op.is_nondeterministic()
-}
-
-fn is_leaf(op: &Op) -> bool {
-    op.is_leaf()
-}
-
 /// Result of a param-invariant split.
 pub struct HoistSplit {
     pub prepare: Graph,
@@ -36,8 +26,10 @@ pub fn split_param_invariant(graph: &Graph) -> Option<HoistSplit> {
     //    (graph.nodes() is topologically ordered, so a single forward pass.)
     let mut dynamic: HashSet<NodeId> = HashSet::new();
     for node in graph.nodes() {
+        // Ops whose output is NOT a deterministic function of their inputs (RNG /
+        // sampling). Treated as dynamic roots so their cone is never hoisted.
         let dyn_here = matches!(node.op, Op::Input { .. })
-            || is_nondeterministic(&node.op)
+            || node.op.is_nondeterministic()
             || node.inputs.iter().any(|i| dynamic.contains(i));
         if dyn_here {
             dynamic.insert(node.id);
@@ -49,7 +41,7 @@ pub fn split_param_invariant(graph: &Graph) -> Option<HoistSplit> {
     let boundary_ids: Vec<NodeId> = graph
         .nodes()
         .iter()
-        .filter(|n| !dynamic.contains(&n.id) && !is_leaf(&n.op))
+        .filter(|n| !dynamic.contains(&n.id) && !n.op.is_leaf())
         .filter(|n| out_set.contains(&n.id) || uses.users(n.id).iter().any(|u| dynamic.contains(u)))
         .map(|n| n.id)
         .collect();

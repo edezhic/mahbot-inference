@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! NEON intrinsic wrappers (plan #85).
+//! NEON intrinsic wrappers.
 
 #![cfg(target_arch = "aarch64")]
 

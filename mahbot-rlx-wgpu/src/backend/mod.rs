@@ -461,7 +461,7 @@ pub struct WgpuExecutable {
     /// parameter rather than when the piece holding its last byte happens to land. See
     /// [`WgpuExecutable::set_param_range`].
     range_coverage: HashMap<usize, Vec<(usize, usize)>>,
-    /// Active-extent hint (PLAN L1). When set + every Step in the
+    /// Active-extent hint. When set + every Step in the
     /// safe set, both the uniform write and the dispatch workgroup
     /// count are scaled by `actual / upper`. Otherwise full-extent.
     pub(crate) active_extent: Option<(usize, usize)>,
@@ -614,7 +614,7 @@ mod run;
 mod run_report;
 mod set;
 /// Static-string label for each Step variant — used by the Perfetto
-/// trace layer (PLAN L3) to mark per-step events without allocating.
+/// trace layer to mark per-step events without allocating.
 mod step;
 mod test;
 
@@ -769,7 +769,7 @@ impl WgpuExecutable {
         self.schedule.iter().all(|s| s.safe_for_active_extent())
     }
 
-    /// The active extent (PLAN L1) actually in force: the requested one, or none
+    /// The active extent actually in force: the requested one, or none
     /// at all when any step in the schedule cannot honour it (the mode is
     /// all-or-nothing). Both readers — the run loop and the fed-handle copy — must
     /// agree on it: a copy sized from the *requested* extent while the run wrote the

@@ -4515,7 +4515,7 @@ pub(crate) fn compile_with_gemm_coop(
                 }
                 let total: u32 = x_shape.iter().map(|d| d.unwrap_static() as u32).product();
                 let seq = x_shape[x_shape.len() - 2].unwrap_static() as u32;
-                // PLAN L1: derive batch from total / seq / last_dim (= product of leading dims). `seq_stride`
+                // Derive batch from total / seq / last_dim (= product of leading dims). `seq_stride`
                 // stays at full seq for buffer offset math;
                 let batch = total / (seq * last as u32).max(1);
                 let cos_is_param = tensor_is_graph_param(&graph, &param_offsets, cos_id);

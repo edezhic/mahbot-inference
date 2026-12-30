@@ -4,7 +4,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::thunk::*;
 
-/// Fused dequant + matmul (plan #5). Int8-blockwise weights: each `block_size` consecutive elements of
+/// Fused dequant + matmul. Int8-blockwise weights: each `block_size` consecutive elements of
 /// a column share one f32 scale (and optionally a zero-point).
 pub fn dequant_matmul_int8(
     x: &[f32],       // [m, k]

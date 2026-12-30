@@ -191,7 +191,7 @@ impl Graph {
         id
     }
 
-    // Per-op builders moved to `crate::ops::*` (plan #53).
+    // Per-op builders moved to `crate::ops::*`.
     // Adding new op families = drop a new file in `ops/`, no edits here.
 
     // ── Analysis helpers ────────────────────────────────────────

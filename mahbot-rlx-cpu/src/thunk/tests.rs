@@ -197,7 +197,7 @@ fn conv2d_winograd_matches_naive() {
     }
 }
 
-/// Plan #45: when a Narrow's only consumer is a Rope, the thunk fusion pass collapses them — the Narrow
+/// When a Narrow's only consumer is a Rope, the thunk fusion pass collapses them — the Narrow
 /// becomes Nop, and the Rope reads from the parent buffer with its row stride.
 #[test]
 fn narrow_rope_fuses_in_unfused_path() {
@@ -238,7 +238,7 @@ fn narrow_rope_fuses_in_unfused_path() {
     );
 }
 
-/// Plan #26: 1×1 conv lowers to per-batch sgemm and matches the scalar 7-loop reference.
+/// 1×1 conv lowers to per-batch sgemm and matches the scalar 7-loop reference.
 #[test]
 fn conv_1x1_fast_path_matches_scalar() {
     use mahbot_rlx_ir::Philox4x32;
@@ -335,7 +335,7 @@ fn conv_1x1_fast_path_matches_scalar() {
     }
 }
 
-/// Plan #5: fused dequant matmul matches the dequant-then-matmul reference (i.e. `(scale * (q - z)) @
+/// Fused dequant matmul matches the dequant-then-matmul reference (i.e. `(scale * (q - z)) @
 /// x` materialized).
 #[test]
 fn dequant_matmul_int8_sym_matches_reference() {
@@ -443,7 +443,7 @@ fn dequant_matmul_int8_sym_matches_reference() {
     }
 }
 
-/// Plan #42: fused sampling kernel determinism + greedy fallback.
+/// Fused sampling kernel determinism + greedy fallback.
 #[test]
 fn sample_low_temperature_picks_argmax() {
     // Very low temperature → distribution collapses on argmax.
@@ -543,7 +543,7 @@ fn sample_temperature_zero_ties_pick_first() {
     assert_eq!(tokens, vec![1.0, 0.0], "greedy ties pick the first index");
 }
 
-/// Plan #46 deep: Narrow×3 → Attention fusion.
+/// Narrow×3 → Attention fusion.
 #[test]
 fn narrow_attention_fuses_in_unfused_path() {
     let f = DType::F32;

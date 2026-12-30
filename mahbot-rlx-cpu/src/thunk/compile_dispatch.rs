@@ -1470,7 +1470,7 @@ pub fn compile_thunks(graph: &Graph, arena: &Arena) -> ThunkSchedule {
         })
         .collect();
 
-    // ── Narrow → Rope thunk fusion (plan #45) ──────────────
+    // ── Narrow → Rope thunk fusion ──────────────
     {
         // Collect every byte-offset that's read as a thunk's `src` so we know whether a Narrow's dst has
         // consumers other than Rope.
@@ -1553,7 +1553,7 @@ pub fn compile_thunks(graph: &Graph, arena: &Arena) -> ThunkSchedule {
         }
     }
 
-    // ── Narrow×3 → Attention thunk fusion (plan #46 deep) ────
+    // ── Narrow×3 → Attention thunk fusion ────
     {
         let mut read_counts: HashMap<usize, usize> = HashMap::new();
         for t in &thunks {

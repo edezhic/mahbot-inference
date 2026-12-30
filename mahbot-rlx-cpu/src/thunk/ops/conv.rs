@@ -84,7 +84,7 @@ pub(crate) fn compile_conv(node: &mahbot_rlx_ir::Node, cx: &CompileCtx<'_>) -> T
         let in_shape = &graph.node(node.inputs[0]).shape;
         let w_shape = &graph.node(node.inputs[1]).shape;
         let out_shape = &node.shape;
-        // 1×1 fast path (plan #26): kH=kW=1, stride=1, padding=0, dilation=1, groups=1.
+        // 1×1 fast path: kH=kW=1, stride=1, padding=0, dilation=1, groups=1.
         let is_1x1_simple = kernel_size.len() == 2
             && kernel_size[0] == 1
             && kernel_size[1] == 1

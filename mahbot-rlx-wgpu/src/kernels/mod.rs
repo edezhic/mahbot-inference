@@ -756,7 +756,7 @@ pub struct RopeParams {
     pub sin_off: u32,
     pub out_off: u32,
     pub last_dim: u32,
-    /// PLAN L1 — set at compile time. Together with `seq_stride`, lets the WGSL kernel decompose
+    /// Set at compile time. Together with `seq_stride`, lets the WGSL kernel decompose
     /// iteration index into `(bi, si, d)` while indexing into the underlying full-extent buffer.
     pub batch: u32,
     pub seq_stride: u32,

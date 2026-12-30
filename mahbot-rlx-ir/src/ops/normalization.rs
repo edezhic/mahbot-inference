@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Normalization builders: LayerNorm, fused residual+LN (plan #53).
+//! Normalization builders: LayerNorm, fused residual+LN.
 
 use crate::{Graph, NodeId, Op, Shape};
 

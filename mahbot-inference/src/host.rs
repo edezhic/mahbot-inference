@@ -411,7 +411,7 @@ pub fn wav_mono(path: &str, rate: u32, offset: usize, max_samples: usize) -> Res
     let bytes = std::fs::read(path)?;
     let layout = wav_layout(&mut &bytes[..], path)?;
     if rate == 0 {
-        return Err(anyhow::anyhow!("`{path}` declares a zero sample rate"));
+        return Err(anyhow::anyhow!("`{path}` requested a zero sample rate"));
     }
     let data = bytes
         .get(layout.from as usize..(layout.from + layout.bytes) as usize)

@@ -1472,7 +1472,7 @@ pub fn sgemm_bias(a: &[f32], b: &[f32], bias: &[f32], c: &mut [f32], m: usize, k
     }
 }
 
-/// sgemm with a generic epilogue closure (plan #1).
+/// sgemm with a generic epilogue closure.
 #[inline]
 pub fn sgemm_epilogue<E: Fn(f32) -> f32>(
     a: &[f32],

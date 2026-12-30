@@ -67,7 +67,7 @@ pub(crate) enum Step {
         act_id: u32, // 0xFFFF = no activation
         b_is_param: bool,
         /// True iff this GEMM is the 1×1 pointwise-conv route. Its `m` is the output (channel) axis rather
-        /// than a bucket row axis, so a narrowed active extent (PLAN L1) would leave the channels past it
+        /// than a bucket row axis, so a narrowed active extent would leave the channels past it
         /// unwritten, and nothing else vetoes this step — so `safe_for_active_extent` refuses the mode for
         /// the whole graph, and `step_name` reports it as `conv1x1_gemm` in place of `matmul`.
         from_conv1x1: bool,
