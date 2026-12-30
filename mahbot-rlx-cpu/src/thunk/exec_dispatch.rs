@@ -4,17 +4,6 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::thunk::*;
 
-/// Active-extent execution stub. The runtime calls this when it has an active-extent hint set.
-pub fn execute_thunks_active(
-    schedule: &ThunkSchedule,
-    _arena_buf: &mut [u8],
-    _actual: usize,
-    _upper: usize,
-) -> bool {
-    let _ = schedule;
-    false
-}
-
 /// Contiguous Add/Mul/Sub. Large buffers are split across Rayon so we keep SIMD *and* multi-core
 /// (serial AVX2 alone lost to 16-wide scalar rayon on F5-TTS DiT residuals).
 #[cfg(rlx_cpu_x86)]

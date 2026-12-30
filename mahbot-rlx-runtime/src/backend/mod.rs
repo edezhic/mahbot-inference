@@ -163,7 +163,7 @@ mod capabilities_tests {
         assert!(caps.clone);
         assert!(caps.persistent_handles);
         assert!(caps.typed_io);
-        assert!(caps.active_extent);
+        assert!(!caps.active_extent);
         assert!(caps.gpu_handles);
         assert!(caps.kv_resident);
         assert_eq!(
@@ -173,8 +173,7 @@ mod capabilities_tests {
                 "persistent_handles",
                 "gpu_handles",
                 "kv_resident",
-                "typed_io",
-                "active_extent"
+                "typed_io"
             ]
         );
     }

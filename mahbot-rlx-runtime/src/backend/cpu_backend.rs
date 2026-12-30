@@ -313,7 +313,6 @@ fn build_cpu_executable(
         arena_handles: std::collections::HashSet::new(),
         kv_row_feeds: Vec::new(),
         state_feeds: Vec::new(),
-        active_extent: None,
         keep_ranges: None,
         shared_present,
         shared_to_write,
@@ -448,7 +447,6 @@ struct CpuExecutable {
     kv_row_feeds: Vec<(String, usize, Option<NonZeroUsize>)>,
     /// State blocks fed back after a step: handle, output.
     state_feeds: Vec<(String, usize)>,
-    active_extent: Option<(usize, usize)>,
     keep_ranges: Option<Vec<(usize, usize)>>,
     shared_present: std::collections::HashSet<String>,
     shared_to_write: std::collections::HashMap<String, usize>,
@@ -728,14 +726,7 @@ impl CpuExecutable {
             }
         }
 
-        let active_used = if let Some((actual, upper)) = self.active_extent {
-            thunk::execute_thunks_active(&self.schedule, self.arena.raw_buf_mut(), actual, upper)
-        } else {
-            false
-        };
-        if !active_used {
-            thunk::execute_thunks(&self.schedule, self.arena.raw_buf_mut());
-        }
+        thunk::execute_thunks(&self.schedule, self.arena.raw_buf_mut());
 
         self.dump_nodes_if_requested();
 
@@ -778,7 +769,6 @@ impl ExecutableGraph for CpuExecutable {
             gpu_handles: true,
             kv_resident: true,
             typed_io: true,
-            active_extent: true,
             ..crate::ExecutableCapabilities::NONE
         }
     }
@@ -1225,10 +1215,6 @@ impl ExecutableGraph for CpuExecutable {
         self.read_node_elems(out_id, row.checked_mul(row_inner)?, row_inner)
     }
 
-    fn set_active_extent(&mut self, extent: Option<(usize, usize)>) {
-        self.active_extent = extent;
-    }
-
     fn release_scratch(&mut self) {
         self.release_scratch_pages();
     }
@@ -1327,19 +1313,7 @@ impl ExecutableGraph for CpuExecutable {
                     }
                 }
             }
-            let active_used = if let Some((actual, upper)) = self.active_extent {
-                thunk::execute_thunks_active(
-                    &self.schedule,
-                    self.arena.raw_buf_mut(),
-                    actual,
-                    upper,
-                )
-            } else {
-                false
-            };
-            if !active_used {
-                thunk::execute_thunks(&self.schedule, self.arena.raw_buf_mut());
-            }
+            thunk::execute_thunks(&self.schedule, self.arena.raw_buf_mut());
         }
 
         self.dump_nodes_if_requested();
