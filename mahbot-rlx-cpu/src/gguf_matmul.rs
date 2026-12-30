@@ -190,9 +190,6 @@ fn gguf_matmul_bt_ex(
         total_elems.is_multiple_of(block_elems),
         "k*n={total_elems} not aligned to GGUF block {block_elems}"
     );
-    // A backend can recover (m, k, n) from inferred MLX shapes that can round one dim up by a single block
-    // when an intermediate node carries padding; the caller's k*n then implies one more Q4K block than the
-    // GGUF actually stored.
     let num_blocks = packed_blocks(k, n, w_bytes.len(), scheme);
     debug_assert_eq!(
         w_bytes.len() / block_bytes,
