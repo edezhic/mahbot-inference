@@ -490,55 +490,6 @@ impl GgufFile {
         Self::from_reader(&mut f)
     }
 
-    /// An empty file (no metadata, no tensors): a placeholder for runtimes that
-    /// carry their weights out-of-band.
-    pub fn empty() -> Self {
-        Self {
-            src_path: None,
-            src_file: std::sync::OnceLock::new(),
-            version: 3,
-            alignment: 32,
-            metadata: HashMap::new(),
-            skipped: HashMap::new(),
-            tensors: HashMap::new(),
-            data: GgufData::Owned(Vec::new()),
-            data_offset: 0,
-        }
-    }
-
-    /// Merge a multi-part GGUF split (`split.count` > 1) into one in-memory file.
-    pub fn from_split_paths(paths: &[impl AsRef<Path>]) -> Result<Self> {
-        if paths.is_empty() {
-            bail!("from_split_paths: empty path list");
-        }
-        if paths.len() == 1 {
-            return Self::from_path(paths[0].as_ref());
-        }
-        let mut parts: Vec<Self> = paths
-            .iter()
-            .map(|p| Self::from_path(p.as_ref()))
-            .collect::<Result<_>>()?;
-        let mut merged = parts.remove(0);
-        // Splits merge into one owned buffer (the mmap path is single-file).
-        let mut merged_bytes: Vec<u8> = merged.data.to_vec();
-        for part in parts {
-            let base = merged_bytes.len() as u64;
-            for (name, mut t) in part.tensors {
-                t.offset = t.offset.saturating_add(base);
-                if merged.tensors.insert(name, t).is_some() {
-                    bail!("from_split_paths: duplicate tensor name in split merge");
-                }
-            }
-            merged_bytes.extend_from_slice(&part.data);
-        }
-        merged.data = GgufData::Owned(merged_bytes);
-        merged
-            .metadata
-            .insert("split.count".into(), MetaValue::U32(1));
-        merged.metadata.remove("split.no");
-        Ok(merged)
-    }
-
     pub fn from_reader<R: Read + Seek>(r: &mut R) -> Result<Self> {
         Self::from_reader_inner(r, true, &[])
     }
@@ -755,10 +706,6 @@ impl GgufFile {
             count: span.count,
             version: self.version,
         })
-    }
-
-    pub fn keys(&self) -> impl Iterator<Item = &str> {
-        self.tensors.keys().map(|s| s.as_str())
     }
 
     pub fn get(&self, name: &str) -> Option<&GgufTensor> {
