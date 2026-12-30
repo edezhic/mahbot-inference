@@ -9,28 +9,28 @@ use crate::buffer::{Arena, kv_row_bytes, kv_row_dst, kv_row_outer, plan_f32_unif
 use crate::device::wgpu_device;
 use crate::kernels::{
     ArgmaxParams, AttentionMaskParams, AttentionParams, BinaryParams, CastParams, ConcatManyParams,
-    Conv1dImplicitParams, Conv1dParams, Conv2dParams, ConvTranspose2dParams,
-    DequantMatmulMlxParams, DequantMatmulParams, ExpandParams, FusedConvBiasActParams,
-    FusedResidualLnParams, FusedResidualLnTeeParams, FusedResidualRmsNormParams, FusedSwiGLUParams,
-    GatedResidualParams, GatherAxisParams, GatherPackedParams, GatherParams, Im2Col2dParams,
-    KvPackParams, KvRead, KvUnpackParams, LayerNorm2dParams, LayerNormParams, MatmulParams,
-    MatmulQkvParams, MatmulStridedParams, NarrowConcatParams, NarrowSplitParams, NormRopeParams,
-    QUANT_I8_MAX_CHAN, QuantI8Params, ReduceParams, ReverseParams, RopeParams, SampleParams,
-    SnakeBetaParams, SoftmaxParams, TransposeParams, UnaryParams, argmax_kernel, attention_kernel,
-    attention_mask_kernel, binary_kernel, cast_f32_to_f16_kernel, cast_kernel, concat_kernel,
-    concat_many_kernel, concat_vec4_kernel, conv_transpose2d_kernel, conv1d_implicit_kernel,
-    conv1d_kernel, conv1d_tiled_kernel, conv2d_kernel, dequant_matmul_kernel,
-    dequant_matmul_mlx_kernel, dequantize_i8_kernel, expand_kernel, fused_conv_bias_act_kernel,
-    fused_residual_ln_kernel, fused_residual_ln_tee_kernel, fused_residual_ln_tee_vec4_kernel,
-    fused_residual_rms_norm_kernel, fused_swiglu_kernel, gated_residual_kernel, gather_axis_kernel,
-    gather_kernel, gather_packed_kernel, im2col2d_kernel, kv_pack_kernel, kv_unpack_kernel,
-    layer_norm2d_kernel, layernorm_kernel, layernorm_vec4_kernel, lead_pack_uniform,
-    matmul_coop_f32_active_kernel, matmul_coop16_kernel, matmul_f16_compute_kernel,
-    matmul_f16w_kernel, matmul_kernel, matmul_qkv_coop_f16_vk_active_kernel,
-    matmul_qkv_coop_f32_kernel, matmul_qkv_kernel, matmul_wide_active_kernel, matmul_wide_kernel,
-    narrow_kernel, narrow_split_kernel, narrow_vec4_kernel, norm_rope_kernel, quantize_i8_kernel,
-    reduce_kernel, reverse_kernel, rope_kernel, sample_kernel, snake_beta_kernel, softmax_kernel,
-    transpose_kernel, transpose_vec4_kernel, unary_kernel,
+    Conv1dImplicitParams, Conv1dParams, Conv2dParams, ConvTranspose2dParams, DequantMatmulParams,
+    ExpandParams, FusedConvBiasActParams, FusedResidualLnParams, FusedResidualLnTeeParams,
+    FusedResidualRmsNormParams, FusedSwiGLUParams, GatedResidualParams, GatherAxisParams,
+    GatherPackedParams, GatherParams, Im2Col2dParams, KvPackParams, KvRead, KvUnpackParams,
+    LayerNorm2dParams, LayerNormParams, MatmulParams, MatmulQkvParams, MatmulStridedParams,
+    NarrowConcatParams, NarrowSplitParams, NormRopeParams, QUANT_I8_MAX_CHAN, QuantI8Params,
+    ReduceParams, ReverseParams, RopeParams, SampleParams, SnakeBetaParams, SoftmaxParams,
+    TransposeParams, UnaryParams, argmax_kernel, attention_kernel, attention_mask_kernel,
+    binary_kernel, cast_f32_to_f16_kernel, cast_kernel, concat_kernel, concat_many_kernel,
+    concat_vec4_kernel, conv_transpose2d_kernel, conv1d_implicit_kernel, conv1d_kernel,
+    conv1d_tiled_kernel, conv2d_kernel, dequant_matmul_kernel, dequantize_i8_kernel, expand_kernel,
+    fused_conv_bias_act_kernel, fused_residual_ln_kernel, fused_residual_ln_tee_kernel,
+    fused_residual_ln_tee_vec4_kernel, fused_residual_rms_norm_kernel, fused_swiglu_kernel,
+    gated_residual_kernel, gather_axis_kernel, gather_kernel, gather_packed_kernel,
+    im2col2d_kernel, kv_pack_kernel, kv_unpack_kernel, layer_norm2d_kernel, layernorm_kernel,
+    layernorm_vec4_kernel, lead_pack_uniform, matmul_coop_f32_active_kernel, matmul_coop16_kernel,
+    matmul_f16_compute_kernel, matmul_f16w_kernel, matmul_kernel,
+    matmul_qkv_coop_f16_vk_active_kernel, matmul_qkv_coop_f32_kernel, matmul_qkv_kernel,
+    matmul_wide_active_kernel, matmul_wide_kernel, narrow_kernel, narrow_split_kernel,
+    narrow_vec4_kernel, norm_rope_kernel, quantize_i8_kernel, reduce_kernel, reverse_kernel,
+    rope_kernel, sample_kernel, snake_beta_kernel, softmax_kernel, transpose_kernel,
+    transpose_vec4_kernel, unary_kernel,
 };
 use mahbot_rlx_ir::op::Activation;
 use mahbot_rlx_ir::{Graph, NodeId, Op, ada_modulation_lead_pack};
@@ -7037,59 +7037,6 @@ pub(crate) fn compile_with_gemm_coop(
                         zp_byte_off: arena.offset(zp_id) as u64,
                         out_byte_off: arena.offset(node.id) as u64,
                     });
-                } else if let Some((kind, bits, group_size)) = scheme.mlx_gpu_launch() {
-                    let scale_id = node.inputs[2];
-                    let zp_id = node.inputs[3];
-                    // The GPU WGSL kernel binds the packed weight as a storage buffer, so a weight past the binding
-                    // limit (discrete Vulkan/DX12, where max_bind is 2 GiB) must host.
-                    let max_bind = dev.device.limits().max_storage_buffer_binding_size as usize;
-                    let w_off_tagged = arena.offset(w_id);
-                    let weight_host = crate::buffer::raw_weight_off(w_off_tagged) >= max_bind;
-                    // `DequantMatmulMlxParams` carries absolute word offsets and the kernel applies them to an output
-                    // window, so the GPU branch is correct only below the per-binding ceiling and only while every
-                    // operand is addressed from the act arena — the same two geometry questions
-                    // `should_host_at_ceiling` asks, applied here because `Op::DequantMatMul` is not on that rule's
-                    // list (its GGUF and Int8 sub-paths are host steps and must keep that route).
-                    let whole_at_zero = arena.binds_whole_at_base_zero(max_bind as u64);
-                    let parked_operand = any_parked_operand(&arena, node);
-                    if crate::gguf_host::mlx_dequant_gpu_disabled()
-                        || weight_host
-                        || parked_operand
-                        || !whole_at_zero
-                    {
-                        schedule.push(Step::DequantMatmulMlxHost {
-                            m,
-                            k,
-                            n,
-                            scheme: *scheme,
-                            x_byte_off: arena.offset(x_id) as u64,
-                            w_byte_off: arena.offset(w_id) as u64,
-                            scale_byte_off: arena.offset(scale_id) as u64,
-                            zp_byte_off: arena.offset(zp_id) as u64,
-                            out_byte_off: arena.offset(node.id) as u64,
-                        });
-                    } else {
-                        let p = DequantMatmulMlxParams {
-                            m,
-                            k,
-                            n,
-                            kind,
-                            bits,
-                            group_size,
-                            x_byte_off: arena.offset(x_id) as u32,
-                            w_byte_off: arena.offset(w_id) as u32,
-                            scale_byte_off: arena.offset(scale_id) as u32,
-                            zp_byte_off: arena.offset(zp_id) as u32,
-                            out_byte_off: arena.offset(node.id) as u32,
-                            _pad: 0,
-                        };
-                        schedule.push(Step::DequantMatmulMlx { params: p });
-                        let dk = dequant_matmul_mlx_kernel(&dev.device);
-                        let u = emit_uniform(std::mem::size_of::<DequantMatmulMlxParams>());
-                        let bg = bind_op_output_window(&dev.device, dk, &arena, node.id, &u);
-                        uniforms.push(u);
-                        bind_groups.push(bg);
-                    }
                 } else {
                     let (block_size, scheme_id) = match scheme {
                         QuantScheme::Int8Block { block_size } => (*block_size, 0u32),
@@ -7105,9 +7052,8 @@ pub(crate) fn compile_with_gemm_coop(
                     let scale_id = node.inputs[2];
                     let zp_id = node.inputs[3];
                     // `DequantMatmulParams` carries absolute word offsets the kernel applies to an output window, so
-                    // the GPU step needs the same two geometry questions the MLX arm above asks — asked here because
-                    // `Op::DequantMatMul` is not on the ceiling rule's list (its GGUF and Int8 sub-paths are host
-                    // steps and keep that route).
+                    // the GPU step needs both geometry questions — asked here because `Op::DequantMatMul` is not on
+                    // the ceiling rule's list (its GGUF and Int8 sub-paths are host steps and keep that route).
                     if !arena.binds_whole_at_base_zero(
                         dev.device.limits().max_storage_buffer_binding_size,
                     ) || any_parked_operand(&arena, node)
@@ -7143,7 +7089,7 @@ pub(crate) fn compile_with_gemm_coop(
             }
             other => panic!(
                 "mahbot-rlx-wgpu: op {other:?} not yet lowered (v2 covers Matmul, \
-                 Binary, Activation — fall back to CPU/Metal/MLX)"
+                 Binary, Activation — fall back to CPU/Metal)"
             ),
         }
     }

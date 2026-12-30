@@ -15,12 +15,11 @@ use crate::kernels::{
     attention_kernel, attention_mask_kernel, binary_kernel, cast_f32_to_f16_kernel, cast_kernel,
     concat_kernel, concat_many_kernel, concat_vec4_kernel, conv_transpose2d_kernel,
     conv1d_implicit_kernel, conv1d_kernel, conv1d_tiled_kernel, conv2d_kernel,
-    dequant_matmul_kernel, dequant_matmul_mlx_kernel, dequantize_i8_kernel, expand_kernel,
-    fused_conv_bias_act_kernel, fused_residual_ln_kernel, fused_residual_ln_tee_kernel,
-    fused_residual_ln_tee_vec4_kernel, fused_residual_rms_norm_kernel, fused_swiglu_kernel,
-    gated_residual_kernel, gather_axis_kernel, gather_kernel, gather_packed_kernel,
-    im2col2d_kernel, layer_norm2d_kernel, layernorm_kernel, layernorm_vec4_kernel,
-    matmul_coop_f16_f32acc_kernel, matmul_coop_f16_vulkan_active_kernel,
+    dequant_matmul_kernel, dequantize_i8_kernel, expand_kernel, fused_conv_bias_act_kernel,
+    fused_residual_ln_kernel, fused_residual_ln_tee_kernel, fused_residual_ln_tee_vec4_kernel,
+    fused_residual_rms_norm_kernel, fused_swiglu_kernel, gated_residual_kernel, gather_axis_kernel,
+    gather_kernel, gather_packed_kernel, im2col2d_kernel, layer_norm2d_kernel, layernorm_kernel,
+    layernorm_vec4_kernel, matmul_coop_f16_f32acc_kernel, matmul_coop_f16_vulkan_active_kernel,
     matmul_coop_f32_active_kernel, matmul_coop_f32_direct_kernel, matmul_coop16_kernel,
     matmul_f16_compute_kernel, matmul_f16w_kernel, matmul_gemv_kernel, matmul_kernel,
     matmul_qkv_coop_f16_vk_active_kernel, matmul_qkv_coop_f32_kernel, matmul_qkv_kernel,
@@ -789,15 +788,11 @@ impl WgpuExecutable {
                     Step::DequantMatmul { params } => {
                         self.write_scaled(dev, gpu_ui, params, |p| p.m = scale(p.m));
                     }
-                    Step::DequantMatmulMlx { params } => {
-                        self.write_scaled(dev, gpu_ui, params, |p| p.m = scale(p.m));
-                    }
                     Step::Im2ColGpu { .. }
                     | Step::Conv1dImplicit { .. }
                     | Step::GatherSplit { .. }
                     | Step::DequantMatmulGguf { .. }
                     | Step::DequantMatmulInt8Host { .. }
-                    | Step::DequantMatmulMlxHost { .. }
                     | Step::Conv2dHost { .. }
                     | Step::ConvTranspose2dHost { .. }
                     | Step::LayerNorm2dHost { .. }
@@ -1743,16 +1738,6 @@ impl WgpuExecutable {
                                 let grid = (params.n.div_ceil(8), m_s.div_ceil(8), 1);
                                 self.launch(&mut pass, dk, gpu_bi, grid);
                             }
-                            Step::DequantMatmulMlx { params } => {
-                                let m_s = scale(params.m);
-                                if m_s == 0 {
-                                    advance_skipped(step, &mut gpu_bi, &mut step_i);
-                                    continue;
-                                }
-                                let dk = dequant_matmul_mlx_kernel(&dev.device);
-                                let n_row_tiles = m_s.div_ceil(8);
-                                self.launch(&mut pass, dk, gpu_bi, (params.n * n_row_tiles, 1, 1));
-                            }
                             Step::FusedResidualLn { params } => {
                                 let outer_s = scale(params.outer);
                                 if outer_s == 0 {
@@ -1869,7 +1854,6 @@ impl WgpuExecutable {
                             }
                             Step::GatherSplit { .. }
                             | Step::DequantMatmulInt8Host { .. }
-                            | Step::DequantMatmulMlxHost { .. }
                             | Step::Conv2dHost { .. }
                             | Step::ConvTranspose2dHost { .. }
                             | Step::LayerNorm2dHost { .. }
@@ -2378,33 +2362,6 @@ impl WgpuExecutable {
                         *n as usize,
                         *block_size as usize,
                         *is_asymmetric,
-                        *x_byte_off as usize,
-                        *w_byte_off as usize,
-                        *scale_byte_off as usize,
-                        *zp_byte_off as usize,
-                        *out_byte_off as usize,
-                    );
-                }
-                Step::DequantMatmulMlxHost {
-                    m,
-                    k,
-                    n,
-                    scheme,
-                    x_byte_off,
-                    w_byte_off,
-                    scale_byte_off,
-                    zp_byte_off,
-                    out_byte_off,
-                } => {
-                    let mm = scale(*m) as usize;
-                    crate::gguf_host::run_dequant_matmul_mlx(
-                        &self.arena,
-                        &dev.device,
-                        &dev.queue,
-                        mm,
-                        *k as usize,
-                        *n as usize,
-                        *scheme,
                         *x_byte_off as usize,
                         *w_byte_off as usize,
                         *scale_byte_off as usize,

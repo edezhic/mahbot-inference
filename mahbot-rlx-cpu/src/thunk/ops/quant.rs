@@ -467,21 +467,8 @@ pub(crate) fn compile_dequant_mat_mul(node: &mahbot_rlx_ir::Node, cx: &CompileCt
                     block_size: *block_size,
                     is_asymmetric: true,
                 },
-                QuantScheme::MlxAffine { .. }
-                | QuantScheme::MlxMxfp4 { .. }
-                | QuantScheme::MlxMxfp8 { .. } => Thunk::DequantMatMulMlx {
-                    x: node_offset(arena, node.inputs[0]),
-                    w_q: node_offset(arena, node.inputs[1]),
-                    scale: node_offset(arena, node.inputs[2]),
-                    zp: node_offset(arena, node.inputs[3]),
-                    dst: node_offset(arena, node.id),
-                    m: m as u32,
-                    k: k as u32,
-                    n: n as u32,
-                    scheme: *scheme,
-                },
                 other => panic!(
-                    "DequantMatMul on CPU supports Int8/Int4/FP8/NVFP4/MLX legacy or GGUF schemes; got {other}"
+                    "DequantMatMul on CPU supports Int8/Int4/FP8/NVFP4 or GGUF schemes; got {other}"
                 ),
             }
         }
@@ -681,135 +668,6 @@ pub(crate) fn exec_dequant_mat_mul_mxfp4x2(t: &Thunk, base: *mut u8) {
             std::slice::from_raw_parts(base.add(*scale) as *const u8, 2 * nblk * n * 4);
         let out = sl_mut(*dst, base, m * n);
         dequant_matmul_mxfp4x2(xs, w_bytes, scale_bytes, group, out, m, k, n);
-    }
-}
-
-#[inline(always)]
-pub(crate) fn exec_dequant_mat_mul_mlx(t: &Thunk, base: *mut u8) {
-    let Thunk::DequantMatMulMlx {
-        x,
-        w_q,
-        scale,
-        zp,
-        dst,
-        m,
-        k,
-        n,
-        scheme,
-    } = t
-    else {
-        unreachable!()
-    };
-    unsafe {
-        exec_dequant_mat_mul_mlx_inner(
-            base,
-            *x,
-            *w_q,
-            *scale,
-            *zp,
-            *dst,
-            *m as usize,
-            *k as usize,
-            *n as usize,
-            *scheme,
-        );
-    }
-}
-
-/// Shared body for MLX DequantMatMul (compile closure + exec_dispatch).
-pub(crate) unsafe fn exec_dequant_mat_mul_mlx_inner(
-    base: *mut u8,
-    x: usize,
-    w_q: usize,
-    scale: usize,
-    zp: usize,
-    dst: usize,
-    m: usize,
-    k: usize,
-    n: usize,
-    scheme: mahbot_rlx_ir::quant::QuantScheme,
-) {
-    use mahbot_rlx_ir::quant::QuantScheme;
-    use mahbot_rlx_mlx_io::{
-        dequant_matmul_affine, dequant_mxfp4_f32, dequant_mxfp8_f32, pack_factor,
-        validate_dequant_matmul_dims,
-    };
-    if let Err(e) = validate_dequant_matmul_dims(scheme, k, n, None) {
-        panic!("DequantMatMulMlx: {e}");
-    }
-    let xs = unsafe { sl(x, base, m * k) };
-    let out = unsafe { sl_mut(dst, base, m * n) };
-    match scheme {
-        QuantScheme::MlxAffine { bits, group_size } => {
-            let gs = group_size as usize;
-            let n_groups = k / gs;
-            let pf = match pack_factor(bits as u32) {
-                Ok(p) => p as usize,
-                Err(e) => panic!("DequantMatMulMlx: {e}"),
-            };
-            let packs = gs / pf;
-            let bpp = match bits {
-                3 | 6 => 3,
-                5 => 5,
-                _ => 1,
-            };
-            let w_need = n * n_groups * packs * bpp;
-            let w_bytes = unsafe { std::slice::from_raw_parts(base.add(w_q) as *const u8, w_need) };
-            let scales = unsafe { sl(scale, base, n * n_groups) };
-            let biases = unsafe { sl(zp, base, n * n_groups) };
-            match dequant_matmul_affine(
-                xs,
-                w_bytes,
-                scales,
-                biases,
-                bits as u32,
-                group_size,
-                m,
-                k,
-                n,
-            ) {
-                Ok(y) => out.copy_from_slice(&y),
-                Err(e) => panic!("DequantMatMulMlx affine: {e}"),
-            }
-        }
-        QuantScheme::MlxMxfp4 { group_size } => {
-            let gs = group_size as usize;
-            let n_groups = k / gs;
-            let w_bytes =
-                unsafe { std::slice::from_raw_parts(base.add(w_q) as *const u8, n * k / 2) };
-            let scales_u8 =
-                unsafe { std::slice::from_raw_parts(base.add(scale) as *const u8, n * n_groups) };
-            let w_f = match dequant_mxfp4_f32(w_bytes, scales_u8, group_size, n, n_groups) {
-                Ok(v) => v,
-                Err(e) => panic!("DequantMatMulMlx mxfp4: {e}"),
-            };
-            matmul_x_wt(xs, &w_f, out, m, k, n);
-        }
-        QuantScheme::MlxMxfp8 { group_size } => {
-            let gs = group_size as usize;
-            let n_groups = k / gs;
-            let w_bytes = unsafe { std::slice::from_raw_parts(base.add(w_q) as *const u8, n * k) };
-            let scales_u8 =
-                unsafe { std::slice::from_raw_parts(base.add(scale) as *const u8, n * n_groups) };
-            let w_f = match dequant_mxfp8_f32(w_bytes, scales_u8, group_size, n, n_groups) {
-                Ok(v) => v,
-                Err(e) => panic!("DequantMatMulMlx mxfp8: {e}"),
-            };
-            matmul_x_wt(xs, &w_f, out, m, k, n);
-        }
-        other => panic!("DequantMatMulMlx: unexpected scheme {other}"),
-    }
-}
-
-/// `out[m,n] = x[m,k] @ w_nkᵀ` (`w_nk` is `[n,k]` row-major) for MLX dequant-matmul.
-#[inline]
-fn matmul_x_wt(x: &[f32], w_nk: &[f32], out: &mut [f32], m: usize, k: usize, n: usize) {
-    if m == 1 {
-        // GEMV: out[n] = w_nk[n,k] @ x[k].
-        crate::blas::sgemv_nn(w_nk, x, out, n, k, 1.0, 0.0);
-    } else {
-        // GEMM: out[m,n] = x[m,k] @ w_nk[n,k]ᵀ.
-        crate::blas::sgemm_bt(x, w_nk, out, m, k, n, 1.0);
     }
 }
 

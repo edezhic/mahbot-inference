@@ -4,14 +4,13 @@
 
 use crate::kernels::{
     ArgmaxParams, AttentionMaskParams, AttentionParams, BinaryParams, CastParams, ConcatManyParams,
-    Conv1dImplicitParams, Conv1dParams, Conv2dParams, ConvTranspose2dParams,
-    DequantMatmulMlxParams, DequantMatmulParams, ExpandParams, FusedConvBiasActParams,
-    FusedResidualLnParams, FusedResidualLnTeeParams, FusedResidualRmsNormParams, FusedSwiGLUParams,
-    GatedResidualParams, GatherAxisParams, GatherPackedParams, GatherParams, Im2Col2dParams,
-    KvPackParams, KvRead, KvUnpackParams, LayerNorm2dParams, LayerNormParams, MatmulQkvParams,
-    MatmulStridedParams, NarrowConcatParams, NarrowSplitParams, NormRopeParams, QuantI8Params,
-    ReduceParams, ReverseParams, RopeParams, SampleParams, SnakeBetaParams, SoftmaxParams,
-    TransposeParams, UnaryParams,
+    Conv1dImplicitParams, Conv1dParams, Conv2dParams, ConvTranspose2dParams, DequantMatmulParams,
+    ExpandParams, FusedConvBiasActParams, FusedResidualLnParams, FusedResidualLnTeeParams,
+    FusedResidualRmsNormParams, FusedSwiGLUParams, GatedResidualParams, GatherAxisParams,
+    GatherPackedParams, GatherParams, Im2Col2dParams, KvPackParams, KvRead, KvUnpackParams,
+    LayerNorm2dParams, LayerNormParams, MatmulQkvParams, MatmulStridedParams, NarrowConcatParams,
+    NarrowSplitParams, NormRopeParams, QuantI8Params, ReduceParams, ReverseParams, RopeParams,
+    SampleParams, SnakeBetaParams, SoftmaxParams, TransposeParams, UnaryParams,
 };
 
 use super::RowMove;
@@ -277,21 +276,6 @@ pub(crate) enum Step {
         zp_byte_off: u64,
         out_byte_off: u64,
     },
-    DequantMatmulMlx {
-        params: DequantMatmulMlxParams,
-    },
-    /// MLX host fallback (`RLX_MLX_DEQUANT_GPU_DISABLE` or bisect).
-    DequantMatmulMlxHost {
-        m: u32,
-        k: u32,
-        n: u32,
-        scheme: mahbot_rlx_ir::quant::QuantScheme,
-        x_byte_off: u64,
-        w_byte_off: u64,
-        scale_byte_off: u64,
-        zp_byte_off: u64,
-        out_byte_off: u64,
-    },
     Conv2dHost {
         n: u32,
         c_in: u32,
@@ -533,8 +517,6 @@ impl Step {
             | Step::GatherAxis { .. }
             | Step::GatherSplit { .. }
             | Step::DequantMatmul { .. }
-            | Step::DequantMatmulMlx { .. }
-            | Step::DequantMatmulMlxHost { .. }
             | Step::DequantMatmulGguf { .. }
             | Step::DequantMatmulInt8Host { .. }
             | Step::Conv2dHost { .. }
@@ -651,8 +633,6 @@ pub(crate) fn step_name(step: &Step) -> &'static str {
         Step::Conv1dImplicit { .. } => "conv1d_implicit",
         Step::Sample { .. } => "sample",
         Step::DequantMatmul { .. } => "dequant_matmul",
-        Step::DequantMatmulMlx { .. } => "dequant_matmul_mlx",
-        Step::DequantMatmulMlxHost { .. } => "dequant_matmul_mlx_host",
         Step::GatherSplit { .. } => "gather_split",
         Step::DequantMatmulGguf { .. } => "dequant_matmul_gguf",
         Step::DequantMatmulInt8Host { .. } => "dequant_matmul_int8_host",
@@ -695,7 +675,6 @@ pub(crate) fn step_runs_on_host(step: &Step) -> bool {
         Step::GatherSplit { .. }
             | Step::DequantMatmulGguf { .. }
             | Step::DequantMatmulInt8Host { .. }
-            | Step::DequantMatmulMlxHost { .. }
             | Step::Conv2dHost { .. }
             | Step::ConvTranspose2dHost { .. }
             | Step::LayerNorm2dHost { .. }

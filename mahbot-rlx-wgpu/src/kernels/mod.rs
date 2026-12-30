@@ -125,7 +125,6 @@ pub const SAMPLE_LANES: u32 = 64;
 pub const SAMPLE_STAGE: u32 = 2048;
 pub const SAMPLE_WGSL: &str = include_str!("sample.wgsl");
 pub const DEQUANT_MATMUL_WGSL: &str = include_str!("dequant_matmul.wgsl");
-pub const DEQUANT_MATMUL_MLX_WGSL: &str = include_str!("dequant_matmul_mlx.wgsl");
 pub const DEQUANT_GGUF_WGSL: &str = include_str!("dequant_gguf.wgsl");
 const GEMV_WIDE_MARKER: &str =
     "// >>> dequant_gemv_wide: subgroup-reduction arm (module split here)";
@@ -1007,23 +1006,6 @@ pub struct DequantMatmulParams {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct DequantMatmulMlxParams {
-    pub m: u32,
-    pub k: u32,
-    pub n: u32,
-    pub kind: u32,
-    pub bits: u32,
-    pub group_size: u32,
-    pub x_byte_off: u32,
-    pub w_byte_off: u32,
-    pub scale_byte_off: u32,
-    pub zp_byte_off: u32,
-    pub out_byte_off: u32,
-    pub _pad: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct FusedResidualLnTeeParams {
     pub outer: u32,
     pub inner: u32,
@@ -1569,7 +1551,6 @@ static CONV_TRANSPOSE2D: OnceLock<Kernel> = OnceLock::new();
 static CONV_TRANSPOSE2D_TILED: OnceLock<Kernel> = OnceLock::new();
 static SAMPLE: OnceLock<Kernel> = OnceLock::new();
 static DEQUANT_MATMUL: OnceLock<Kernel> = OnceLock::new();
-static DEQUANT_MATMUL_MLX: OnceLock<Kernel> = OnceLock::new();
 static DEQUANT_GGUF: OnceLock<Kernel> = OnceLock::new();
 static DEQUANT_GEMV_GGUF: OnceLock<Kernel> = OnceLock::new();
 static DEQUANT_GEMV_GGUF_TILED: OnceLock<Kernel> = OnceLock::new();
@@ -3224,17 +3205,6 @@ pub fn dequant_matmul_kernel(device: &wgpu::Device) -> &'static Kernel {
             "mahbot-rlx-wgpu dequant_matmul",
             DEQUANT_MATMUL_WGSL,
             "dequant_matmul",
-        )
-    })
-}
-
-pub fn dequant_matmul_mlx_kernel(device: &wgpu::Device) -> &'static Kernel {
-    DEQUANT_MATMUL_MLX.get_or_init(|| {
-        build_kernel(
-            device,
-            "mahbot-rlx-wgpu dequant_matmul_mlx",
-            DEQUANT_MATMUL_MLX_WGSL,
-            "dequant_matmul_mlx",
         )
     })
 }

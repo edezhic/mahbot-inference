@@ -53,19 +53,6 @@ pub enum QuantScheme {
     GgufQ8_0,
     /// NVIDIA FP4 (E2M1) block: 16-element groups, FP8 E4M3 block scales, optional f32 global scale on input 3.
     Nvfp4Block,
-    /// MLX affine quantization (`nn.quantize` / mlx-lm default): packed uint codes + per-group f32 scale and bias.
-    MlxAffine {
-        bits: u8,
-        group_size: u32,
-    },
-    /// MLX `mxfp4` mode — E2M1 nibbles × per-group scale (E8M0 or FP8).
-    MlxMxfp4 {
-        group_size: u32,
-    },
-    /// MLX `mxfp8` mode — FP8 E4M3 codes × per-group scale.
-    MlxMxfp8 {
-        group_size: u32,
-    },
     /// **MxFp4x2** — two-level residual FP4: `value ≈ s0·q0 + s1·q1`, each level an E2M1 nibble plane with its own scale.
     MxFp4x2Block {
         group_size: u32,
@@ -157,9 +144,6 @@ impl QuantScheme {
             Self::GgufQ5_1 => 60, // 24 / 32 × 8 = 6.0 bpe
             Self::GgufQ8_0 => 85, // 34 / 32 × 8 = 8.5 bpe
             Self::Nvfp4Block => 40,
-            Self::MlxAffine { bits, .. } => (bits as u32) * 10,
-            Self::MlxMxfp4 { .. } => 40,
-            Self::MlxMxfp8 { .. } => 80,
             Self::MxFp4x2Block { .. } => 84, // 2× E2M1 nibbles + 2 group scales
 
             Self::GgufIQ4NL => 45,
@@ -236,19 +220,13 @@ impl QuantScheme {
                 | Self::Int8BlockAsym { .. }
                 | Self::Int4Block { .. }
                 | Self::Nvfp4Block
-                | Self::MlxAffine { .. }
-                | Self::MlxMxfp4 { .. }
-                | Self::MlxMxfp8 { .. }
                 | Self::MxFp4x2Block { .. }
         )
     }
 
-    /// True for NVFP4 / MLX mxfp block scales stored as FP8 / E8M0 bytes (not f32).
+    /// True for NVFP4 block scales stored as FP8 bytes (not f32).
     pub const fn scale_is_fp8(self) -> bool {
-        matches!(
-            self,
-            Self::Nvfp4Block | Self::MlxMxfp4 { .. } | Self::MlxMxfp8 { .. }
-        )
+        matches!(self, Self::Nvfp4Block)
     }
 
     /// Fixed NVFP4 group size along K (0 for other schemes).
@@ -269,35 +247,7 @@ impl QuantScheme {
 
     /// True if this scheme requires a per-block zero-point / bias tensor.
     pub const fn has_zero_point(self) -> bool {
-        matches!(self, Self::Int8BlockAsym { .. } | Self::MlxAffine { .. })
-    }
-
-    /// True for MLX-native affine / mxfp schemes (not GGUF, not legacy int blocks).
-    pub const fn is_mlx(self) -> bool {
-        matches!(
-            self,
-            Self::MlxAffine { .. } | Self::MlxMxfp4 { .. } | Self::MlxMxfp8 { .. }
-        )
-    }
-
-    /// MLX group size along K (0 when not an MLX scheme).
-    pub const fn mlx_group_size(self) -> u32 {
-        match self {
-            Self::MlxAffine { group_size, .. }
-            | Self::MlxMxfp4 { group_size }
-            | Self::MlxMxfp8 { group_size } => group_size,
-            _ => 0,
-        }
-    }
-
-    /// GPU launch args for MLX dequant-matmul kernels: `(kind, bits, group)`.
-    pub const fn mlx_gpu_launch(self) -> Option<(u32, u32, u32)> {
-        match self {
-            Self::MlxAffine { bits, group_size } => Some((0, bits as u32, group_size)),
-            Self::MlxMxfp4 { group_size } => Some((1, 0, group_size)),
-            Self::MlxMxfp8 { group_size } => Some((2, 0, group_size)),
-            _ => None,
-        }
+        matches!(self, Self::Int8BlockAsym { .. })
     }
 
     /// GGUF K-quant block size (256 elements); 0 for non-GGUF schemes.
@@ -439,12 +389,7 @@ impl core::fmt::Display for QuantScheme {
             Self::GgufQ5_1 => write!(f, "gguf_q5_1"),
             Self::GgufQ8_0 => write!(f, "gguf_q8_0"),
             Self::Nvfp4Block => write!(f, "nvfp4/16"),
-            Self::MlxAffine { bits, group_size } => {
-                write!(f, "mlx_affine/{bits}/{group_size}")
-            }
-            Self::MlxMxfp4 { group_size } => write!(f, "mlx_mxfp4/{group_size}"),
             Self::MxFp4x2Block { group_size } => write!(f, "mxfp4x2/{group_size}"),
-            Self::MlxMxfp8 { group_size } => write!(f, "mlx_mxfp8/{group_size}"),
             Self::GgufIQ4NL => write!(f, "gguf_iq4_nl"),
             Self::GgufIQ4XS => write!(f, "gguf_iq4_xs"),
             Self::GgufIQ2XXS => write!(f, "gguf_iq2_xxs"),
@@ -784,12 +729,6 @@ mod tests {
             Fp8E4m3,
             Fp8E5m2,
             Nvfp4Block,
-            MlxAffine {
-                bits: 4,
-                group_size: 64,
-            },
-            MlxMxfp4 { group_size: 32 },
-            MlxMxfp8 { group_size: 32 },
         ] {
             assert_eq!(scheme.gpu_dequant_scheme_id(), None, "{scheme:?}");
         }

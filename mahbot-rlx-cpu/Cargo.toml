@@ -34,7 +34,6 @@ mahbot-rlx-libm = { workspace = true }
 # schemes so packed weight bytes can stay in the arena until matmul
 # time instead of round-tripping through f32 at load.
 mahbot-rlx-gguf = { workspace = true }
-mahbot-rlx-mlx-io = { workspace = true }  # shared host dequant
 # F16/BF16 conversion for the CastDtype thunk (and any future
 # half-precision kernel work). Already in the workspace via
 # mahbot-rlx-runtime.

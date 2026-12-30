@@ -491,7 +491,6 @@ dependencies = [
  "mahbot-rlx-gguf",
  "mahbot-rlx-ir",
  "mahbot-rlx-libm",
- "mahbot-rlx-mlx-io",
  "rayon",
  "strum_macros",
 ]
@@ -538,16 +537,6 @@ name = "mahbot-rlx-libm"
 version = "0.4.1"
 
 [[package]]
-name = "mahbot-rlx-mlx-io"
-version = "0.4.1"
-dependencies = [
- "anyhow",
- "half",
- "mahbot-rlx-ir",
- "rayon",
-]
-
-[[package]]
 name = "mahbot-rlx-runtime"
 version = "0.4.1"
 dependencies = [
@@ -573,7 +562,6 @@ dependencies = [
  "mahbot-rlx-fusion",
  "mahbot-rlx-gguf",
  "mahbot-rlx-ir",
- "mahbot-rlx-mlx-io",
  "mahbot-rlx-runtime",
  "mahbot-rlxsl",
  "naga 29.0.4",

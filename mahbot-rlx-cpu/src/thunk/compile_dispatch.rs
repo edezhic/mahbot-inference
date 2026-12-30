@@ -1113,25 +1113,6 @@ pub fn compile_thunks(graph: &Graph, arena: &Arena) -> ThunkSchedule {
                     })
                 }
 
-                Thunk::DequantMatMulMlx {
-                    x,
-                    w_q,
-                    scale,
-                    zp,
-                    dst,
-                    m,
-                    k,
-                    n,
-                    scheme,
-                } => {
-                    let (m, k, n) = (m as usize, k as usize, n as usize);
-                    Arc::new(move |base: *mut u8| unsafe {
-                        exec_dequant_mat_mul_mlx_inner(
-                            base, x, w_q, scale, zp, dst, m, k, n, scheme,
-                        );
-                    })
-                }
-
                 Thunk::LayerNorm {
                     src,
                     g,

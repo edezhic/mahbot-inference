@@ -355,14 +355,6 @@
         layer: EnvLayer::Tooling,
     },
     EnvVarEntry {
-        name: "RLX_MLX_DEQUANT_GPU_DISABLE",
-        group: "quant",
-        summary: "Force host-staged MLX DequantMatMul on all GPU backends",
-        kind: EnvKind::Bool,
-        stability: EnvStability::Public,
-        layer: EnvLayer::Runtime,
-    },
-    EnvVarEntry {
         name: "RLX_WGPU_NO_STRIDED_BMM",
         group: "wgpu",
         summary: "Disable fold_strided_bmm (attention matmuls read Q/K/V through strided views of the qkv projection)",
@@ -1235,14 +1227,6 @@
         kind: EnvKind::Bool,
         stability: EnvStability::Internal,
         layer: EnvLayer::Tooling,
-    },
-    EnvVarEntry {
-        name: "RLX_HD_PROFILE",
-        group: "wgpu",
-        summary: "Accumulate nanoseconds spent in each host-delegate phase",
-        kind: EnvKind::Bool,
-        stability: EnvStability::Internal,
-        layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
         name: "RLX_MADV",

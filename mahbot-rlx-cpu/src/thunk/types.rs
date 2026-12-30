@@ -595,19 +595,6 @@ pub enum Thunk {
         group: u32,
     },
 
-    /// MLX affine / mxfp DequantMatMul — host dequant via `mahbot-rlx-mlx-io`.
-    DequantMatMulMlx {
-        x: usize,
-        w_q: usize,
-        scale: usize,
-        zp: usize,
-        dst: usize,
-        m: u32,
-        k: u32,
-        n: u32,
-        scheme: mahbot_rlx_ir::quant::QuantScheme,
-    },
-
     /// Fused sample: logits [batch, vocab] → token ids \[batch\].
     Sample {
         logits: usize,
@@ -918,9 +905,6 @@ pub(crate) fn thunk_read_offsets(t: &Thunk) -> Vec<usize> {
             ..
         } => vec![*x, *w_q, *scale, *global_scale],
         Thunk::DequantMatMulMxFp4x2 { x, w_q, scale, .. } => vec![*x, *w_q, *scale],
-        Thunk::DequantMatMulMlx {
-            x, w_q, scale, zp, ..
-        } => vec![*x, *w_q, *scale, *zp],
         Thunk::Conv2D1x1 { src, weight, .. } => vec![*src, *weight],
         Thunk::KvPack { src, .. } => vec![*src],
         Thunk::KvUnpack { src, .. } => vec![*src],
