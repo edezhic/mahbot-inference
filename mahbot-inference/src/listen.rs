@@ -6,7 +6,7 @@
 //! pieces, and the prompt pass that several pieces share.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
@@ -93,36 +93,33 @@ pub(crate) struct Front {
 /// entry is a recompile, never a wrong answer.
 const MEL_GRAPH_ENTRIES: usize = 4;
 
-type MelGraphs = (
-    HashMap<(usize, usize, usize), Arc<Mutex<Compiled>>>,
-    std::collections::VecDeque<(usize, usize, usize)>,
-);
+type MelGraphs = VecDeque<((usize, usize, usize), Arc<Mutex<Compiled>>)>;
 
 fn mel_graphs() -> &'static Mutex<MelGraphs> {
     static MEL: OnceLock<Mutex<MelGraphs>> = OnceLock::new();
-    MEL.get_or_init(|| Mutex::new((HashMap::new(), std::collections::VecDeque::new())))
+    MEL.get_or_init(|| Mutex::new(VecDeque::new()))
 }
 
 fn mel_graph(frames: usize, bins: usize, batch: usize) -> Result<Arc<Mutex<Compiled>>> {
     let batch = batch.max(1);
+    let key = (frames, bins, batch);
     let mut guard = mel_graphs().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(graph) = guard.0.get(&(frames, bins, batch)) {
-        let graph = Arc::clone(graph);
-        guard.1.retain(|key| *key != (frames, bins, batch));
-        guard.1.push_back((frames, bins, batch));
+    if let Some(graph) = guard
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, g)| Arc::clone(g))
+    {
+        guard.retain(|(k, _)| *k != key);
+        guard.push_back((key, Arc::clone(&graph)));
         return Ok(graph);
     }
     let graph = Arc::new(Mutex::new(crate::report::compiled("mel", || {
         graphs::mel_frontend(frames, bins, batch)
     })?));
-    while guard.0.len() >= MEL_GRAPH_ENTRIES {
-        let Some(oldest) = guard.1.pop_front() else {
-            break;
-        };
-        guard.0.remove(&oldest);
+    while guard.len() >= MEL_GRAPH_ENTRIES {
+        guard.pop_front();
     }
-    guard.0.insert((frames, bins, batch), Arc::clone(&graph));
-    guard.1.push_back((frames, bins, batch));
+    guard.push_back((key, Arc::clone(&graph)));
     Ok(graph)
 }
 
@@ -206,12 +203,6 @@ impl Front {
     }
 }
 
-struct Rung {
-    front: RungFront,
-    decode: Arc<Shared>,
-    tokens: usize,
-}
-
 enum RungFront {
     Fused(Front),
     Grouped(GroupFront),
@@ -249,18 +240,13 @@ pub const RUNG_CAPACITY: usize = 160;
 // row's peak footprint carries one such transient per rung that batches.
 pub const PROMPT_GROUP: usize = 4;
 
-impl Rung {
+impl RungFront {
     fn build(pair: &Arc<Pair>, frames: usize, sizes: &[usize]) -> Result<Self> {
-        let front = if sizes == [1] {
-            RungFront::Fused(Front::build(pair, frames, 1)?)
+        if sizes == [1] {
+            Ok(Self::Fused(Front::build(pair, frames, 1)?))
         } else {
-            RungFront::Grouped(GroupFront::build(pair, frames, sizes)?)
-        };
-        Ok(Self {
-            front,
-            decode: shared_decode(pair)?,
-            tokens: graphs::asr_tokens(frames),
-        })
+            Ok(Self::Grouped(GroupFront::build(pair, frames, sizes)?))
+        }
     }
 }
 
@@ -286,9 +272,10 @@ fn shared_decode(pair: &Arc<Pair>) -> Result<Arc<Shared>> {
 pub(crate) fn clear_graph_caches() {
     *decode_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
     *lane_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
-    let mut mel = mel_graphs().lock().unwrap_or_else(|e| e.into_inner());
-    mel.0.clear();
-    mel.1.clear();
+    mel_graphs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
 
 pub(crate) struct GroupFront {
@@ -404,17 +391,16 @@ pub const MAX_TAIL_GROUP: usize = 8;
 
 pub const MIN_TAIL_GROUP: usize = 3;
 
-pub(crate) fn tail_group() -> Result<(usize, bool)> {
+pub(crate) fn tail_group() -> Result<usize> {
     tail_group_of(std::env::var_os("MAHBOT_TAIL_GROUP"))
 }
 
-fn tail_group_of(value: Option<std::ffi::OsString>) -> Result<(usize, bool)> {
-    let named = value.is_some();
+fn tail_group_of(value: Option<std::ffi::OsString>) -> Result<usize> {
     let cap = crate::guard::whole_number(value, TAIL_GROUP as u64, "MAHBOT_TAIL_GROUP")?;
     if cap > MAX_TAIL_GROUP as u64 {
         bail!("MAHBOT_TAIL_GROUP `{cap}` is above the {MAX_TAIL_GROUP}-chunk ceiling");
     }
-    Ok((cap as usize, named))
+    Ok(cap as usize)
 }
 
 pub(crate) fn rung_group_size(chunks: usize, cap: usize) -> usize {
@@ -612,15 +598,12 @@ impl Walk {
         let mut readings: Vec<String> = Vec::new();
         let mut answers = Vec::with_capacity(pieces.len());
         for (walk, answer) in pieces {
-            read.build_ms += walk.build_ms;
-            read.front_ms += walk.front_ms;
-            read.prefill_ms += walk.prefill_ms;
+            read.join(&walk);
             read.prompt_rows += walk.prompt_rows;
             read.capacity = read.capacity.max(walk.capacity);
             read.truncated |= walk.truncated;
             read.generated.extend(walk.generated);
             read.values.extend(walk.values);
-            read.decode_times.extend(walk.decode_times);
             read.next = walk.next;
             if let Some(answer) = &answer {
                 readings.push(answer.trim().to_string());
@@ -688,7 +671,7 @@ pub(crate) struct Clip<'a> {
     pair: Arc<Pair>,
     decoder: &'a Decoder,
     front: Option<Front>,
-    shared: Option<Rung>,
+    shared: Option<RungFront>,
     decode: Option<Arc<Shared>>,
     /// The prompt graph this clip has built, one per number of pieces it carries: a group of pieces
     /// is a graph of its own, and a group that shrinks to one piece is today's graph.
@@ -736,10 +719,10 @@ impl<'a> Clip<'a> {
         sizes: &[usize],
     ) -> Result<Self> {
         let t = report::Stopwatch::start();
-        let rung = Rung::build(pair, frames, sizes)?;
+        let front = RungFront::build(pair, frames, sizes)?;
+        let decode = shared_decode(pair)?;
+        let tokens = graphs::asr_tokens(frames);
         let owed_ms = t.ms();
-        let decode = Arc::clone(&rung.decode);
-        let tokens = rung.tokens;
         let cfg = pair.body.config().clone();
         let hkv = cfg.kv_heads * cfg.head_dim;
         Ok(Self {
@@ -747,7 +730,7 @@ impl<'a> Clip<'a> {
             decoder,
             front: None,
             decode: Some(decode),
-            shared: Some(rung),
+            shared: Some(front),
             prompt_graphs: BTreeMap::new(),
             prompt_refused: false,
             cfg,
@@ -855,11 +838,7 @@ impl<'a> Clip<'a> {
 
     fn front_pass(&mut self, windows: Vec<Vec<f32>>) -> Result<(Vec<Vec<f32>>, f64)> {
         let frames = self.frames;
-        if let Some(Rung {
-            front: RungFront::Grouped(group),
-            ..
-        }) = &mut self.shared
-        {
+        if let Some(RungFront::Grouped(group)) = &mut self.shared {
             let refs: Vec<&[f32]> = windows.iter().map(Vec::as_slice).collect();
             let t = report::Stopwatch::start();
             let projected = group.forward_group(&refs)?;
@@ -871,11 +850,7 @@ impl<'a> Clip<'a> {
             self.front = Some(Front::build(&self.pair, frames, 1).context("front build")?);
             self.owed_ms += build.ms();
         }
-        let front = if let Some(Rung {
-            front: RungFront::Fused(front),
-            ..
-        }) = &self.shared
-        {
+        let front = if let Some(RungFront::Fused(front)) = &self.shared {
             front
         } else {
             self.front

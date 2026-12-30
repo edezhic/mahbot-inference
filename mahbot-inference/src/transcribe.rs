@@ -741,7 +741,7 @@ impl Transcriber {
             decoder,
             tagger,
             ceiling: ceiling_mib.saturating_mul(1024 * 1024),
-            tail_cap: listen::tail_group()?.0,
+            tail_cap: listen::tail_group()?,
         })
     }
 
@@ -1051,7 +1051,7 @@ pub(crate) fn read_whole(
         return listen::Clip::once(pair, decoder, frames)?.run(piece);
     }
     let plan = CutPlan::whole(&audio, Cut::SHIPPED);
-    let cap = listen::tail_group()?.0;
+    let cap = listen::tail_group()?;
     Ok(read_pieces(
         pair,
         decoder,
