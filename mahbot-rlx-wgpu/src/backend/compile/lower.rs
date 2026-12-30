@@ -724,12 +724,22 @@ fn conv_transpose2d_tiled_fits(p: &ConvTranspose2dParams) -> bool {
     p.sw <= p.kw && p.kw <= 2 * p.sw
 }
 
+/// How `window_offsets_with` finishes the window after staging.
+enum WindowMode {
+    /// Re-resolve every offset against the final window.
+    Plain,
+    /// Expand the window with `arena_expand_bind_window` and skip re-resolution.
+    Expanded,
+}
+
 /// Resolve `ids` into the bind window a device step will read them from, and return each one's
 /// f32-lane offset inside it. A single binding may not cover every operand, so
 /// `arena_multi_op_window` anchors on what fits and stages the rest into the arena's scratch tail
-/// (emitting `Step::BufferCopy`); because staging an operand relocates or widens `base`, every
-/// offset is then re-resolved against the final window rather than trusted from before the staging.
-fn window_offsets(
+/// (emitting `Step::BufferCopy`). In `Plain` mode, because staging an operand relocates or widens
+/// `base`, every offset is then re-resolved against the final window. `Expanded` mode widens the
+/// window with `arena_expand_bind_window` instead and skips that re-resolution pass, keeping the
+/// offsets `arena_off_in_bind_window` resolved in order.
+fn window_offsets_with(
     device: &wgpu::Device,
     arena: &Arena,
     graph: &Graph,
@@ -737,11 +747,16 @@ fn window_offsets(
     schedule: &mut Vec<Step>,
     win: &[NodeId],
     ids: &[NodeId],
+    mode: WindowMode,
 ) -> (u64, u64, Vec<u32>) {
-    let fits = arena_span_bytes(arena, win) <= device.limits().max_storage_buffer_binding_size;
+    let max_binding = device.limits().max_storage_buffer_binding_size;
+    let fits = arena_span_bytes(arena, win) <= max_binding;
     let mut scratch = arena.scratch_off as u64;
     let (mut base, mut size, param_anchor) =
         arena_multi_op_window(device, arena, graph, param_offsets, &mut scratch, win);
+    if matches!(mode, WindowMode::Expanded) {
+        arena_expand_bind_window(arena, win, &mut base, &mut size, max_binding);
+    }
     if !fits && !param_anchor {
         base = arena_bind_window_covering_scratch_if_needed(arena, base, size, scratch);
     }
@@ -759,10 +774,33 @@ fn window_offsets(
             &mut size,
         ));
     }
-    for (&id, off) in ids.iter().zip(offsets.iter_mut()) {
-        *off = in_window_off(arena, id, base, size, *off);
+    if matches!(mode, WindowMode::Plain) {
+        for (&id, off) in ids.iter().zip(offsets.iter_mut()) {
+            *off = in_window_off(arena, id, base, size, *off);
+        }
     }
     (base, size, offsets)
+}
+
+fn window_offsets(
+    device: &wgpu::Device,
+    arena: &Arena,
+    graph: &Graph,
+    param_offsets: &HashMap<String, NodeId>,
+    schedule: &mut Vec<Step>,
+    win: &[NodeId],
+    ids: &[NodeId],
+) -> (u64, u64, Vec<u32>) {
+    window_offsets_with(
+        device,
+        arena,
+        graph,
+        param_offsets,
+        schedule,
+        win,
+        ids,
+        WindowMode::Plain,
+    )
 }
 
 fn write_backs(arena: &Arena, base: u64, size: u64, written: &[(NodeId, u32)]) -> Vec<Step> {
@@ -5418,55 +5456,19 @@ pub(crate) fn compile_with_gemm_coop(
                 let in_id = node.inputs[0];
                 let w_id = node.inputs[1];
                 let win_ids = [node.id, in_id, w_id];
-                let max_binding = dev.device.limits().max_storage_buffer_binding_size;
-                let fits = arena_span_bytes(&arena, &win_ids) <= max_binding;
-                let mut scratch = arena.scratch_off as u64;
-                let (mut base, mut size, param_anchor) = arena_multi_op_window(
+                let (base, size, offs) = window_offsets_with(
                     &dev.device,
                     &arena,
                     &graph,
                     &param_offsets,
-                    &mut scratch,
+                    &mut schedule,
                     &win_ids,
+                    &[in_id, w_id, node.id],
+                    WindowMode::Expanded,
                 );
-                arena_expand_bind_window(&arena, &win_ids, &mut base, &mut size, max_binding);
-                if !fits && !param_anchor {
-                    base =
-                        arena_bind_window_covering_scratch_if_needed(&arena, base, size, scratch);
-                }
-                let in_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    in_id,
-                    &mut base,
-                    &mut size,
-                );
-                let w_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    w_id,
-                    &mut base,
-                    &mut size,
-                );
-                let out_off = arena_off_in_bind_window(
-                    &graph,
-                    &param_offsets,
-                    &dev.device,
-                    &arena,
-                    &mut schedule,
-                    &mut scratch,
-                    node.id,
-                    &mut base,
-                    &mut size,
-                );
+                let [in_off, w_off, out_off] = offs[..] else {
+                    unreachable!("one offset per operand")
+                };
                 let in_shape = graph.node(in_id).shape.dims();
                 let w_shape = graph.node(w_id).shape.dims();
                 let out_shape = node.shape.dims();
@@ -5921,50 +5923,28 @@ pub(crate) fn compile_with_gemm_coop(
                 );
 
                 let mut win_ids = vec![node.id, in_id, w_id, bias_id];
+                let mut ids = vec![in_id, w_id, bias_id];
                 if let Some(r) = res_id {
                     win_ids.push(r);
+                    ids.push(r);
                 }
-                let max_binding = dev.device.limits().max_storage_buffer_binding_size;
-                let fits = arena_span_bytes(&arena, &win_ids) <= max_binding;
-                let mut scratch = arena.scratch_off as u64;
-                let (mut base, mut size, param_anchor) = arena_multi_op_window(
+                ids.push(node.id);
+                let (base, size, offs) = window_offsets_with(
                     &dev.device,
                     &arena,
                     &graph,
                     &param_offsets,
-                    &mut scratch,
+                    &mut schedule,
                     &win_ids,
+                    &ids,
+                    WindowMode::Expanded,
                 );
-                arena_expand_bind_window(&arena, &win_ids, &mut base, &mut size, max_binding);
-                if !fits && !param_anchor {
-                    base =
-                        arena_bind_window_covering_scratch_if_needed(&arena, base, size, scratch);
-                }
-                let off = |id: mahbot_rlx_ir::NodeId,
-                           base: &mut u64,
-                           size: &mut u64,
-                           schedule: &mut Vec<Step>,
-                           scratch: &mut u64| {
-                    arena_off_in_bind_window(
-                        &graph,
-                        &param_offsets,
-                        &dev.device,
-                        &arena,
-                        schedule,
-                        scratch,
-                        id,
-                        base,
-                        size,
-                    )
+                let (in_off, w_off, bias_off) = (offs[0], offs[1], offs[2]);
+                let (residual_off, out_off) = match offs[3..] {
+                    [r, out] => (r, out),
+                    [out] => (0, out),
+                    _ => unreachable!("one offset per operand"),
                 };
-                let in_off = off(in_id, &mut base, &mut size, &mut schedule, &mut scratch);
-                let w_off = off(w_id, &mut base, &mut size, &mut schedule, &mut scratch);
-                let bias_off = off(bias_id, &mut base, &mut size, &mut schedule, &mut scratch);
-                let residual_off = match res_id {
-                    Some(r) => off(r, &mut base, &mut size, &mut schedule, &mut scratch),
-                    None => 0,
-                };
-                let out_off = off(node.id, &mut base, &mut size, &mut schedule, &mut scratch);
 
                 let in_shape = graph.node(in_id).shape.dims();
                 let out_shape = node.shape.dims();
