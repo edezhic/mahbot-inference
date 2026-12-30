@@ -168,9 +168,8 @@ pub(crate) fn common_prefix(a: &[usize], b: &[usize]) -> usize {
 
 /// The boundary the stored prefix can resume from for a prompt sharing `lcp` leading tokens, or
 /// zero when it cannot: the longest shared token prefix whose full state (every layer's needed
-/// attention rows, the convolution mixing rows, and the hidden row when nothing is left to prefill)
-/// this prefix still holds under the call's layout. A boundary the ring or bound overwrote is not
-/// claimed; a shorter boundary that is still whole is.
+/// attention rows and the convolution mixing rows) this prefix still holds under the call's
+/// layout. A boundary the ring or bound overwrote is not claimed.
 pub(crate) fn choose_reuse(
     stored: &StoredPrefix,
     lcp: usize,

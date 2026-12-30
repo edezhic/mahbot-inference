@@ -9,14 +9,14 @@
 //! looked up in the file's vocabulary by the exact bytes.
 //!
 //! The prefill pass is split deterministically into fixed-size parts: each part is one batched
-//! graph call that reads the resident key/value planes and convolution state, appends its own keys
-//! and values, and leaves the next part's state behind; the last part's final row goes through the
-//! head graph for the first logits. Each decode step then runs one row against the same resident
-//! planes, on the state the runtime feeds back into itself. A call whose full-cache figures pass
-//! the configured memory ceiling or the graphics device's single-buffer limit is served with the
-//! whole-context cache bounded to the rows that fit — the sink-plus-recent rule keeps the first
-//! sinks and the most recent ring, dropping the rest — and a call that cannot fit even the
-//! minimum rows is refused before any graph is compiled, naming the limit and what to change.
+//! graph call that reads the resident key/value planes and convolution state and appends its own
+//! keys and values; the last part's final row goes through the head graph for the first logits.
+//! Each decode step then runs one row against the same resident planes, on the state the runtime
+//! feeds back into itself. A call whose full-cache figures pass the configured memory ceiling or
+//! the graphics device's single-buffer limit is served with the whole-context cache bounded to the
+//! rows that fit — the sink-plus-recent rule keeps the first sinks and the most recent ring,
+//! dropping the rest — and a call that cannot fit even the minimum rows is refused before any
+//! graph is compiled, naming the limit and what to change.
 //!
 //! A `Generator` keeps one stored prefix across calls (the policy is in `prefix.rs`), so a
 //! later prompt beginning with those tokens prefills only the differing tail. The stand's
@@ -253,23 +253,29 @@ pub(crate) fn prompt_tokens_resolved() -> Result<Option<usize>> {
     prompt_tokens_of(std::env::var_os(PROMPT_TOKENS))
 }
 
+/// Parse a positive whole token count named by `knob`; `zero` explains why zero is refused.
+fn positive_whole(knob: &str, value: OsString, zero: &str) -> Result<usize> {
+    let raw = value.to_string_lossy();
+    let text = raw.trim();
+    let count = text.parse::<usize>().map_err(|_| {
+        anyhow!("{knob} `{text}` is not a token count: name a positive whole number")
+    })?;
+    if count == 0 {
+        bail!("{knob} is 0: {zero}");
+    }
+    Ok(count)
+}
+
 pub(crate) fn prompt_tokens_of(value: Option<OsString>) -> Result<Option<usize>> {
     let Some(value) = value else {
         return Ok(None);
     };
-    let raw = value.to_string_lossy();
-    let tokens = raw.trim().parse::<usize>().map_err(|_| {
-        anyhow!(
-            "{PROMPT_TOKENS} `{}` is not a token count: name a positive whole number",
-            raw.trim()
-        )
-    })?;
-    if tokens == 0 {
-        bail!(
-            "{PROMPT_TOKENS} is 0: a prompt arrangement needs at least the markers it is made of"
-        );
-    }
-    Ok(Some(tokens))
+    positive_whole(
+        PROMPT_TOKENS,
+        value,
+        "a prompt arrangement needs at least the markers it is made of",
+    )
+    .map(Some)
 }
 
 /// The part size the variable asked for, or the fixed default.
@@ -281,17 +287,7 @@ pub(crate) fn prompt_part_of(value: Option<OsString>) -> Result<usize> {
     let Some(value) = value else {
         return Ok(PART_ROWS);
     };
-    let raw = value.to_string_lossy();
-    let part = raw.trim().parse::<usize>().map_err(|_| {
-        anyhow!(
-            "{PROMPT_PART} `{}` is not a token count: name a positive whole number",
-            raw.trim()
-        )
-    })?;
-    if part == 0 {
-        bail!("{PROMPT_PART} is 0: a prompt part needs at least one row");
-    }
-    Ok(part)
+    positive_whole(PROMPT_PART, value, "a prompt part needs at least one row")
 }
 
 /// The bound lever's request, defaulting to the call's own budget when unset.
