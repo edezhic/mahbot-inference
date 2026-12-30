@@ -343,6 +343,12 @@ impl<'g> LazyUseCounts<'g> {
         self.get().has_single_use(id)
     }
 
+    /// Pure output-escape predicate, without [`Self::has_single_use`]'s
+    /// single-use clause.
+    pub fn is_graph_output(&self, id: NodeId) -> bool {
+        self.get().is_graph_output(id)
+    }
+
     pub fn is_live(&self, id: NodeId) -> bool {
         self.get().is_live(id)
     }

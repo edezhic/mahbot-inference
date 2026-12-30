@@ -17,16 +17,11 @@ impl FuseGatedResidual {
     fn fuse_with(&self, graph: Graph, shared: Option<&UseCounts>) -> PassResult {
         let uses = LazyUseCounts::from_shared(shared, &graph);
 
-        let mut is_output: HashMap<NodeId, ()> = HashMap::new();
-        for &oid in &graph.outputs {
-            is_output.insert(oid, ());
-        }
-
         let mut matches: HashMap<NodeId, Match> = HashMap::new();
         let mut fused_away: HashMap<NodeId, ()> = HashMap::new();
 
         for node in graph.nodes() {
-            if let Some(m) = try_match(&graph, &uses, node, &is_output) {
+            if let Some(m) = try_match(&graph, &uses, node) {
                 for &id in &m.interior {
                     fused_away.insert(id, ());
                 }
@@ -88,12 +83,7 @@ struct Match {
     interior: Vec<NodeId>,
 }
 
-fn try_match(
-    graph: &Graph,
-    uses: &LazyUseCounts,
-    out: &Node,
-    is_output: &HashMap<NodeId, ()>,
-) -> Option<Match> {
+fn try_match(graph: &Graph, uses: &LazyUseCounts, out: &Node) -> Option<Match> {
     if !matches!(out.op, Op::Binary(BinaryOp::Add)) || out.inputs.len() != 2 {
         return None;
     }
@@ -114,10 +104,10 @@ fn try_match(
         return None;
     }
     let (a, b) = (out.inputs[0], out.inputs[1]);
-    if let Some(m) = match_add_mul(graph, uses, out.id, a, b, is_output) {
+    if let Some(m) = match_add_mul(graph, uses, out.id, a, b) {
         return Some(m);
     }
-    match_add_mul(graph, uses, out.id, b, a, is_output)
+    match_add_mul(graph, uses, out.id, b, a)
 }
 
 fn match_add_mul(
@@ -126,23 +116,22 @@ fn match_add_mul(
     out_id: NodeId,
     x_id: NodeId,
     mul_id: NodeId,
-    is_output: &HashMap<NodeId, ()>,
 ) -> Option<Match> {
     let mul = graph.node(mul_id);
     if !matches!(mul.op, Op::Binary(BinaryOp::Mul)) || mul.inputs.len() != 2 {
         return None;
     }
-    if is_output.contains_key(&mul_id) || uses.use_count(mul_id) != 1 {
+    if !uses.has_single_use(mul_id) {
         return None;
     }
 
     let x_shape = &graph.node(x_id).shape;
     let (p, q) = (mul.inputs[0], mul.inputs[1]);
 
-    if let Some(m) = classify_gate_y(graph, uses, out_id, x_id, x_shape, p, q, mul_id, is_output) {
+    if let Some(m) = classify_gate_y(graph, uses, out_id, x_id, x_shape, p, q, mul_id) {
         return Some(m);
     }
-    classify_gate_y(graph, uses, out_id, x_id, x_shape, q, p, mul_id, is_output)
+    classify_gate_y(graph, uses, out_id, x_id, x_shape, q, p, mul_id)
 }
 
 fn classify_gate_y(
@@ -154,7 +143,6 @@ fn classify_gate_y(
     gate_side: NodeId,
     y_side: NodeId,
     mul_id: NodeId,
-    is_output: &HashMap<NodeId, ()>,
 ) -> Option<Match> {
     // DiT gated residual is `x + gate·y` with distinct streams; `y == x`
     // would fold a residual add into a gated residual instead.
@@ -176,7 +164,7 @@ fn classify_gate_y(
     }
 
     if let Some(e) = gate_expand {
-        if is_output.contains_key(&e) || uses.use_count(e) != 1 {
+        if !uses.has_single_use(e) {
             return None;
         }
     }

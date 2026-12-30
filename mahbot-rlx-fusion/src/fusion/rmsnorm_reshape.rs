@@ -19,22 +19,17 @@ impl FuseRmsNormReshape {
     fn fuse_with(&self, graph: Graph, shared: Option<&UseCounts>) -> PassResult {
         let uses = LazyUseCounts::from_shared(shared, &graph);
 
-        let mut is_output: HashMap<NodeId, ()> = HashMap::new();
-        for &oid in &graph.outputs {
-            is_output.insert(oid, ());
-        }
-
         let mut flat_shape: HashMap<NodeId, Shape> = HashMap::new();
         let mut fused_away: HashMap<NodeId, ()> = HashMap::new();
         for node in graph.nodes() {
             if let Op::RmsNorm { .. } = &node.op {
-                if uses.use_count(node.id) != 1 || is_output.contains_key(&node.id) {
+                if !uses.has_single_use(node.id) {
                     continue;
                 }
                 let Some(reshape_id) = sole_consumer(&graph, node.id) else {
                     continue;
                 };
-                if is_output.contains_key(&reshape_id) {
+                if uses.is_graph_output(reshape_id) {
                     continue;
                 }
                 let reshape = graph.node(reshape_id);

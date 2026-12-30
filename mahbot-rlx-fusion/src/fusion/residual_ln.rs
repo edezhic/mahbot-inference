@@ -28,25 +28,15 @@ impl FuseResidualLN {
     fn fuse_with(&self, graph: Graph, shared: Option<&UseCounts>) -> PassResult {
         let uses = LazyUseCounts::from_shared(shared, &graph);
 
-        // Graph outputs hold implicit references to their producing
-        // nodes that don't show up in any node's `inputs` (use_count
-        // walks node inputs only). Treat being-a-graph-output as a
-        // use so we don't fuse-away an intermediate the caller still
-        // wants to read — this used to silently corrupt multi-block
-        // encoders (e.g. SAM 2 stage outputs) by collapsing the
-        // residual add of block N into block N+1's LN.
-        let mut is_output: HashMap<NodeId, ()> = HashMap::new();
-        for &oid in &graph.outputs {
-            is_output.insert(oid, ());
-        }
+        // `has_single_use` counts being a graph output as a use — this used
+        // to silently corrupt multi-block encoders' (e.g. SAM 2) stage outputs.
         let mut fused_away: HashMap<NodeId, ()> = HashMap::new();
         for node in graph.nodes() {
             if let Op::LayerNorm { .. } = &node.op {
                 let ln_input_id = node.inputs[0];
                 let ln_input = graph.node(ln_input_id);
                 if matches!(ln_input.op, Op::Binary(BinaryOp::Add))
-                    && uses.use_count(ln_input_id) == 1
-                    && !is_output.contains_key(&ln_input_id)
+                    && uses.has_single_use(ln_input_id)
                     && add_operands_match_output(&graph, ln_input)
                 {
                     fused_away.insert(ln_input_id, ());

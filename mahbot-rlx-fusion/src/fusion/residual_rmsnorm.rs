@@ -19,18 +19,13 @@ impl FuseResidualRmsNorm {
     fn fuse_with(&self, graph: Graph, shared: Option<&UseCounts>) -> PassResult {
         let uses = LazyUseCounts::from_shared(shared, &graph);
 
-        let mut is_output: HashMap<NodeId, ()> = HashMap::new();
-        for &oid in &graph.outputs {
-            is_output.insert(oid, ());
-        }
         let mut fused_away: HashMap<NodeId, ()> = HashMap::new();
         for node in graph.nodes() {
             if let Op::RmsNorm { .. } = &node.op {
                 let rn_input_id = node.inputs[0];
                 let rn_input = graph.node(rn_input_id);
                 if matches!(rn_input.op, Op::Binary(BinaryOp::Add))
-                    && uses.use_count(rn_input_id) == 1
-                    && !is_output.contains_key(&rn_input_id)
+                    && uses.has_single_use(rn_input_id)
                 {
                     fused_away.insert(rn_input_id, ());
                 }
